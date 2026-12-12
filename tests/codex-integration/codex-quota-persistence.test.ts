@@ -792,6 +792,34 @@ describe("Codex quota SQLite authority", () => {
     expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(7);
   });
 
+  test("a re-import of a malformed JSON edit fails and leaves ownership and the store alone", async () => {
+    authority();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    writeFileSync(join(home, FILE), "{\"version\":1,\"quotas\":");
+    await expect(runQuotaHandoffAction("reimport")).rejects.toThrow("ownership is unchanged");
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("sqlite");
+    expect(snapshot()["pool-a"]?.weeklyPercent).toBe(10);
+    restartQuotaCacheForTests();
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(10);
+  });
+
+  test("a pending JSON save cannot replace a valid edit before it is re-imported", async () => {
+    authority();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    await runQuotaHandoffAction("export");
+    // The JSON writer is live again and holds an unsaved observation when the operator edits the file.
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 11 });
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 7, updatedAt: Date.now() } } }));
+    await runQuotaHandoffAction("reimport");
+    advance(10_000);
+    await settleQuotaPersistenceForTests();
+    expect(JSON.parse(readFileSync(join(home, FILE), "utf8")).quotas["pool-a"].weeklyPercent).toBe(7);
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(7);
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("json");
+  });
+
   test("a handoff sidecar lost or malformed after a power cut never lets stale JSON overwrite committed SQLite", async () => {
     authority();
     writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() } } }));

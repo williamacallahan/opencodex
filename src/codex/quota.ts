@@ -1257,7 +1257,17 @@ export interface QuotaHandoffResult { action: QuotaHandoffAction; owner: QuotaHa
  * which then imports it exactly once, and drops this process's memory so that start is the next read.
  */
 export async function runQuotaHandoffAction(action: QuotaHandoffAction): Promise<QuotaHandoffResult> {
-  if (persistTimer) { clearTimeout(persistTimer); pendingPersistFire?.(); }
+  // A reimport adopts the edited JSON, so it is read and validated before anything else is touched,
+  // and no queued save of this process's memory may replace it.
+  const edited = action === "reimport" ? readEditedSnapshotText(getConfigDir()) : undefined;
+  if (edited !== undefined) {
+    if (persistTimer) clearTimeout(persistTimer);
+    persistTimer = null;
+    pendingPersistFire = null;
+    persistStartedAt = null;
+    persistGeneration += 1;
+    queuedPersist = undefined;
+  } else if (persistTimer) { clearTimeout(persistTimer); pendingPersistFire?.(); }
   // The queue swallows a failed save, so a settled queue proves nothing: the export checks below that
   // every pending write committed. A failed one is flushed once more here, so a transient failure heals.
   if (action === "export" && quotaSqliteEnabled()) {
@@ -1268,7 +1278,7 @@ export async function runQuotaHandoffAction(action: QuotaHandoffAction): Promise
       pendingPersistFire?.();
     }
   }
-  const run = persistWrite.then((): QuotaHandoffResult => (action === "export" ? exportStoreForDowngrade() : reimportFromLegacyJson()));
+  const run = persistWrite.then((): QuotaHandoffResult => (action === "export" ? exportStoreForDowngrade() : reimportFromLegacyJson(edited!)));
   persistWrite = run.then(() => undefined, () => undefined);
   return run;
 }
@@ -1304,8 +1314,23 @@ function exportStoreForDowngrade(): QuotaHandoffResult {
   return { action: "export", owner: "json", epoch, changed: true };
 }
 
-function reimportFromLegacyJson(): QuotaHandoffResult {
+/** The JSON an operator edited, which must parse as a snapshot: a malformed edit fails the action, never falls back to the store. */
+function readEditedSnapshotText(dir: string): string {
+  const path = join(dir, QUOTA_CACHE_FILENAME);
+  let text: string;
+  try { text = readQuotaCacheBounded(path); } catch (error) {
+    throw new Error(`the quota JSON cannot be re-imported: ${(error as NodeJS.ErrnoException).code === "ENOENT" ? "the file is missing" : "it cannot be read"}; ownership is unchanged`);
+  }
+  const parsed = parseJson(text) as QuotaDiskFile | undefined;
+  if (!(parsed && parsed.version === 1 && parsed.quotas && typeof parsed.quotas === "object"))
+    throw new Error("the quota JSON cannot be re-imported: it is not a valid snapshot; ownership is unchanged");
+  return text;
+}
+
+function reimportFromLegacyJson(validatedText: string): QuotaHandoffResult {
   const dir = getConfigDir();
+  // A save already in flight when the action began may have replaced the file; the validated edit is the one imported.
+  if (readEditedSnapshotText(dir) !== validatedText) throw new Error("the quota JSON changed during the re-import; ownership is unchanged");
   let stored: QuotaStoreContents | undefined;
   try { stored = readQuotaStore(dir); } catch { stored = undefined; }
   const sidecar = readHandoffSafely(dir);
