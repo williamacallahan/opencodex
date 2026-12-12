@@ -1,5 +1,6 @@
 import { createCodexCliTestRoot } from "../helpers/codex-cli-fixture-root";
-import { describe, expect, spyOn, test } from "bun:test";
+import { fixtureNodeToolchain } from "../helpers/codex-cli-apply-fixture";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -506,6 +507,11 @@ describe("registry metadata runner terminal lanes", () => {
 });
 
 describe("registry configuration isolation", () => {
+  // The real npm cases spawn whichever `npm` PATH names first. A version-manager shim (mise) writes its own state
+  // under the disposable HOME those cases assert empty, so the real npm's directory goes first.
+  const ambientPath = process.env.PATH;
+  beforeEach(() => { process.env.PATH = [dirname(fixtureNodeToolchain().node), ambientPath ?? ""].join(delimiter); });
+  afterEach(() => { if (ambientPath === undefined) delete process.env.PATH; else process.env.PATH = ambientPath; });
   interface CapturedCall {
     bin: string;
     args: string[];

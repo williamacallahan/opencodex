@@ -1,7 +1,7 @@
 import { isLegacyResponseExpansion } from "../../responses/state/body-policy";
 import { debugProviderDiagnosticLazy } from "../../lib/debug";
 import { comboTurnStateOwner, withComboTurnStateOwner, TURN_STATE_HEADER } from "../turn-state-handles";
-import { unavailableCodexTurnOwnerResponse } from "./codex-auth-error";
+import { meteredConsentRequiredResponse, unavailableCodexTurnOwnerResponse } from "./codex-auth-error";
 import { comboLogLabel, comboTargetLogLabel } from "../../combos/resolve";
 import { clientFacingModelLabel, clientFacingModelText } from "../../lib/error-destination";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";
@@ -701,7 +701,7 @@ export async function executeComboResponses(
     const now = Date.now();
     const expiry = target && isAutoRolloverProviderEnabled(config.providers[target.provider]) && scopedRoute(target) && pinEligible(target)
       ? earliestComboCooldownExpiry(comboId, [target], now) : undefined;
-    if (expiry === undefined && handleOwner) return unavailableCodexTurnOwnerResponse();
+    if (expiry === undefined && handleOwner) return !meteredAllowed && combo.targets.some(t => t.metered && handleOwner?.permitsProvider(scopedRoute(t)?.providerName ?? "")) ? meteredConsentRequiredResponse(comboId) : unavailableCodexTurnOwnerResponse();
     const refusal = expiry !== undefined ? comboUnavailableResponse("The conversation owner is cooling down. No request was sent.", {
       retryAfter: String(Math.max(1, Math.ceil((expiry - now) / 1000))),
     }) : missingStore ? comboUnavailableResponse("The recorded conversation store is unavailable. No request was sent.")
