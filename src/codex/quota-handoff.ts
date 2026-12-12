@@ -85,6 +85,8 @@ export interface HighWaterTarget { storeId: string; commitSeq: number }
 export interface HighWaterOutcome { onWritten: () => void; onFailed: (error: unknown) => void }
 
 let highWaterInFlight: Promise<void> | undefined;
+/** Every write still running, superseded ones included: a superseded write is still unlinking its temp file. */
+const highWaterWrites = new Set<Promise<void>>();
 let highWaterRerun = false;
 let highWaterEpoch = 0;
 
@@ -122,12 +124,14 @@ export function scheduleHighWater(dir: string, current: () => HighWaterTarget | 
       () => { if (epoch === highWaterEpoch) outcome.onWritten(); },
       (error: unknown) => { if (epoch === highWaterEpoch) outcome.onFailed(error); },
     ).then(() => {
+      highWaterWrites.delete(mine);
       if (epoch !== highWaterEpoch) return; // superseded: a newer chain owns the slot
       const again = highWaterRerun && current()?.commitSeq !== target.commitSeq;
       highWaterRerun = false;
       if (again) run(); else highWaterInFlight = undefined;
     });
     highWaterInFlight = mine;
+    highWaterWrites.add(mine);
   };
   run();
 }
@@ -139,10 +143,9 @@ export function supersedeHighWater(): void {
   highWaterInFlight = undefined;
 }
 
-/** Resolves once no high-water write is in flight, including the rerun a burst of requests folded into. */
+/** Resolves once no high-water write is running, including superseded ones and the rerun a burst folded into. */
 export async function settleHighWater(): Promise<void> {
-  let seen: Promise<void> | undefined;
-  while (highWaterInFlight && highWaterInFlight !== seen) { seen = highWaterInFlight; await seen; }
+  while (highWaterWrites.size > 0) await Promise.all([...highWaterWrites]);
 }
 
 export type QuotaOwnership =

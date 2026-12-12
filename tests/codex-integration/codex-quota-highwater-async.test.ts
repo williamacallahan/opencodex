@@ -73,9 +73,8 @@ describe("high-water mark writes", () => {
     schedule({ seq: 1 }, outcome);
     supersedeHighWater();
     writeHighWater(home, "store-a", 9);
+    // Settling waits for the superseded write too, so a shutdown that settles never exits with its temp file.
     await settleHighWater();
-    // Let the superseded write run to completion; it must discard its temp file instead of publishing.
-    await Bun.sleep(100);
     expect(stored().commit_seq).toBe(9);
     expect(outcome.written).toBe(0);
     expect(readdirSync(home).filter(name => name.endsWith(".tmp"))).toEqual([]);

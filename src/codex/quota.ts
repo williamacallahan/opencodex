@@ -1445,6 +1445,8 @@ export async function flushQuotaPersistence(boundMs = QUOTA_FLUSH_BOUND_MS, forc
     acknowledged = await boundedAcknowledge(persistWrite, storeBoundMs);
   }
   if (acknowledged && quotaSqliteAuthority() && ownedStore && !exportedToJson && !markerWritePending) writeHighWaterNow(getConfigDir());
+  // An async high-water write still running (a superseded one is unlinking its temp) must finish before exit, or it leaves a temp file behind.
+  await boundedSettle(settleHighWater(), boundMs);
   // The last commit is in: closing the write handle checkpoints the log, so the next start reads a settled database.
   await boundedSettle(closeQuotaStoreWorkerHandle(), boundMs);
   if (!acknowledged || persistFailures > 0) {
