@@ -24,7 +24,7 @@ afterEach(async () => {
   removeTreeWithRetry(home);
 });
 
-const stored = (): { store_id: string; commit_seq: number } => JSON.parse(readFileSync(join(home, FILE), "utf8"));
+const stored = (): { version: number; store_id: string; commit_seq: number } => JSON.parse(readFileSync(join(home, FILE), "utf8"));
 const quotaWrites = (): number => snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count;
 const quotaFailures = (): number => snapshotRuntimeTelemetryCounters().storageWriteFailures.quota;
 
