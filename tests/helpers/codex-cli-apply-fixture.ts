@@ -31,8 +31,10 @@ export function fixtureNodeToolchain(): { node: string; npm: string } {
   const probe = spawnSync(found, ["-p", "process.execPath"], { encoding: "utf8" });
   const node = probe.status === 0 ? probe.stdout.trim() : "";
   if (!node || !existsSync(node)) throw new Error("fixture node executable unresolved");
+  // The distribution's own JS entry: a version manager (mise) replaces `bin/npm` with a bash wrapper that `node <npm>` cannot run.
+  const entry = join(dirname(node), "..", "lib", "node_modules", "npm", "bin", "npm-cli.js");
   const sibling = join(dirname(node), "npm");
-  const npm = existsSync(sibling) ? sibling : Bun.which("npm");
+  const npm = existsSync(entry) ? entry : existsSync(sibling) ? sibling : Bun.which("npm");
   if (!npm) throw new Error("fixture npm unavailable");
   return { node, npm };
 }
