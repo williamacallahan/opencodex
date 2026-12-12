@@ -27,18 +27,13 @@ import { formatMuseResetCountdown, museObservationResetAt, withMuseLimitObservat
 import { useI18n, type Locale, type TFn } from "../../i18n/shared";
 import { formatQuotaDateTime } from "../../intl-formatters";
 import { formatProviderDisplayName } from "../../provider-icons";
-import { freshQuotaReportsFromResponse, type ProviderQuotaReportView } from "../../provider-workspace/report";
+import { freshQuotaReportsFromResponse, poolReportDeadline, providerQuotaSnapshotKey, withoutExpiredPoolReports, type ProviderQuotaSnapshot } from "../../provider-workspace/report";
 import { openProviderAccounts, providerAccountsHash } from "../../protocol-deep-links";
 import { buildQuotaSummary, formatQuotaPercent, type QuotaSummaryAccount, type QuotaSummaryRow, type QuotaSummarySeverity, type QuotaSummaryWindow } from "../../quota-summary";
 import { formatResetFuture } from "../../quota-display";
 import { keyedByOccurrence } from "../../list-keys";
 import { publishStickyTop } from "./sticky-top";
 import "./quota-summary-bar.css";
-
-interface QuotaSummaryData {
-  fetchedAt: number;
-  reports: Record<string, ProviderQuotaReportView>;
-}
 
 const POLL_MS = 60_000;
 /** Gap between the chip and its fixed-position popover, and the popover's viewport margin. */
@@ -605,18 +600,19 @@ export function QuotaSummaryChips({
 
 export default function QuotaSummaryBar({ apiBase }: { apiBase: string }) {
   const { t, locale } = useI18n();
-  const load = useCallback(async (signal: AbortSignal): Promise<QuotaSummaryData> => {
+  const load = useCallback(async (signal: AbortSignal): Promise<ProviderQuotaSnapshot> => {
     const response = await fetch(`${apiBase}/api/provider-quotas`, { signal });
     if (!response.ok) throw new Error("quota summary load failed");
     const body = await response.json() as { reports?: unknown; museOAuthConfigured?: unknown } | null;
-    const parsed = freshQuotaReportsFromResponse(body?.reports);
+    const fetchedAt = Date.now();
+    const parsed = freshQuotaReportsFromResponse(body?.reports, fetchedAt);
     const reports = body?.museOAuthConfigured === false
       ? parsed
       : await withMuseLimitObservation(parsed, apiBase, signal);
-    return { fetchedAt: Date.now(), reports };
+    return { fetchedAt, reports };
   }, [apiBase]);
-  const resource = useDataSurface<QuotaSummaryData>(
-    `ocx.quota-summary.provider-quotas.v1:${apiBase}`,
+  const resource = useDataSurface<ProviderQuotaSnapshot>(
+    providerQuotaSnapshotKey(apiBase),
     [apiBase],
     load,
     { isEmpty: data => Object.keys(data.reports).length === 0, pollMs: POLL_MS, pauseWhenHidden: true },
@@ -626,13 +622,15 @@ export default function QuotaSummaryBar({ apiBase }: { apiBase: string }) {
   // Re-render at an observed Muse reset so the exhausted row leaves without waiting for a successful poll.
   const [clock, setClock] = useState(Date.now);
   const observedResetAt = data ? museObservationResetAt(data.reports) : undefined;
+  const poolDeadline = data ? poolReportDeadline(data.reports, clock) : undefined;
+  const nextDeadline = Math.min(observedResetAt !== undefined && observedResetAt > clock ? observedResetAt : Infinity, poolDeadline ?? Infinity);
   useEffect(() => {
-    if (observedResetAt === undefined || clock >= observedResetAt) return;
-    const timer = window.setTimeout(() => setClock(Date.now()), Math.max(0, observedResetAt - Date.now()));
+    if (!Number.isFinite(nextDeadline)) return;
+    const timer = window.setTimeout(() => setClock(Date.now()), Math.min(2_147_483_647, Math.max(0, nextDeadline - Date.now())));
     return () => window.clearTimeout(timer);
-  }, [observedResetAt, clock]);
+  }, [nextDeadline, clock]);
   if (!data) return null;
-  const reports = withoutExpiredMuseObservation(data.reports, clock);
+  const reports = withoutExpiredPoolReports(withoutExpiredMuseObservation(data.reports, clock), clock);
   const rows = buildQuotaSummary(reports, provider => formatProviderDisplayName(provider, t));
   if (rows.length === 0) return null;
   const stale = !resource.lastAttemptOk;

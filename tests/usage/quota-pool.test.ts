@@ -561,11 +561,16 @@ test("the dashboard reuses fresh Gemini pool usage and shows the first positive 
   accounts[1]!.label = "Account B";
   accounts[1]!.windows.push(...providerQuotaWindows({ updatedAt: NOW - 60_000, customWindows: [
     { label: "Gem", percent: 100, resetAt: NOW + 3 * HOUR },
+    { label: "Gem (Daily)", percent: 100, resetAt: NOW + 4 * HOUR, observedAt: NOW - HOUR },
   ] }, "measured", NOW));
+  expect(accountHeadroom(provider, accounts[1]!.windows.filter(window => window.label !== "Gem"), NOW).remainingPercent).toBe(0);
   const pooled = { windows: pooledWindows(accounts.map(account => ({ eligible: true, weight: 1, windows: account.windows })), NOW) };
   const report = antigravityDashboardReport({ provider, accounts, pooled }, NOW);
-  expect(report?.quota.customWindows?.find(window => window.label === "Gem (Weekly)")?.percent).toBe(30);
-  expect(report?.nextAccount).toEqual({ label: "Account B", resetAt: NOW + 3 * HOUR });
+  expect(report?.quota.customWindows?.find(window => window.label === "Gem (Weekly)")).toEqual({
+    label: "Gem (Weekly)", percent: 30, resetAt: NOW + HOUR,
+  });
+  expect(report?.nextAccount).toEqual({ label: "Account B", resetAt: NOW + 4 * HOUR });
+  expect(report?.validUntil).toBe(NOW + 29 * 60_000 + 1);
   expect(report?.aggregation?.customWindows?.find(window => window.label === "Gem (Weekly)")).toEqual({
     label: "Gem (Weekly)", usedPercent: 30, includedAccounts: 3, excludedAccounts: 1, incomplete: true,
     updatedAt: NOW - 60_000, nextRecoveryAt: NOW + 2 * HOUR, nextRecoveryPercent: 30,

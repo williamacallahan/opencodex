@@ -12,13 +12,19 @@
  * past the capacity freshness bound or a window whose reset has passed is unknown, never capacity left,
  * so a reading taken after a usage-limit reset wins.
  */
-import { isAntigravityClaudeWindow } from "../providers/antigravity-window-family";
+import { isAntigravityClaudeWindow, isAntigravityGeminiWindow } from "../providers/antigravity-window-family";
+import { ANTIGRAVITY_OAUTH_STORE_KEY } from "../providers/antigravity-quota-identity";
 import { POOL_RESERVE_LABEL } from "../codex/quota-types";
 import { OPENAI_CODEX_PROVIDER_ID } from "../providers/openai-tiers-destination";
 import type { QuotaPoolAccount, QuotaPoolWindow } from "./contract";
 import { current } from "./pooled";
 
-const ANTIGRAVITY_PROVIDER = "google-antigravity";
+/** A recorded shared Gemini block outlives the freshness of its utilization reading. */
+export function antigravitySharedBlock(window: QuotaPoolWindow, now: number): number | undefined {
+  if (window.scopeModel !== undefined || window.exhausted !== true || !isAntigravityGeminiWindow(window)) return undefined;
+  const resetAt = window.resetsAt ? Date.parse(window.resetsAt) : Infinity;
+  return resetAt > now ? resetAt : undefined;
+}
 
 function left(window: QuotaPoolWindow): number | undefined {
   if (window.exhausted === true) return 0;
@@ -32,7 +38,7 @@ function left(window: QuotaPoolWindow): number | undefined {
  */
 function gates(provider: string, window: QuotaPoolWindow): boolean {
   if (window.scopeModel !== undefined) return false;
-  if (provider === ANTIGRAVITY_PROVIDER) return !isAntigravityClaudeWindow(window);
+  if (provider === ANTIGRAVITY_OAUTH_STORE_KEY) return !isAntigravityClaudeWindow(window);
   return !(provider === OPENAI_CODEX_PROVIDER_ID && window.label === POOL_RESERVE_LABEL);
 }
 
@@ -40,7 +46,8 @@ export function accountHeadroom(provider: string, observed: readonly QuotaPoolWi
   Pick<QuotaPoolAccount, "remainingPercent" | "familyRemainingPercent"> {
   const windows = observed.filter(window => current(window, now));
   const gating = windows.filter(window => gates(provider, window)).map(left).filter((value): value is number => value !== undefined);
-  const remainingPercent = gating.length > 0 ? Math.min(...gating) : undefined;
+  const blocked = provider === ANTIGRAVITY_OAUTH_STORE_KEY && observed.some(window => antigravitySharedBlock(window, now) !== undefined);
+  const remainingPercent = blocked ? 0 : gating.length > 0 ? Math.min(...gating) : undefined;
   const families: Record<string, number> = {};
   for (const window of windows) {
     const own = window.scopeModel === undefined ? undefined : left(window);

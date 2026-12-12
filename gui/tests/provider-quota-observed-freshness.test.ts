@@ -15,6 +15,8 @@ import {
   freshQuotaReportRecord,
   freshQuotaReportsFromResponse,
   observedAtFromReport,
+  poolReportDeadline,
+  withoutExpiredPoolReports,
 } from "../src/provider-workspace/report";
 
 const NOW = 1_788_511_281_008;
@@ -83,6 +85,19 @@ test("a non-boolean marker is treated as absent rather than rejecting the row", 
   expect(view?.observed).toBeUndefined();
   // And it does not buy an exemption.
   expect(freshQuotaReport(museRow({ observed: 1 }), NOW)).toBeNull();
+});
+
+test("pool deadlines survive the cache and expire without removing ordinary passive reports", () => {
+  const pool = { ...museRow(), provider: "google-antigravity", source: "google-antigravity:agy-pool", validUntil: NOW + 1_000 };
+  const response = freshQuotaReportsFromResponse([pool, museRow()], NOW);
+  const cached = freshQuotaReportRecord(JSON.parse(JSON.stringify(response)) as unknown, NOW);
+  expect(cached?.["google-antigravity"]?.validUntil).toBe(NOW + 1_000);
+  expect(poolReportDeadline(cached ?? {})).toBe(NOW + 1_000);
+  const expired = withoutExpiredPoolReports(cached ?? {}, NOW + 1_000);
+  expect(expired["google-antigravity"]).toBeUndefined();
+  expect(expired["meta-muse"]?.observed).toBe(true);
+  expect(freshQuotaReportRecord(cached, NOW + 1_000)?.["google-antigravity"]).toBeUndefined();
+  expect(freshQuotaReport({ ...pool, validUntil: "invalid" }, NOW)?.validUntil).toBeUndefined();
 });
 
 test("the observation timestamp is offered only for an observed row", () => {

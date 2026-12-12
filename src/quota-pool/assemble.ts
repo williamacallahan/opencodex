@@ -37,6 +37,7 @@ import { ACCOUNT_LOG_LABEL_RE, oauthAccountLogLabel } from "../codex/account-lab
 import { OPENAI_CODEX_PROVIDER_ID } from "../providers/openai-tiers-destination";
 import { ANTIGRAVITY_OAUTH_STORE_KEY } from "../providers/antigravity-quota-identity";
 import { ARGON_POOL_MODEL_ID } from "../providers/quota/antigravity";
+import { DISK_MAX_AGE_MS } from "../providers/account-quota-disk";
 import { hasCodexPoolProvider, heldProviderQuotaReports, type ProviderQuotaReport } from "../providers/quota/report-cache";
 import { CODEX_LB_USAGE_SOURCE } from "../providers/quota-types";
 import {
@@ -64,7 +65,7 @@ import { quotaPoolAccountRef, readQuotaPoolIdentity, type QuotaPoolIdentity } fr
 import { pooledWindows, type PooledAccountInput } from "./pooled";
 import { codexCapacityWeight } from "../providers/codex-capacity";
 import { emailMaskingEnabled, maskedAccountLabel } from "../lib/privacy";
-import { accountHeadroom, pooledFamilyHeadroom } from "./headroom";
+import { accountHeadroom, antigravitySharedBlock, pooledFamilyHeadroom } from "./headroom";
 
 const VERSION = packageVersion("0.0.0");
 const SHORT_BURST_MAX_SECONDS = 6 * 3600;
@@ -281,10 +282,11 @@ function oauthAccounts(identity: QuotaPoolIdentity, provider: string, now: numbe
   if (!set) return [];
   const agyOnly = provider === ANTIGRAVITY_OAUTH_STORE_KEY && hasPassiveAccountQuota(provider);
   return set.accounts.map(row => {
-    const cached = getCachedProviderAccountQuota(provider, row.id);
-    const quota = cached && agyOnly ? observedAntigravityAccountQuota(row.id, row.credential) : cached;
+    const quota = agyOnly ? observedAntigravityAccountQuota(row.id, row.credential) : getCachedProviderAccountQuota(provider, row.id);
     const entry = accountQuotaCache.get(accountCacheKey(provider, row.id));
-    const windows = quota ? providerQuotaWindows(quota, "measured", now, agyOnly) : [];
+    const observed = quota ? providerQuotaWindows(quota, "measured", now, agyOnly) : [];
+    const windows = agyOnly && quota && now - quota.updatedAt > DISK_MAX_AGE_MS
+      ? observed.filter(window => antigravitySharedBlock(window, now) !== undefined) : observed;
     const shown = displayLabel(row.alias, row.credential.email, false);
     const account: QuotaPoolAccount = {
       provider,

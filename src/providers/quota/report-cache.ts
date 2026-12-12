@@ -132,6 +132,8 @@ export interface ProviderQuotaReport {
   aggregation?: CodexCapacityAggregation;
   /** First known reset that clears all of one account's measured shared Gemini limits. */
   nextAccount?: { label: string; resetAt: number };
+  /** The cached pool projection stops describing current quota at this instant. */
+  validUntil?: number;
 }
 
 export interface ProviderQuotaResponse {

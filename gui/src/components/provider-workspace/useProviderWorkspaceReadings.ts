@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { useKeyedClientResource } from "../../client-resource";
+import { useEffect, useRef, useState } from "react";
+import { observeClientResourceData, useKeyedClientResource } from "../../client-resource";
 import { createBoundedFetch } from "../../bounded-fetch";
 import { readUsageMetadata, readUsageResponseJson, usageSummary30dResourceKey, type UsageReadMetadata } from "../../usage-summary-resource";
 import { readJsonIfOk } from "../../fetch-json";
@@ -8,7 +8,11 @@ import { buildProviderModelUsage, buildProviderUsageTotals } from "../../provide
 import {
   freshQuotaReportRecord,
   freshQuotaReportsFromResponse,
+  poolReportDeadline,
+  providerQuotaSnapshotKey,
+  withoutExpiredPoolReports,
   type ProviderQuotaReportView,
+  type ProviderQuotaSnapshot,
 } from "../../provider-workspace/report";
 import type { ProviderModelUsageRow, ProviderUsageTotals } from "./types";
 
@@ -44,6 +48,7 @@ export function useProviderWorkspaceReadings({
   const [quotaReports, setQuotaReports] = useState<Record<string, ProviderQuotaReportView>>(() => (
     readFreshQuotaReportCache(quotasCacheKey) ?? {}
   ));
+  const lastWorkspaceQuotaRead = useRef(0);
   const [usageLoading, setUsageLoading] = useState(() => !readSessionListCache(usageCacheKey));
   const [quotasLoading, setQuotasLoading] = useState(() => {
     const cached = readFreshQuotaReportCache(quotasCacheKey);
@@ -79,6 +84,7 @@ export function useProviderWorkspaceReadings({
   useEffect(() => {
     let cancelled = false;
     const timeout = window.setTimeout(() => {
+      lastWorkspaceQuotaRead.current = Date.now();
       const cached = readFreshQuotaReportCache(quotasCacheKey);
       if (!cached || Object.keys(cached).length === 0) setQuotasLoading(true);
       // A forced bump means a mutation just changed the answer, so the server's TTL has to
@@ -124,6 +130,29 @@ export function useProviderWorkspaceReadings({
     };
     // Keyed on the explicit revision: account arrival is silent, real mutations re-read.
   }, [apiBase, quotaRefreshEpoch, quotaForceRefresh, quotasCacheKey, onQuotaRefreshSettled]);
+
+  // Reuse the header's existing poll for native Antigravity. The workspace still owns
+  // manual refreshes and account changes; this observer starts no requests.
+  useEffect(() => observeClientResourceData<ProviderQuotaSnapshot>(providerQuotaSnapshotKey(apiBase), snapshot => {
+    if (snapshot.fetchedAt < lastWorkspaceQuotaRead.current) return;
+    const now = Date.now();
+    const pool = withoutExpiredPoolReports(snapshot.reports, now)["google-antigravity"];
+    setQuotaReports(previous => {
+      if (pool?.source === "google-antigravity:agy-pool") return { ...previous, "google-antigravity": pool };
+      if (previous["google-antigravity"]?.source !== "google-antigravity:agy-pool") return previous;
+      const { "google-antigravity": _expired, ...current } = previous;
+      return current;
+    });
+  }), [apiBase]);
+
+  useEffect(() => {
+    const deadline = poolReportDeadline(quotaReports);
+    if (deadline === undefined) return;
+    const timeout = window.setTimeout(() => {
+      setQuotaReports(previous => withoutExpiredPoolReports(previous, Date.now()));
+    }, Math.min(2_147_483_647, Math.max(0, deadline - Date.now())));
+    return () => window.clearTimeout(timeout);
+  }, [quotaReports]);
 
   return { usageMetadata, usageTotals, usageModels, quotaReports, usageLoading, quotasLoading };
 }

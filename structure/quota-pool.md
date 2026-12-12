@@ -123,9 +123,12 @@ Antigravity's overview and header use the same measured Gemini windows exposed t
 For each window the overview estimates the capacity restored at the earliest reset of a contributing
 account with nonzero use, grouping resets at the same time and excluding missing readings from the
 weight. It also names the account whose known blocking Gemini windows clear first: the last reset
-within one account must pass before that account is a candidate. An exhausted window without a
-known reset leaves that account's timing unknown. A reset on one account does not expire the whole
-pooled reading.
+within one account must pass before that account is a candidate. A still-spent Gemini bucket can
+block an account after its utilization reading becomes too old for the average. An exhausted window
+without a known reset leaves that account's timing unknown. Each legacy quota window carries the
+first contributing account reset; `validUntil` marks when the displayed estimate or account forecast
+can no longer be used without re-reading the pool. The Providers overview takes later native
+Antigravity snapshots from the quota header's existing read; the deadline itself starts no request.
 
 ## Window mapping
 

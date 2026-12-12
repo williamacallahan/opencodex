@@ -6,9 +6,10 @@
  * dashboard's existing quota read: nothing here sends a request.
  */
 import { isAntigravityGeminiWindow } from "../providers/antigravity-window-family";
-import type { CodexCapacityWindowAggregation } from "../providers/codex-capacity";
+import { CODEX_CAPACITY_MAX_QUOTA_AGE_MS, type CodexCapacityWindowAggregation } from "../providers/codex-capacity";
 import { providerLabel, type ProviderQuotaReport } from "../providers/quota/report-cache";
 import type { QuotaPool, QuotaPoolProvider } from "./contract";
+import { antigravitySharedBlock } from "./headroom";
 import { current } from "./pooled";
 
 const FABLE_SCOPE = "family:fable";
@@ -26,17 +27,22 @@ export function antigravityDashboardReport(entry: QuotaPoolProvider, now: number
   let partialWindowAccounts = 0;
   let includedAccounts = 0;
   let nextAccount: ProviderQuotaReport["nextAccount"];
+  let validUntil = Infinity;
   for (const account of entry.accounts) {
     if (account.state === "paused") { pausedAccounts++; continue; }
     if (account.state === "reauth") { reauthAccounts++; continue; }
     let includedWindows = 0;
     let lastBlockingReset = 0;
     for (const window of account.windows) {
+      const blockReset = antigravitySharedBlock(window, now);
+      if (blockReset !== undefined) {
+        lastBlockingReset = Math.max(lastBlockingReset, blockReset);
+        validUntil = Math.min(validUntil, blockReset);
+      }
       const aggregate = contributions.get(window.id);
       if (!aggregate || window.usedPercent === undefined || !current(window, now)) continue;
-      if (!window.scopeModel && window.exhausted === true) {
-        lastBlockingReset = Math.max(lastBlockingReset, window.resetsAt ? Date.parse(window.resetsAt) : Infinity);
-      }
+      const observationExpires = Date.parse(window.observedAt) + CODEX_CAPACITY_MAX_QUOTA_AGE_MS + 1;
+      validUntil = Math.min(validUntil, observationExpires, window.resetsAt ? Date.parse(window.resetsAt) : Infinity);
       includedWindows++;
       aggregate.count++;
       if (!window.resetsAt || window.usedPercent <= 0) continue;
@@ -85,8 +91,10 @@ export function antigravityDashboardReport(entry: QuotaPoolProvider, now: number
     updatedAt,
     observed: true,
     ...(nextAccount ? { nextAccount } : {}),
+    ...(Number.isFinite(validUntil) ? { validUntil } : {}),
     quota: { updatedAt, customWindows: windows.flatMap(window => window.usedPercent === undefined ? [] : [{
       label: window.label, percent: window.usedPercent,
+      ...(window.resetsAt ? { resetAt: Date.parse(window.resetsAt) } : {}),
       ...(window.scopeModel ? { modelId: window.scopeModel } : {}),
     }]) },
     aggregation: {

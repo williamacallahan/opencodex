@@ -439,7 +439,7 @@ function scheduleStoreEviction(key: string, store: Store<unknown>) {
   // wake, and leaving it attached would leak one handler per evicted store.
   removeVisibilityListener(store);
   setTimeout(() => {
-    if (store.subscriberCount !== 0) return;
+    if (store.subscriberCount !== 0 || store.listeners.size !== 0) return;
     if (stores.get(key) !== store) return;
     store.inflight?.abort();
     store.inflight = null;
@@ -771,6 +771,24 @@ export async function awaitActiveClientResourceData<T>(
     };
   }
   return { hit: false };
+}
+
+/** Receive successful snapshots without owning a fetch or joining the polling schedule. */
+export function observeClientResourceData<T>(key: string, onData: (payload: T) => void): () => void {
+  const store = getStore<T>(key);
+  let lastPayload: T | undefined;
+  const onChange = () => {
+    const { data } = store.snapshot;
+    if (data === undefined || data === lastPayload) return;
+    lastPayload = data;
+    onData(data);
+  };
+  store.listeners.add(onChange);
+  onChange();
+  return () => {
+    store.listeners.delete(onChange);
+    if (store.subscriberCount === 0) scheduleStoreEviction(key, store as Store<unknown>);
+  };
 }
 
 /** Test-only: drop every module cache entry so suite order cannot skip cold-start fetches. */

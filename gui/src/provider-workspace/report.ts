@@ -12,6 +12,7 @@ export interface ProviderQuotaReportView {
   label?: string;
   source?: string;
   updatedAt?: number;
+  validUntil?: number;
   quota?: unknown;
   /**
    * Server-set: the row was observed in-band on a streaming turn, never probed.
@@ -25,6 +26,13 @@ export interface ProviderQuotaReportView {
   /** Anthropic only: the Fable sub-limit across those accounts. */
   fable?: { usedPercent: number; resetAt?: number };
 }
+
+export interface ProviderQuotaSnapshot {
+  fetchedAt: number;
+  reports: Record<string, ProviderQuotaReportView>;
+}
+
+export const providerQuotaSnapshotKey = (apiBase: string) => `ocx.quota-summary.provider-quotas.v1:${apiBase}`;
 
 export interface ProviderQuotaAccountHeadroom {
   label: string;
@@ -86,6 +94,8 @@ export function freshQuotaReport(value: unknown, now: number): ProviderQuotaRepo
   // A non-boolean value is treated as absent rather than rejected: the field is advisory,
   // and a strict reject would turn an unknown future value into a vanished row.
   const observed = row.observed === true;
+  const validUntil = typeof row.validUntil === "number" && Number.isFinite(row.validUntil) ? row.validUntil : undefined;
+  if (validUntil !== undefined && validUntil <= now) return null;
   if (!observed && now - row.updatedAt >= QUOTA_REPORT_MAX_AGE_MS) return null;
   if (!("quota" in row)) return null;
   if (row.label !== undefined && typeof row.label !== "string") return null;
@@ -101,6 +111,7 @@ export function freshQuotaReport(value: unknown, now: number): ProviderQuotaRepo
     ...(typeof row.label === "string" ? { label: row.label } : {}),
     ...(typeof row.source === "string" ? { source: row.source } : {}),
     updatedAt: row.updatedAt,
+    ...(validUntil !== undefined ? { validUntil } : {}),
     quota: row.quota,
     // Must be carried: this function rebuilds field-by-field and also re-validates the
     // session cache, so an unpropagated flag would drop the row on the next page load.
@@ -140,6 +151,25 @@ export function freshQuotaReportsFromResponse(
     if (typeof provider === "string" && provider.trim() && report) out[provider] = report;
   }
   return out;
+}
+
+/** Earliest live pool deadline, including one already elapsed. */
+export function poolReportDeadline(reports: Record<string, ProviderQuotaReportView>, after = -Infinity): number | undefined {
+  let earliest: number | undefined;
+  for (const report of Object.values(reports)) {
+    if (report.validUntil === undefined || report.validUntil <= after) continue;
+    if (earliest === undefined || report.validUntil < earliest) earliest = report.validUntil;
+  }
+  return earliest;
+}
+
+/** Remove only expired pool reports; ordinary passive reports remain visible. */
+export function withoutExpiredPoolReports(reports: Record<string, ProviderQuotaReportView>, now: number): Record<string, ProviderQuotaReportView> {
+  const earliest = poolReportDeadline(reports);
+  if (earliest === undefined || earliest > now) return reports;
+  return Object.fromEntries(Object.entries(reports).filter(([, report]) => (
+    report.validUntil === undefined || report.validUntil > now
+  )));
 }
 
 /** Observation timestamp to display beside the bars, or undefined for a probed row. */

@@ -5,6 +5,8 @@ import type { Root } from "react-dom/client";
 import ProviderWorkspaceShell from "../src/components/provider-workspace/ProviderWorkspaceShell";
 import { LanguageProvider } from "../src/i18n/provider";
 import { readSessionListCache, writeSessionListCache } from "../src/session-list-cache";
+import { setClientResourceData } from "../src/client-resource";
+import { providerQuotaSnapshotKey, type ProviderQuotaSnapshot } from "../src/provider-workspace/report";
 
 const globals = ["document", "window", "navigator", "localStorage", "sessionStorage", "IS_REACT_ACT_ENVIRONMENT"] as const;
 let previous: Record<(typeof globals)[number], unknown>;
@@ -20,6 +22,7 @@ const QUOTA_CACHE_KEY = "ocx.providers.quotas.v1:";
 const RECOVERY_AT = Date.UTC(2026, 7, 8, 4, 32);
 const providers = {
   openai: { adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex" },
+  "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: "https://example.test", nativeHarness: "agy" },
 } as never;
 
 type TestCapacityWindow = {
@@ -229,13 +232,28 @@ test("provider quota fetch preserves aggregate capacity through shell state and 
   expect(text).not.toMatch(/configured units|weighted units|units remaining|projected/i);
 });
 
+test("an open Providers overview shows the next pool snapshot already read by the quota header", async () => {
+  await mountShell();
+  const now = Date.now();
+  const publish = async (reports: ProviderQuotaSnapshot["reports"]) => {
+    await act(async () => setClientResourceData(providerQuotaSnapshotKey(""), { fetchedAt: now, reports }));
+  };
+  await publish({ "google-antigravity": {
+    source: "google-antigravity:agy-pool", updatedAt: now, observed: true, validUntil: now + 60000,
+    quota: { customWindows: [{ label: "Gem", percent: 53 }], updatedAt: now },
+  } });
+  expect(host.textContent).toContain("53% used");
+  await publish({});
+  expect(host.textContent).not.toContain("53% used");
+});
+
 test("quota cache is target-scoped and resets immediately on target change", async () => {
   const payload = aggregatePayload();
   payload.reports[0].quota.weeklyPercent = 77;
   payload.reports[0].aggregation.weekly.usedPercent = 77;
   payload.reports[0].aggregation.currentAccount.quota.weeklyPercent = 77;
   writeSessionListCache("ocx.providers.quotas.v1:hub-b", { openai: payload.reports[0] });
-  globalThis.fetch = (async () => await new Promise<Response>(() => {})) as typeof fetch;
+  globalThis.fetch = Object.assign(() => new Promise<Response>(() => {}), { preconnect: originalFetch.preconnect });
 
   await mountShell(0, "hub-b");
   expect(host.textContent).toContain("77% used");

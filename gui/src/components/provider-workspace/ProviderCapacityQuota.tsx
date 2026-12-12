@@ -59,6 +59,11 @@ export function ProviderCapacityQuota({ report, pending }: { report: ProviderQuo
   const observedAt = observedAtFromReport(report);
   const credits = primaryQuota?.creditsUsd;
   const showsAggregate = aggregation?.presentation === "aggregate";
+  const agyPool = report.source === "google-antigravity:agy-pool";
+  // The Antigravity overview shows reset amounts and times below the meters.
+  const meterQuota = agyPool && primaryQuota ? { ...primaryQuota,
+    customWindows: primaryQuota.customWindows?.map(({ resetAt: _resetAt, ...window }) => window),
+  } : primaryQuota;
   const accounts = showsAggregate && !aggregation?.currentAccount?.quota
     ? accountsAbove(report.accounts, account => account.remainingPercent) : undefined;
   const incompleteWindowKeys = new Set<QuotaWindowKey>();
@@ -101,10 +106,10 @@ export function ProviderCapacityQuota({ report, pending }: { report: ProviderQuo
   return (
     <>
       {primaryQuota?.workbuddyCredits && <WorkBuddyCredits credits={primaryQuota.workbuddyCredits} updatedAt={primaryQuota.updatedAt} />}
-      {showsAggregate && report.source !== "google-antigravity:agy-pool" && <div className="pws-capacity-label">{t("pws.capacity.estimate")}</div>}
-      {(primaryQuota || pending) && (
+      {showsAggregate && !agyPool && <div className="pws-capacity-label">{t("pws.capacity.estimate")}</div>}
+      {(meterQuota || pending) && (
         <QuotaBars
-          quota={primaryQuota}
+          quota={meterQuota}
           threshold={80}
           t={t}
           layout="stacked"
