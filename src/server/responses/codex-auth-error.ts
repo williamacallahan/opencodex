@@ -34,13 +34,13 @@ export function unavailableCodexTurnOwnerResponse(): Response {
   return markUnavailableTurnOwner(refusal);
 }
 
-/** The turn state is usable, but the only target it can resume is metered and the combo has not opted in. */
+/** The turn state is usable, but the only target it can resume is metered and the combo has not opted in. Marked as an unavailable turn owner so fallback and fresh-turn rebuild routing match the unmarked-message behavior. */
 export function meteredConsentRequiredResponse(comboId: string): Response {
   const refusal = markProxyError(formatErrorResponse(409, "invalid_request_error",
     `The ${comboId} combo's metered target needs allowMeteredTargets consent before it can serve this send; nothing was sent to it.`));
   applyReplayRefusalClientHeaders(refusal.headers);
   markResponseNonReplayable(refusal);
-  return refusal;
+  return markUnavailableTurnOwner(refusal);
 }
 
 export interface CodexAuthContextErrorResponseOptions {
