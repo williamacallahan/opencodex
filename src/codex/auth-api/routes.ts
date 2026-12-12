@@ -485,11 +485,11 @@ export async function handleCodexAuthAPI(
     return jsonResponse({ quotas });
   }
 
-  // Hands quota data between the SQLite store and the JSON file: `export` before a downgrade (an image
-  // from before the handoff reads the JSON), `reimport` after editing the JSON by hand.
+  // The one way quota ownership goes back to the JSON file: `export` writes the in-memory state to the
+  // JSON, flips the ownership marker, and leaves this process held until it restarts with the switches unset.
   if (url.pathname === "/api/codex-auth/quota/handoff" && req.method === "POST") {
     const body = (await req.json().catch(() => ({}))) as { action?: unknown };
-    if (body.action !== "export" && body.action !== "reimport") return jsonResponse({ error: "action must be export or reimport" }, 400);
+    if (body.action !== "export") return jsonResponse({ error: "action must be export" }, 400);
     try {
       return jsonResponse({ ok: true, ...(await runQuotaHandoffAction(body.action)) });
     } catch (e) {

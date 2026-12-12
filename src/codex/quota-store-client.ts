@@ -4,7 +4,9 @@ import type { QuotaStoreChanges } from "./quota-store";
 
 export type QuotaStoreRequest =
   | { id: number; op: "commit"; dir: string; changes: QuotaStoreChanges }
-  | { id: number; op: "wipe"; dir: string };
+  | { id: number; op: "wipe"; dir: string }
+  /** Test seam: the worker thread ends itself, as a crash or an OOM kill does, so the client's real exit path runs. */
+  | { id: number; op: "exit" };
 type QuotaStoreCommand = QuotaStoreRequest extends infer R ? R extends { id: number } ? Omit<R, "id"> : never : never;
 export interface QuotaStoreReply { id: number; error?: string }
 
@@ -102,7 +104,7 @@ export function runQuotaStoreRequest(request: QuotaStoreCommand): Promise<void> 
     const reject = (error: Error) => { recordStorageWrite("quota", performance.now() - postedAt, true); fail(error); };
     const id = nextId++;
     const timer = setTimeout(() => dropWorker(new Error("quota store request timed out")), requestTimeoutMs);
-    pending.set(id, { dir: request.dir, resolve, reject, timer });
+    pending.set(id, { dir: "dir" in request ? request.dir : "", resolve, reject, timer });
     const post = () => {
       if (!pending.has(id)) return;
       try {
