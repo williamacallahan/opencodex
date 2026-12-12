@@ -156,6 +156,7 @@ export function createRuntimeMetricsCollector(
       },
       storageWriteDuration: counters.storageWriteDuration,
       storageWriteFailures: counters.storageWriteFailures,
+      quotaStoreCommitDuration: counters.quotaStoreCommitDuration,
       usageLedgerUnderPressure: usageLedgerUnderPressure() ? 1 : 0,
       poolAccounts: cachedPoolAccounts.counts,
       upstreamFailures: counters.upstreamFailures,

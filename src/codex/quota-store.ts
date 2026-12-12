@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { chmodSync, lstatSync } from "node:fs";
+import { chmodSync, lstatSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { initializeConfigOwnership, recordOwnedConfigPath } from "../lib/config-ownership";
 import { assertPrivateSqliteEntryOrMissing, assertPrivateSqliteSidecars, preparePrivateSqliteDatabase, SQLITE_SIDECAR_SUFFIXES } from "../lib/private-sqlite-path";
@@ -116,13 +116,75 @@ function stampIdentity(db: Database, identity: { storeId: string; generation: nu
 }
 
 /**
+ * The one long-lived write handle of the worker thread. Opening costs the private-entry and sidecar checks,
+ * the pragmas and the schema, and closing costs a checkpoint and a log delete: paid on every save they put
+ * p99 near 80 ms, so the handle is opened once and reused. It is dropped on any error, on a worker exit, and
+ * whenever the path no longer names the file it was opened on, so a replaced database is never written
+ * through the old inode (the in-transaction `store_id` check then judges whatever the path holds now).
+ */
+interface WriteHandle { dir: string; db: Database; dev: bigint; ino: bigint }
+let writeHandle: WriteHandle | undefined;
+let handleOpens = 0;
+let handleCloses = 0;
+
+/** Test seam: how many times the write handle was opened and closed in this thread, and whether one is open. */
+export function quotaStoreHandleStatsForTests(): { opens: number; closes: number; open: boolean } {
+  return { opens: handleOpens, closes: handleCloses, open: writeHandle !== undefined };
+}
+
+export function closeQuotaStoreHandle(): void {
+  const held = writeHandle;
+  writeHandle = undefined;
+  if (!held) return;
+  handleCloses += 1;
+  try { held.db.close(); } catch (error) { console.warn(`[codex-quota] quota store handle did not close cleanly: ${error instanceof Error ? error.message : String(error)}`); }
+}
+
+function pathStillNames(path: string, held: WriteHandle): boolean {
+  try {
+    const stat = statSync(path, { bigint: true });
+    return stat.dev === held.dev && stat.ino === held.ino;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+/** The reused handle when the path still names its file, else a fresh one. Undefined when absent and `create` is false. */
+function acquireStore(dir: string, create: boolean): Database | undefined {
+  const path = quotaStorePath(dir);
+  const held = writeHandle;
+  if (held) {
+    if (held.dir === dir && pathStillNames(path, held)) {
+      assertPrivateSqliteSidecars(path);
+      return held.db;
+    }
+    closeQuotaStoreHandle();
+  }
+  const db = openStore(dir, create);
+  if (!db) return undefined;
+  const stat = statSync(path, { bigint: true });
+  writeHandle = { dir, db, dev: stat.dev, ino: stat.ino };
+  handleOpens += 1;
+  return db;
+}
+
+/** Rollback and drop the handle after any failure, so the next request starts from a clean open. */
+function failTransaction(db: Database): void {
+  try { db.exec("ROLLBACK"); } catch { /* the failed statement may already have ended the transaction */ }
+  closeQuotaStoreHandle();
+}
+
+/**
  * One transaction: upsert changed rows, delete evictions, and stamp the migration marker in the same
  * commit, so a crash can never leave imported rows without it, or the marker without them.
  * An existing row is rewritten only when a column differs (an unchanged touch costs no page writes).
+ * Returns the time from BEGIN to COMMIT in milliseconds.
  */
-export function commitQuotaStore(dir: string, changes: QuotaStoreChanges): void {
-  const db = openStore(dir, true)!;
+export function commitQuotaStore(dir: string, changes: QuotaStoreChanges): number {
+  const db = acquireStore(dir, true)!;
   try {
+    const startedAt = performance.now();
     db.exec("BEGIN IMMEDIATE");
     if (changes.expectStoreId !== undefined && readIdentityMeta(db).storeId !== changes.expectStoreId)
       throw new Error("quota store identity changed under this process; the commit was refused");
@@ -131,41 +193,44 @@ export function commitQuotaStore(dir: string, changes: QuotaStoreChanges): void 
     // Every commit of an owned store advances this counter, so a restored older copy is behind the high-water mark kept outside it.
     if (changes.identity || changes.expectStoreId !== undefined)
       db.run("INSERT INTO meta(name, value) VALUES('commit_seq', '1') ON CONFLICT(name) DO UPDATE SET value = CAST(value AS INTEGER) + 1");
-    const upsertQuota = db.prepare(`INSERT INTO quota(accountId, quotaJson, mainPolicyJson) VALUES(?, ?, ?)
+    // `query` caches each statement on the long-lived handle; `prepare` would leave one unfinalized per commit.
+    const upsertQuota = db.query(`INSERT INTO quota(accountId, quotaJson, mainPolicyJson) VALUES(?, ?, ?)
       ON CONFLICT(accountId) DO UPDATE SET quotaJson = excluded.quotaJson, mainPolicyJson = excluded.mainPolicyJson
       WHERE quota.quotaJson IS NOT excluded.quotaJson OR quota.mainPolicyJson IS NOT excluded.mainPolicyJson`);
     for (const row of changes.quotaUpserts) upsertQuota.run(row.accountId, row.quotaJson, row.mainPolicyJson);
-    const deleteQuota = db.prepare("DELETE FROM quota WHERE accountId = ?");
+    const deleteQuota = db.query("DELETE FROM quota WHERE accountId = ?");
     for (const accountId of changes.quotaDeletes) deleteQuota.run(accountId);
-    const deleteSample = db.prepare("DELETE FROM sample WHERE accountId = ? AND historyIdentity = ? AND observedAt = ? AND seq = ?");
+    const deleteSample = db.query("DELETE FROM sample WHERE accountId = ? AND historyIdentity = ? AND observedAt = ? AND seq = ?");
     for (const key of changes.sampleDeletes) deleteSample.run(key.accountId, key.historyIdentity, key.observedAt, key.seq);
-    const insertSample = db.prepare("INSERT OR REPLACE INTO sample(accountId, historyIdentity, observedAt, seq, source, credentialGeneration, windowsJson) VALUES(?, ?, ?, ?, ?, ?, ?)");
+    const insertSample = db.query("INSERT OR REPLACE INTO sample(accountId, historyIdentity, observedAt, seq, source, credentialGeneration, windowsJson) VALUES(?, ?, ?, ?, ?, ?, ?)");
     for (const row of changes.sampleInserts)
       insertSample.run(row.accountId, row.historyIdentity, row.observedAt, row.seq, row.source, row.credentialGeneration, row.windowsJson);
     if (userVersion(db) < MIGRATED_USER_VERSION) db.exec(`PRAGMA user_version = ${MIGRATED_USER_VERSION}`);
     db.exec("COMMIT");
+    return performance.now() - startedAt;
   } catch (error) {
-    try { db.exec("ROLLBACK"); } catch { /* the failed statement may already have ended the transaction */ }
+    failTransaction(db);
     throw error;
-  } finally { db.close(); }
+  }
 }
 
 /**
  * Empty both tables in one transaction (a failure leaves them untouched). The migration marker is
- * stamped too, so a cleared store never replays old JSON.
+ * stamped too, so a cleared store never replays old JSON. Returns the BEGIN to COMMIT time in
+ * milliseconds, or undefined when there is no database to empty.
  */
-export function wipeQuotaStore(dir: string): void {
-  const db = openStore(dir, false);
-  if (!db) return;
+export function wipeQuotaStore(dir: string): number | undefined {
+  const db = acquireStore(dir, false);
+  if (!db) return undefined;
   try {
+    const startedAt = performance.now();
     db.exec("BEGIN IMMEDIATE");
-    try {
-      db.exec("DELETE FROM quota; DELETE FROM sample");
-      if (userVersion(db) < MIGRATED_USER_VERSION) db.exec(`PRAGMA user_version = ${MIGRATED_USER_VERSION}`);
-      db.exec("COMMIT");
-    } catch (error) {
-      try { db.exec("ROLLBACK"); } catch { /* the failed statement may already have ended the transaction */ }
-      throw error;
-    }
-  } finally { db.close(); }
+    db.exec("DELETE FROM quota; DELETE FROM sample");
+    if (userVersion(db) < MIGRATED_USER_VERSION) db.exec(`PRAGMA user_version = ${MIGRATED_USER_VERSION}`);
+    db.exec("COMMIT");
+    return performance.now() - startedAt;
+  } catch (error) {
+    failTransaction(db);
+    throw error;
+  }
 }
