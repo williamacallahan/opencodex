@@ -38,6 +38,8 @@ export { CODEX_WS_LIVENESS_PING_INTERVAL_MS, CODEX_WS_RESPONSE_PRELUDE_TIMEOUT_M
   MAX_CODEX_WS_CREATE_FRAME_BYTES, CODEX_WS_CREATE_FRAME_LIMIT_BYTES, codexWsCreateFrameExceedsLimit,
   isCodexWsQuotaObservedResponse, isCodexWsUpstreamResponse, isCodexWsPreludeProjection } from "./codex-ws-wire";
 export const MIN_BOUNDED_CODEX_WS_BUN_VERSION = "1.4.0";
+// Limit 32 idle sockets to roughly 32 MiB of retained send buffers.
+const CODEX_WS_POOL_RETENTION_CAP_BYTES = 1024 * 1024;
 
 /**
  * Dial URL for a first-party Responses endpoint. The canonical ChatGPT backend
@@ -251,7 +253,8 @@ export async function codexWsUpstreamFetch(
     const sentHeaders = new Headers(dialHeaders);
     for (const name of CODEX_WS_FRAME_HEADERS) if (headers[name]) sentHeaders.set(name, headers[name]!);
     mask = outboundCredentials().remember(sentHeaders, configuredHeaders);
-    const identity = control ? null : codexWsReuseIdentity(url, dial.headers, prepared.parsedFrame ?? prepared.frameText, dial.proxy, dial.url);
+    const identity = control || prepared.frameTextBytes > CODEX_WS_POOL_RETENTION_CAP_BYTES
+      ? null : codexWsReuseIdentity(url, dial.headers, prepared.parsedFrame ?? prepared.frameText, dial.proxy, dial.url);
     if (!control) prepared.parsedFrame = undefined;
     const reuseAcrossTurns = identity !== null && codexWsReuseAcrossTurnsEnabled();
     const pooled = identity

@@ -96,6 +96,18 @@ test("proxy changes and NO_PROXY retire the old route while unchanged routes reu
   expect(Socket.all.map(socket => socket.readyState)).toEqual([3, 3, 1]);
 });
 
+test.each([1_048_576, 1_048_577])("retains only WebSocket create frames at or below the pool cap (%i bytes)", async bytes => {
+  const options = init();
+  const overhead = prepareCodexWsRequest(URL, options)!.frameTextBytes - "first".length;
+  options.body = JSON.stringify({ ...JSON.parse(options.body as string), input: "x".repeat(bytes - overhead) });
+  expect(prepareCodexWsRequest(URL, options)!.frameTextBytes).toBe(bytes);
+  await drain(options);
+  await drain(options);
+  expect(Socket.all).toHaveLength(bytes <= 1_048_576 ? 1 : 2);
+  expect(Socket.all.map(socket => socket.readyState)).toEqual(bytes <= 1_048_576 ? [1] : [3, 3]);
+  expect(codexWsPool.snapshot().size).toBe(bytes <= 1_048_576 ? 1 : 0);
+});
+
 test("same account/thread/turn reuses one socket without trimming either HTTP input", async () => {
   globalThis.WebSocket = Socket as unknown as typeof WebSocket;
   await (await codexWsUpstreamFetch(URL, init("first full input"), fallback, "1.4.0")).text();
