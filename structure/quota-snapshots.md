@@ -52,6 +52,25 @@ marker `json` (or no marker) the next start uses the JSON as before. With the sw
 a marker naming `sqlite` (a rollback without an export) the process stays held and alerts rather
 than silently reading the stale JSON. Ordinary JSON saves with the switches off keep their old
 write path; only the marker and an exported JSON use strict directory-sync failures.
+
+Hardening around that design. With the switches unset a marker is ignored unless it names `sqlite`
+(a malformed file, an unreadable one, a `json` one, or a version 1 `{owner, epoch}` one never changes
+the legacy path, and the inference hold stays gated on the authority switch as before; only a marker
+naming `sqlite` raises it). A marker write that fails after the import commit pauses saves and holds, and
+is retried in place every five seconds until it lands, then the hold lifts; a clear-all during the import
+window does not skip it. Every owned commit advances `meta.commit_seq` inside its transaction, and the
+process keeps a high-water mark outside the database (`codex-quota-highwater.json`, `{store_id,
+commit_seq}`, written durably at the import, at most every 30 seconds after a commit, and at shutdown):
+a database with the marker's `store_id` whose `commit_seq` is below that mark (a restored backup) is
+held. The bound: a copy older than the last mark write by less than 30 seconds of commits is not
+detectable. A `-wal` or `-shm` file with no database beside it is held rather than adopted by the next
+commit, so replacing the database means replacing or removing its `-wal` and `-shm` with it (a main
+file restored without its log cannot be opened read-only and also holds). An export that fails part way
+holds, counts a storage failure, and can be repeated; concurrent exports share one run, so the
+generation advances once. The handoff route sits under the existing management authentication; it has
+no CLI verb. Coming back to SQLite after an export is a new first enable: stop the hub, remove
+`codex-quota-handoff.json`, `codex-quota-highwater.json`, `codex-quota.sqlite`, `-wal` and `-shm`,
+then start with both switches set; the JSON written by the export is imported once.
 Until the store is read and the process's first whole-state commit is acknowledged, inference
 admission and readiness are held (`src/lib/inference-hold.ts`; routes answer the retryable
 `server_restarting` 503) and `getMainAccountHardLockStatus` reports the existing blocked state.

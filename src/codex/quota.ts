@@ -26,8 +26,8 @@ import { detectWeeklyWindowConflicts, type WeeklyWindowConflict } from "./quota-
 import { CODEX_EXHAUSTED_USAGE_PERCENT, MAIN_ACCOUNT_HARD_LOCK_MIN_PERCENT, hasSpendableCodexCredits, resetAtToMs } from "./quota-types";
 import type { PoolQuotaWriter, StoredAccountQuota, WhamUsageResponse } from "./quota-types";
 import {
-  LegacyQuotaCacheInvalidError, QUOTA_CACHE_FILENAME, QuotaOwnershipAmbiguousError, decideOwnership, readOwnerMarker, readQuotaCacheBounded,
-  snapshotFromStore, writeDurableFile, writeOwnerMarker,
+  HIGH_WATER_INTERVAL_MS, LegacyQuotaCacheInvalidError, QUOTA_CACHE_FILENAME, QuotaOwnershipAmbiguousError, decideOwnership, markerNamesSqlite, readHighWater,
+  readOwnerMarker, readQuotaCacheBounded, snapshotFromStore, writeDurableFile, writeHighWater, writeOwnerMarker,
   type MainPolicyQuota, type QuotaDiskFile, type QuotaHandoffAction, type QuotaHandoffResult, type QuotaOwnership,
 } from "./quota-handoff";
 import {
@@ -897,10 +897,17 @@ let startupCommitAcknowledged = false;
 /** When this process began reading the store, for the one startup-to-first-acknowledgment log line. */
 let hydrationStartedAt: number | undefined;
 
-/** The store this process loaded or is importing into; every authority commit names its identity. */
-let ownedStore: { storeId: string; generation: number } | undefined;
-/** The import's commit has not been acknowledged yet: it stamps the identity, and the marker follows it. */
+/** The store this process loaded or is importing into; every authority commit names its identity. `commitSeq` counts acknowledged commits. */
+let ownedStore: { storeId: string; generation: number; commitSeq: number } | undefined;
+/** The import's commit has not been acknowledged yet: it stamps the identity. */
 let importMarkerPending = false;
+/** The import committed but its marker is not durable yet: saves stay paused and the write is retried in place. */
+let markerWritePending = false;
+let markerRetryTimer: ReturnType<typeof setTimeout> | null = null;
+/** An export failed part way: the hold stays, but the operator may repeat the action. */
+let exportRetryable = false;
+let exportInFlight: Promise<QuotaHandoffResult> | undefined;
+let highWaterWrittenAt: number | undefined;
 /** Ownership the marker and the database do not settle (or an export that ended this process's authority). */
 let ownershipHold: string | undefined;
 let ownershipHoldLoggedAt: number | undefined;
@@ -942,7 +949,7 @@ export function quotaEvidenceReadyForAdmission(): boolean {
  * real usage-limit refusal the held lock would have prevented. Evaluating it starts hydration, so
  * readiness polling alone brings the store up.
  */
-registerInferenceHold(() => !quotaEvidenceReadyForAdmission());
+registerInferenceHold(() => (quotaSqliteAuthority() || ownershipHold !== undefined) && !quotaEvidenceReadyForAdmission());
 
 /** Config directories whose clear-all has not committed to the store yet. */
 const pendingClearDirs = new Set<string>();
@@ -951,9 +958,15 @@ const pendingClearDirs = new Set<string>();
 function resolveOwnership(dir: string): { ownership: QuotaOwnership; stored?: QuotaStoreContents } {
   const marker = readOwnerMarker(dir);
   const authority = quotaSqliteAuthority();
+  if (!authority) return { ownership: decideOwnership({ authority, marker, stored: undefined }) };
   // An unreadable marker settles nothing, so the database is not even opened.
-  const stored = authority && marker.kind !== "unreadable" ? readQuotaStore(dir) : undefined;
-  return { ownership: decideOwnership({ authority, marker, stored }), stored };
+  if (marker.kind === "unreadable") return { ownership: decideOwnership({ authority, marker, stored: undefined }) };
+  // A log or shared-memory file with no database beside it would be adopted by the next commit that creates one.
+  const path = quotaStorePath(dir);
+  if (!existsSync(path) && (existsSync(`${path}-wal`) || existsSync(`${path}-shm`)))
+    return { ownership: { kind: "held", reason: "a -wal or -shm file exists without its database; remove both with the database before replacing it" } };
+  const stored = readQuotaStore(dir);
+  return { ownership: decideOwnership({ authority, marker, stored, highWater: marker.kind === "found" ? readHighWater(dir) : undefined }), stored };
 }
 
 const newStoreIdentity = (): { storeId: string; generation: number } => ({ storeId: randomBytes(16).toString("hex"), generation: 1 });
@@ -961,14 +974,11 @@ const newStoreIdentity = (): { storeId: string; generation: number } => ({ store
 /** The commit's identity guard: the import stamps the identity once, every later commit proves it is still the same database. */
 function storeGuard(): Pick<QuotaStoreChanges, "identity" | "expectStoreId"> {
   if (!quotaSqliteAuthority() || !ownedStore) return {};
-  return importMarkerPending ? { identity: ownedStore } : { expectStoreId: ownedStore.storeId };
+  return importMarkerPending ? { identity: { storeId: ownedStore.storeId, generation: ownedStore.generation } } : { expectStoreId: ownedStore.storeId };
 }
 
-/** The marker leaves the JSON in charge: absent, or handed back by an export. */
-function jsonMayWrite(dir: string): boolean {
-  const marker = readOwnerMarker(dir);
-  return marker.kind === "absent" || (marker.kind === "found" && marker.marker.owner === "json");
-}
+/** With the switches unset only a marker naming SQLite takes the JSON away; a malformed or unreadable one is ignored as it always was. */
+function jsonMayWrite(dir: string): boolean { return !markerNamesSqlite(readOwnerMarker(dir)); }
 
 /** The in-memory state as the snapshot the legacy JSON holds. */
 function memorySnapshot(): QuotaDiskFile {
@@ -989,8 +999,10 @@ const QUOTA_OWNERSHIP_RETRY_MS = 5_000;
  */
 export async function runQuotaHandoffAction(action: QuotaHandoffAction): Promise<QuotaHandoffResult> {
   if (action !== "export") throw new Error("the only quota handoff action is export");
+  // Concurrent requests share one export, so the generation is bumped once.
+  if (exportInFlight) return exportInFlight;
   if (exportedToJson && ownedStore) return { action, owner: "json", generation: ownedStore.generation, changed: false };
-  if (!quotaSqliteAuthority() || !diskHydrated || ownershipHold !== undefined || !ownedStore || importMarkerPending)
+  if (!quotaSqliteAuthority() || !diskHydrated || (ownershipHold !== undefined && !exportRetryable) || !ownedStore || importMarkerPending || markerWritePending)
     throw new Error("this process does not hold quota state loaded from a store it owns, so there is nothing to export");
   storeWritesPaused = true;
   if (persistTimer) clearTimeout(persistTimer);
@@ -999,18 +1011,29 @@ export async function runQuotaHandoffAction(action: QuotaHandoffAction): Promise
   persistStartedAt = null;
   const run = persistWrite.then((): QuotaHandoffResult => exportMemoryToJson(ownedStore!));
   persistWrite = run.then(() => undefined, () => undefined);
+  exportInFlight = run;
+  void run.then(() => { exportInFlight = undefined; }, () => { exportInFlight = undefined; });
   return run;
 }
 
 function exportMemoryToJson(store: { storeId: string; generation: number }): QuotaHandoffResult {
   const dir = getConfigDir();
-  store.generation += 1;
-  writeDurableFile(join(dir, QUOTA_CACHE_FILENAME), `${JSON.stringify(memorySnapshot())}\n`);
-  writeOwnerMarker(dir, { owner: "json", storeId: store.storeId, generation: store.generation });
+  const generation = store.generation + 1;
+  try {
+    writeDurableFile(join(dir, QUOTA_CACHE_FILENAME), `${JSON.stringify(memorySnapshot())}\n`);
+    writeOwnerMarker(dir, { owner: "json", storeId: store.storeId, generation });
+  } catch (error) {
+    // Hard locks may now live only in memory: stay held and counted, with saves paused, until the action succeeds.
+    exportRetryable = true;
+    holdOwnership(`the export failed and the quota state is held in memory only (${redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 120)}); repeat the export`);
+    throw error;
+  }
+  store.generation = generation;
   exportedToJson = true;
+  exportRetryable = false;
   persistFailures = 0;
   holdOwnership("the quota data was exported to the JSON; restart with both switches unset");
-  return { action: "export", owner: "json", generation: store.generation, changed: true };
+  return { action: "export", owner: "json", generation, changed: true };
 }
 
 /**
@@ -1098,14 +1121,16 @@ function hydrateAccountQuotasFromDisk(force = false): void {
       }
       return;
     }
+    importMarkerPending = false;
+    markerWritePending = false;
     if (ownership.kind === "load") {
       applyLegacyQuotaSnapshot(snapshotFromStore(stored!));
-      ownedStore = { storeId: ownership.storeId, generation: ownership.generation };
+      ownedStore = { storeId: ownership.storeId, generation: ownership.generation, commitSeq: ownership.commitSeq };
     } else {
       const legacy = readLegacyQuotaSnapshot(join(dir, QUOTA_CACHE_FILENAME));
       if (legacy.kind === "snapshot") applyLegacyQuotaSnapshot(legacy.snapshot);
       else if (ownership.kind === "import" && stored) applyLegacyQuotaSnapshot(snapshotFromStore(stored));
-      if (ownership.kind === "import") { ownedStore = newStoreIdentity(); importMarkerPending = true; }
+      if (ownership.kind === "import") { ownedStore = { ...newStoreIdentity(), commitSeq: 0 }; importMarkerPending = true; }
     }
     diskHydrated = true;
     hydrateRetryAt = 0;
@@ -1181,6 +1206,51 @@ function collectQuotaChanges(now = Date.now()): QuotaStoreChanges {
   return { ...storeGuard(), quotaUpserts, quotaDeletes, sampleInserts: history.inserts, sampleDeletes: history.deletes };
 }
 
+/** An owned commit was acknowledged: count it, and keep the high-water mark outside the database current. */
+function noteOwnedCommit(dir: string): void {
+  if (!ownedStore) return;
+  ownedStore.commitSeq += 1;
+  const now = performance.now();
+  if (highWaterWrittenAt !== undefined && now - highWaterWrittenAt < HIGH_WATER_INTERVAL_MS) return;
+  writeHighWaterNow(dir);
+}
+
+function writeHighWaterNow(dir: string): void {
+  if (!ownedStore) return;
+  try { writeHighWater(dir, ownedStore.storeId, ownedStore.commitSeq); highWaterWrittenAt = performance.now(); } catch (error) {
+    // The mark only narrows what a restore can slip past; the next commit tries again.
+    console.warn(`[codex-quota] quota high-water mark not written: ${redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
+  }
+}
+
+/** Write the owner marker the import is owed. Failure pauses saves, holds, and retries on the ownership tick until it lands. */
+function writePendingMarker(dir: string): boolean {
+  if (!ownedStore) return false;
+  try {
+    writeOwnerMarker(dir, { owner: "sqlite", storeId: ownedStore.storeId, generation: ownedStore.generation });
+  } catch (error) {
+    storeWritesPaused = true;
+    holdOwnership(`the import committed but the ownership marker could not be written (${redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 120)}); retrying`);
+    if (!markerRetryTimer) {
+      markerRetryTimer = setTimeout(() => {
+        markerRetryTimer = null;
+        if (!markerWritePending) return;
+        if (!writePendingMarker(getConfigDir())) return;
+        storeWritesPaused = false;
+        ownershipHold = undefined;
+        ownershipHoldLoggedAt = undefined;
+        startupCommitAcknowledged = true;
+        schedulePersistAccountQuotas();
+      }, QUOTA_OWNERSHIP_RETRY_MS);
+      (markerRetryTimer as { unref?: () => void }).unref?.();
+    }
+    return false;
+  }
+  markerWritePending = false;
+  writeHighWaterNow(dir);
+  return true;
+}
+
 function hasUnpersistedQuotaState(): boolean {
   return dirtyQuotaAccounts.size > 0 || quotaHistory.hasChanges() || legacySnapshotStale || shadowNeedsFullSync;
 }
@@ -1231,16 +1301,14 @@ function schedulePersistAccountQuotas(minDelayMs = 0): void {
         const changes = sqlite ? collectQuotaChanges() : undefined;
         const stored = changes && (changes.replaceAll || changes.quotaUpserts.length || changes.quotaDeletes.length || changes.sampleInserts.length || changes.sampleDeletes.length)
           ? runQuotaStoreRequest({ op: "commit", dir, changes }).then(() => {
+            // Whatever a clear-all did meanwhile, a committed import is owed its marker: without it the next start is held.
+            if (changes.identity && importMarkerPending && ownedStore) {
+              importMarkerPending = false;
+              markerWritePending = true;
+            }
+            if (changes.identity || changes.expectStoreId !== undefined) noteOwnedCommit(dir);
+            if (markerWritePending && !writePendingMarker(dir)) throw new Error("the import committed but its ownership marker could not be written");
             if (changes.replaceAll && generation === persistGeneration) {
-              if (importMarkerPending && ownedStore) {
-                // The import is committed and carries the identity; the marker names the owner from here on.
-                importMarkerPending = false;
-                try { writeOwnerMarker(dir, { owner: "sqlite", ...ownedStore }); } catch (error) {
-                  storeWritesPaused = true;
-                  holdOwnership(`the import committed but the ownership marker could not be written (${error instanceof Error ? error.message : String(error)})`);
-                  throw error;
-                }
-              }
               if (!startupCommitAcknowledged && quotaSqliteAuthority() && hydrationStartedAt !== undefined)
                 console.info(`[codex-quota] store ready ${Math.round(performance.now() - hydrationStartedAt)} ms after startup read began`);
               startupCommitAcknowledged = true;
@@ -1341,6 +1409,7 @@ export async function flushQuotaPersistence(boundMs = QUOTA_FLUSH_BOUND_MS, forc
   if (!quotaSqliteEnabled()) return boundedSettle(persistWrite, boundMs);
   // With the store on, a final save that was not acknowledged is reported, never passed off as success.
   const acknowledged = await boundedAcknowledge(persistWrite, Math.max(boundMs, QUOTA_STORE_SHUTDOWN_BOUND_MS));
+  if (acknowledged && quotaSqliteAuthority() && ownedStore && !exportedToJson && !markerWritePending) writeHighWaterNow(getConfigDir());
   if (!acknowledged || persistFailures > 0) {
     const reason = acknowledged ? "the commit failed" : "the commit was not acknowledged in time";
     console.error(`[codex-quota] final quota save not stored: ${reason}`);
@@ -1361,6 +1430,12 @@ export function restartQuotaCacheForTests(): void {
   startupCommitAcknowledged = false;
   ownedStore = undefined;
   importMarkerPending = false;
+  markerWritePending = false;
+  if (markerRetryTimer) clearTimeout(markerRetryTimer);
+  markerRetryTimer = null;
+  exportRetryable = false;
+  exportInFlight = undefined;
+  highWaterWrittenAt = undefined;
   ownershipHold = undefined;
   ownershipHoldLoggedAt = undefined;
   storeWritesPaused = false;

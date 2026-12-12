@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
 import * as nodeFs from "node:fs";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureMainQuotaWriter, observeMainQuotaIdentity } from "../../src/codex/main-account-cache";
@@ -360,7 +360,7 @@ describe("Codex quota ownership: the operator export is the only way back", () =
       if (nodeFs.fstatSync(descriptor).isDirectory()) throw Object.assign(new Error("EIO: directory sync"), { code: "EIO" });
     }) as typeof nodeFs.fsyncSync);
     try {
-      expect((await runQuotaHandoffAction("export").catch((error: Error) => error)).message).toContain("EIO");
+      expect(String(await runQuotaHandoffAction("export").catch((error: Error) => error.message))).toContain("EIO");
     } finally { sync.mockRestore(); }
     expect(marker()).toMatchObject({ owner: "sqlite", generation: 1 });
     setAccountQuotaFromParsed("pool-b", { weeklyPercent: 8 });
@@ -412,4 +412,114 @@ describe("Codex quota store worker: a real exit", () => {
     expect(meta("store_id")).toMatch(/^[0-9a-f]{32}$/);
     expect(marker().owner).toBe("sqlite");
   });
+});
+
+const failDirectorySync = () => spyOn(nodeFs, "fsyncSync").mockImplementation(((descriptor: number) => {
+  if (nodeFs.fstatSync(descriptor).isDirectory()) throw Object.assign(new Error("EIO: directory sync"), { code: "EIO" });
+}) as typeof nodeFs.fsyncSync);
+
+describe("Codex quota ownership: review hardening", () => {
+  test.skipIf(process.platform === "win32")("a marker write that fails after the import commit is retried in place until it lands, without a restart", async () => {
+    quietLogs();
+    writeLegacy({ "pool-a": 42 });
+    const sync = failDirectorySync();
+    try {
+      authorityOn();
+      expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+      await flushNow();
+      advance(5_000);
+      await settleQuotaPersistenceForTests();
+      expect(inferenceHoldActive()).toBe(true);
+    } finally { sync.mockRestore(); }
+    advance(5_000);
+    await settleQuotaPersistenceForTests();
+    expect(marker()).toMatchObject({ owner: "sqlite", store_id: meta("store_id") });
+    expect(inferenceHoldActive()).toBe(false);
+    setAccountQuotaFromParsed("pool-b", { weeklyPercent: 8 });
+    await flushNow();
+    expect(storeRows<{ n: number }>("SELECT count(*) AS n FROM quota WHERE accountId = 'pool-b'")[0]?.n).toBe(1);
+  });
+
+  test("a clear-all inside the import window still gets its marker, so the next start loads instead of holding", async () => {
+    quietLogs();
+    writeLegacy({ "pool-a": 42 });
+    authorityOn();
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    clearAccountQuota();
+    await settleQuotaPersistenceForTests();
+    expect(marker()).toMatchObject({ owner: "sqlite", store_id: meta("store_id") });
+    restartQuotaCacheForTests();
+    expect(getAccountQuota("pool-a")).toBeNull();
+    await settleQuotaPersistenceForTests();
+    expect(inferenceHoldActive()).toBe(false);
+  });
+
+  test("a database restored from an older backup of the same store is behind its high-water mark and is held", async () => {
+    const logs = quietLogs();
+    await firstEnable();
+    // A backup is the database with its log; a store restored without the log cannot be opened read-only at all.
+    const backedUp = ["", "-wal"].filter(suffix => existsSync(join(home, STORE + suffix)));
+    for (const suffix of backedUp) copyFileSync(join(home, STORE + suffix), join(home, `backup.sqlite${suffix}`));
+    advance(40_000);
+    setAccountQuotaFromParsed("pool-b", { weeklyPercent: 8 });
+    await flushNow();
+    restartQuotaCacheForTests();
+    expect(getAccountQuota("pool-b")?.weeklyPercent).toBe(8);
+    restartQuotaCacheForTests();
+    for (const suffix of ["", "-wal", "-shm"]) if (existsSync(join(home, STORE + suffix))) unlinkSync(join(home, STORE + suffix));
+    for (const suffix of backedUp) { copyFileSync(join(home, `backup.sqlite${suffix}`), join(home, STORE + suffix)); chmodSync(join(home, STORE + suffix), 0o600); }
+    expect(getAccountQuota("pool-a")).toBeNull();
+    expect(inferenceHoldActive()).toBe(true);
+    expect(heldLogs(logs.error)[0]?.[0]).toContain("high-water");
+  });
+
+  test("a -wal file left without its database is held and never adopted by a new database", async () => {
+    const logs = quietLogs();
+    await firstEnable();
+    restartQuotaCacheForTests();
+    for (const suffix of ["", "-wal", "-shm"]) if (existsSync(join(home, STORE + suffix))) unlinkSync(join(home, STORE + suffix));
+    writeFileSync(join(home, `${STORE}-wal`), "");
+    expect(getAccountQuota("pool-a")).toBeNull();
+    expect(inferenceHoldActive()).toBe(true);
+    advance(10_000);
+    await settleQuotaPersistenceForTests();
+    expect(existsSync(join(home, STORE))).toBe(false);
+    expect(heldLogs(logs.error)[0]?.[0]).toContain("-wal or -shm");
+  });
+
+  test.skipIf(process.platform === "win32")("an export that fails leaves the process held and counted, and a repeat succeeds", async () => {
+    quietLogs();
+    await firstEnable();
+    pendHardLock();
+    const before = snapshotRuntimeTelemetryCounters().storageWriteFailures.quota;
+    const sync = failDirectorySync();
+    try { await runQuotaHandoffAction("export").catch(() => undefined); } finally { sync.mockRestore(); }
+    expect(inferenceHoldActive()).toBe(true);
+    expect(snapshotRuntimeTelemetryCounters().storageWriteFailures.quota).toBeGreaterThan(before);
+    expect(marker().owner).toBe("sqlite");
+    expect(await runQuotaHandoffAction("export")).toMatchObject({ owner: "json", changed: true });
+  });
+
+  test("concurrent exports share one run and bump the generation once", async () => {
+    quietLogs();
+    await firstEnable();
+    const results = await Promise.all([runQuotaHandoffAction("export"), runQuotaHandoffAction("export")]);
+    expect(results.map(result => result.generation)).toEqual([2, 2]);
+    expect(marker().generation).toBe(2);
+  });
+
+  for (const [name, content] of [["malformed", "{\"owner\":"], ["version 1 json", JSON.stringify({ version: 1, owner: "json", epoch: 4 })]] as const) {
+    test(`with the switches unset a ${name} marker is ignored: the legacy JSON runs, no hold, the marker untouched`, async () => {
+      writeLegacy({ "pool-a": 42 });
+      writeFileSync(join(home, MARKER), content);
+      expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+      expect(inferenceHoldActive()).toBe(false);
+      expect(quotaEvidenceReadyForAdmission()).toBe(true);
+      setAccountQuotaFromParsed("pool-b", { weeklyPercent: 8 });
+      await flushNow();
+      expect(readJson(FILE).quotas["pool-b"].weeklyPercent).toBe(8);
+      expect(readFileSync(join(home, MARKER), "utf8")).toBe(content);
+      expect(existsSync(join(home, STORE))).toBe(false);
+    });
+  }
 });

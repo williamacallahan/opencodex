@@ -16,7 +16,7 @@ export interface QuotaRow { accountId: string; quotaJson: string | null; mainPol
 import type { SampleKey, SampleRow } from "./quota-sample-types";
 export type { SampleKey, SampleRow } from "./quota-sample-types";
 /** `storeId` and `generation` are the identity the import stamped; a shadow-only database carries neither. */
-export interface QuotaStoreContents { quotas: QuotaRow[]; samples: SampleRow[]; storeId?: string; generation?: number }
+export interface QuotaStoreContents { quotas: QuotaRow[]; samples: SampleRow[]; storeId?: string; generation?: number; commitSeq?: number }
 export interface QuotaStoreChanges {
   /** Stamp this identity in the same transaction; fails if the database already carries one (the import happens once). */
   identity?: { storeId: string; generation: number };
@@ -99,11 +99,12 @@ export function readQuotaStore(dir: string): QuotaStoreContents | undefined {
   } finally { db.close(); }
 }
 
-function readIdentityMeta(db: Database): { storeId?: string; generation?: number } {
+function readIdentityMeta(db: Database): { storeId?: string; generation?: number; commitSeq?: number } {
   const value = (name: string) => db.query<{ value: string }, [string]>("SELECT value FROM meta WHERE name = ?").get(name)?.value;
   const storeId = value("store_id");
   const generation = Number(value("generation"));
-  return storeId !== undefined && Number.isSafeInteger(generation) ? { storeId, generation } : {};
+  const commitSeq = Number(value("commit_seq") ?? 0);
+  return storeId !== undefined && Number.isSafeInteger(generation) ? { storeId, generation, commitSeq: Number.isSafeInteger(commitSeq) ? commitSeq : 0 } : {};
 }
 
 function stampIdentity(db: Database, identity: { storeId: string; generation: number }): void {
@@ -127,6 +128,9 @@ export function commitQuotaStore(dir: string, changes: QuotaStoreChanges): void 
       throw new Error("quota store identity changed under this process; the commit was refused");
     if (changes.replaceAll) db.exec("DELETE FROM quota; DELETE FROM sample");
     if (changes.identity) stampIdentity(db, changes.identity);
+    // Every commit of an owned store advances this counter, so a restored older copy is behind the high-water mark kept outside it.
+    if (changes.identity || changes.expectStoreId !== undefined)
+      db.run("INSERT INTO meta(name, value) VALUES('commit_seq', '1') ON CONFLICT(name) DO UPDATE SET value = CAST(value AS INTEGER) + 1");
     const upsertQuota = db.prepare(`INSERT INTO quota(accountId, quotaJson, mainPolicyJson) VALUES(?, ?, ?)
       ON CONFLICT(accountId) DO UPDATE SET quotaJson = excluded.quotaJson, mainPolicyJson = excluded.mainPolicyJson
       WHERE quota.quotaJson IS NOT excluded.quotaJson OR quota.mainPolicyJson IS NOT excluded.mainPolicyJson`);

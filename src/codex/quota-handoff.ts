@@ -18,20 +18,26 @@ const MARKER_FILENAME = "codex-quota-handoff.json";
 export interface QuotaOwnerMarker { owner: "sqlite" | "json"; storeId: string; generation: number }
 export type QuotaMarkerRead =
   | { kind: "absent" }
-  | { kind: "unreadable"; reason: string }
+  /** `namesSqlite` is set when a malformed file still says `owner: "sqlite"`; with the switches unset only that is honored. */
+  | { kind: "unreadable"; reason: string; namesSqlite: boolean }
   | { kind: "found"; marker: QuotaOwnerMarker };
+
+/** With the switches unset a marker matters only if it names SQLite; malformed, unreadable and `json` markers are ignored. */
+export function markerNamesSqlite(marker: QuotaMarkerRead): boolean {
+  return (marker.kind === "found" && marker.marker.owner === "sqlite") || (marker.kind === "unreadable" && marker.namesSqlite);
+}
 
 export function readOwnerMarker(dir: string): QuotaMarkerRead {
   let text: string;
   try { text = readFileSync(join(dir, MARKER_FILENAME), "utf8"); } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "absent" };
-    return { kind: "unreadable", reason: `the ownership marker cannot be read (${(error as NodeJS.ErrnoException).code ?? "I/O error"})` };
+    return { kind: "unreadable", reason: `the ownership marker cannot be read (${(error as NodeJS.ErrnoException).code ?? "I/O error"})`, namesSqlite: false };
   }
   const parsed = parseJson(text) as { owner?: unknown; store_id?: unknown; generation?: unknown } | undefined;
   if (parsed && (parsed.owner === "sqlite" || parsed.owner === "json") && typeof parsed.store_id === "string" && parsed.store_id !== ""
     && typeof parsed.generation === "number" && Number.isSafeInteger(parsed.generation) && parsed.generation >= 1)
     return { kind: "found", marker: { owner: parsed.owner, storeId: parsed.store_id, generation: parsed.generation } };
-  return { kind: "unreadable", reason: "the ownership marker is malformed" };
+  return { kind: "unreadable", reason: "the ownership marker is malformed", namesSqlite: parsed?.owner === "sqlite" };
 }
 
 /**
@@ -51,10 +57,34 @@ export function writeOwnerMarker(dir: string, marker: QuotaOwnerMarker): void {
   writeDurableFile(join(dir, MARKER_FILENAME), `${JSON.stringify({ version: 2, owner: marker.owner, store_id: marker.storeId, generation: marker.generation })}\n`);
 }
 
+/**
+ * The highest commit sequence this process has seen acknowledged for a store, kept outside the database so
+ * a restored backup (same `store_id`, older rows) is detected. It is written at the import and then at most
+ * every `HIGH_WATER_INTERVAL_MS` and at shutdown, so a rollback of the database by less than that many
+ * seconds of commits is not detectable; anything older is.
+ */
+const HIGH_WATER_FILENAME = "codex-quota-highwater.json";
+export const HIGH_WATER_INTERVAL_MS = 30_000;
+export type QuotaHighWater = { kind: "absent" } | { kind: "unreadable" } | { kind: "found"; storeId: string; commitSeq: number };
+
+export function readHighWater(dir: string): QuotaHighWater {
+  let text: string;
+  try { text = readFileSync(join(dir, HIGH_WATER_FILENAME), "utf8"); } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? { kind: "absent" } : { kind: "unreadable" };
+  }
+  const parsed = parseJson(text) as { store_id?: unknown; commit_seq?: unknown } | undefined;
+  return parsed && typeof parsed.store_id === "string" && typeof parsed.commit_seq === "number" && Number.isSafeInteger(parsed.commit_seq) && parsed.commit_seq >= 0
+    ? { kind: "found", storeId: parsed.store_id, commitSeq: parsed.commit_seq } : { kind: "unreadable" };
+}
+
+export function writeHighWater(dir: string, storeId: string, commitSeq: number): void {
+  writeDurableFile(join(dir, HIGH_WATER_FILENAME), `${JSON.stringify({ version: 1, store_id: storeId, commit_seq: commitSeq })}\n`);
+}
+
 export type QuotaOwnership =
   | { kind: "json" }
   | { kind: "import" }
-  | { kind: "load"; storeId: string; generation: number }
+  | { kind: "load"; storeId: string; generation: number; commitSeq: number }
   | { kind: "held"; reason: string };
 
 /** Thrown for ownership the marker and the database do not settle; the caller holds inference and writes nothing. */
@@ -64,24 +94,28 @@ export class QuotaOwnershipAmbiguousError extends Error {}
  * The marker and the database's own identity, reconciled. `stored` is the database as read (undefined when
  * there is none); it is only consulted with authority on.
  */
-export function decideOwnership(input: { authority: boolean; marker: QuotaMarkerRead; stored: QuotaStoreContents | undefined }): QuotaOwnership {
+export function decideOwnership(input: { authority: boolean; marker: QuotaMarkerRead; stored: QuotaStoreContents | undefined; highWater?: QuotaHighWater }): QuotaOwnership {
   const { authority, marker, stored } = input;
+  if (!authority) return markerNamesSqlite(marker)
+    ? { kind: "held", reason: "the marker names SQLite as the owner but the authority switch is unset; the JSON is stale" } : { kind: "json" };
   if (marker.kind === "unreadable") return { kind: "held", reason: marker.reason };
   if (marker.kind === "absent") {
-    if (!authority) return { kind: "json" };
     return stored?.storeId === undefined ? { kind: "import" }
       : { kind: "held", reason: `the database carries identity ${stored.storeId} but no marker names an owner` };
   }
   const { owner, storeId, generation } = marker.marker;
   if (owner === "json") {
-    return authority ? { kind: "held", reason: "the data was exported to the JSON; restart with both switches unset" } : { kind: "json" };
+    return { kind: "held", reason: "the data was exported to the JSON; restart with both switches unset" };
   }
-  if (!authority) return { kind: "held", reason: "the marker names SQLite as the owner but the authority switch is unset; the JSON is stale" };
   if (!stored) return { kind: "held", reason: "the database named by the marker is missing" };
   if (stored.storeId === undefined) return { kind: "held", reason: "the database carries no identity (empty or replaced)" };
   if (stored.storeId !== storeId) return { kind: "held", reason: `the database identity ${stored.storeId} is not the marker's ${storeId}` };
   if ((stored.generation ?? 0) < generation) return { kind: "held", reason: `the database generation ${stored.generation} is older than the marker's ${generation}` };
-  return { kind: "load", storeId, generation };
+  const highWater = input.highWater;
+  if (highWater?.kind === "unreadable") return { kind: "held", reason: "the commit high-water file is malformed" };
+  if (highWater?.kind === "found" && highWater.storeId === storeId && (stored.commitSeq ?? 0) < highWater.commitSeq)
+    return { kind: "held", reason: `the database is behind its high-water mark (commit ${stored.commitSeq ?? 0} < ${highWater.commitSeq}); it looks restored from a backup` };
+  return { kind: "load", storeId, generation, commitSeq: stored.commitSeq ?? 0 };
 }
 
 const parseObject = (text: string | null): Record<string, unknown> | undefined => {
