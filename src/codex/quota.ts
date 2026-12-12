@@ -1,17 +1,15 @@
 import { bindRawCodexDecisionResets, publishCodexDecisionQuota } from "../providers/quota-decision-publication";
 import { clearDecisionAccountQuotas, decisionQuotaSinkActive } from "../lib/decision-quota-sink";
-import { parseCodexCredits } from "./credits";
 import { forgetMainAccountUsage, observeMainAccountUsage, type FreshWindow } from "./main-account-external-usage";
-import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync, readSync, unlinkSync, writeSync } from "node:fs";
+import { existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteFile, getConfigDir } from "../config";
-import { atomicWriteFileAsync, atomicWriteFileStreamed, windowsHardeningApplies } from "../config/atomic-write";
+import { atomicWriteFileAsync, windowsHardeningApplies } from "../config/atomic-write";
 import { withConfigDirHardeningSettled } from "../config/paths";
 import { registerInferenceHold } from "../lib/inference-hold";
 import { boundedAcknowledge, boundedSettle, registerOptionalAsyncFlushHook } from "../lib/optional-shutdown-hooks";
 import { redactSecretString } from "../lib/redact";
 import { captureConfigGeneration, type GenerationContext } from "../lib/state-store-sweeper";
-import { isThirtyDayOnlyCodexPlan } from "./plan";
 import { stampCodexQuotaUsageObservation } from "./quota-observation-freshness";
 import { observeCodexLowQuota } from "./low-quota-observer";
 import { MAIN_CODEX_ACCOUNT_ID } from "./account-id";
@@ -24,13 +22,26 @@ import { isPoolQuotaWriterLive, poolQuotaHistoryIdentity, poolQuotaHistoryIdenti
 import type { CodexAccountCredentialRecord } from "../types";
 import { detectWeeklyWindowConflicts, type WeeklyWindowConflict } from "./quota-window-conflict";
 import { CODEX_EXHAUSTED_USAGE_PERCENT, MAIN_ACCOUNT_HARD_LOCK_MIN_PERCENT, hasSpendableCodexCredits, resetAtToMs } from "./quota-types";
-import type { PoolQuotaWriter, StoredAccountQuota, WhamUsageResponse, WhamUsageWindow } from "./quota-types";
+import type { PoolQuotaWriter, StoredAccountQuota, WhamUsageResponse } from "./quota-types";
+import {
+  LegacyQuotaCacheInvalidError, QUOTA_CACHE_FILENAME, readEditedSnapshotText, readHandoffSafely, readQuotaCacheBounded,
+  reconcileHandoff, snapshotFromStore, parseStoreHandoff, writeDurableFile, writeHandoff,
+  type MainPolicyQuota, type QuotaDiskFile, type QuotaHandoff, type QuotaHandoffAction, type QuotaHandoffResult,
+} from "./quota-handoff";
+import {
+  codexQuotaWindowForPlan, filterMainPolicyMonthlyQuota, finitePercent, hasKnownQuotaValue, isExplicitMonthlyWindowMinutes,
+  isExplicitShortWindowMinutes, isInvalidPolicyUsagePercent, normalizeResetAt, normalizeUsagePercent, parseUsageQuota,
+  snapshotHasCredits, snapshotHasCustom, snapshotHasMonthly, snapshotHasShort, snapshotHasUsage, snapshotHasWeekly, windowMinutes_, type MainPolicyQuotaObservation,
+} from "./quota-wham-parse";
 
 export type { StoredAccountQuota, WhamUsageResponse } from "./quota-types";
 export { CODEX_EXHAUSTED_USAGE_PERCENT } from "./quota-types";
+export {
+  codexQuotaWindowForPlan, isValidWhamHistoryObservation, normalizeUsagePercent, parseMainPolicyUsageQuota,
+  parseUsageQuota, poolWhamPolicyObservation, withWhamShortWindowAbsence,
+} from "./quota-wham-parse";
+export type { QuotaHandoffAction, QuotaHandoffResult } from "./quota-handoff";
 
-/** Legacy snapshot, read once by the SQLite migration (quota, private non-secret publication UUIDs and policy identity; never token-derived fingerprints). */
-const QUOTA_CACHE_FILENAME = "codex-quota-cache.json";
 /** Keep last-known bars across restarts; WHAM still refreshes on TTL in live/prime paths. */
 const QUOTA_DISK_MAX_AGE_MS = 6 * 60 * 60_000;
 const QUOTA_PERSIST_DEBOUNCE_MS = 2_000;
@@ -40,16 +51,6 @@ const QUOTA_STORE_SHUTDOWN_BOUND_MS = 2_000;
 /** Match the reset ledger's maximum deferral under sustained quota observations. */
 const QUOTA_PERSIST_MAX_DEFERRAL_MS = 10_000;
 
-type QuotaDiskFile = {
-  version: 1;
-  quotas: Record<string, StoredAccountQuota>;
-  mainPolicyQuota?: MainPolicyQuota;
-  history?: unknown;
-};
-
-type MainPolicyQuota = { identityKey: string; quota: StoredAccountQuota };
-/** Fresh WHAM topology proof is consumed by the merge, never retained in a cache or DTO. */
-type MainPolicyQuotaObservation = Omit<StoredAccountQuota, "updatedAt"> & { shortWindowAbsent?: true; monthlyWindowAbsent?: true };
 let mainPolicyQuota: MainPolicyQuota | null = null;
 let diskHydrated = false;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
@@ -109,24 +110,6 @@ function codexQuotaPersistSignature(
 /** Test seam: wait for a fired persistence callback's admitted write. */
 export function settleQuotaPersistenceForTests(): Promise<void> { return persistWrite; }
 
-const MONTHLY_WINDOW_MIN_SECONDS = 28 * 24 * 60 * 60;
-/**
- * Shortest window still plausibly the WEEKLY quota (#1791).
- *
- * K12 and similar plans send a 5-hour primary window plus a 7-day secondary. Folding the
- * primary into `weeklyPercent` reported the 5-hour bar as the weekly one and discarded the
- * real weekly reading entirely, so the dashboard showed a window that reset every few hours
- * and routing never saw the limit that actually gates the account.
- *
- * 24h is the discriminator: anything shorter is a burst window, not a weekly one. A window
- * with no declared duration is unchanged, because older payloads omit `limit_window_seconds`
- * and guessing there would break every legacy account.
- */
-const WEEKLY_WINDOW_MIN_SECONDS = 24 * 60 * 60;
-const MONTHLY_WINDOW_MIN_MINUTES = MONTHLY_WINDOW_MIN_SECONDS / 60;
-// Derived, never written as a literal: the header parser and the WHAM parser must not be able
-// to drift to different thresholds, which is the class of defect this pair exists to prevent.
-const WEEKLY_WINDOW_MIN_MINUTES = WEEKLY_WINDOW_MIN_SECONDS / 60;
 /**
  * Seconds/milliseconds split for a stored reset instant: below it the value is Unix seconds,
  * at or above it milliseconds.
@@ -181,24 +164,6 @@ export function exhaustedCodexQuotaWindows(
   });
 }
 
-/**
- * Which usage window a plan reports in. This is the SINGLE rule shared by quota
- * parsing, exhaustion, and recovery — they must not diverge.
- *
- * An allowlist of "known" plans was tried here and was wrong: the upstream model
- * snapshot alone carries 21 distinct plan strings (`edu_plus`, `finserv`, `k12`,
- * `quorum`, `self_serve_business_usage_based`, ...), and `CodexAccount.plan` is an
- * unrestricted string, so any list is a list of the plans someone remembered.
- * Twelve real plans would have been refused recovery and stayed cooled forever —
- * the very defect this unit exists to fix, reintroduced as a typo-shaped hole.
- *
- * The honest rule is the parser's own: Go and Free report a 30-day window,
- * everything else (including an absent plan) reports weekly. Recovery reads the
- * window the parser actually wrote rather than second-guessing it.
- */
-export function codexQuotaWindowForPlan(plan?: unknown): "monthly" | "weekly" {
-  return isThirtyDayOnlyCodexPlan(plan) ? "monthly" : "weekly";
-}
 
 export function isCompleteCodexQuotaRecoverySnapshot(
   quota: Pick<StoredAccountQuota, "weeklyPercent" | "monthlyPercent" | "monthlyIsPrimaryWindow" | "shortPercent" | "credits"> | null,
@@ -229,105 +194,6 @@ export function isCompleteCodexQuotaRecoverySnapshot(
   return quota.monthlyIsPrimaryWindow === true && finitePercent(quota.monthlyPercent);
 }
 
-function finitePercent(value: number | undefined): value is number {
-  return typeof value === "number" && Number.isFinite(value);
-}
-
-export function normalizeUsagePercent(value: unknown): number | undefined {
-  const numeric = typeof value === "number"
-    ? value
-    : typeof value === "string" && value.trim() !== ""
-      ? Number(value)
-      : undefined;
-  if (typeof numeric !== "number" || !Number.isFinite(numeric)) return undefined;
-  return Math.max(0, Math.min(100, numeric));
-}
-
-/** Reject numeric policy evidence before legacy clamping can fabricate a valid reading. */
-function isInvalidPolicyUsagePercent(value: unknown): boolean {
-  if (typeof value === "number") return !Number.isFinite(value) || value < 0 || value > 100;
-  if (typeof value !== "string" || value.trim() === "") return false;
-  const numeric = Number(value);
-  // Non-numeric metadata stays unknown; explicit nonfinite spellings are invalid evidence.
-  if (Number.isNaN(numeric)) return /^[+-]?(?:nan|infinity)$/i.test(value.trim());
-  return !Number.isFinite(numeric) || numeric < 0 || numeric > 100;
-}
-
-function normalizeResetAt(value: unknown): number | undefined {
-  const numeric = typeof value === "number"
-    ? value
-    : typeof value === "string" && value.trim() !== ""
-      ? Number(value)
-      : undefined;
-  if (typeof numeric !== "number" || !Number.isFinite(numeric) || numeric < 0) return undefined;
-  return numeric;
-}
-
-function hasKnownQuotaValue(quota: Omit<StoredAccountQuota, "updatedAt">): boolean {
-  return [quota.weeklyPercent, quota.monthlyPercent, quota.shortPercent]
-    .some(value => typeof value === "number" && Number.isFinite(value))
-    // Known short-window shape with unknown usage still selects that window for policy.
-    || snapshotHasShort(quota)
-    || !!quota.customWindows?.some(window => Number.isFinite(window.percent));
-}
-
-/** True only for a window that DECLARES a duration shorter than a day. */
-function isExplicitShortWindow(window: WhamUsageWindow | null | undefined): boolean {
-  const seconds = window?.limit_window_seconds;
-  return typeof seconds === "number"
-    && Number.isFinite(seconds)
-    && seconds > 0
-    && seconds < WEEKLY_WINDOW_MIN_SECONDS;
-}
-
-function isExplicitMonthlyWindow(window: WhamUsageWindow | null | undefined): boolean {
-  const seconds = window?.limit_window_seconds;
-  return typeof seconds === "number"
-    && Number.isFinite(seconds)
-    && seconds >= MONTHLY_WINDOW_MIN_SECONDS;
-}
-
-/** Same 24h short/long boundary as the parser; this includes a declared one-day window. */
-function isExplicitLongWindow(window: WhamUsageWindow | null | undefined): boolean {
-  const seconds = window?.limit_window_seconds;
-  return typeof seconds === "number" && Number.isFinite(seconds) && seconds >= WEEKLY_WINDOW_MIN_SECONDS;
-}
-
-function isExplicitMonthlyWindowMinutes(windowMinutes: unknown): boolean {
-  const minutes = windowMinutes_(windowMinutes);
-  return minutes !== undefined && minutes >= MONTHLY_WINDOW_MIN_MINUTES;
-}
-
-/** The header wire reports a window duration in MINUTES; WHAM reports it in seconds. */
-function windowMinutes_(value: unknown): number | undefined {
-  const minutes = typeof value === "number"
-    ? value
-    : typeof value === "string" && value.trim() !== ""
-      ? Number(value)
-      : undefined;
-  return typeof minutes === "number" && Number.isFinite(minutes) ? minutes : undefined;
-}
-
-/** Minutes-domain twin of isExplicitShortWindow. Same strict `<`, same 24h discriminator. */
-function isExplicitShortWindowMinutes(value: unknown): boolean {
-  const minutes = windowMinutes_(value);
-  return minutes !== undefined && minutes > 0 && minutes < WEEKLY_WINDOW_MIN_MINUTES;
-}
-
-
-function snapshotHasWeekly(quota: Omit<StoredAccountQuota, "updatedAt">): boolean {
-  return quota.weeklyPercent !== undefined || quota.weeklyResetAt !== undefined;
-}
-
-function snapshotHasMonthly(quota: Omit<StoredAccountQuota, "updatedAt">): boolean {
-  return quota.monthlyPercent !== undefined || quota.monthlyResetAt !== undefined;
-}
-
-function snapshotHasShort(quota: Omit<StoredAccountQuota, "updatedAt">): boolean {
-  return quota.shortPercent !== undefined
-    || quota.shortResetAt !== undefined
-    || quota.shortWindowSeconds !== undefined;
-}
 
 function shortResetHasElapsed(resetAt: number | undefined, now: number): boolean {
   if (typeof resetAt !== "number" || !Number.isFinite(resetAt) || resetAt <= 0) return false;
@@ -426,17 +292,6 @@ function assignCarriedShort(
   if (existing.shortWindowSeconds !== undefined) next.shortWindowSeconds = existing.shortWindowSeconds;
 }
 
-function snapshotHasCustom(quota: Omit<StoredAccountQuota, "updatedAt">): boolean {
-  return quota.customWindows !== undefined;
-}
-
-function snapshotHasUsage(quota: Omit<StoredAccountQuota, "updatedAt">): boolean {
-  return snapshotHasWeekly(quota) || snapshotHasMonthly(quota) || snapshotHasShort(quota) || snapshotHasCustom(quota);
-}
-
-function snapshotHasCredits(quota: Omit<StoredAccountQuota, "updatedAt">): boolean {
-  return quota.resetCredits !== undefined || quota.credits !== undefined;
-}
 /**
  * Publish parsed display quota and separately validated policy evidence after writer checks.
  * A null policy observation retains only the matching main identity's previous evidence;
@@ -1022,8 +877,6 @@ let shadowNeedsFullSync = false;
 /** The legacy snapshot a previous image reads; it stays warm until the contract release stops writing it. */
 let legacySnapshotStale = false;
 
-/** The legacy file is malformed, oversized or not a regular file; unreadable is an I/O failure instead. */
-class LegacyQuotaCacheInvalidError extends Error {}
 type LegacyQuotaRead = { kind: "absent" } | { kind: "invalid" } | { kind: "snapshot"; snapshot: QuotaDiskFile };
 
 /**
@@ -1072,90 +925,13 @@ registerInferenceHold(() => quotaSqliteAuthority() && !quotaEvidenceReadyForAdmi
 
 /** Config directories whose clear-all has not committed to the store yet. */
 const pendingClearDirs = new Set<string>();
-/**
- * The durable handoff between the two stores, in both directions. The sidecar file names which store
- * owns the data (`sqlite` or `json`) and is written with fsync of the file and its directory; the
- * SQLite meta row repeats it from inside the commit. Enabling authority imports the JSON exactly once
- * (while the sidecar does not say `sqlite`); disabling it exports the store to the JSON exactly once
- * and flips the sidecar to `json`; enabling again imports the JSON written since. No timestamp is read.
- */
-const HANDOFF_FILENAME = "codex-quota-handoff.json";
-interface QuotaHandoff { owner: "sqlite" | "json"; epoch: number }
 let handoffEpoch = 0;
 /** An import happened this process and its sidecar is written once the commit carrying it is acknowledged. */
 let importHandoffPending = false;
+/** The JSON owns the data after an export: every save of it is then fsynced (file and directory), as the export itself was. */
+let jsonOwnsAfterExport = false;
 
-function readHandoff(dir: string): QuotaHandoff | undefined {
-  let text: string;
-  try { text = readFileSync(join(dir, HANDOFF_FILENAME), "utf8"); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-  const parsed = parseJson(text) as Partial<QuotaHandoff> | undefined;
-  return parsed && (parsed.owner === "sqlite" || parsed.owner === "json") && Number.isSafeInteger(parsed.epoch) && parsed.epoch! >= 0
-    ? { owner: parsed.owner, epoch: parsed.epoch! } : undefined;
-}
 
-/**
- * The string writer fsyncs neither the file nor its directory, and the handoff decides which store
- * wins after a power loss. The streamed form fsyncs the temp file before the rename and the parent
- * directory after it.
- */
-function writeDurableFile(path: string, content: string): void {
-  const bytes = Buffer.from(content, "utf8");
-  atomicWriteFileStreamed(path, (descriptor) => {
-    let written = 0;
-    while (written < bytes.length) written += writeSync(descriptor, bytes, written, bytes.length - written);
-  });
-}
-
-function writeHandoff(dir: string, owner: QuotaHandoff["owner"], epoch: number): void {
-  writeDurableFile(join(dir, HANDOFF_FILENAME), `${JSON.stringify({ version: 1, owner, epoch })}\n`);
-}
-
-/** The store's own record of the handoff, parsed. */
-function parseStoreHandoff(value: string | undefined): QuotaHandoff | undefined {
-  const match = value === undefined ? null : /^(sqlite|json):(\d+)$/.exec(value);
-  if (!match) return undefined;
-  const epoch = Number(match[2]);
-  return Number.isSafeInteger(epoch) ? { owner: match[1] as QuotaHandoff["owner"], epoch } : undefined;
-}
-
-/**
- * The sidecar and the store's committed record, reconciled: the higher epoch wins. A sidecar lost or
- * left unreadable by a power cut therefore never lets the stale JSON override what SQLite committed.
- */
-function reconcileHandoff(sidecar: QuotaHandoff | undefined, stored: QuotaStoreContents | undefined): QuotaHandoff | undefined {
-  const committed = parseStoreHandoff(stored?.handoff);
-  if (!sidecar) return committed;
-  if (!committed) return sidecar;
-  return committed.epoch > sidecar.epoch ? committed : sidecar;
-}
-
-const parseObject = (text: string | null): Record<string, unknown> | undefined => {
-  const parsed = text === null ? undefined : parseJson(text);
-  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
-};
-
-/** A committed store as the snapshot the loader takes: quotas, the main policy row, and the latest identity's history. */
-function snapshotFromStore(stored: QuotaStoreContents): QuotaDiskFile {
-  const quotas: Record<string, StoredAccountQuota> = {};
-  let mainPolicy: unknown;
-  for (const row of stored.quotas) {
-    const quota = parseObject(row.quotaJson);
-    if (quota) quotas[row.accountId] = quota as unknown as StoredAccountQuota;
-    if (row.accountId === MAIN_CODEX_ACCOUNT_ID) mainPolicy = parseObject(row.mainPolicyJson);
-  }
-  const accounts: Record<string, { identity: string; samples: unknown[] }> = {};
-  for (const row of stored.samples) {
-    const sample = { observedAt: row.observedAt, source: row.source, credentialGeneration: row.credentialGeneration, windows: parseJson(row.windowsJson) };
-    const account = accounts[row.accountId];
-    // Rows arrive in seq order: a later identity replaced the earlier one.
-    if (!account || account.identity !== row.historyIdentity) accounts[row.accountId] = { identity: row.historyIdentity, samples: [sample] };
-    else account.samples.push(sample);
-  }
-  return { version: 1, quotas, ...(mainPolicy ? { mainPolicyQuota: mainPolicy as MainPolicyQuota } : {}), history: { version: 1, accounts } };
-}
 
 /**
  * Startup with authority on. The first authority start (no marker in the store) imports the complete
@@ -1199,11 +975,13 @@ function exportMarkedStoreToLegacyJson(dir: string): void {
       return;
     }
     const handoff = reconcileHandoff(sidecar, stored);
+    if (handoff?.owner === "json") jsonOwnsAfterExport = true;
     if (handoff?.owner !== "sqlite") return;
     if (!stored) throw new Error("the store that owns the data is missing");
     // JSON first, then the sidecar: a crash between repeats this same export, which is idempotent.
     writeDurableFile(join(dir, QUOTA_CACHE_FILENAME), `${JSON.stringify(snapshotFromStore(stored))}\n`);
     writeHandoff(dir, "json", handoff.epoch + 1);
+    jsonOwnsAfterExport = true;
     try { recordQuotaStoreHandoff(dir, `json:${handoff.epoch + 1}`); } catch { /* the sidecar is the arbiter; the meta row is a mirror */ }
     quotaEvidenceHold = false;
     hydrateFailures = 0;
@@ -1216,17 +994,12 @@ function exportMarkedStoreToLegacyJson(dir: string): void {
     throw error;
   }
 }
-function readHandoffSafely(dir: string): QuotaHandoff | undefined {
-  try { return readHandoff(dir); } catch { return undefined; }
-}
 /** The store holds a newer commit than the JSON could be brought to: held until the export succeeds or fresh main evidence arrives. */
 let quotaEvidenceHold = false;
 let hydrateFailures = 0;
 /** A plain read failure retries every second; consecutive failed exports back off from 1 s, doubling to a 4 s ceiling. */
 const hydrateBackoffMs = (): number => Math.min(4 * QUOTA_HYDRATE_RETRY_MS, QUOTA_HYDRATE_RETRY_MS * 2 ** Math.max(0, hydrateFailures - 1));
 
-export type QuotaHandoffAction = "export" | "reimport";
-export interface QuotaHandoffResult { action: QuotaHandoffAction; owner: QuotaHandoff["owner"]; epoch: number; changed: boolean }
 
 /**
  * Operator action on the handoff, serialized behind every pending store write.
@@ -1237,11 +1010,37 @@ export interface QuotaHandoffResult { action: QuotaHandoffAction; owner: QuotaHa
  * authority. `reimport` hands the JSON to the next authority start (as a rollback that edited it would),
  * which then imports it exactly once, and drops this process's memory so that start is the next read.
  */
-export function runQuotaHandoffAction(action: QuotaHandoffAction): Promise<QuotaHandoffResult> {
-  if (persistTimer) { clearTimeout(persistTimer); pendingPersistFire?.(); }
-  const run = persistWrite.then((): QuotaHandoffResult => (action === "export" ? exportStoreForDowngrade() : reimportFromLegacyJson()));
+export async function runQuotaHandoffAction(action: QuotaHandoffAction): Promise<QuotaHandoffResult> {
+  // A reimport adopts the edited JSON, so it is read and validated before anything else is touched,
+  // and no queued save of this process's memory may replace it.
+  const edited = action === "reimport" ? readEditedSnapshotText(getConfigDir()) : undefined;
+  if (edited !== undefined) {
+    if (persistTimer) clearTimeout(persistTimer);
+    persistTimer = null;
+    pendingPersistFire = null;
+    persistStartedAt = null;
+    persistGeneration += 1;
+    queuedPersist = undefined;
+  } else if (persistTimer) { clearTimeout(persistTimer); pendingPersistFire?.(); }
+  // The queue swallows a failed save, so a settled queue proves nothing: the export checks below that
+  // every pending write committed. A failed one is flushed once more here, so a transient failure heals.
+  if (action === "export" && quotaSqliteEnabled()) {
+    await persistWrite;
+    if (storeWritesUnacknowledged()) {
+      schedulePersistAccountQuotas();
+      if (persistTimer) clearTimeout(persistTimer);
+      pendingPersistFire?.();
+    }
+  }
+  const run = persistWrite.then((): QuotaHandoffResult => (action === "export" ? exportStoreForDowngrade() : reimportFromLegacyJson(edited!)));
   persistWrite = run.then(() => undefined, () => undefined);
   return run;
+}
+
+/** A store write is queued, retrying, or failed: the store may not hold what memory does. */
+function storeWritesUnacknowledged(): boolean {
+  return persistFailures > 0 || persistTimer !== null || queuedPersist !== undefined
+    || dirtyQuotaAccounts.size > 0 || quotaHistory.hasChanges() || shadowNeedsFullSync;
 }
 
 function exportStoreForDowngrade(): QuotaHandoffResult {
@@ -1254,9 +1053,12 @@ function exportStoreForDowngrade(): QuotaHandoffResult {
     return { action: "export", owner: "json", epoch: handoff?.epoch ?? 0, changed: false };
   }
   if (!stored) throw new Error("the store that owns the data is missing");
+  // Exporting memory the store never committed would publish the previous snapshot and give up ownership of the newer lock.
+  if (storeWritesUnacknowledged()) throw new Error("pending quota writes are not committed to the store; the export was refused and the store still owns the data");
   const epoch = handoff.epoch + 1;
   writeDurableFile(join(dir, QUOTA_CACHE_FILENAME), `${JSON.stringify(snapshotFromStore(stored))}\n`);
   writeHandoff(dir, "json", epoch);
+  jsonOwnsAfterExport = true;
   try { recordQuotaStoreHandoff(dir, `json:${epoch}`); } catch { /* the sidecar is the arbiter; the meta row is a mirror */ }
   authoritySuspended = true;
   handoffEpoch = epoch;
@@ -1266,11 +1068,18 @@ function exportStoreForDowngrade(): QuotaHandoffResult {
   return { action: "export", owner: "json", epoch, changed: true };
 }
 
-function reimportFromLegacyJson(): QuotaHandoffResult {
+
+function reimportFromLegacyJson(validatedText: string): QuotaHandoffResult {
   const dir = getConfigDir();
+  // A save already in flight when the action began may have replaced the file; the validated edit is the one imported.
+  if (readEditedSnapshotText(dir) !== validatedText) throw new Error("the quota JSON changed during the re-import; ownership is unchanged");
   let stored: QuotaStoreContents | undefined;
   try { stored = readQuotaStore(dir); } catch { stored = undefined; }
-  const epoch = (reconcileHandoff(readHandoffSafely(dir), stored)?.epoch ?? 0) + 1;
+  const sidecar = readHandoffSafely(dir);
+  // The operator is handing ownership to the JSON: a database that disagrees with the marker is what this replaces.
+  let owned: QuotaHandoff | undefined;
+  try { owned = reconcileHandoff(sidecar, stored); } catch { owned = sidecar; }
+  const epoch = Math.max(owned?.epoch ?? 0, parseStoreHandoff(stored?.handoff)?.epoch ?? 0) + 1;
   writeHandoff(dir, "json", epoch);
   try { recordQuotaStoreHandoff(dir, `json:${epoch}`); } catch { /* the sidecar is the arbiter; the meta row is a mirror */ }
   authoritySuspended = false;
@@ -1399,9 +1208,6 @@ function hydrateAccountQuotasFromDisk(force = false): void {
   }
 }
 
-function parseJson(text: string): unknown {
-  try { return JSON.parse(text); } catch { return undefined; }
-}
 
 function retainedQuota(raw: unknown, now: number): StoredAccountQuota | undefined {
   const quota = raw as StoredAccountQuota | null | undefined;
@@ -1578,7 +1384,8 @@ function writeLegacyQuotaSnapshot(dir: string, generation: number, onCommitted: 
   legacySnapshotStale = true;
   // Windows needs a synchronous publication to exclude overlapping root ACL propagation.
   if (windowsHardeningApplies()) {
-    atomicWriteFile(path, content);
+    if (jsonOwnsAfterExport) writeDurableFile(path, content);
+    else atomicWriteFile(path, content);
     lastPersistedContent = { dir, content };
     legacySnapshotStale = false;
     onCommitted();
@@ -1587,6 +1394,7 @@ function writeLegacyQuotaSnapshot(dir: string, generation: number, onCommitted: 
   return atomicWriteFileAsync(path, content, undefined, undefined, {
     atomicSyncRename: true,
     ownershipRoot: dir,
+    durable: jsonOwnsAfterExport,
     shouldCommit: () => {
       const committed = generation === persistGeneration;
       if (committed) onCommitted();
@@ -1636,6 +1444,7 @@ export function restartQuotaCacheForTests(): void {
   diskHydrated = false;
   startupCommitAcknowledged = false;
   importHandoffPending = false;
+  jsonOwnsAfterExport = false;
   quotaEvidenceHold = false;
   authoritySuspended = false;
   hydrateFailures = 0;
@@ -1794,196 +1603,6 @@ export function reconcileCodexQuotaAccounts(context: GenerationContext): number 
   return removed;
 }
 
-/** Supplementary monthly bars are not governing policy evidence without plan/primary proof. */
-function filterMainPolicyMonthlyQuota(
-  quota: Omit<StoredAccountQuota, "updatedAt"> | null,
-  monthlyOnlyPlan = false,
-): Omit<StoredAccountQuota, "updatedAt"> | null {
-  if (!quota || monthlyOnlyPlan || quota.monthlyIsPrimaryWindow === true) return quota;
-  const filtered = { ...quota };
-  delete filtered.monthlyPercent;
-  delete filtered.monthlyResetAt;
-  delete filtered.monthlyIsPrimaryWindow;
-  // Null retains the matching prior observation; an empty object would merge away evidence.
-  return hasKnownQuotaValue(filtered) || snapshotHasCredits(filtered) ? filtered : null;
-}
-
-/**
- * Parse ordinary main-policy usage, rejecting messages with invalid numeric window percentages.
- * A measured long primary, or explicitly absent primary with measured weekly secondary,
- * proves replacement with long/null topology; an allowed two-window response may omit tertiary.
- * Null supplies no usable evidence.
- */
-export function parseMainPolicyUsageQuota(data: WhamUsageResponse): MainPolicyQuotaObservation | null {
-  const windows = [data.rate_limit?.primary_window, data.rate_limit?.secondary_window, data.rate_limit?.tertiary_window];
-  if (windows.some(window => isInvalidPolicyUsagePercent(window?.used_percent))) return null;
-  const quota = filterMainPolicyMonthlyQuota(parseUsageQuota(data), isThirtyDayOnlyCodexPlan(data.plan_type));
-  return quota ? withWhamShortWindowAbsence(data, quota) : null;
-}
-
-/** Derive absence from complete WHAM topology without changing the display quota. */
-export function withWhamShortWindowAbsence(
-  data: WhamUsageResponse, quota: Omit<StoredAccountQuota, "updatedAt">,
-): MainPolicyQuotaObservation {
-  const [primary, secondary, tertiary] = [data.rate_limit?.primary_window, data.rate_limit?.secondary_window, data.rate_limit?.tertiary_window];
-  // Primary and secondary must explicitly report their topology. WHAM also sends
-  // two-window responses without tertiary; an explicit allowed verdict disambiguates those
-  // from partial observations. A present tertiary still requires measured long/null evidence.
-  // Policy trusts one complete snapshot only when every non-null window is >=24h AND
-  // carries a valid usage reading: a long window without used_percent leaves that
-  // window's usage unknown, and unknown usage must never release a block.
-  // Headers never supply this proof, and reset time alone still cannot release a block.
-  if ((isMeasuredLongWindow(primary)
-      || (primary === null && isMeasuredLongWindow(secondary) && quota.weeklyPercent !== undefined))
-    && (secondary === null || isMeasuredLongWindow(secondary))
-    && (tertiary === null || isMeasuredLongWindow(tertiary)
-      || (tertiary === undefined && data.rate_limit?.allowed === true))) {
-    return { ...quota, shortWindowAbsent: true };
-  }
-  return quota;
-}
-
-/**
- * Policy evidence for a stored pool account's WHAM read (pool probe or re-login): null when any
- * reading is invalid. A complete long/null topology marks short-window absence (#7961) unless
- * upstream explicitly denied the account, since a denial is never evidence that a block ended.
- */
-export function poolWhamPolicyObservation(
-  data: WhamUsageResponse, quota: Omit<StoredAccountQuota, "updatedAt"> | null,
-): MainPolicyQuotaObservation | null {
-  if (!quota || !isValidWhamHistoryObservation(data)) return null;
-  // Retirement releases a block, so a present reading that does not parse is not "unknown".
-  const readings = [data.rate_limit?.primary_window, data.rate_limit?.secondary_window, data.rate_limit?.tertiary_window];
-  for (const limit of Array.isArray(data.additional_rate_limits) ? data.additional_rate_limits : []) {
-    if (limit && typeof limit === "object") readings.push(limit.rate_limit?.primary_window, limit.rate_limit?.secondary_window);
-  }
-  const malformed = readings.some(window => window?.used_percent != null
-    && normalizeUsagePercent(window.used_percent) === undefined);
-  if (data.rate_limit?.allowed === false || malformed) return quota;
-  const observation = withWhamShortWindowAbsence(data, quota);
-  // #8067: the same complete topology proves a pool account has no monthly window when no window
-  // declares a monthly duration and no tertiary window is present, so a plan change away from a
-  // monthly primary (Free to Pro Lite) retires the carried tuple. Pool-only: main observations
-  // keep their existing retention rules.
-  const [primary, secondary, tertiary] = [data.rate_limit?.primary_window, data.rate_limit?.secondary_window, data.rate_limit?.tertiary_window];
-  return observation.shortWindowAbsent === true
-    && !isExplicitMonthlyWindow(primary) && !isExplicitMonthlyWindow(secondary) && tertiary == null
-    ? { ...observation, monthlyWindowAbsent: true }
-    : observation;
-}
-
-function isMeasuredLongWindow(window: WhamUsageWindow | null | undefined): boolean {
-  return isExplicitLongWindow(window) && normalizeUsagePercent(window?.used_percent) !== undefined;
-}
-
-/** Absent/null controls impose no veto; a present control requires reached:false. */
-function spendControlAllowsCredits(control: unknown): boolean | undefined {
-  if (control === undefined || control === null) return undefined;
-  return typeof control === "object" && !Array.isArray(control)
-    && "reached" in control && control.reached === false;
-}
-
-/**
- * Normalize WHAM windows into the display snapshot, preserving declared short-window shape.
- * Finite percentages are clamped for compatibility; policy callers must validate raw readings
- * separately. Return null when no usage window or credit observation/retraction is available.
- */
-export function parseUsageQuota(data: WhamUsageResponse): Omit<StoredAccountQuota, "updatedAt"> | null {
-  const resetCredits = typeof data.rate_limit_reset_credits?.available_count === "number"
-    ? data.rate_limit_reset_credits.available_count
-    : undefined;
-
-  const quota: Omit<StoredAccountQuota, "updatedAt"> = {};
-  const creditsAllowed = spendControlAllowsCredits(data.spend_control);
-  if (resetCredits !== undefined) quota.resetCredits = resetCredits;
-  if (data.credits !== undefined) {
-    quota.credits = null;
-    const parsed = parseCodexCredits(data.credits);
-    if (parsed) {
-      const balance = parsed.balance === undefined ? undefined : Number(parsed.balance);
-      quota.credits = {
-        observedAt: Date.now(),
-        ...(parsed.hasCredits !== undefined ? { hasCredits: parsed.hasCredits } : {}),
-        ...(parsed.unlimited !== undefined ? { unlimited: parsed.unlimited } : {}),
-        ...(parsed.overageLimitReached !== undefined ? { overageLimitReached: parsed.overageLimitReached } : {}),
-        // Included-plan refusal is precisely when opted-in credits take over, not a credit veto.
-        // A declared spending control permits credits only with an explicit unreached verdict.
-        ...(creditsAllowed !== undefined ? { allowed: creditsAllowed } : {}),
-        ...(balance !== undefined && Number.isFinite(balance) ? { balance } : {}),
-      };
-    }
-  } else if (data.rate_limit?.allowed === false || creditsAllowed === false) quota.credits = null;
-  // A missing/malformed summary retracts spending authority, but is re-observable.
-  // Explicit spending vetoes and legacy unmarked null retain conservative retry advice.
-  if (quota.credits === null && creditsAllowed !== false) quota.creditObservationUnavailable = true;
-  if (!data.rate_limit) return snapshotHasCredits(quota) ? quota : null;
-  const thirtyDayOnly = codexQuotaWindowForPlan(data.plan_type) === "monthly";
-  const primaryWindow = data.rate_limit.primary_window;
-  const secondaryWindow = data.rate_limit.secondary_window;
-  const tertiaryWindow = data.rate_limit.tertiary_window;
-  const primaryPercent = normalizeUsagePercent(primaryWindow?.used_percent);
-  const secondaryPercent = normalizeUsagePercent(secondaryWindow?.used_percent);
-  const tertiaryPercent = normalizeUsagePercent(tertiaryWindow?.used_percent);
-  const primaryResetAt = normalizeResetAt(primaryWindow?.reset_at);
-  const secondaryResetAt = normalizeResetAt(secondaryWindow?.reset_at);
-  const tertiaryResetAt = normalizeResetAt(tertiaryWindow?.reset_at);
-  const primaryIsMonthly = isExplicitMonthlyWindow(primaryWindow);
-
-  // [Decision Log]
-  // - 목적과 의도: distinguish weekly and roughly monthly WHAM primary windows without plan-name guesses.
-  // - 기존 구현 및 제약 조건: primary meant weekly, and older responses omit limit_window_seconds.
-  // - 검토한 주요 대안: exact-duration matching, plan-specific mapping, and a duration lower bound.
-  // - 선택한 방식: only an explicit primary duration of at least 28 days changes it to monthly.
-  // - 다른 대안 대신 이 방식을 선택한 이유: it accepts calendar-month variance and preserves legacy payloads.
-  // - 장점, 단점 및 영향: Team monthly quotas classify correctly; unknown durations remain weekly by design.
-  // #1791: a primary window that declares a sub-day duration is a burst window, not the
-  // weekly one. Skip it so the secondary (the real 7-day window) is what lands in
-  // `weeklyPercent`; without this the 5-hour bar was reported as weekly and the actual
-  // weekly reading was dropped on the floor.
-  const primaryIsShort = isExplicitShortWindow(primaryWindow);
-  const weeklyCandidatePercent = primaryIsShort ? undefined : primaryPercent;
-  const weeklyCandidateResetAt = primaryIsShort ? undefined : primaryResetAt;
-  // Retain the declared burst tuple even when its usage is unknown. Its shape selects
-  // the short-window policy; a missing reading is not permission to fall back to weekly.
-  if (primaryIsShort) {
-    if (primaryPercent !== undefined) quota.shortPercent = primaryPercent;
-    if (primaryResetAt !== undefined) quota.shortResetAt = primaryResetAt;
-    const seconds = primaryWindow?.limit_window_seconds;
-    if (typeof seconds === "number" && Number.isFinite(seconds)) quota.shortWindowSeconds = seconds;
-  }
-  const weeklyPercent = primaryIsMonthly ? secondaryPercent : weeklyCandidatePercent ?? secondaryPercent;
-  const weeklyResetAt = primaryIsMonthly
-    ? secondaryResetAt
-    : weeklyCandidatePercent !== undefined ? weeklyCandidateResetAt : secondaryResetAt;
-  const monthlyPercent = primaryIsMonthly ? primaryPercent ?? tertiaryPercent : tertiaryPercent;
-  const monthlyResetAt = primaryIsMonthly && primaryPercent !== undefined ? primaryResetAt : tertiaryResetAt;
-  if (thirtyDayOnly) {
-    if (monthlyPercent !== undefined) {
-      quota.monthlyPercent = monthlyPercent;
-      if (monthlyResetAt !== undefined) quota.monthlyResetAt = monthlyResetAt;
-    }
-  } else if (weeklyPercent !== undefined) {
-    quota.weeklyPercent = weeklyPercent;
-    if (weeklyResetAt !== undefined) quota.weeklyResetAt = weeklyResetAt;
-  }
-  if (!thirtyDayOnly && monthlyPercent !== undefined) {
-    quota.monthlyPercent = monthlyPercent;
-    if (monthlyResetAt !== undefined) quota.monthlyResetAt = monthlyResetAt;
-  }
-  // Provenance depends on the observed window, not the plan name. Go/Free need it
-  // too so a real monthly-primary replacement can retire an earlier weekly policy tuple.
-  // A supplementary value (including fallback from an unreadable primary) is not proof.
-  if (primaryIsMonthly && primaryPercent !== undefined) quota.monthlyIsPrimaryWindow = true;
-
-  if (resetCredits !== undefined) quota.resetCredits = resetCredits;
-
-  if (decisionQuotaSinkActive()) bindRawCodexDecisionResets(quota, {
-    short: primaryWindow?.reset_at,
-    weekly: primaryIsMonthly || weeklyCandidatePercent === undefined ? secondaryWindow?.reset_at : primaryWindow?.reset_at,
-    monthly: primaryIsMonthly && primaryPercent !== undefined ? primaryWindow?.reset_at : tertiaryWindow?.reset_at,
-  }, Date.now());
-  return hasKnownQuotaValue(quota) || snapshotHasCredits(quota) ? quota : null;
-}
 
 
 export interface QuotaObservationEvidence {
@@ -1993,14 +1612,6 @@ export interface QuotaObservationEvidence {
   raw: Omit<StoredAccountQuota, "updatedAt">;
 }
 
-/** Reject raw invalid readings before the compatibility parser clamps them into valid-looking bars. */
-export function isValidWhamHistoryObservation(data: WhamUsageResponse): boolean {
-  const windows = [data.rate_limit?.primary_window, data.rate_limit?.secondary_window, data.rate_limit?.tertiary_window];
-  for (const limit of Array.isArray(data.additional_rate_limits) ? data.additional_rate_limits : []) {
-    if (limit && typeof limit === "object") windows.push(limit.rate_limit?.primary_window, limit.rate_limit?.secondary_window);
-  }
-  return !windows.some(window => isInvalidPolicyUsagePercent(window?.used_percent));
-}
 
 function historyWindows(quota: Omit<StoredAccountQuota, "updatedAt">): QuotaHistoryWindow[] {
   const windows: QuotaHistoryWindow[] = [];
@@ -2021,25 +1632,6 @@ function historyWindows(quota: Omit<StoredAccountQuota, "updatedAt">): QuotaHist
   return windows;
 }
 
-/** A cache read is bounded even if a file grows between stat and read. */
-function readQuotaCacheBounded(path: string): string {
-  const limit = 4 * 1024 * 1024;
-  const flags = fsConstants.O_RDONLY | (process.platform === "win32" ? 0 : fsConstants.O_NONBLOCK | fsConstants.O_NOFOLLOW);
-  const fd = openSync(path, flags);
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > limit) throw new LegacyQuotaCacheInvalidError("quota cache exceeds bounds");
-    const chunks: Buffer[] = [];
-    let total = 0;
-    while (total <= limit) {
-      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, limit + 1 - total));
-      const size = readSync(fd, chunk, 0, chunk.length, null);
-      if (!size) return Buffer.concat(chunks, total).toString("utf8");
-      chunks.push(chunk.subarray(0, size)); total += size;
-    }
-    throw new LegacyQuotaCacheInvalidError("quota cache exceeds bounds");
-  } finally { closeSync(fd); }
-}
 
 /** Cached pool observations only. An unavailable identity never authorizes publication or deletion. */
 export function getAccountQuotaHistory(accountId: string, limit: number = QUOTA_HISTORY_LIMITS.perAccount) {

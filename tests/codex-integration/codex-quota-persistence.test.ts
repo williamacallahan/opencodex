@@ -792,6 +792,34 @@ describe("Codex quota SQLite authority", () => {
     expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(7);
   });
 
+  test("a re-import of a malformed JSON edit fails and leaves ownership and the store alone", async () => {
+    authority();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    writeFileSync(join(home, FILE), "{\"version\":1,\"quotas\":");
+    await expect(runQuotaHandoffAction("reimport")).rejects.toThrow("ownership is unchanged");
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("sqlite");
+    expect(snapshot()["pool-a"]?.weeklyPercent).toBe(10);
+    restartQuotaCacheForTests();
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(10);
+  });
+
+  test("a pending JSON save cannot replace a valid edit before it is re-imported", async () => {
+    authority();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    await runQuotaHandoffAction("export");
+    // The JSON writer is live again and holds an unsaved observation when the operator edits the file.
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 11 });
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 7, updatedAt: Date.now() } } }));
+    await runQuotaHandoffAction("reimport");
+    advance(10_000);
+    await settleQuotaPersistenceForTests();
+    expect(JSON.parse(readFileSync(join(home, FILE), "utf8")).quotas["pool-a"].weeklyPercent).toBe(7);
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(7);
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("json");
+  });
+
   test("a handoff sidecar lost or malformed after a power cut never lets stale JSON overwrite committed SQLite", async () => {
     authority();
     writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() } } }));
@@ -846,6 +874,75 @@ describe("Codex quota SQLite authority", () => {
     await settleQuotaPersistenceForTests();
     expect(inferenceHoldActive()).toBe(false);
     warning.mockRestore();
+  });
+
+  test("a replacement database under a SQLite ownership marker holds inference and is never read or re-stamped", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    const failure = spyOn(console, "error").mockImplementation(() => {});
+    authority();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    restartQuotaCacheForTests();
+    for (const suffix of ["", "-wal", "-shm"]) if (existsSync(join(home, STORE + suffix))) renameSync(join(home, STORE + suffix), join(home, `${STORE}.original${suffix}`));
+    // Readable, with the quota tables, but not the database whose commit the marker names.
+    const replacement = new Database(join(home, STORE));
+    replacement.exec("CREATE TABLE quota(accountId TEXT PRIMARY KEY, quotaJson TEXT, mainPolicyJson TEXT); INSERT INTO quota VALUES('pool-a', '{\"weeklyPercent\":99,\"updatedAt\":" + Date.now() + "}', NULL)");
+    replacement.close();
+    chmodSync(join(home, STORE), 0o600);
+    expect(getAccountQuota("pool-a")).toBeNull();
+    expect(inferenceHoldActive()).toBe(true);
+    advance(10_000);
+    await settleQuotaPersistenceForTests();
+    expect(inferenceHoldActive()).toBe(true);
+    expect(failure).toHaveBeenCalled();
+    expect(storeRows<{ n: number }>("SELECT count(*) AS n FROM sqlite_master WHERE name = 'meta'")[0]?.n).toBe(0);
+    warning.mockRestore();
+    failure.mockRestore();
+  });
+
+  test("an export refuses a database whose committed epoch differs from the marker, and ownership stays SQLite", async () => {
+    const failure = spyOn(console, "error").mockImplementation(() => {});
+    authority();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    const stamped = new Database(join(home, STORE));
+    stamped.exec("UPDATE meta SET value = 'sqlite:99' WHERE name = 'handoff'");
+    stamped.close();
+    await expect(runQuotaHandoffAction("export")).rejects.toThrow("ownership epoch does not match");
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("sqlite");
+    expect(storeRows<{ value: string }>("SELECT value FROM meta WHERE name = 'handoff'")[0]?.value).toBe("sqlite:99");
+    failure.mockRestore();
+  });
+
+  test.skipIf(process.platform === "win32")("an export fails when the directory entry cannot be synced, leaving ownership with SQLite", async () => {
+    authority();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    const sync = spyOn(nodeFs, "fsyncSync").mockImplementation(((descriptor: number) => {
+      if (nodeFs.fstatSync(descriptor).isDirectory()) throw Object.assign(new Error("EIO: directory sync"), { code: "EIO" });
+    }) as typeof nodeFs.fsyncSync);
+    try {
+      await expect(runQuotaHandoffAction("export")).rejects.toThrow("EIO");
+    } finally { sync.mockRestore(); }
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("sqlite");
+  });
+
+  test("every JSON save after an export fsyncs the file and its directory while the JSON owns the data", async () => {
+    authority();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    await runQuotaHandoffAction("export");
+    const handle = await nodeFs.promises.open(join(home, FILE), "r");
+    const syncs = spyOn(Object.getPrototypeOf(handle), "sync");
+    await handle.close();
+    try {
+      setAccountQuotaFromParsed("pool-a", { weeklyPercent: 11 });
+      await flushNow();
+      expect(JSON.parse(readFileSync(join(home, FILE), "utf8")).quotas["pool-a"].weeklyPercent).toBe(11);
+      // the temp file's content and the directory entry that publishes it
+      expect(syncs.mock.calls.length).toBeGreaterThanOrEqual(2);
+    } finally { syncs.mockRestore(); }
+    restartQuotaCacheForTests();
   });
 
   test("a failed export retries with backoff and neither the store nor the JSON is written until it succeeds", async () => {
@@ -914,6 +1011,29 @@ describe("Codex quota SQLite authority", () => {
     expect(await runQuotaHandoffAction("export")).toMatchObject({ owner: "json", changed: false });
     // A restart is the next authority start; it leaves the export behind.
     restartQuotaCacheForTests();
+  });
+
+  test("an export refuses while a pending hard-lock update cannot be committed, and ownership stays SQLite", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    authority();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() } } }));
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    await flushNow();
+    const jsonBefore = legacyBytes();
+    jest.useRealTimers();
+    try {
+      // A request that times out is the commit failure the queue swallows; the export must not read it as success.
+      setQuotaStoreRequestTimeoutForTests(0);
+      setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+      await expect(runQuotaHandoffAction("export")).rejects.toThrow("not committed");
+      expect(legacyBytes()).toBe(jsonBefore);
+      expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("sqlite");
+      // Once the store acknowledges the write, the same export succeeds and carries the newer value.
+      setQuotaStoreRequestTimeoutForTests(undefined);
+      expect(await runQuotaHandoffAction("export")).toMatchObject({ owner: "json", changed: true });
+      expect(JSON.parse(legacyBytes()).quotas["pool-a"].weeklyPercent).toBe(10);
+      expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("json");
+    } finally { setQuotaStoreRequestTimeoutForTests(undefined); jest.useFakeTimers(); warning.mockRestore(); restartQuotaCacheForTests(); }
   });
 
   test.skipIf(process.getuid?.() === 0 || process.platform === "win32")("an unreadable committed store holds the hard-lock routes until fresh main evidence arrives", async () => {

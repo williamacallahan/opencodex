@@ -1,7 +1,8 @@
 # Account Quota Snapshots
 
 `src/codex/quota.ts` and `src/providers/account-quota-disk.ts` persist last-known account
-quotas for restart recovery. The Codex snapshot is the JSON file `codex-quota-cache.json`, the only read authority. With
+quotas for restart recovery. The handoff marker, snapshot shapes, and bounded legacy-file reads live in
+`src/codex/quota-handoff.ts`; WHAM usage parsing lives in `src/codex/quota-wham-parse.ts`. The Codex snapshot is the JSON file `codex-quota-cache.json`, the only read authority. With
 `OPENCODEX_QUOTA_SQLITE=1` a shadow copy is also written to `codex-quota.sqlite`
 (`src/codex/quota-store.ts`: WAL, `synchronous=FULL`, the private-file and sidecar protections of
 the affinity store) from the same in-memory state: a `quota` table (display quota and main-policy
