@@ -188,4 +188,108 @@ describe("retained native reasoning rejected inside a stream", () => {
     }
     expect(outbound).toHaveLength(2);
   });
+
+  describe("the outbound request is inspected once per attempt, not per stream event", () => {
+    const lifecycle = (count: number) => Array.from({ length: count }, () => ({ type: "response.in_progress", response: { id: "resp-prelude", status: "in_progress" } }));
+    const rejectedPrelude = (count: number, chunkSize: number | undefined): Response => {
+      const text = [
+        { type: "response.created", response: { id: "resp-prelude", status: "in_progress" } },
+        ...lifecycle(count),
+        { type: "response.failed", response: { id: "resp-prelude", status: "failed", error: REJECTION } },
+      ].map(payload => `data: ${JSON.stringify(payload)}\n\n`).join("") + "data: [DONE]\n\n";
+      const bytes = new TextEncoder().encode(text);
+      const size = chunkSize ?? bytes.length;
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (let offset = 0; offset < bytes.length; offset += size) controller.enqueue(bytes.slice(offset, offset + size));
+          controller.close();
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } });
+    };
+
+    /** Runs the retained-ciphertext model switch whose second send is refused inside the stream. */
+    async function runRefusedSwitch(count: number, chunkSize: number | undefined) {
+      const outbound: string[] = [];
+      globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        outbound.push(String(init?.body));
+        return outbound.length === 2 ? rejectedPrelude(count, chunkSize) : completed(`resp-${outbound.length}`);
+      }) as typeof fetch;
+      const authSpy = poolAccount();
+      const parses: unknown[] = [];
+      const originalParse = JSON.parse;
+      const parseSpy = spyOn(JSON, "parse").mockImplementation(((text: string, reviver?: (this: unknown, key: string, value: unknown) => unknown) => {
+        parses.push(text);
+        return originalParse(text, reviver);
+      }) as typeof JSON.parse);
+      try {
+        const config = retentionConfig();
+        await (await handleResponses(turn("gpt-5.6-sol"), config, { model: "", provider: "" })).text();
+        const second = await handleResponses(turn("gpt-6-astra"), config, { model: "", provider: "" });
+        const body = await second.text();
+        return { status: second.status, body, outbound, parseCountOf: (text: string) => parses.filter(entry => entry === text).length };
+      } finally {
+        parseSpy.mockRestore();
+        authSpy.mockRestore();
+      }
+    }
+
+    for (const [shape, chunkSize] of [["coalesced into one chunk", undefined], ["split across small chunks", 7]] as const) {
+      test(`a prelude ${shape} gives the same client bytes and sends`, async () => {
+        const run = await runRefusedSwitch(6, chunkSize);
+        expect(run.status).toBe(200);
+        expect(run.body).toBe(await completed("resp-3").text());
+        expect(run.outbound.map(sent => sent.includes(BLOB))).toEqual([true, true, false]);
+      });
+    }
+
+    test("the physical body is not reparsed for each lifecycle payload", async () => {
+      const run = await runRefusedSwitch(40, 9);
+      expect(run.outbound.map(sent => sent.includes(BLOB))).toEqual([true, true, false]);
+      expect(run.parseCountOf(run.outbound[1]!)).toBeLessThan(10);
+    });
+
+    test("a rebuilt attempt inspects its own body, so a streamed refusal after a reasoning-effort downgrade is still recovered", async () => {
+      const outbound: string[] = [];
+      const parses: unknown[] = [];
+      const originalParse = JSON.parse;
+      const parseSpy = spyOn(JSON, "parse").mockImplementation(((text: string, reviver?: (this: unknown, key: string, value: unknown) => unknown) => {
+        parses.push(text);
+        return originalParse(text, reviver);
+      }) as typeof JSON.parse);
+      globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        outbound.push(String(init?.body));
+        if (outbound.length === 1) {
+          return new Response(JSON.stringify({ code: "invalid-argument", error: "Invalid reasoning effort." }), { status: 400, headers: { "content-type": "application/json" } });
+        }
+        return outbound.length === 2 ? rejectedPrelude(25, 9) : completed("resp-3");
+      }) as typeof fetch;
+      const config = {
+        providers: { custom: { adapter: "openai-responses", baseUrl: "https://custom.example/v1", authMode: "key", apiKey: "custom-key", reasoningEfforts: ["low", "high", "max"] } },
+        defaultProvider: "custom",
+      } as OcxConfig;
+      try {
+        const response = await handleResponses(new Request("http://localhost/v1/responses", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "custom-external-reasoner",
+            stream: true,
+            store: false,
+            reasoning: { effort: "max" },
+            input: [
+              { type: "message", role: "user", content: [{ type: "input_text", text: "before" }] },
+              { type: "reasoning", content: [], summary: [{ type: "summary_text", text: "prior" }], encrypted_content: BLOB },
+              { type: "message", role: "user", content: [{ type: "input_text", text: "after" }] },
+            ],
+          }),
+        }), config, { model: "", provider: "" });
+        expect(await response.text()).toContain("response.completed");
+      } finally {
+        parseSpy.mockRestore();
+      }
+      expect(outbound.map(sent => sent.includes(BLOB))).toEqual([true, true, false]);
+      expect(JSON.parse(outbound[1]!).reasoning.effort).toBe("high");
+      expect(parses.filter(entry => entry === outbound[1]).length).toBeLessThan(10);
+    });
+  });
 });
