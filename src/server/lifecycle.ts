@@ -8,6 +8,7 @@ import {
 } from "../storage/policy-job";
 import { abortRestoreTrashJobAsync } from "../storage/restore-job";
 import { stopStorageCleanupScheduler } from "../storage/policy-scheduler";
+import { inferenceHoldActive } from "../lib/inference-hold";
 import { runDrainStartHooks, runOptionalAsyncFlushHooks, runOptionalShutdownHooks } from "../lib/optional-shutdown-hooks";
 import { stopStateStoreSweeper } from "../lib/state-store-sweeper";
 import {
@@ -199,7 +200,7 @@ export function resetLifecycleDrainStateForTests(): void {
 }
 /** What `/readyz` reports before the startup sync's own verdict: `pending` from the first shutdown phase or while the ledger starts, `failed` once the ledger was refused. */
 export function inferenceGateStatus(): "ready" | "pending" | "failed" {
-  if (shutdownPhase !== "serving" || isDraining() || (usageLedgerAdmissionStatus() === "ready" && usageLedgerUnderPressure())) return "pending";
+  if (shutdownPhase !== "serving" || isDraining() || inferenceHoldActive() || (usageLedgerAdmissionStatus() === "ready" && usageLedgerUnderPressure())) return "pending";
   return usageLedgerAdmissionStatus();
 }
 
@@ -403,7 +404,7 @@ export function unregisterTurn(ac: AbortController): void {
 export const RESTARTING_HEADER = "X-OpenCodex-Restarting";
 export function isDraining(): boolean { return shutdownPhase === "draining" || temporaryDrainOwners.size > 0; }
 /** A real drain, or a usage ledger that is not proved fit to take rows: the question every inference dispatch asks, as opposed to work that never appends a usage row. */
-export function inferenceRefused(): boolean { return isDraining() || usageLedgerAdmissionStatus() !== "ready" || usageLedgerUnderPressure(); }
+export function inferenceRefused(): boolean { return isDraining() || inferenceHoldActive() || usageLedgerAdmissionStatus() !== "ready" || usageLedgerUnderPressure(); }
 export function getActiveTurnCount(): number { return turnGate.metrics().active; }
 export interface SessionLaneMetrics {
   active: number;

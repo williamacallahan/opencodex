@@ -6,7 +6,7 @@ import { poolQuotaHistoryIdentity, readCodexAccountRecord } from "../account-sto
 import { estimateCodexQuotaCapacity, insufficientCodexCapacity } from "../quota-capacity";
 import type { CodexCapacityResult } from "../quota-capacity";
 import { readUsageSnapshotForManagement } from "../../usage/log";
-import { getAccountQuotaHistory, listAccountQuotas } from "../quota";
+import { getAccountQuotaHistory, listAccountQuotas, runQuotaHandoffAction } from "../quota";
 import { deleteCodexAccount } from "../account-lifecycle";
 import { isCodexAccountPaused, setCodexAccountPaused } from "../account-pause";
 import { setAllCodexAccountsCreditsAfterLimit, setCodexAccountCreditsAfterLimit } from "../account-credit-use";
@@ -483,6 +483,18 @@ export async function handleCodexAuthAPI(
     const quotas: Record<string, unknown> = {};
     for (const [id, q] of listAccountQuotas()) quotas[id] = q;
     return jsonResponse({ quotas });
+  }
+
+  // Hands quota data between the SQLite store and the JSON file: `export` before a downgrade (an image
+  // from before the handoff reads the JSON), `reimport` after editing the JSON by hand.
+  if (url.pathname === "/api/codex-auth/quota/handoff" && req.method === "POST") {
+    const body = (await req.json().catch(() => ({}))) as { action?: unknown };
+    if (body.action !== "export" && body.action !== "reimport") return jsonResponse({ error: "action must be export or reimport" }, 400);
+    try {
+      return jsonResponse({ ok: true, ...(await runQuotaHandoffAction(body.action)) });
+    } catch (e) {
+      return jsonResponse({ error: e instanceof Error ? e.message.slice(0, 200) : "Quota handoff failed" }, 500);
+    }
   }
 
   if (url.pathname === "/api/codex-auth/reset-credits" && req.method === "GET") {

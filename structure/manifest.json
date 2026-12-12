@@ -69,7 +69,7 @@
       "tier": 4,
       "title": "Account Quota Snapshots",
       "scope": "Bounded write deferral and cancellation for Codex and provider account quota snapshots.",
-      "documents": ["src/codex/quota.ts", "src/codex/quota-store.ts", "src/codex/quota-store-client.ts", "src/codex/quota-store-worker.ts", "src/codex/quota-history.ts", "src/providers/account-quota-disk.ts"]
+      "documents": ["src/codex/quota.ts", "src/codex/quota-store.ts", "src/lib/inference-hold.ts", "src/codex/quota-store-client.ts", "src/codex/quota-store-worker.ts", "src/codex/quota-history.ts", "src/providers/account-quota-disk.ts"]
     },
     {
       "path": "providers/generic-account-pool.md",

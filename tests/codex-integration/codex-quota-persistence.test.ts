@@ -1,13 +1,17 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
-import { chmodSync, utimesSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmdirSync, writeFileSync } from "node:fs";
+import * as nodeFs from "node:fs";
+import { chmodSync, utimesSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, rmdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureMainQuotaWriter, observeMainQuotaIdentity } from "../../src/codex/main-account-cache";
+import { snapshotRuntimeTelemetryCounters } from "../../src/lib/runtime-telemetry-store";
+import { inferenceHoldActive } from "../../src/lib/inference-hold";
+import { inferenceGateStatus, inferenceRefused } from "../../src/server/lifecycle";
 import { getMainAccountHardLockStatus } from "../../src/codex/main-account-hard-lock";
-import { quotaStoreWorkerStatsForTests, runQuotaStoreRequest, setQuotaStoreRequestTimeoutForTests } from "../../src/codex/quota-store-client";
+import { killQuotaStoreWorkerForTests, quotaStoreWorkerStatsForTests, runQuotaStoreRequest, setQuotaStoreRequestTimeoutForTests } from "../../src/codex/quota-store-client";
 import { capturePoolQuotaWriter, saveCodexAccountCredential } from "../../src/codex/account-store";
-import { clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, getAccountQuota, getAccountQuotaHistory, latestCodexQuotaObservationSource, quotaEvidenceReadyForAdmission, requestQuotaReimportFromLegacyJson, restartQuotaCacheForTests, setAccountQuotaFromParsed, settleQuotaPersistenceForTests, updateAccountQuota } from "../../src/codex/quota";
+import { clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, getAccountQuota, getAccountQuotaHistory, getMainPolicyQuota, latestCodexQuotaObservationSource, quotaEvidenceReadyForAdmission, restartQuotaCacheForTests, runQuotaHandoffAction, setAccountQuotaFromParsed, settleQuotaPersistenceForTests, updateAccountQuota } from "../../src/codex/quota";
 import { CONFIG_UNINSTALL_MANIFEST, recordOwnedConfigPath } from "../../src/lib/config-ownership";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -27,7 +31,7 @@ function advance(ms: number): void {
 
 function storeRows<T>(sql: string): T[] {
   const db = new Database(join(home, STORE), { readonly: true });
-  try { return db.query<T, []>(sql).all(); } finally { db.close(); }
+  try { db.exec("PRAGMA busy_timeout=2000"); return db.query<T, []>(sql).all(); } finally { db.close(); }
 }
 
 function snapshot(): Record<string, { weeklyPercent: number; updatedAt?: number; shortPercent?: number; shortObservedAt?: number }> {
@@ -557,6 +561,38 @@ describe("Codex quota store worker", () => {
   });
 });
 
+describe("Codex quota store worker exit", () => {
+  const empty = { quotaUpserts: [], quotaDeletes: [], sampleInserts: [], sampleDeletes: [] };
+  const slowBatch = Array.from({ length: 3_000 }, (_, seq) => ({ accountId: "pool-a", historyIdentity: "x", observedAt: seq, seq, source: "wham", credentialGeneration: 1, windowsJson: "[]" }));
+
+  test("a worker that exits rejects every pending request, is forgotten, and the next request respawns one", async () => {
+    jest.useRealTimers();
+    try {
+      await runQuotaStoreRequest({ op: "commit", dir: home, changes: empty });
+      const inFlight = runQuotaStoreRequest({ op: "commit", dir: home, changes: { ...empty, replaceAll: true, sampleInserts: slowBatch } });
+      const settled = inFlight.then(() => "resolved", (error: Error) => error.message);
+      killQuotaStoreWorkerForTests();
+      expect(await settled).toContain("exited");
+      await runQuotaStoreRequest({ op: "commit", dir: home, changes: empty });
+      expect(quotaStoreWorkerStatsForTests().live).toBe(1);
+    } finally { jest.useFakeTimers(); }
+  });
+
+  test("a timed-out worker that never reports close does not wedge the next request", async () => {
+    jest.useRealTimers();
+    setQuotaStoreRequestTimeoutForTests(0);
+    try {
+      await expect(runQuotaStoreRequest({ op: "commit", dir: home, changes: { ...empty, replaceAll: true, sampleInserts: slowBatch } })).rejects.toThrow("timed out");
+    } finally { setQuotaStoreRequestTimeoutForTests(undefined); }
+    try {
+      await Promise.race([
+        runQuotaStoreRequest({ op: "commit", dir: home, changes: empty }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("next request wedged behind the retiring worker")), 8_000)),
+      ]);
+    } finally { jest.useFakeTimers(); }
+  }, 15_000);
+});
+
 describe("Codex quota SQLite authority", () => {
   const authority = () => { process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY = "1"; };
   const legacyBytes = () => readFileSync(join(home, FILE), "utf8");
@@ -578,7 +614,7 @@ describe("Codex quota SQLite authority", () => {
     observe(writer, 10, Date.now() - 4_000);
     await flushNow();
     expect(Object.keys(snapshot()).sort()).toEqual(["pool-a", "pool-h"]);
-    expect(storeRows("SELECT 1 FROM meta WHERE name = 'authorityImported'")).toHaveLength(1);
+    expect(storeRows<{ value: string }>("SELECT value FROM meta WHERE name = 'handoff'")[0]?.value).toMatch(/^sqlite:/);
   });
 
   test("once marked, a changed JSON is ignored unless a re-import is explicitly requested", async () => {
@@ -591,7 +627,7 @@ describe("Codex quota SQLite authority", () => {
     restartQuotaCacheForTests();
     expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
     expect(getAccountQuota("pool-b")?.weeklyPercent).toBe(8);
-    requestQuotaReimportFromLegacyJson();
+    await runQuotaHandoffAction("reimport");
     expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(99);
     expect(getAccountQuota("pool-b")).toBeNull();
     await flushNow();
@@ -695,9 +731,9 @@ describe("Codex quota SQLite authority", () => {
     setAccountQuotaFromParsed("pool-a", { weeklyPercent: storeValue });
     await flushNow();
     expect(JSON.parse(legacyBytes()).quotas["pool-a"].weeklyPercent).toBe(jsonValue);
-    // The JSON's last write is older than the store's last commit.
-    const past = new Date(Date.now() - 60_000);
-    utimesSync(join(home, FILE), past, past);
+    // A clock step or a restored file must not matter: the handoff, not any timestamp, decides.
+    const future = new Date(Date.now() + 3_600_000);
+    utimesSync(join(home, FILE), future, future);
     restartQuotaCacheForTests();
     delete process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY;
   }
@@ -708,15 +744,176 @@ describe("Codex quota SQLite authority", () => {
     expect(JSON.parse(legacyBytes()).quotas["pool-a"].weeklyPercent).toBe(10);
   });
 
-  test("the export also runs with every switch unset, and never overwrites a JSON written after the store's last commit", async () => {
+  test("the export runs exactly once; a later JSON edit by a rolled-back image is imported exactly once on re-enable", async () => {
     await authorityRunThatMovedPast(42, 10);
-    delete process.env.OPENCODEX_QUOTA_SQLITE;
     expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(10);
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("json");
+    expect(storeRows<{ value: string }>("SELECT value FROM meta WHERE name = 'handoff'")[0]?.value).toMatch(/^json:/);
     restartQuotaCacheForTests();
-    const future = new Date(Date.now() + 60_000);
+    // The rolled-back image writes its own newer state to the JSON; a second start with authority off keeps it.
     writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 55, updatedAt: Date.now() } } }));
-    utimesSync(join(home, FILE), future, future);
     expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(55);
+    restartQuotaCacheForTests();
+    authority();
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(55);
+    await flushNow();
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("sqlite");
+    expect(snapshot()["pool-a"]?.weeklyPercent).toBe(55);
+    // Owned by SQLite now: a JSON edit is ignored, whatever its timestamp.
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 99, updatedAt: Date.now() } } }));
+    restartQuotaCacheForTests();
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(55);
+  });
+
+  test("a crash before the import commit is acknowledged imports again; after it, never", async () => {
+    authority();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() } } }));
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    // Restart without letting the commit settle: no sidecar yet, so the JSON is still the owner.
+    expect(existsSync(join(home, "codex-quota-handoff.json"))).toBe(false);
+    restartQuotaCacheForTests();
+    await settleQuotaPersistenceForTests();
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    await flushNow();
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("sqlite");
+  });
+
+  test("an explicit re-import goes through the handoff and imports the JSON once", async () => {
+    authority();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() } } }));
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    await flushNow();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 7, updatedAt: Date.now() } } }));
+    await runQuotaHandoffAction("reimport");
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(7);
+    await flushNow();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 8, updatedAt: Date.now() } } }));
+    restartQuotaCacheForTests();
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(7);
+  });
+
+  test("a handoff sidecar lost or malformed after a power cut never lets stale JSON overwrite committed SQLite", async () => {
+    authority();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() } } }));
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    await flushNow();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    for (const damage of ["missing", "malformed"] as const) {
+      if (damage === "missing") unlinkSync(join(home, "codex-quota-handoff.json"));
+      else writeFileSync(join(home, "codex-quota-handoff.json"), "{\"owner\":");
+      restartQuotaCacheForTests();
+      expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(10);
+      await flushNow();
+      expect(snapshot()["pool-a"]?.weeklyPercent).toBe(10);
+    }
+  });
+
+  test("the handoff sidecar and an exported JSON are written with fsync of the file and of its directory", async () => {
+    const sync = spyOn(nodeFs, "fsyncSync");
+    authority();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() } } }));
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    sync.mockClear();
+    await flushNow();
+    // the temp file and its directory entry
+    expect(sync.mock.calls.length).toBeGreaterThanOrEqual(2);
+    sync.mockClear();
+    restartQuotaCacheForTests();
+    delete process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY;
+    getAccountQuota("pool-a");
+    // the exported JSON and the flipped sidecar: two durable writes, each syncing file and directory
+    expect(sync.mock.calls.length).toBeGreaterThanOrEqual(4);
+    sync.mockRestore();
+  });
+
+  test("a missing database that owns the data keeps the routes held and is never replaced until it is readable", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    authority();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    restartQuotaCacheForTests();
+    renameSync(join(home, STORE), join(home, `${STORE}.aside`));
+    expect(inferenceHoldActive()).toBe(true);
+    advance(5_000);
+    await settleQuotaPersistenceForTests();
+    advance(5_000);
+    expect(inferenceHoldActive()).toBe(true);
+    expect(existsSync(join(home, STORE))).toBe(false);
+    renameSync(join(home, `${STORE}.aside`), join(home, STORE));
+    advance(10_000);
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(10);
+    await settleQuotaPersistenceForTests();
+    expect(inferenceHoldActive()).toBe(false);
+    warning.mockRestore();
+  });
+
+  test("a failed export retries with backoff and neither the store nor the JSON is written until it succeeds", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    await authorityRunThatMovedPast(42, 10);
+    unlinkSync(join(home, FILE));
+    mkdirSync(join(home, FILE));
+    const cfg = { codexMainAccountHardLock: true };
+    expect(getAccountQuota("pool-a")).toBeNull();
+    expect(getMainAccountHardLockStatus(cfg).state).toBe("blocked");
+    setAccountQuotaFromParsed("pool-b", { weeklyPercent: 77 });
+    advance(5_000);
+    await settleQuotaPersistenceForTests();
+    expect(snapshot()["pool-a"]?.weeklyPercent).toBe(10);
+    expect(snapshot()["pool-b"]).toBeUndefined();
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("sqlite");
+    rmdirSync(join(home, FILE));
+    advance(10_000);
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(10);
+    expect(JSON.parse(readFileSync(join(home, FILE), "utf8")).quotas["pool-a"].weeklyPercent).toBe(10);
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("json");
+    expect(getMainAccountHardLockStatus(cfg).state).not.toBe("blocked");
+    warning.mockRestore();
+  });
+
+  test.skipIf(process.getuid?.() === 0 || process.platform === "win32")("a fresh short reading beside stale weekly evidence does not lift the hold; a weekly reading with the short window's explicit absence does", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    await authorityRunThatMovedPast(42, 10);
+    chmodSync(join(home, STORE), 0o000);
+    const cfg = { codexMainAccountHardLock: true };
+    expect(getMainAccountHardLockStatus(cfg).state).toBe("blocked");
+    observeMainQuotaIdentity("fixture-main-a");
+    const writer = captureMainQuotaWriter("fixture-main-a")!;
+    const reset = Date.now() / 1000 + 3_600;
+    const weekly = { weeklyPercent: 20, weeklyResetAt: reset };
+    setAccountQuotaFromParsed("__main__", weekly, undefined, writer, weekly);
+    const short = { shortPercent: 5, shortResetAt: reset, shortWindowSeconds: 18_000 };
+    setAccountQuotaFromParsed("__main__", short, undefined, writer, short);
+    // The merged policy now holds both windows, but the fresh reading carried only the short one.
+    expect(getMainPolicyQuota()?.weeklyPercent).toBe(20);
+    expect(getMainAccountHardLockStatus(cfg).state).toBe("blocked");
+    const noShort = { weeklyPercent: 21, weeklyResetAt: reset, shortWindowAbsent: true as const };
+    setAccountQuotaFromParsed("__main__", noShort, undefined, writer, noShort);
+    expect(getMainAccountHardLockStatus(cfg).state).not.toBe("blocked");
+    chmodSync(join(home, STORE), 0o600);
+    warning.mockRestore();
+  });
+
+  test("an operator export hands the committed store to the JSON before a downgrade and the running process stops being the authority", async () => {
+    authority();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: { "pool-a": { weeklyPercent: 42, updatedAt: Date.now() } } }));
+    expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+    await flushNow();
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    const result = await runQuotaHandoffAction("export");
+    expect(result).toMatchObject({ action: "export", owner: "json", changed: true });
+    // The pending observation was committed first, then exported: an image that ignores the sidecar reads this.
+    expect(JSON.parse(readFileSync(join(home, FILE), "utf8")).quotas["pool-a"].weeklyPercent).toBe(10);
+    expect(JSON.parse(readFileSync(join(home, "codex-quota-handoff.json"), "utf8")).owner).toBe("json");
+    // No longer the authority: later observations keep the JSON current.
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 11 });
+    await flushNow();
+    expect(JSON.parse(readFileSync(join(home, FILE), "utf8")).quotas["pool-a"].weeklyPercent).toBe(11);
+    expect(snapshot()["pool-a"]?.weeklyPercent).toBe(11);
+    // A repeated export has nothing left to hand over.
+    expect(await runQuotaHandoffAction("export")).toMatchObject({ owner: "json", changed: false });
+    // A restart is the next authority start; it leaves the export behind.
+    restartQuotaCacheForTests();
   });
 
   test.skipIf(process.getuid?.() === 0 || process.platform === "win32")("an unreadable committed store holds the hard-lock routes until fresh main evidence arrives", async () => {
@@ -728,7 +925,13 @@ describe("Codex quota SQLite authority", () => {
     expect(warning).toHaveBeenCalled();
     observeMainQuotaIdentity("fixture-main-a");
     const writer = captureMainQuotaWriter("fixture-main-a")!;
-    setAccountQuotaFromParsed("__main__", { weeklyPercent: 20, weeklyResetAt: Date.now() / 1000 + 3_600 }, undefined, writer);
+    const reset = Date.now() / 1000 + 3_600;
+    // Partial evidence (one window) cannot lift the hold; the complete set can.
+    const partial = { weeklyPercent: 20, weeklyResetAt: reset };
+    setAccountQuotaFromParsed("__main__", partial, undefined, writer, partial);
+    expect(getMainAccountHardLockStatus(cfg).state).toBe("blocked");
+    const complete = { shortPercent: 5, shortResetAt: reset, shortWindowSeconds: 18_000, weeklyPercent: 20, weeklyResetAt: reset };
+    setAccountQuotaFromParsed("__main__", complete, undefined, writer, complete);
     expect(getMainAccountHardLockStatus(cfg).state).not.toBe("blocked");
     chmodSync(join(home, STORE), 0o600);
     warning.mockRestore();
@@ -752,5 +955,97 @@ describe("Codex quota store shutdown flush", () => {
     setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
     await flushQuotaPersistence(2_000, true);
     expect(snapshot()["pool-a"]?.weeklyPercent).toBe(10);
+  });
+});
+
+describe("Codex quota store readiness", () => {
+  beforeEach(() => { restartQuotaCacheForTests(); });
+  test("with authority on, inference is held and readiness pending until the first commit is acknowledged", async () => {
+    process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY = "1";
+    expect(inferenceHoldActive()).toBe(true);
+    expect(inferenceRefused()).toBe(true);
+    expect(inferenceGateStatus()).toBe("pending");
+    await settleQuotaPersistenceForTests();
+    expect(inferenceHoldActive()).toBe(false);
+  });
+
+  test("an unreadable store keeps the hold until a read and commit succeed", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY = "1";
+    mkdirSync(join(home, STORE));
+    expect(inferenceHoldActive()).toBe(true);
+    advance(3_000);
+    await settleQuotaPersistenceForTests();
+    expect(inferenceHoldActive()).toBe(true);
+    rmdirSync(join(home, STORE));
+    advance(5_000);
+    // The poll that finds the store readable starts its first commit; the hold lifts once that is acknowledged.
+    expect(inferenceHoldActive()).toBe(true);
+    await settleQuotaPersistenceForTests();
+    expect(inferenceHoldActive()).toBe(false);
+    warning.mockRestore();
+  });
+
+  test("with the authority switch unset nothing holds inference", () => {
+    delete process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY;
+    expect(inferenceHoldActive()).toBe(false);
+  });
+});
+
+describe("Codex main policy under partial evidence", () => {
+  test.skipIf(process.getuid?.() === 0 || process.platform === "win32")("a partial reading made while hydration is pending is replayed over the hydrated policy, not instead of it", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    observeMainQuotaIdentity("fixture-main-a");
+    const writer = captureMainQuotaWriter("fixture-main-a")!;
+    const reset = Date.now() / 1000 + 3_600;
+    const now = Date.now();
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: {}, mainPolicyQuota: { identityKey: writer.identityKey, quota: {
+      weeklyPercent: 99, weeklyResetAt: reset, shortPercent: 10, shortResetAt: reset, shortWindowSeconds: 18_000, updatedAt: now } } }));
+    chmodSync(join(home, FILE), 0o000);
+    const partial = { shortPercent: 6, shortResetAt: reset, shortWindowSeconds: 18_000 };
+    setAccountQuotaFromParsed("__main__", partial, undefined, writer, partial);
+    chmodSync(join(home, FILE), 0o644);
+    advance(1_000);
+    const policy = getMainPolicyQuota();
+    expect(policy?.weeklyPercent).toBe(99);
+    expect(policy?.shortPercent).toBe(6);
+    expect(getMainAccountHardLockStatus({ codexMainAccountHardLock: true }).state).toBe("blocked");
+    warning.mockRestore();
+  });
+});
+
+describe("Codex main policy evidence that clears a hold", () => {
+  test.skipIf(process.getuid?.() === 0 || process.platform === "win32")("a short window retired while the disk read was pending stays retired when the read replays", async () => {
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    observeMainQuotaIdentity("fixture-main-a");
+    const writer = captureMainQuotaWriter("fixture-main-a")!;
+    const reset = Date.now() / 1000 + 3_600;
+    writeFileSync(join(home, FILE), JSON.stringify({ version: 1, quotas: {}, mainPolicyQuota: { identityKey: writer.identityKey, quota: {
+      weeklyPercent: 30, weeklyResetAt: reset, shortPercent: 99, shortResetAt: reset, shortWindowSeconds: 18_000, updatedAt: Date.now() } } }));
+    chmodSync(join(home, FILE), 0o000);
+    const noShort = { weeklyPercent: 31, weeklyResetAt: reset, shortWindowAbsent: true as const };
+    setAccountQuotaFromParsed("__main__", noShort, undefined, writer, noShort);
+    chmodSync(join(home, FILE), 0o644);
+    advance(1_000);
+    const policy = getMainPolicyQuota();
+    expect(policy?.weeklyPercent).toBe(31);
+    expect(policy?.shortPercent).toBeUndefined();
+    warning.mockRestore();
+  });
+});
+
+describe("Codex quota store metrics", () => {
+  test("a store commit is timed from post to acknowledgment on the quota save histogram, and startup readiness is logged once", async () => {
+    const info = spyOn(console, "info").mockImplementation(() => {});
+    process.env.OPENCODEX_QUOTA_SQLITE_AUTHORITY = "1";
+    restartQuotaCacheForTests();
+    const before = snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count;
+    expect(inferenceHoldActive()).toBe(true);
+    await settleQuotaPersistenceForTests();
+    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.quota.count).toBeGreaterThan(before);
+    setAccountQuotaFromParsed("pool-a", { weeklyPercent: 10 });
+    await flushNow();
+    expect(info.mock.calls.filter(call => String(call[0]).includes("store ready"))).toHaveLength(1);
+    info.mockRestore();
   });
 });
