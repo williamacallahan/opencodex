@@ -1,5 +1,4 @@
 import { effectiveCodexAuthAccountId, fetchMainAccountInfoSnapshot, listCodexAuthAccountsSnapshot } from "../../codex/auth-api";
-import { MAIN_CODEX_ACCOUNT_ID } from "../../codex/main-account";
 import { loadConfig } from "../../config";
 import { configuredAnthropicInstance } from "../anthropic-instance";
 import { isAnthropicPoolEnabledFor } from "../../oauth/anthropic-pool-config";
@@ -22,7 +21,7 @@ import { asRecord, hasFutureQuotaReset, normalizePercent, normalizeResetAt, PASS
 import { isAntigravityGeminiWindow, stripAntigravityClaudeQuota } from "../antigravity-window-family";
 import { providerCodexAccountMode } from "../registry";
 import {
-  accountReportCurrent, accountReportProjection, observedQuotaFor,
+  accountReportCurrent, accountReportProjection, codexDashboardAccounts, observedQuotaFor,
   AUTHORITATIVE_EMPTY_QUOTA,
   TERMINAL_QUOTA_FAILURE,
   providerLabel,
@@ -71,18 +70,17 @@ export async function fetchChatGptForwardQuota(
       : null;
   }
   const snapshot = await (prefetchedSnapshot ?? listCodexAuthAccountsSnapshot(config, forceRefresh));
-  const accounts = snapshot.accounts;
   const activeId = effectiveCodexAuthAccountId(config);
-  const capacityAccounts = accounts.map(account => ({
+  const capacityAccounts = codexDashboardAccounts(snapshot).map(account => ({
     ...account,
     active: account.id === activeId,
     quota: providerQuotaFromCodexQuota(account.quota),
   }));
-  const active = capacityAccounts.find(account => account.active)
-    ?? capacityAccounts.find(account => account.id === MAIN_CODEX_ACCOUNT_ID)
-    ?? capacityAccounts[0];
+  const active = capacityAccounts.find(account => account.active);
   const now = Date.now();
   const capacity = aggregateCodexPoolCapacity(capacityAccounts, now);
+  // When the effective seat is excluded, do not present another seat's reading as its own.
+  if (!active && capacity.aggregation) delete capacity.aggregation.currentAccount;
   if (capacity.aggregation && capacity.quota) {
     return tagNativeMainReport(
       report(

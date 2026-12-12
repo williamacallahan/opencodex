@@ -369,9 +369,9 @@ Regression coverage lives in `tests/codex-integration/codex-quota-parser-parity.
 `tests/codex-integration/main-account-hard-lock-policy.test.ts`,
 `tests/usage/quota-reset-observation.test.ts`, and `tests/usage/quota-reset-seen-store.test.ts`.
 
-Codex pool display capacity in `src/providers/codex-capacity.ts` calibrates the observed Business Premium plan
-`self_serve_business_prolite` at five Standard-seat units. Pro 500 (`promax`) carries Pro's weight of 20: OpenAI publishes no multiplier for it, and codex-lb's request spend per weekly 100% measured the same on `promax` and `pro` seats. This estimate does not drive routing or create a
-missing five-hour window; unknown plans keep the conservative baseline and are counted in `unknownPlanAccounts`. An account given an explicit `weight` (the pooled Anthropic report, where every routable seat weighs 1) bypasses the plan table and is not counted there. The same weights (`codexCapacityWeight`) weight the Codex `pooled` windows of [`GET /api/quota-pool`](../quota-pool.md#pooled-windows).
+Codex display estimates (`src/providers/codex-capacity.ts`) count `self_serve_business_prolite` as five Standard seats and `promax` at Pro's weight of 20, based on measured weekly request spend. Unknown plans count at the baseline and appear in `unknownPlanAccounts` unless given an explicit weight.
+The dashboard estimate, account fallback, and cache key omit `selectionExcludedReason` rows without discarding their account readings. The estimate cannot change routing or create a missing five-hour window.
+[`GET /api/quota-pool`](../quota-pool.md#pooled-windows) uses the same `codexCapacityWeight` table.
 
 `codexMainAccountHardLock` is a local admission policy that is **on by default** since #5694, at
 short 90% and long `MAIN_ACCOUNT_HARD_LOCK_PERCENT` = 98%, overridden by ordered integer

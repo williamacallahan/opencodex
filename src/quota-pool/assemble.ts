@@ -63,7 +63,9 @@ import {
 } from "./contract";
 import { quotaPoolAccountRef, readQuotaPoolIdentity, type QuotaPoolIdentity } from "./identity";
 import { pooledWindows, type PooledAccountInput } from "./pooled";
-import { codexCapacityWeight } from "../providers/codex-capacity";
+import { codexCapacityWeight, retainsPassiveCapacityQuota } from "../providers/codex-capacity";
+import { configuredAnthropicInstance } from "../providers/anthropic-instance";
+import { isAnthropicPoolEnabledFor } from "../oauth/anthropic-pool-config";
 import { emailMaskingEnabled, maskedAccountLabel } from "../lib/privacy";
 import { accountHeadroom, antigravitySharedBlock, pooledFamilyHeadroom } from "./headroom";
 
@@ -277,9 +279,11 @@ function codexAccounts(identity: QuotaPoolIdentity, accounts: Awaited<ReturnType
  * Per-account OAuth providers have no calibrated plan-to-capacity table (the Codex weights describe
  * Codex plans only), so each routable account counts once.
  */
-function oauthAccounts(identity: QuotaPoolIdentity, provider: string, now: number): TrackedAccount[] {
+function oauthAccounts(identity: QuotaPoolIdentity, provider: string, now: number, config: OcxConfig): TrackedAccount[] {
   const set = getAccountSet(provider);
   if (!set) return [];
+  const anthropic = config.providers[provider]?.authMode === "oauth" ? configuredAnthropicInstance(config, provider) : undefined;
+  const anthropicPool = anthropic !== undefined && set.accounts.length > 1 && isAnthropicPoolEnabledFor(config, anthropic);
   const agyOnly = provider === ANTIGRAVITY_OAUTH_STORE_KEY && hasPassiveAccountQuota(provider);
   return set.accounts.map(row => {
     const quota = agyOnly ? observedAntigravityAccountQuota(row.id, row.credential) : getCachedProviderAccountQuota(provider, row.id);
@@ -298,7 +302,9 @@ function oauthAccounts(identity: QuotaPoolIdentity, provider: string, now: numbe
     };
     const failure = entry?.quotaFailure && entry.quotaFailureIsCurrent?.() === true ? parseQuotaFailureCode(entry.quotaFailure) : undefined;
     if (failure) account.failure = failure;
-    return { account, pool: { eligible: row.paused !== true && row.needsReauth !== true, weight: 1, windows } };
+    const retainSharedQuota = anthropic !== undefined && (anthropicPool || row.id === set.activeAccountId)
+      && row.credential.refresh === "" && quota !== null && retainsPassiveCapacityQuota(quota, now);
+    return { account, pool: { eligible: row.paused !== true && row.needsReauth !== true, weight: 1, windows, retainSharedQuota } };
   });
 }
 
@@ -361,7 +367,7 @@ async function assemble(config: OcxConfig, identity: QuotaPoolIdentity, deps: Qu
       rows = claudeCliAccounts(identity, name, deps, now);
     } else if (supportsPerAccountQuota(name) || hasPassiveAccountQuota(name)) {
       tracked = true;
-      rows = oauthAccounts(identity, name, now);
+      rows = oauthAccounts(identity, name, now, config);
       poolFromRows = provider.authMode === "oauth";
     }
     const report = reports.get(name);

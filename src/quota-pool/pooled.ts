@@ -10,8 +10,8 @@
  *   usedPercent = Σ(weight × usedPercent) / Σ(weight)
  *
  * which is the same configured-weight estimate `aggregateCodexPoolCapacity` gives the dashboard,
- * with the same freshness bound. A window with no reading, a reading older than that bound, or a
- * reset that has passed never contributes, so unknown is never averaged in as 0%. The result is
+ * with the same freshness bound, including retained setup-token estimates for shared Anthropic
+ * windows. A reset that has passed never contributes, and unknown is never averaged in as 0%. The result is
  * `estimated`, and its `observedAt` is the oldest contributing observation: a pooled window never
  * looks fresher than the evidence under it. Its `exhausted` speaks for that window alone: true when
  * every eligible account has that window exhausted.
@@ -41,6 +41,8 @@ export interface PooledAccountInput {
   /** Configured capacity weight; plan-calibrated for Codex, 1 where no calibration exists. */
   weight: number;
   windows: readonly QuotaPoolWindow[];
+  /** Setup-token evidence the dashboard still counts in the shared 5-hour and weekly estimates. */
+  retainSharedQuota?: boolean;
 }
 
 interface Group {
@@ -53,7 +55,7 @@ interface Group {
   units: Set<string | undefined>;
 }
 
-type LiveAccount = { weight: number; windows: QuotaPoolWindow[] };
+type LiveAccount = { weight: number; windows: QuotaPoolWindow[]; estimateWindows: QuotaPoolWindow[] };
 
 const timeMs = (value: string | undefined): number | undefined => {
   if (value === undefined) return undefined;
@@ -64,9 +66,9 @@ const timeMs = (value: string | undefined): number | undefined => {
 const iso = (ms: number) => new Date(ms).toISOString();
 
 /** A reading inside the capacity freshness bound whose window has not reset yet. */
-export function current(window: QuotaPoolWindow, now: number): boolean {
+export function current(window: QuotaPoolWindow, now: number, retained = false): boolean {
   const observed = timeMs(window.observedAt);
-  if (observed === undefined || now - observed > CODEX_CAPACITY_MAX_QUOTA_AGE_MS) return false;
+  if (observed === undefined || (!retained && now - observed > CODEX_CAPACITY_MAX_QUOTA_AGE_MS)) return false;
   const reset = timeMs(window.resetsAt);
   return reset === undefined || reset > now;
 }
@@ -78,7 +80,7 @@ function only<T>(values: Set<T>): T | undefined {
 function averaged(live: readonly LiveAccount[]): QuotaPoolWindow[] {
   const groups = new Map<string, Group>();
   for (const account of live) {
-    for (const window of account.windows) {
+    for (const window of account.estimateWindows) {
       if (window.usedPercent === undefined) continue;
       const group = groups.get(window.id) ?? {
         first: window, totalWeight: 0, consumedWeight: 0, oldestObservedMs: Number.POSITIVE_INFINITY,
@@ -143,7 +145,13 @@ function availability(live: readonly LiveAccount[], scope: string | undefined, l
 export function pooledWindows(accounts: readonly PooledAccountInput[], now: number): QuotaPoolWindow[] {
   const live: LiveAccount[] = accounts
     .filter(account => account.eligible && Number.isFinite(account.weight) && account.weight > 0)
-    .map(account => ({ weight: account.weight, windows: account.windows.filter(window => current(window, now)) }));
+    .map(account => {
+      const windows = account.windows.filter(window => current(window, now));
+      // Retain the numeric estimate only; older evidence must not create an availability verdict.
+      const estimateWindows = account.retainSharedQuota ? account.windows.filter(window =>
+        current(window, now, window.id === "5h" || window.id === "weekly")) : windows;
+      return { weight: account.weight, windows, estimateWindows };
+    });
   if (live.length === 0) return [];
   const out = averaged(live);
   const overall = availability(live, undefined, "Pool availability");

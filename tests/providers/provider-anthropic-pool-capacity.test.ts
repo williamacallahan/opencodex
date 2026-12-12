@@ -11,6 +11,8 @@ import { setQuotaResetSink } from "../../src/quota/reset-observer";
 import { resetQuotaResetNotifyCacheForTests } from "../../src/quota/reset-notify-config";
 import { resetQuotaResetStoreForTests } from "../../src/quota/reset-seen-store";
 import { fetchAnthropicQuota } from "../../src/providers/quota/vendor-probes-oauth";
+import { readQuotaPool } from "../../src/quota-pool/assemble";
+import { ensureQuotaPoolIdentity } from "../../src/quota-pool/identity";
 import type { OcxConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -89,19 +91,23 @@ test("an enabled Anthropic account pool reports the pool-wide capacity estimate 
 test("stale-while-revalidate returns cached report immediately while deduplicating one background refresh", async () => {
   const realDateNow = Date.now;
   let nowOffset = 0;
-  let releaseRefresh: ((response: Response) => void) | undefined;
+  const pendingRefresh: { release?: (response: Response) => void } = {};
+  const completeRefresh = (response: Response) => {
+    pendingRefresh.release?.(response);
+    pendingRefresh.release = undefined;
+  };
   Date.now = () => realDateNow() + nowOffset;
   try {
     let calls = 0;
-    let refreshPending = new Promise<Response>(resolve => { releaseRefresh = resolve; });
+    let refreshPending = new Promise<Response>(resolve => { pendingRefresh.release = resolve; });
     const resetAt = new Date(Date.now() + 86_400_000).toISOString();
-    globalThis.fetch = (async () => {
+    globalThis.fetch = Object.assign(async () => {
       calls += 1;
       if (calls === 1) {
         return Response.json({ five_hour: { utilization: 25, resets_at: resetAt } });
       }
       return await refreshPending;
-    }) as typeof fetch;
+    }, { preconnect: originalFetch.preconnect });
 
     const cfg = config(false);
     const initial = await fetchProviderQuotaReports(cfg, false, { staleWhileRevalidate: true });
@@ -118,8 +124,7 @@ test("stale-while-revalidate returns cached report immediately while deduplicati
     // Only one singleflight background probe starts even across repeated stale reads.
     expect(calls).toBe(2);
 
-    releaseRefresh?.(Response.json({ five_hour: { utilization: 65, resets_at: resetAt } }));
-    releaseRefresh = undefined;
+    completeRefresh(Response.json({ five_hour: { utilization: 65, resets_at: resetAt } }));
     await new Promise(resolve => setTimeout(resolve, 20));
 
     const updated = await fetchProviderQuotaReports(cfg, false, { staleWhileRevalidate: true });
@@ -128,16 +133,15 @@ test("stale-while-revalidate returns cached report immediately while deduplicati
 
     // `?refresh=1` (`forceRefresh: true`) still waits for the live probe instead of serving stale.
     nowOffset = 11 * 60_000 + 5_000;
-    refreshPending = new Promise<Response>(resolve => { releaseRefresh = resolve; });
+    refreshPending = new Promise<Response>(resolve => { pendingRefresh.release = resolve; });
     const forcedPromise = fetchProviderQuotaReports(cfg, true, { staleWhileRevalidate: false });
     await new Promise(resolve => setTimeout(resolve, 10));
     expect(calls).toBe(3);
-    releaseRefresh?.(Response.json({ five_hour: { utilization: 80, resets_at: resetAt } }));
-    releaseRefresh = undefined;
+    completeRefresh(Response.json({ five_hour: { utilization: 80, resets_at: resetAt } }));
     const forced = await forcedPromise;
     expect(forced.reports.find(r => r.provider === "anthropic")?.quota.fiveHourPercent).toBe(80);
   } finally {
-    releaseRefresh?.(Response.json({}));
+    completeRefresh(Response.json({}));
     await new Promise(resolve => setTimeout(resolve, 10));
     Date.now = realDateNow;
   }
@@ -283,10 +287,10 @@ describe("quota reset detection observes the active seat, not the pooled estimat
     setQuotaResetSink(event => { captured.push(event); });
     const now = Date.now();
     usage = { five: 90, fiveReset: now + 3_600_000, week: 20, weekReset: now + 86_400_000 };
-    globalThis.fetch = (async () => Response.json({
+    globalThis.fetch = Object.assign(async () => Response.json({
       five_hour: { utilization: usage.five, resets_at: new Date(usage.fiveReset).toISOString() },
       seven_day: { utilization: usage.week, resets_at: new Date(usage.weekReset).toISOString() },
-    })) as typeof fetch;
+    }), { preconnect: originalFetch.preconnect });
     const [, b, c] = ids as [string, string, string];
     setCachedProviderAccountQuotaForTests("anthropic", b, { fiveHourPercent: 0, weeklyPercent: 0, updatedAt: now });
     setCachedProviderAccountQuotaForTests("anthropic", c, { fiveHourPercent: 0, weeklyPercent: 0, updatedAt: now });
@@ -345,6 +349,8 @@ test("setup-token pool accounts survive idle age and restart hydration with obse
       "anthropic-ratelimit-unified-7d-reset": resetSec,
     }), 0);
     recordAnthropicAccountQuotaFromHeaders(setupIds[1]!, new Headers({
+      "anthropic-ratelimit-unified-5h-utilization": "0.45",
+      "anthropic-ratelimit-unified-5h-reset": String(Math.floor((now + 60 * 60_000) / 1000)),
       "anthropic-ratelimit-unified-7d-utilization": "0.2",
       "anthropic-ratelimit-unified-7d-reset": resetSec,
     }), 0);
@@ -368,6 +374,29 @@ test("setup-token pool accounts survive idle age and restart hydration with obse
     });
     const guiReports = freshQuotaReportsFromResponse([report], now);
     expect(guiReports.anthropic?.observed).toBe(true);
+
+    await saveOAuthCredential("anthropic", {
+      access: "renewable-access", refresh: "renewable-refresh", expires: now + 86_400_000,
+      accountId: "renewable", source: "oauth",
+    });
+    const renewable = getAccountSet("anthropic")!.accounts.find(row => row.credential.refresh === "renewable-refresh")!;
+    setCachedProviderAccountQuotaForTests("anthropic", renewable.id, {
+      weeklyPercent: 100, weeklyResetAt: Number(resetSec) * 1000, updatedAt: now - 2 * 60 * 60_000,
+    });
+    ensureQuotaPoolIdentity();
+    const sharedWindows = async (poolEnabled = true) => {
+      const result = await readQuotaPool(config(poolEnabled));
+      if (!result.ok) throw new Error(result.error);
+      return result.pool.providers.find(row => row.provider === "anthropic")?.pooled.windows;
+    };
+    const observedAt = new Date(now - 2 * 60 * 60_000).toISOString();
+    expect(report?.quota.fiveHourPercent).toBe(45);
+    expect((await sharedWindows())?.map(({ id, usedPercent, observedAt }) => [id, usedPercent, observedAt]).sort())
+      .toEqual([["5h", report?.quota.fiveHourPercent, observedAt], ["weekly", report?.quota.weeklyPercent, observedAt]]);
+    await setActiveAccount("anthropic", setupIds[0]!);
+    expect((await sharedWindows(false))?.map(window => [window.id, window.usedPercent])).toEqual([["weekly", 60]]);
+    clock = Number(resetSec) * 1000;
+    expect(await sharedWindows()).toEqual([]);
   } finally {
     Date.now = realNow;
   }

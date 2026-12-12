@@ -77,10 +77,13 @@ Per window id, over the accounts automatic routing may pick, the pooled `usedPer
 `aggregateCodexPoolCapacity` gives the dashboard. Per-account OAuth providers have no calibrated
 plan table, so each routable account counts once. Excluded from the pool: paused and reauth
 accounts, and Codex accounts with a `selectionExcludedReason` (plan-excluded, or a duplicate of the
-main login). A reading older than `CODEX_CAPACITY_MAX_QUOTA_AGE_MS` (30 minutes), a window whose
-reset has passed, and a window an account has no reading for never contribute, so unknown is never
-averaged in as 0%; when nothing contributes, the window is absent. Credits windows pool by percent
-only (`used` and `limit` are not summed).
+main login). Missing readings and windows whose resets have passed never contribute. The age limit is
+`CODEX_CAPACITY_MAX_QUOTA_AGE_MS` (30 minutes), except that a configured Anthropic OAuth instance's
+shared 5-hour and weekly estimates also count setup-token readings under
+[the dashboard's retention rule](providers/anthropic-account-pool.md#pool-bound-quota). Extended
+retention applies to the active seat alone when proactive pooling is off. It does not extend the freshness limit for exhaustion, availability, family, or account headroom.
+Unknown is never averaged as 0%; when nothing contributes, the window is absent. Credits windows pool
+by percent only (`used` and `limit` are not summed).
 
 Every pooled window is `estimated`. Its `observedAt` is the oldest contributing observation, its
 `resetsAt` the earliest contributing reset, and `windowSeconds` and `unit` appear only when every

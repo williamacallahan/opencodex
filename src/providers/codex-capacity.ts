@@ -170,14 +170,17 @@ function hasFutureCapacityReset(quota: CodexCapacityQuota, now: number): boolean
     || !!quota.customWindows?.some(window => futureResetMs(window.resetAt, now) !== undefined);
 }
 
+/** The dashboard's extended estimate lifetime for a setup-token reading. */
+export function retainsPassiveCapacityQuota(quota: CodexCapacityQuota, now: number): boolean {
+  return now - quota.updatedAt <= PASSIVE_OBSERVATION_MAX_AGE_MS && hasFutureCapacityReset(quota, now);
+}
+
 function isCapacityQuotaFresh(account: CodexCapacityAccount, now: number): boolean {
   const quota = account.quota;
   if (!quota || !Number.isFinite(quota.updatedAt)) return false;
   const age = now - quota.updatedAt;
   if (age <= CODEX_CAPACITY_MAX_QUOTA_AGE_MS) return true;
-  return account.passive === true
-    && age <= PASSIVE_OBSERVATION_MAX_AGE_MS
-    && hasFutureCapacityReset(quota, now);
+  return account.passive === true && retainsPassiveCapacityQuota(quota, now);
 }
 
 function currentQuotaForDisplay(account: CodexCapacityAccount, now: number): CodexCapacityQuota | null {

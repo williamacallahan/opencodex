@@ -210,6 +210,11 @@ function cacheKey(config: OcxConfig): string {
 
 export type CodexAuthAccountsSnapshotPromise = ReturnType<typeof listCodexAuthAccountsSnapshot>;
 
+/** Selection-excluded rows are still observed, but do not belong to the dashboard estimate. */
+export function codexDashboardAccounts(snapshot: Awaited<CodexAuthAccountsSnapshotPromise>) {
+  return snapshot.accounts.filter(account => account.selectionExcludedReason === undefined);
+}
+
 export function hasCodexPoolProvider(config: OcxConfig): boolean {
   return Object.entries(config.providers).some(([name, provider]) => (
     provider.disabled !== true
@@ -281,7 +286,7 @@ export function cacheKeyWithAggregationState(
       const activeId = effectiveCodexAuthAccountId(config);
       const snapshot = await (prefetchedSnapshot ?? listCodexAuthAccountsSnapshot(config, false));
       const now = Date.now();
-      const rows = snapshot.accounts.map(account => ({
+      const rows = codexDashboardAccounts(snapshot).map(account => ({
         isMain: account.isMain,
         active: account.id === activeId,
         plan: codexPlanKey(account.plan) ?? null,

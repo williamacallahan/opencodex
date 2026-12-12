@@ -2178,14 +2178,16 @@ describe("fetchProviderQuotaReports", () => {
       chatgptAccountId: "added-chatgpt-id",
     });
     const config = testConfig();
+    config.providers = { openai: config.providers.openai };
     config.codexAccounts = [{ id: "added", email: "a@example.test", plan: "prolite", isMain: false }];
     config.activeCodexAccountId = "added";
+    const resetAt = Math.floor(Date.now() / 1000) + 3600;
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
       const headers = init?.headers as Record<string, string> | undefined;
       const percent = headers?.["ChatGPT-Account-Id"] === "added-chatgpt-id" ? 77 : 11;
       return new Response(JSON.stringify({
         plan_type: headers?.["ChatGPT-Account-Id"] === "added-chatgpt-id" ? "prolite" : "plus",
-        rate_limit: { secondary_window: { used_percent: percent, reset_at: 1_789_000_000 } },
+        rate_limit: { secondary_window: { used_percent: percent, reset_at: resetAt } },
       }), { status: 200, headers: { "content-type": "application/json" } });
     }) as typeof fetch;
 
@@ -2199,6 +2201,24 @@ describe("fetchProviderQuotaReports", () => {
       currentAccount: { plan: "prolite", quota: { weeklyPercent: 77 } },
     });
     expect(JSON.stringify(openai?.aggregation)).not.toMatch(/(?:total|consumed|remaining)Weight|projectedUsedPercent/i);
+
+    const allowedKey = await cacheKeyWithAggregationState(config);
+    config.codexPool = { excludedPlans: ["prolite"] };
+    const excludedKey = await cacheKeyWithAggregationState(config);
+    expect(excludedKey).not.toBe(allowedKey);
+    const excludedReport = (await fetchProviderQuotaReports(config)).reports.find(row => row.provider === "openai");
+    expect(excludedReport?.quota.weeklyPercent).toBe(11);
+    expect(excludedReport?.aggregation).toMatchObject({
+      includedAccounts: 1, excludedAccounts: 0,
+    });
+    expect(excludedReport?.aggregation).not.toHaveProperty("currentAccount");
+
+    updateAccountQuota("added", 95, resetAt);
+    expect(await cacheKeyWithAggregationState(config)).toBe(excludedKey);
+    const snapshot = await authApi.listCodexAuthAccountsSnapshot(config);
+    expect(snapshot.accounts.find(row => row.id === "added")).toMatchObject({
+      selectionExcludedReason: "plan_excluded", quota: { weeklyPercent: 95 },
+    });
   });
 
   // #3155 (PR #3198) changed what "tolerate" means here: an uncalibrated plan is counted at
