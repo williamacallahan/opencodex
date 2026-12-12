@@ -7,9 +7,10 @@ import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearPoolRotationState } from "../../src/codex/pool-rotation";
 import { clearAccountQuota, updateAccountQuota } from "../../src/codex/quota";
 import { resetQuotaQueryBackoffForTests } from "../../src/codex/quota-query-backoff";
+import { isUnavailableTurnOwner } from "../../src/codex/account-cooldown-response";
 import { clearCodexUpstreamHealth } from "../../src/codex/routing";
 import { clearThreadAccountMap } from "../../src/codex/routing/thread-affinity";
-import { clearComboSelectionState, clearComboTargetCooldowns } from "../../src/combos";
+import { clearComboSelectionState, clearComboTargetCooldowns, coolComboTarget } from "../../src/combos";
 import { saveConfig } from "../../src/config";
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
 import { settleBackgroundWork } from "../../src/lib/background-work";
@@ -340,7 +341,7 @@ describe("combo/luna subagent Fernet spawn and aborted/incomplete reasoning repl
     expect(calls.slice(callsAfterSeed)).toEqual([]);
   });
 
-  test("requires consent for a metered Fernet target with usable turn state", async () => {
+  async function seedMeteredTurnState(): Promise<Headers> {
     const headers = codexHeaders("acct-caller");
     wsSendHandler = (frame, emit) => {
       const message = { type: "message", id: "msg_seed", role: "assistant", status: "completed", content: [{ type: "output_text", text: "seeded", annotations: [] }] };
@@ -357,7 +358,11 @@ describe("combo/luna subagent Fernet spawn and aborted/incomplete reasoning repl
     expect(turnState).toMatch(/^ocx-ts-[0-9a-f]{32}$/);
     headers.set("x-codex-turn-state", turnState!);
     calls = [];
+    return headers;
+  }
 
+  test("requires consent for a metered Fernet target with usable turn state", async () => {
+    const headers = await seedMeteredTurnState();
     const cfg = makeConfig([
       { provider: "relay", model: "gpt-6-luna" },
       { provider: "openai", model: "gpt-6-luna", metered: true },
@@ -368,6 +373,7 @@ describe("combo/luna subagent Fernet spawn and aborted/incomplete reasoning repl
     ]);
     const refused = await postResponses(cfg, { input, stream: false }, headers);
     expect(refused.status).toBe(409);
+    expect(isUnavailableTurnOwner(refused)).toBe(true);
     const refusedText = await refused.text();
     expect(refusedText).toContain("needs allowMeteredTargets consent");
     expect(refusedText).not.toContain("usable turn state");
@@ -378,6 +384,23 @@ describe("combo/luna subagent Fernet spawn and aborted/incomplete reasoning repl
     expect(allowed.status, await allowed.clone().text()).toBe(200);
     expect(calls.map(call => call.target)).toEqual(["openai"]);
     expect(JSON.stringify(calls[0]!.body)).toContain(FERNET_TASK);
+  });
+
+  test("a metered target in cooldown keeps the turn-owner message instead of the consent message", async () => {
+    const headers = await seedMeteredTurnState();
+    const cfg = makeConfig([
+      { provider: "relay", model: "gpt-6-luna" },
+      { provider: "openai", model: "gpt-6-luna", metered: true },
+    ]);
+    coolComboTarget("luna", { provider: "openai", model: "gpt-6-luna" }, { cooldownMs: 60_000 });
+    const input = agentMessage([
+      { type: "input_text", text: ROUTING_ENVELOPE },
+      { type: "encrypted_content", encrypted_content: FERNET_TASK },
+    ]);
+    const refused = await postResponses(cfg, { input, stream: false }, headers);
+    const text = await refused.text();
+    expect(text).not.toContain("allowMeteredTargets");
+    expect(calls).toEqual([]);
   });
 
   test("still blocks Fernet spawn when an earlier foreign encrypted reasoning item lacks a summary", async () => {

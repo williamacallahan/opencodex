@@ -1,4 +1,5 @@
 import type { AccountPauseReason, AccountAutoPausePolicy } from "../types/account-auto-pause";
+import { ConfigMutationLockError } from "../config/mutation-lock";
 import { readBoundedResponseBody, type BoundedBodyOptions } from "../lib/bounded-body";
 
 /** Only whole, account-scoped messages are authority; model/resource policy errors are not. */
@@ -46,10 +47,36 @@ export function autoPauseThreshold(policy: AccountAutoPausePolicy | undefined): 
   return Number.isInteger(threshold) && threshold >= 1 && threshold <= 100 ? threshold : undefined;
 }
 
-type Streak = { incarnation: string; count: number; tail: Promise<unknown>; paused: boolean };
+type Streak = { incarnation: string; count: number; tail: Promise<unknown>; paused: boolean; retrying?: boolean };
+/** A held config lock fails the fail-fast automatic pause; retry off the request path, then give up. */
+export const PAUSE_RETRY_DELAYS_MS: readonly number[] = [1_000, 5_000, 30_000];
 /** Process-local streaks, serialized in response-arrival order, including asynchronous reads/writes. */
 export class AccountRefusalStreaks {
   private readonly accounts = new Map<string, Streak>();
+  constructor(private readonly retryDelaysMs: readonly number[] = PAUSE_RETRY_DELAYS_MS) {}
+  /** One schedule per streak; ends when the account is paused, the streak resets or is replaced, or the delays run out. */
+  private retryPauseAfterLockContention(key: string, owned: Streak, threshold: number, reason: AccountPauseReason,
+    current: () => boolean, pause: (reason: AccountPauseReason) => Promise<boolean>): void {
+    if (owned.retrying) return;
+    owned.retrying = true;
+    const attempt = (index: number): void => {
+      const timer = setTimeout(() => {
+        if (this.accounts.get(key) !== owned || owned.paused || owned.count < threshold || !current()) { owned.retrying = false; return; }
+        pause(reason).then(paused => {
+          owned.retrying = false;
+          if (!paused) return;
+          owned.paused = true;
+          console.warn(`[account-auto-pause] paused after ${threshold} consecutive permanent account refusals`);
+        }, error => {
+          if (error instanceof ConfigMutationLockError && index + 1 < this.retryDelaysMs.length) return attempt(index + 1);
+          owned.retrying = false;
+          console.warn("[account-auto-pause] could not persist account pause after retries; upstream response preserved");
+        });
+      }, this.retryDelaysMs[index]);
+      timer.unref?.();
+    };
+    if (this.retryDelaysMs.length > 0) attempt(0); else owned.retrying = false;
+  }
   observe(key: string, incarnation: string, threshold: number, verdict: Promise<AccountPauseReason | undefined>, success: boolean,
     current: () => boolean, pause: (reason: AccountPauseReason) => Promise<boolean>): Promise<boolean> {
     if (!current()) return Promise.resolve(false);
@@ -68,7 +95,10 @@ export class AccountRefusalStreaks {
       if (!reason) return false;
       owned.count = Math.min(owned.count + 1, threshold);
       if (owned.count < threshold) return false;
-      owned.paused = await pause(reason);
+      try { owned.paused = await pause(reason); } catch (error) {
+        if (error instanceof ConfigMutationLockError) this.retryPauseAfterLockContention(key, owned, threshold, reason, current, pause);
+        throw error;
+      }
       return owned.paused;
     });
     owned.tail = result;
