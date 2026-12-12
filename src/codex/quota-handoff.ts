@@ -1,6 +1,6 @@
 import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, readSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { atomicWriteFileStreamed } from "../config/atomic-write";
+import { atomicWriteFileAsync, atomicWriteFileStreamed, windowsHardeningApplies } from "../config/atomic-write";
 import { MAIN_CODEX_ACCOUNT_ID } from "./account-id";
 import type { QuotaStoreContents } from "./quota-store";
 import type { StoredAccountQuota } from "./quota-types";
@@ -79,6 +79,70 @@ export function readHighWater(dir: string): QuotaHighWater {
 
 export function writeHighWater(dir: string, storeId: string, commitSeq: number): void {
   writeDurableFile(join(dir, HIGH_WATER_FILENAME), `${JSON.stringify({ version: 1, store_id: storeId, commit_seq: commitSeq })}\n`);
+}
+
+export interface HighWaterTarget { storeId: string; commitSeq: number }
+export interface HighWaterOutcome { onWritten: () => void; onFailed: (error: unknown) => void }
+
+let highWaterInFlight: Promise<void> | undefined;
+let highWaterRerun = false;
+let highWaterEpoch = 0;
+
+/**
+ * Write the commit high-water mark without holding the event loop for its fsyncs.
+ *
+ * The synchronous form fsynced the temp file and the directory on the main thread (about 16 ms
+ * median and 140 ms worst on a production NVMe host), once per `HIGH_WATER_INTERVAL_MS`, and the store's
+ * acknowledgement waited behind it. This form keeps the same durability (temp fsync, rename,
+ * best-effort directory fsync) on the threadpool. At most one write is in flight per process; a
+ * request that arrives meanwhile is folded into one rerun that reads `current()` again, so the
+ * newest mark replaces any older queued one and two writes never race on the file. Windows keeps the
+ * synchronous form, as every other config writer does, to exclude overlapping root ACL propagation.
+ * Failures reach `atomicWriteFileAsync`'s `quota` failure counter and `onFailed`.
+ */
+export function scheduleHighWater(dir: string, current: () => HighWaterTarget | undefined, outcome: HighWaterOutcome): void {
+  if (windowsHardeningApplies()) {
+    const target = current();
+    if (!target) return;
+    try { writeHighWater(dir, target.storeId, target.commitSeq); outcome.onWritten(); } catch (error) { outcome.onFailed(error); }
+    return;
+  }
+  if (highWaterInFlight) { highWaterRerun = true; return; }
+  const run = (): void => {
+    const target = current();
+    if (!target) { highWaterInFlight = undefined; return; }
+    const epoch = highWaterEpoch;
+    const mine: Promise<void> = atomicWriteFileAsync(
+      join(dir, HIGH_WATER_FILENAME),
+      `${JSON.stringify({ version: 1, store_id: target.storeId, commit_seq: target.commitSeq })}\n`,
+      undefined,
+      undefined,
+      { durable: true, atomicSyncRename: true, ownershipRoot: dir, shouldCommit: () => epoch === highWaterEpoch },
+    ).then(
+      () => { if (epoch === highWaterEpoch) outcome.onWritten(); },
+      (error: unknown) => { if (epoch === highWaterEpoch) outcome.onFailed(error); },
+    ).then(() => {
+      if (epoch !== highWaterEpoch) return; // superseded: a newer chain owns the slot
+      const again = highWaterRerun && current()?.commitSeq !== target.commitSeq;
+      highWaterRerun = false;
+      if (again) run(); else highWaterInFlight = undefined;
+    });
+    highWaterInFlight = mine;
+  };
+  run();
+}
+
+/** A synchronous writer is about to publish the mark: an async write not yet at its rename must not land over it. */
+export function supersedeHighWater(): void {
+  highWaterEpoch += 1;
+  highWaterRerun = false;
+  highWaterInFlight = undefined;
+}
+
+/** Resolves once no high-water write is in flight, including the rerun a burst of requests folded into. */
+export async function settleHighWater(): Promise<void> {
+  let seen: Promise<void> | undefined;
+  while (highWaterInFlight && highWaterInFlight !== seen) { seen = highWaterInFlight; await seen; }
 }
 
 export type QuotaOwnership =

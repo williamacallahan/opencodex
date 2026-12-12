@@ -27,7 +27,7 @@ import { CODEX_EXHAUSTED_USAGE_PERCENT, MAIN_ACCOUNT_HARD_LOCK_MIN_PERCENT, hasS
 import type { PoolQuotaWriter, StoredAccountQuota, WhamUsageResponse } from "./quota-types";
 import {
   HIGH_WATER_INTERVAL_MS, LegacyQuotaCacheInvalidError, QUOTA_CACHE_FILENAME, QuotaOwnershipAmbiguousError, decideOwnership, markerNamesSqlite, readHighWater,
-  readOwnerMarker, readQuotaCacheBounded, snapshotFromStore, writeDurableFile, writeHighWater, writeOwnerMarker,
+  readOwnerMarker, readQuotaCacheBounded, scheduleHighWater, settleHighWater, snapshotFromStore, supersedeHighWater, writeDurableFile, writeHighWater, writeOwnerMarker,
   type MainPolicyQuota, type QuotaDiskFile, type QuotaHandoffAction, type QuotaHandoffResult, type QuotaOwnership,
 } from "./quota-handoff";
 import {
@@ -110,7 +110,7 @@ function codexQuotaPersistSignature(
   ]);
 }
 /** Test seam: wait for a fired persistence callback's admitted write. */
-export function settleQuotaPersistenceForTests(): Promise<void> { return persistWrite; }
+export function settleQuotaPersistenceForTests(): Promise<void> { return persistWrite.then(settleHighWater); }
 
 /**
  * Seconds/milliseconds split for a stored reset instant: below it the value is Unix seconds,
@@ -1216,14 +1216,23 @@ function noteOwnedCommit(dir: string): void {
   ownedStore.commitSeq += 1;
   const now = performance.now();
   if (highWaterWrittenAt !== undefined && now - highWaterWrittenAt < HIGH_WATER_INTERVAL_MS) return;
-  writeHighWaterNow(dir);
+  scheduleHighWater(dir, () => ownedStore && { storeId: ownedStore.storeId, commitSeq: ownedStore.commitSeq }, {
+    onWritten: () => { highWaterWrittenAt = performance.now(); },
+    onFailed: warnHighWaterNotWritten,
+  });
 }
 
+function warnHighWaterNotWritten(error: unknown): void {
+  // The mark only narrows what a restore can slip past; the next commit tries again.
+  console.warn(`[codex-quota] quota high-water mark not written: ${redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
+}
+
+/** Synchronous, for the owner marker's landing and shutdown, where the caller needs the mark on disk before it continues. */
 function writeHighWaterNow(dir: string): void {
   if (!ownedStore) return;
+  supersedeHighWater();
   try { writeHighWater(dir, ownedStore.storeId, ownedStore.commitSeq); highWaterWrittenAt = performance.now(); } catch (error) {
-    // The mark only narrows what a restore can slip past; the next commit tries again.
-    console.warn(`[codex-quota] quota high-water mark not written: ${redactSecretString(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
+    warnHighWaterNotWritten(error);
   }
 }
 
@@ -1465,6 +1474,7 @@ export function restartQuotaCacheForTests(): void {
   exportRetryable = false;
   exportInFlight = undefined;
   highWaterWrittenAt = undefined;
+  supersedeHighWater();
   ownershipHold = undefined;
   ownershipHoldLoggedAt = undefined;
   storeWritesPaused = false;
