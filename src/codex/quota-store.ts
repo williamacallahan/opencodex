@@ -204,9 +204,15 @@ function failTransaction(db: Database, error: unknown): void {
   closeQuotaStoreHandle();
 }
 
-/** The import is the one commit that must survive a power loss, so it alone syncs its log. */
+/**
+ * The import and a clear-all (an empty replaceAll, the `wipe` op included) must survive a power loss: a lost
+ * import leaves a marker naming a missing store, and a lost clear-all brings back the cleared hard locks with
+ * no hold. They alone sync their log; ordinary saves stay NORMAL.
+ */
 export function commitSynchronousLevel(changes: QuotaStoreChanges): "FULL" | "NORMAL" {
-  return changes.identity !== undefined ? "FULL" : "NORMAL";
+  const clearAll = changes.replaceAll === true && !changes.quotaUpserts.length && !changes.quotaDeletes.length
+    && !changes.sampleInserts.length && !changes.sampleDeletes.length;
+  return changes.identity !== undefined || clearAll ? "FULL" : "NORMAL";
 }
 
 /** Test seam: the held write handle's `PRAGMA synchronous` (0 OFF, 1 NORMAL, 2 FULL), undefined with no handle. */
@@ -293,14 +299,18 @@ export function wipeQuotaStore(dir: string): number | undefined {
   const db = acquireStore(dir, false);
   if (!db) return undefined;
   try {
+    db.exec("PRAGMA synchronous=FULL");
     const startedAt = performance.now();
     db.exec("BEGIN IMMEDIATE");
     db.exec("DELETE FROM quota; DELETE FROM sample");
     if (userVersion(db) < MIGRATED_USER_VERSION) db.exec(`PRAGMA user_version = ${MIGRATED_USER_VERSION}`);
     db.exec("COMMIT");
-    return performance.now() - startedAt;
+    const elapsed = performance.now() - startedAt;
+    db.exec("PRAGMA synchronous=NORMAL");
+    return elapsed;
   } catch (error) {
     failTransaction(db, error);
+    try { db.exec("PRAGMA synchronous=NORMAL"); } catch { /* the handle was dropped */ }
     throw error;
   }
 }

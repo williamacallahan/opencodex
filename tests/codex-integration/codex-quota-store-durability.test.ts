@@ -4,7 +4,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  checkpointQuotaStore, closeQuotaStoreHandle, commitQuotaStore, commitSynchronousLevel, quotaStorePath, quotaStoreSynchronousForTests,
+  checkpointQuotaStore, closeQuotaStoreHandle, commitQuotaStore, commitSynchronousLevel, quotaStorePath, quotaStoreSynchronousForTests, wipeQuotaStore,
   type QuotaStoreChanges,
 } from "../../src/codex/quota-store";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -36,10 +36,21 @@ describe("quota store write durability", () => {
     expect(quotaStoreSynchronousForTests()).toBe(1);
   });
 
-  test("only the import commit asks for a synced log; saves and a clear-all do not", () => {
+  test("only the import and a clear-all ask for a synced log; ordinary saves do not", () => {
     expect(commitSynchronousLevel(imported())).toBe("FULL");
     expect(commitSynchronousLevel(owned())).toBe("NORMAL");
-    expect(commitSynchronousLevel({ ...base, replaceAll: true, expectStoreId: "store-a" })).toBe("NORMAL");
+    // A full-state save carries rows, so it is an ordinary save; a replaceAll with no rows is a clear-all.
+    expect(commitSynchronousLevel({ ...base, replaceAll: true, expectStoreId: "store-a", quotaUpserts: owned().quotaUpserts })).toBe("NORMAL");
+  });
+
+  test("a clear-all commit and the wipe op both ask for a synced log, and leave the handle NORMAL", () => {
+    expect(commitSynchronousLevel({ ...base, replaceAll: true, expectStoreId: "store-a" })).toBe("FULL");
+    expect(commitSynchronousLevel({ ...base, replaceAll: true, identity: { storeId: "store-b", generation: 1 } })).toBe("FULL");
+    commitQuotaStore(home, imported());
+    commitQuotaStore(home, { ...base, replaceAll: true, expectStoreId: "store-a" });
+    expect(quotaStoreSynchronousForTests()).toBe(1);
+    expect(wipeQuotaStore(home)).toBeNumber();
+    expect(quotaStoreSynchronousForTests()).toBe(1);
   });
 
   test("a completed checkpoint reports the commit sequence it covered", () => {
