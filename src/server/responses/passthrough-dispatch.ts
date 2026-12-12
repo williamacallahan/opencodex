@@ -1715,8 +1715,7 @@ export async function preparePassthroughExchange(
     const preflightBody = !streamPreflightEligible || typeof inspectedBody !== "string" ? inspectedBody : parseOutboundRequestBody(inspectedBody);
     const carriesEncryptedFunctionOutput = streamPreflightEligible && outboundResponsesBodyCarriesEncryptedFunctionOutput(preflightBody);
     const carriesOpaqueBlob = streamPreflightEligible && outboundResponsesBodyCarriesOpaqueBlob(preflightBody);
-    const streamedFunctionOutputCandidate = streamPreflightEligible
-      && (carriesEncryptedFunctionOutput || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamCandidate(parsed, carriesOpaqueBlob)));
+    const streamedFunctionOutputCandidate = streamPreflightEligible && (carriesEncryptedFunctionOutput || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamCandidate(parsed, carriesOpaqueBlob)));
     if (streamedFunctionOutputCandidate) {
       const preflightLog: RequestLogContext = { model: logCtx.model, provider: logCtx.provider };
       const preflight = await preflightComboStreamResponse(upstreamResponse, preflightLog,
