@@ -1425,9 +1425,16 @@ export async function flushQuotaPersistence(boundMs = QUOTA_FLUSH_BOUND_MS, forc
   }
   if (!quotaSqliteEnabled()) return boundedSettle(persistWrite, boundMs);
   // With the store on, a final save that was not acknowledged is reported, never passed off as success.
-  const acknowledged = await boundedAcknowledge(persistWrite, Math.max(boundMs, QUOTA_STORE_SHUTDOWN_BOUND_MS));
+  const storeBoundMs = Math.max(boundMs, QUOTA_STORE_SHUTDOWN_BOUND_MS);
+  let acknowledged = await boundedAcknowledge(persistWrite, storeBoundMs);
   // A shutdown with the marker still owed makes one last attempt, so the next start loads instead of holding.
-  if (markerWritePending && quotaSqliteAuthority()) landPendingMarker(getConfigDir());
+  // Landing it queues the clear-all wipe and a whole-state save: both run now and are awaited, because the
+  // process exits next and a wipe without the save after it would lose what was learned since the clear.
+  if (markerWritePending && quotaSqliteAuthority() && landPendingMarker(getConfigDir())) {
+    if (persistTimer) clearTimeout(persistTimer);
+    pendingPersistFire?.();
+    acknowledged = await boundedAcknowledge(persistWrite, storeBoundMs);
+  }
   if (acknowledged && quotaSqliteAuthority() && ownedStore && !exportedToJson && !markerWritePending) writeHighWaterNow(getConfigDir());
   if (!acknowledged || persistFailures > 0) {
     const reason = acknowledged ? "the commit failed" : "the commit was not acknowledged in time";

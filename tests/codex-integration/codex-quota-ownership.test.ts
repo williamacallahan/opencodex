@@ -583,3 +583,27 @@ describe("Codex quota ownership: owed marker follow-ups", () => {
     expect(marker()).toMatchObject({ owner: "sqlite", store_id: meta("store_id") });
   });
 });
+
+describe("Codex quota ownership: shutdown with a clear-all owed to the store", () => {
+  test.skipIf(process.platform === "win32")("a shutdown flush that lands the marker empties the store, then saves the lock learned after the clear", async () => {
+    quietLogs();
+    writeLegacy({ "pool-a": 42 });
+    const sync = failDirectorySync();
+    try {
+      authorityOn();
+      expect(getAccountQuota("pool-a")?.weeklyPercent).toBe(42);
+      await flushNow();
+      expect(inferenceHoldActive()).toBe(true);
+      clearAccountQuota();
+      pendHardLock();
+      await settleQuotaPersistenceForTests();
+    } finally { sync.mockRestore(); }
+    await flushQuotaPersistence(2_000, true);
+    restartQuotaCacheForTests();
+    expect(getAccountQuota("pool-a")).toBeNull();
+    await settleQuotaPersistenceForTests();
+    expect(storeRows<{ n: number }>("SELECT count(*) AS n FROM quota WHERE accountId = '__main__'")[0]?.n).toBe(1);
+    expect(storeRows<{ n: number }>("SELECT count(*) AS n FROM quota WHERE accountId = 'pool-a'")[0]?.n).toBe(0);
+    expect(inferenceHoldActive()).toBe(false);
+  });
+});
