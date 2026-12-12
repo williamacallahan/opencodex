@@ -5,6 +5,8 @@ import type { QuotaStoreChanges } from "./quota-store";
 export type QuotaStoreRequest =
   | { id: number; op: "commit"; dir: string; changes: QuotaStoreChanges }
   | { id: number; op: "wipe"; dir: string }
+  /** Sync everything committed so far to the database file; the reply carries the `commit_seq` that covers, when the whole log was checkpointed. */
+  | { id: number; op: "checkpoint"; dir: string }
   /** Close the worker's write handle (a clean stop; the next commit reopens). */
   | { id: number; op: "close" }
   /** Test seam: the worker's handle open and close counts. */
@@ -12,7 +14,7 @@ export type QuotaStoreRequest =
   /** Test seam: the worker thread ends itself, as a crash or an OOM kill does, so the client's real exit path runs. */
   | { id: number; op: "exit" };
 type QuotaStoreCommand = QuotaStoreRequest extends infer R ? R extends { id: number } ? Omit<R, "id"> : never : never;
-export interface QuotaStoreReply { id: number; error?: string; /** BEGIN to COMMIT inside the worker, in milliseconds. */ commitMs?: number; handle?: { opens: number; closes: number; open: boolean } }
+export interface QuotaStoreReply { id: number; error?: string; /** BEGIN to COMMIT inside the worker, in milliseconds. */ commitMs?: number; durableCommitSeq?: number; handle?: { opens: number; closes: number; open: boolean } }
 
 /** A hung disk must not hold a flush forever; the worker is replaced and the request fails so the dirty state is retried. */
 let requestTimeoutMs = 30_000;

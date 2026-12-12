@@ -62,7 +62,7 @@ function openStore(dir: string, create: boolean): Database | undefined {
   assertPrivateSqliteSidecars(path);
   const db = new Database(path);
   try {
-    db.exec("PRAGMA busy_timeout=100; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=1000");
+    db.exec("PRAGMA busy_timeout=100; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=1000");
     db.exec(SCHEMA);
     return db;
   } catch (error) {
@@ -204,6 +204,16 @@ function failTransaction(db: Database, error: unknown): void {
   closeQuotaStoreHandle();
 }
 
+/** The import is the one commit that must survive a power loss, so it alone syncs its log. */
+export function commitSynchronousLevel(changes: QuotaStoreChanges): "FULL" | "NORMAL" {
+  return changes.identity !== undefined ? "FULL" : "NORMAL";
+}
+
+/** Test seam: the held write handle's `PRAGMA synchronous` (0 OFF, 1 NORMAL, 2 FULL), undefined with no handle. */
+export function quotaStoreSynchronousForTests(): number | undefined {
+  return writeHandle?.db.query<{ synchronous: number }, []>("PRAGMA synchronous").get()?.synchronous;
+}
+
 /**
  * One transaction: upsert changed rows, delete evictions, and stamp the migration marker in the same
  * commit, so a crash can never leave imported rows without it, or the marker without them.
@@ -212,7 +222,12 @@ function failTransaction(db: Database, error: unknown): void {
  */
 export function commitQuotaStore(dir: string, changes: QuotaStoreChanges): number {
   const db = acquireStore(dir, true)!;
+  // The handle runs synchronous=NORMAL: a commit survives a process crash but a power loss may drop the last few.
+  // The import is the one commit that must survive a power loss (the marker written after it names this store),
+  // so it alone syncs its log: FULL for this transaction, NORMAL again once it ends.
+  const durable = commitSynchronousLevel(changes) === "FULL";
   try {
+    if (durable) db.exec("PRAGMA synchronous=FULL");
     const startedAt = performance.now();
     db.exec("BEGIN IMMEDIATE");
     if (changes.expectStoreId !== undefined && readIdentityMeta(db).storeId !== changes.expectStoreId)
@@ -236,7 +251,33 @@ export function commitQuotaStore(dir: string, changes: QuotaStoreChanges): numbe
       insertSample.run(row.accountId, row.historyIdentity, row.observedAt, row.seq, row.source, row.credentialGeneration, row.windowsJson);
     if (userVersion(db) < MIGRATED_USER_VERSION) db.exec(`PRAGMA user_version = ${MIGRATED_USER_VERSION}`);
     db.exec("COMMIT");
-    return performance.now() - startedAt;
+    const elapsed = performance.now() - startedAt;
+    if (durable) db.exec("PRAGMA synchronous=NORMAL");
+    return elapsed;
+  } catch (error) {
+    failTransaction(db, error);
+    if (durable) { try { db.exec("PRAGMA synchronous=NORMAL"); } catch { /* the handle was dropped */ } }
+    throw error;
+  }
+}
+
+/**
+ * Make every commit so far durable on the database file and report the highest `commit_seq` that covers.
+ *
+ * `PRAGMA wal_checkpoint(PASSIVE)` syncs the log, copies its frames into the database file and syncs that file
+ * (the handle is not `synchronous=OFF`). The sequence is read BEFORE the checkpoint, so it can only be at or
+ * behind what the checkpoint covered, and it is returned only when the checkpoint reports the whole log
+ * checkpointed (`busy = 0`, `log = checkpointed`). A reader holding the log, a busy lock or an unreadable
+ * sequence returns undefined and the caller keeps its previous mark. Undefined too when no database exists.
+ */
+export function checkpointQuotaStore(dir: string): number | undefined {
+  const db = acquireStore(dir, false);
+  if (!db) return undefined;
+  try {
+    const seq = Number(db.query<{ value: string }, []>("SELECT value FROM meta WHERE name = 'commit_seq'").get()?.value);
+    const result = db.query<{ busy: number; log: number; checkpointed: number }, []>("PRAGMA wal_checkpoint(PASSIVE)").get();
+    if (!result || !Number.isSafeInteger(seq) || result.busy !== 0 || result.log < 0 || result.log !== result.checkpointed) return undefined;
+    return seq;
   } catch (error) {
     failTransaction(db, error);
     throw error;

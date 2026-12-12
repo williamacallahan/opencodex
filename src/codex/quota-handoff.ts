@@ -82,7 +82,7 @@ export function writeHighWater(dir: string, storeId: string, commitSeq: number):
 }
 
 export interface HighWaterTarget { storeId: string; commitSeq: number }
-export interface HighWaterOutcome { onWritten: () => void; onFailed: (error: unknown) => void }
+export interface HighWaterOutcome { onWritten?: () => void; onFailed: (error: unknown) => void }
 
 let highWaterInFlight: Promise<void> | undefined;
 /** Every write still running, superseded ones included: a superseded write is still unlinking its temp file. */
@@ -106,7 +106,7 @@ export function scheduleHighWater(dir: string, current: () => HighWaterTarget | 
   if (windowsHardeningApplies()) {
     const target = current();
     if (!target) return;
-    try { writeHighWater(dir, target.storeId, target.commitSeq); outcome.onWritten(); } catch (error) { outcome.onFailed(error); }
+    try { writeHighWater(dir, target.storeId, target.commitSeq); outcome.onWritten?.(); } catch (error) { outcome.onFailed(error); }
     return;
   }
   if (highWaterInFlight) { highWaterRerun = true; return; }
@@ -121,7 +121,7 @@ export function scheduleHighWater(dir: string, current: () => HighWaterTarget | 
       undefined,
       { durable: true, atomicSyncRename: true, ownershipRoot: dir, shouldCommit: () => epoch === highWaterEpoch },
     ).then(
-      () => { if (epoch === highWaterEpoch) outcome.onWritten(); },
+      () => { if (epoch === highWaterEpoch) outcome.onWritten?.(); },
       (error: unknown) => { if (epoch === highWaterEpoch) outcome.onFailed(error); },
     ).then(() => {
       highWaterWrites.delete(mine);

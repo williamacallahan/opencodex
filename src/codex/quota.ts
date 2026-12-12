@@ -110,7 +110,7 @@ function codexQuotaPersistSignature(
   ]);
 }
 /** Test seam: wait for a fired persistence callback's admitted write. */
-export function settleQuotaPersistenceForTests(): Promise<void> { return persistWrite.then(settleHighWater); }
+export function settleQuotaPersistenceForTests(): Promise<void> { return persistWrite.then(() => highWaterCheckpointRun).then(settleHighWater); }
 
 /**
  * Seconds/milliseconds split for a stored reset instant: below it the value is Unix seconds,
@@ -898,7 +898,11 @@ let startupCommitAcknowledged = false;
 let hydrationStartedAt: number | undefined;
 
 /** The store this process loaded or is importing into; every authority commit names its identity. `commitSeq` counts acknowledged commits. */
-let ownedStore: { storeId: string; generation: number; commitSeq: number } | undefined;
+/**
+ * `commitSeq` counts acknowledged commits; `durableCommitSeq` is the highest one a completed checkpoint (or the
+ * import's FULL commit) proved on the database file. Only the latter may reach the high-water mark.
+ */
+let ownedStore: { storeId: string; generation: number; commitSeq: number; durableCommitSeq?: number } | undefined;
 /** The import's commit has not been acknowledged yet: it stamps the identity. */
 let importMarkerPending = false;
 /** The import committed but its marker is not durable yet: saves stay paused and the write is retried in place. */
@@ -909,7 +913,10 @@ let clearAfterMarker = false;
 /** An export failed part way: the hold stays, but the operator may repeat the action. */
 let exportRetryable = false;
 let exportInFlight: Promise<QuotaHandoffResult> | undefined;
-let highWaterWrittenAt: number | undefined;
+/** When the last durability checkpoint for the mark was requested; spaces them by the mark's interval. */
+let highWaterCheckpointAt: number | undefined;
+let highWaterCheckpointInFlight = false;
+let highWaterCheckpointRun: Promise<void> = Promise.resolve();
 /** Ownership the marker and the database do not settle (or an export that ended this process's authority). */
 let ownershipHold: string | undefined;
 let ownershipHoldLoggedAt: number | undefined;
@@ -1211,15 +1218,44 @@ function collectQuotaChanges(now = Date.now()): QuotaStoreChanges {
 }
 
 /** An owned commit was acknowledged: count it, and keep the high-water mark outside the database current. */
-function noteOwnedCommit(dir: string): void {
+function noteOwnedCommit(dir: string, durable: boolean): void {
   if (!ownedStore) return;
   ownedStore.commitSeq += 1;
+  // The import commit synced its log (FULL), so it is already on disk; every other commit is not until a checkpoint says so.
+  if (durable) ownedStore.durableCommitSeq = ownedStore.commitSeq;
   const now = performance.now();
-  if (highWaterWrittenAt !== undefined && now - highWaterWrittenAt < HIGH_WATER_INTERVAL_MS) return;
-  scheduleHighWater(dir, () => ownedStore && { storeId: ownedStore.storeId, commitSeq: ownedStore.commitSeq }, {
-    onWritten: () => { highWaterWrittenAt = performance.now(); },
-    onFailed: warnHighWaterNotWritten,
-  });
+  if (highWaterCheckpointAt !== undefined && now - highWaterCheckpointAt < HIGH_WATER_INTERVAL_MS) return;
+  if (!durable) { requestDurableHighWater(dir); return; }
+  scheduleDurableHighWater(dir);
+}
+
+function scheduleDurableHighWater(dir: string): void {
+  highWaterCheckpointAt = performance.now();
+  scheduleHighWater(dir, currentDurableHighWater, { onFailed: warnHighWaterNotWritten });
+}
+
+function currentDurableHighWater(): { storeId: string; commitSeq: number } | undefined {
+  return ownedStore?.durableCommitSeq === undefined ? undefined : { storeId: ownedStore.storeId, commitSeq: ownedStore.durableCommitSeq };
+}
+
+/**
+ * The mark is written from the sequence a checkpoint proved durable, never from the acknowledged count: under
+ * synchronous=NORMAL a power loss can drop commits the count already includes, which would leave the mark
+ * ahead of the database and read as a restored backup. A checkpoint that does not cover the whole log keeps the previous mark.
+ * Runs on the store's worker beside the commits, off the acknowledgement path.
+ */
+function requestDurableHighWater(dir: string): Promise<void> {
+  if (highWaterCheckpointInFlight) return Promise.resolve();
+  const store = ownedStore;
+  if (!store) return Promise.resolve();
+  highWaterCheckpointInFlight = true;
+  highWaterCheckpointAt = performance.now();
+  highWaterCheckpointRun = runQuotaStoreRequest({ op: "checkpoint", dir }).then((reply) => {
+    if (reply.durableCommitSeq === undefined || ownedStore !== store) return;
+    store.durableCommitSeq = Math.max(store.durableCommitSeq ?? 0, reply.durableCommitSeq);
+    scheduleDurableHighWater(dir);
+  }).catch(warnHighWaterNotWritten).finally(() => { highWaterCheckpointInFlight = false; });
+  return highWaterCheckpointRun;
 }
 
 function warnHighWaterNotWritten(error: unknown): void {
@@ -1230,8 +1266,10 @@ function warnHighWaterNotWritten(error: unknown): void {
 /** Synchronous, for the owner marker's landing and shutdown, where the caller needs the mark on disk before it continues. */
 function writeHighWaterNow(dir: string): void {
   if (!ownedStore) return;
+  const target = currentDurableHighWater();
+  if (!target) return;
   supersedeHighWater();
-  try { writeHighWater(dir, ownedStore.storeId, ownedStore.commitSeq); highWaterWrittenAt = performance.now(); } catch (error) {
+  try { writeHighWater(dir, target.storeId, target.commitSeq); } catch (error) {
     warnHighWaterNotWritten(error);
   }
 }
@@ -1332,7 +1370,7 @@ function schedulePersistAccountQuotas(minDelayMs = 0): void {
               importMarkerPending = false;
               markerWritePending = true;
             }
-            if (changes.identity || changes.expectStoreId !== undefined) noteOwnedCommit(dir);
+            if (changes.identity || changes.expectStoreId !== undefined) noteOwnedCommit(dir, changes.identity !== undefined);
             if (markerWritePending && !writePendingMarker(dir)) throw new Error("the import committed but its ownership marker could not be written");
             if (changes.replaceAll && generation === persistGeneration) {
               if (!startupCommitAcknowledged && quotaSqliteAuthority() && hydrationStartedAt !== undefined)
@@ -1444,7 +1482,15 @@ export async function flushQuotaPersistence(boundMs = QUOTA_FLUSH_BOUND_MS, forc
     pendingPersistFire?.();
     acknowledged = await boundedAcknowledge(persistWrite, storeBoundMs);
   }
-  if (acknowledged && quotaSqliteAuthority() && ownedStore && !exportedToJson && !markerWritePending) writeHighWaterNow(getConfigDir());
+  if (acknowledged && quotaSqliteAuthority() && ownedStore && !exportedToJson && !markerWritePending) {
+    // Prove the last commits durable first, then write the mark from that proof.
+    const dir = getConfigDir();
+    highWaterCheckpointInFlight = false;
+    await boundedSettle(runQuotaStoreRequest({ op: "checkpoint", dir }).then((reply) => {
+      if (reply.durableCommitSeq !== undefined && ownedStore) ownedStore.durableCommitSeq = Math.max(ownedStore.durableCommitSeq ?? 0, reply.durableCommitSeq);
+    }, warnHighWaterNotWritten), boundMs);
+    writeHighWaterNow(dir);
+  }
   // An async high-water write still running (a superseded one is unlinking its temp) must finish before exit, or it leaves a temp file behind.
   await boundedSettle(settleHighWater(), boundMs);
   // The last commit is in: closing the write handle checkpoints the log, so the next start reads a settled database.
@@ -1475,7 +1521,8 @@ export function restartQuotaCacheForTests(): void {
   markerRetryTimer = null;
   exportRetryable = false;
   exportInFlight = undefined;
-  highWaterWrittenAt = undefined;
+  highWaterCheckpointAt = undefined;
+  highWaterCheckpointInFlight = false;
   supersedeHighWater();
   ownershipHold = undefined;
   ownershipHoldLoggedAt = undefined;
@@ -1617,7 +1664,7 @@ async function clearOwnedStore(dir: string): Promise<void> {
   const identity = newStoreIdentity();
   await wipeQuotaStoreWithRetry({ op: "commit", dir, changes: { ...empty, identity } });
   // The identity is committed: the marker is owed, with the same hold and in-place retry as an import's.
-  ownedStore = { ...identity, commitSeq: 1 };
+  ownedStore = { ...identity, commitSeq: 1, durableCommitSeq: 1 };
   importMarkerPending = false;
   markerWritePending = true;
   writePendingMarker(dir);

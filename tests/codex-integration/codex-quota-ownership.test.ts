@@ -473,6 +473,28 @@ describe("Codex quota ownership: review hardening", () => {
     expect(heldLogs(logs.error)[0]?.[0]).toContain("high-water");
   });
 
+  test("the high-water mark follows the checkpointed commit sequence, never the acknowledged count", async () => {
+    await firstEnable();
+    const mark = (): number => readJson("codex-quota-highwater.json").commit_seq;
+    expect(mark()).toBe(1);
+    // A reader holding an old snapshot keeps the checkpoint short of the new commits.
+    const reader = new Database(join(home, STORE), { readonly: true });
+    reader.exec("BEGIN");
+    reader.query("SELECT count(*) FROM quota").get();
+    try {
+      advance(40_000);
+      setAccountQuotaFromParsed("pool-b", { weeklyPercent: 8 });
+      await flushNow();
+      expect(meta("commit_seq")).toBe("2");
+      expect(mark()).toBe(1);
+    } finally { reader.exec("ROLLBACK"); reader.close(); }
+    advance(40_000);
+    setAccountQuotaFromParsed("pool-c", { weeklyPercent: 9 });
+    await flushNow();
+    expect(meta("commit_seq")).toBe("3");
+    expect(mark()).toBe(3);
+  });
+
   test("a -wal file left without its database is held and never adopted by a new database", async () => {
     const logs = quietLogs();
     await firstEnable();

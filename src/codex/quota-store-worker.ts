@@ -1,4 +1,4 @@
-import { closeQuotaStoreHandle, commitQuotaStore, quotaStoreHandleStatsForTests, wipeQuotaStore } from "./quota-store";
+import { checkpointQuotaStore, closeQuotaStoreHandle, commitQuotaStore, quotaStoreHandleStatsForTests, wipeQuotaStore } from "./quota-store";
 import type { QuotaStoreReply, QuotaStoreRequest } from "./quota-store-client";
 
 declare const self: Worker;
@@ -14,6 +14,10 @@ self.onmessage = (event: MessageEvent<QuotaStoreRequest>) => {
     else if (request.op === "wipe") {
       const commitMs = wipeQuotaStore(request.dir);
       reply = commitMs === undefined ? { id: request.id } : { id: request.id, commitMs };
+    }
+    else if (request.op === "checkpoint") {
+      const durableCommitSeq = checkpointQuotaStore(request.dir);
+      reply = durableCommitSeq === undefined ? { id: request.id } : { id: request.id, durableCommitSeq };
     }
     else if (request.op === "close") { closeQuotaStoreHandle(); reply = { id: request.id }; }
     else reply = { id: request.id, handle: quotaStoreHandleStatsForTests() };
