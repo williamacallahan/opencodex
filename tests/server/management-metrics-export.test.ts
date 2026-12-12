@@ -507,6 +507,7 @@ describe("request metrics aggregation", () => {
       + RESPONSE_STATE_LOCATIONS.length * 2
       + RESPONSE_SPILL_OUTCOMES.length
       + STORAGE_WRITE_STORES.length * perHistogram(STORAGE_WRITE_DURATION_BUCKETS_SECONDS)
+      + perHistogram(STORAGE_WRITE_DURATION_BUCKETS_SECONDS) // the quota store commit-time series
       + STORAGE_WRITE_STORES.length
       + POOL_METRIC_NAMES.length * POOL_ACCOUNT_STATES.length
       + 1,
