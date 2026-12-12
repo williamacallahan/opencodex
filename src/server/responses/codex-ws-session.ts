@@ -52,7 +52,7 @@ export class CodexWsSession {
 
   constructor(url: string, headers: Record<string, string>, readonly retainable = false,
     private readonly changed: () => void = () => {}, proxy?: string) {
-    this.socket = new WebSocket(url, { headers, ...(proxy ? { proxy } : {}) } as unknown as string[]);
+    this.socket = new WebSocket(url, { headers, perMessageDeflate: false, ...(proxy ? { proxy } : {}) } as unknown as string[]);
     this.socket.addEventListener("handshake", this.onHandshake);
     this.socket.addEventListener("open", this.onOpen);
     this.socket.addEventListener("message", this.onIdleMessage);

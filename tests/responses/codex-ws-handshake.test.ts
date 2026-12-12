@@ -38,17 +38,20 @@ async function withLoopback(
   run: (fixture: {
     next(hold?: boolean): Promise<{ response: Response; events: EventPayload[]; body: string }>;
     connections(): number;
+    extensions(): string | null | undefined;
     creates: Record<string, unknown>[];
     quotas: Headers[];
   }) => Promise<void>,
 ) {
   let connections = 0;
+  let extensions: string | null | undefined;
   let fallbacks = 0;
   const creates: Record<string, unknown>[] = [];
   const quotas: Headers[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     fetch(req, server) {
+      extensions = req.headers.get("sec-websocket-extensions");
       if (server.upgrade(req, { headers: new Headers(headers) })) return;
       return new Response(null, { status: 400 });
     },
@@ -69,7 +72,7 @@ async function withLoopback(
   const session = new CodexWsSession(`ws://127.0.0.1:${server.port}`, request().prepared.headers, true);
   try {
     await run({
-      connections: () => connections, creates, quotas,
+      connections: () => connections, extensions: () => extensions, creates, quotas,
       async next(hold = false) {
         expect(session.reserve()).toBe(true);
         const { init, prepared } = request();
@@ -94,6 +97,13 @@ async function withLoopback(
     await server.stop(true);
   }
 }
+
+test("upstream handshake does not offer permessage-deflate", async () => {
+  await withLoopback({}, () => ({}), async fixture => {
+    await fixture.next();
+    expect(fixture.extensions()).toBeNull();
+  });
+});
 
 test("upgrade-only reasoning inclusion survives both first and reused exchanges", async () => {
   await withLoopback({ "x-reasoning-included": "true" }, () => ({}), async fixture => {
