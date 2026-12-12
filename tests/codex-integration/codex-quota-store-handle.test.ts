@@ -85,15 +85,18 @@ describe("Codex quota store write handle", () => {
 
   test("the worker keeps one handle across commits, closes it on request, reopens after, and a respawned worker starts without one", async () => {
     const commit = (percent: number) => runQuotaStoreRequest({ op: "commit", dir: home, changes: percent === 1 ? importing("c".repeat(32)) : owned("c".repeat(32), percent) });
+    // The worker may be shared with earlier tests of the same process: measure from a closed handle.
+    await runQuotaStoreRequest({ op: "close" });
+    const base = (await runQuotaStoreRequest({ op: "stats" })).handle!;
     const countBefore = snapshotRuntimeTelemetryCounters().quotaStoreCommitDuration.count;
     for (let percent = 1; percent <= 12; percent += 1) await commit(percent);
-    expect((await runQuotaStoreRequest({ op: "stats" })).handle).toMatchObject({ opens: 1, open: true });
+    expect((await runQuotaStoreRequest({ op: "stats" })).handle).toMatchObject({ opens: base.opens + 1, open: true });
     // The in-worker commit time is its own series: one observation per commit.
     expect(snapshotRuntimeTelemetryCounters().quotaStoreCommitDuration.count - countBefore).toBe(12);
     await runQuotaStoreRequest({ op: "close" });
-    expect((await runQuotaStoreRequest({ op: "stats" })).handle).toMatchObject({ opens: 1, closes: 1, open: false });
+    expect((await runQuotaStoreRequest({ op: "stats" })).handle).toMatchObject({ opens: base.opens + 1, closes: base.closes + 1, open: false });
     await commit(13);
-    expect((await runQuotaStoreRequest({ op: "stats" })).handle).toMatchObject({ opens: 2, open: true });
+    expect((await runQuotaStoreRequest({ op: "stats" })).handle).toMatchObject({ opens: base.opens + 2, open: true });
     await runQuotaStoreRequest({ op: "exit" }).catch(() => undefined);
     expect((await runQuotaStoreRequest({ op: "stats" })).handle).toMatchObject({ opens: 0, open: false });
     await commit(14);
