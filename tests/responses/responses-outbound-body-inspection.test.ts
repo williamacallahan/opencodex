@@ -48,11 +48,12 @@ describe("the outbound body predicates give one answer for the parsed snapshot a
       expect(outboundResponsesBodyCarriesEncryptedFunctionOutput(snapshot)).toBe(outboundResponsesBodyCarriesEncryptedFunctionOutput(text));
       expect(outboundResponsesBodyCarriesOpaqueBlob(snapshot)).toBe(outboundResponsesBodyCarriesOpaqueBlob(text));
       for (const strip of [undefined, false, true]) {
-        expect(retainedReasoningStreamCandidate(parsedRequest(strip), snapshot)).toBe(retainedReasoningStreamCandidate(parsedRequest(strip), text));
+        expect(retainedReasoningStreamCandidate(parsedRequest(strip), outboundResponsesBodyCarriesOpaqueBlob(snapshot)))
+          .toBe(retainedReasoningStreamCandidate(parsedRequest(strip), outboundResponsesBodyCarriesOpaqueBlob(text)));
         const viaSnapshot = logContext();
         const viaText = logContext();
-        expect(retainedReasoningStreamRejection(rejection, parsedRequest(strip), snapshot, viaSnapshot)).toBe(
-          retainedReasoningStreamRejection(rejection, parsedRequest(strip), text, viaText),
+        expect(retainedReasoningStreamRejection(rejection, parsedRequest(strip), outboundResponsesBodyCarriesOpaqueBlob(snapshot), viaSnapshot)).toBe(
+          retainedReasoningStreamRejection(rejection, parsedRequest(strip), outboundResponsesBodyCarriesOpaqueBlob(text), viaText),
         );
         expect(viaSnapshot).toEqual(viaText);
       }
@@ -63,7 +64,7 @@ describe("the outbound body predicates give one answer for the parsed snapshot a
     const answers = (predicate: (body: string) => boolean) => new Set(bodies.map(([, text]) => predicate(text)));
     expect(answers(outboundResponsesBodyCarriesEncryptedFunctionOutput)).toEqual(new Set([true, false]));
     expect(answers(outboundResponsesBodyCarriesOpaqueBlob)).toEqual(new Set([true, false]));
-    expect(answers(text => retainedReasoningStreamCandidate(parsedRequest(), text))).toEqual(new Set([true, false]));
+    expect(answers(text => retainedReasoningStreamCandidate(parsedRequest(), outboundResponsesBodyCarriesOpaqueBlob(text)))).toEqual(new Set([true, false]));
     expect(bodies.some(([, text]) => parseOutboundRequestBody(text) === undefined)).toBe(true);
   });
 
@@ -74,7 +75,7 @@ describe("the outbound body predicates give one answer for the parsed snapshot a
     test(`an invalid_encrypted_content frame is ${expected ? "a rejection" : "not a rejection"} when the outbound body ${label}, for the snapshot and the text`, () => {
       for (const body of [parseOutboundRequestBody(text), text]) {
         const log = logContext();
-        expect(retainedReasoningStreamRejection(rejection, parsedRequest(), body, log)).toBe(expected);
+        expect(retainedReasoningStreamRejection(rejection, parsedRequest(), outboundResponsesBodyCarriesOpaqueBlob(body), log)).toBe(expected);
         expect(log.terminalHttpStatus).toBe(expected ? 400 : undefined);
       }
     });
@@ -82,7 +83,7 @@ describe("the outbound body predicates give one answer for the parsed snapshot a
 
   test("a stripped reasoning request is never a rejection, whatever the body carries", () => {
     const log = logContext();
-    expect(retainedReasoningStreamRejection(rejection, parsedRequest(true), parseOutboundRequestBody(reasoningBody), log)).toBe(false);
+    expect(retainedReasoningStreamRejection(rejection, parsedRequest(true), outboundResponsesBodyCarriesOpaqueBlob(parseOutboundRequestBody(reasoningBody)), log)).toBe(false);
     expect(log.terminalHttpStatus).toBeUndefined();
   });
 });

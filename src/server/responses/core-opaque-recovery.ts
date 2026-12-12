@@ -336,11 +336,10 @@ export function isSelfIdentifiedOpaqueBlobRejection(bodyText: string): boolean {
  * inspects its bounded zero-output prelude even when a restored thread has no serving record;
  * successful native ciphertext remains unchanged and blobless turns do not gain inspection.
  */
-export function retainedReasoningStreamCandidate(parsed: OcxParsedRequest, outboundBody: InspectedOutboundBody): boolean {
+export function retainedReasoningStreamCandidate(parsed: OcxParsedRequest, outboundCarriesOpaqueBlob: boolean): boolean {
   // A restored thread has no process-local serving record. Inspect its actual outbound
   // opaque state too; only an explicit zero-output rejection can authorize the rebuild.
-  return parsed._stripReasoningEncryptedContent !== true
-    && outboundResponsesBodyCarriesOpaqueBlob(outboundBody);
+  return parsed._stripReasoningEncryptedContent !== true && outboundCarriesOpaqueBlob;
 }
 
 /**
@@ -350,11 +349,11 @@ export function retainedReasoningStreamCandidate(parsed: OcxParsedRequest, outbo
 export function retainedReasoningStreamRejection(
   payload: unknown,
   parsed: OcxParsedRequest,
-  outboundBody: InspectedOutboundBody,
+  outboundCarriesOpaqueBlob: boolean,
   preflightLog: RequestLogContext,
 ): boolean {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
-  if (!retainedReasoningStreamCandidate(parsed, outboundBody)) return false;
+  if (!retainedReasoningStreamCandidate(parsed, outboundCarriesOpaqueBlob)) return false;
   const { type, response } = payload as { type?: unknown; response?: { error?: unknown } };
   if (type !== "error" && type !== "response.failed") return false;
   const envelope = type === "error" ? payload : { error: response?.error };

@@ -165,7 +165,7 @@ import {
   type OpaqueBlobRecoveryGuard,
   attemptOpaqueBlobRecovery,
   isEncryptedFunctionOutputRejection, retainedReasoningStreamCandidate, retainedReasoningStreamRejection,
-  outboundResponsesBodyCarriesEncryptedFunctionOutput,
+  outboundResponsesBodyCarriesEncryptedFunctionOutput, outboundResponsesBodyCarriesOpaqueBlob,
   resetStreamedOpaqueBlobLogContext,
   consoleGoUploadRejectionBody,
   CONSOLE_GO_UPLOAD_RETRY_DELAY_MS,
@@ -1706,12 +1706,16 @@ export async function preparePassthroughExchange(
     const recoveryContentType = upstreamResponse.headers.get("content-type")?.toLowerCase() ?? "";
     // Reuse the detached snapshot of the physical send, never the mutable input draft.
     const inspectedBody = request.body === inspectedWireText ? (outboundRequestBody ?? request.wireBodyObject ?? request.body) : request.body;
-    const streamedFunctionOutputCandidate = upstreamResponse.ok
+    const streamPreflightEligible = upstreamResponse.ok
       && !!upstreamResponse.body
       && (recoveryContentType.includes("text/event-stream") || (!recoveryContentType && upstreamRequestsStream))
       && !opaqueBlobRecoveryGuard.attempted
-      && !configuredTransientSendBudgetExhausted()
-      && (outboundResponsesBodyCarriesEncryptedFunctionOutput(inspectedBody) || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamCandidate(parsed, inspectedBody)));
+      && !configuredTransientSendBudgetExhausted();
+    // Parse the physical body once for this attempt; the stream callback below reuses only the two answers.
+    const preflightBody = !streamPreflightEligible || typeof inspectedBody !== "string" ? inspectedBody : parseOutboundRequestBody(inspectedBody);
+    const carriesEncryptedFunctionOutput = streamPreflightEligible && outboundResponsesBodyCarriesEncryptedFunctionOutput(preflightBody);
+    const carriesOpaqueBlob = streamPreflightEligible && outboundResponsesBodyCarriesOpaqueBlob(preflightBody);
+    const streamedFunctionOutputCandidate = streamPreflightEligible && (carriesEncryptedFunctionOutput || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamCandidate(parsed, carriesOpaqueBlob)));
     if (streamedFunctionOutputCandidate) {
       const preflightLog: RequestLogContext = { model: logCtx.model, provider: logCtx.provider };
       const preflight = await preflightComboStreamResponse(upstreamResponse, preflightLog,
@@ -1724,7 +1728,7 @@ export async function preparePassthroughExchange(
           // intentionally understands only Responses error/message fields. Preserve only this
           // exact identity so the projected 502 can enter the existing single-shot recovery.
           if (decryptRejection) preflightLog.upstreamError = ENCRYPTED_FUNCTION_OUTPUT_REJECTION;
-          return decryptRejection || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamRejection(payload, parsed, inspectedBody, preflightLog));
+          return decryptRejection || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamRejection(payload, parsed, carriesOpaqueBlob, preflightLog));
         }, {
           allowMissingContentType: !recoveryContentType && upstreamRequestsStream,
           replayReadErrors: true,
