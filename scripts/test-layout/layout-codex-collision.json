@@ -46,6 +46,7 @@
   "codex-quota-store-handle.test.ts": "codex-integration",
   "codex-quota-ownership.test.ts": "codex-integration",
   "codex-quota-shutdown-flush.test.ts": "codex-integration",
+  "codex-quota-highwater-async.test.ts": "codex-integration",
   "codex-sync-user-edits.test.ts": "codex-integration",
   "codex-stored-main-duplicate.test.ts": "codex-integration",
   "codex-account-slot-identity.test.ts": "codex-integration",

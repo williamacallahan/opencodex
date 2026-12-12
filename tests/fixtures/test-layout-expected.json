@@ -95,6 +95,7 @@
     "codex-quota-store-handle.test.ts": "codex-integration",
     "codex-quota-ownership.test.ts": "codex-integration",
     "codex-quota-shutdown-flush.test.ts": "codex-integration",
+    "codex-quota-highwater-async.test.ts": "codex-integration",
     "codex-quota-weekly-rollover.test.ts": "codex-integration",
     "bridge-terminal-refusal.test.ts": "adapters",
     "codex-cli-windows-child.test.ts": "codex-integration",
