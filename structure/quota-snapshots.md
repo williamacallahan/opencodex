@@ -1,7 +1,7 @@
 # Account Quota Snapshots
 
 `src/codex/quota.ts` and `src/providers/account-quota-disk.ts` persist last-known account
-quotas for restart recovery. The handoff marker, snapshot shapes, and bounded legacy-file reads live in
+quotas for restart recovery. The ownership marker, snapshot shapes, and bounded legacy-file reads live in
 `src/codex/quota-handoff.ts`; WHAM usage parsing lives in `src/codex/quota-wham-parse.ts`. The Codex snapshot is the JSON file `codex-quota-cache.json`, the only read authority. With
 `OPENCODEX_QUOTA_SQLITE=1` a shadow copy is also written to `codex-quota.sqlite`
 (`src/codex/quota-store.ts`: WAL, `synchronous=FULL`, the private-file and sidecar protections of
@@ -16,28 +16,47 @@ changed plus the history inserts and evictions `CodexQuotaHistory`
 write; after a request timeout the worker is terminated and no replacement is spawned until the old
 one has exited, and memory keeps serving meanwhile. Unset, no database or worker exists.
 With `OPENCODEX_QUOTA_SQLITE_AUTHORITY=1` as well (a second default-off switch, effective only with
-the first) the store is the read and write authority, and ownership moves between the two stores
-through a durable handoff, never by timestamps. A sidecar `codex-quota-handoff.json`
-(`{owner, epoch}`, written with fsync of the file and its directory) names the owner, and the store's
-`meta.handoff` row repeats it from inside the commit. While the owner is not `sqlite`, an authority
-start imports the complete JSON exactly once (rows the JSON lacks are removed; the first commit
-replaces the store whole and records `sqlite:<epoch>`), and the sidecar flips to `sqlite` only after
-that commit is acknowledged, so a crash before it imports again and after it never. The JSON is
-never written afterwards. Starting with authority off while the owner is `sqlite` exports the
-committed store to the JSON once, then flips the sidecar to `json` and mirrors it in meta; the next
-authority start imports the JSON written since. Both directions are also operator actions through
-`POST /api/codex-auth/quota/handoff` (`{"action":"export"|"reimport"}`, serialized behind pending
-store writes, `runQuotaHandoffAction` in `src/codex/quota.ts`): `export` before a downgrade writes the
-committed store to the JSON durably, flips the sidecar to `json` and stops this process acting as
-authority (an image from before the handoff ignores the sidecar and reads the JSON, so the JSON must
-be current first); `reimport` hands ownership back to the JSON so the next authority start imports it
-once. A missing owner store keeps hydration retrying without writing, and a failed export is retried
-with a capped backoff while neither store is written; both hold the hard-lock routes.
+the first) the store is the read and write authority. Ownership moves one way, by an explicit
+marker and the database's own identity, never by timestamps (`src/codex/quota-handoff.ts`). The
+marker is `codex-quota-handoff.json` (`{owner, store_id, generation}`, written with fsync of the
+file and its directory, and a failed directory sync fails the write). States: `json` (the switches
+off, byte-identical to the behavior before the store) and `sqlite`. The only automatic transition
+is JSON to SQLite, once: the first start with authority on and no database identity imports the
+JSON snapshot in one transaction that also stamps a random 128-bit `store_id` and `generation = 1`
+into the store's `meta` table, and only after that commit is acknowledged writes the marker. A
+failed marker write aborts the process into the held state. There is no automatic return to the
+JSON, no re-import, and no epoch, mtime, or "marker accepts the database" window. With a marker
+naming `sqlite`, the store loads only when its `store_id` equals the marker's and its `generation`
+is at least the marker's; every later commit is refused unless the store still carries that
+`store_id`. Anything else is ambiguity: a missing, empty, or replaced database, a missing identity,
+a different `store_id`, an older generation, an unreadable or malformed marker, a database that
+carries an identity but no marker (a crash between the import and the marker), a marker naming
+`sqlite` while authority is off (the JSON is stale), and authority on over a marker naming `json`.
+Ambiguity never writes either store and never picks a side: inference admission and readiness stay
+held (`src/lib/inference-hold.ts`; routes answer the retryable `server_restarting` 503;
+`getMainAccountHardLockStatus` reports the existing blocked state), the exact reason is logged once
+a minute (`quota ownership is held: ...`), and each log line also increments
+`opencodex_storage_write_failures_total{store="quota"}`, so an alert on that rate fires while the
+hold lasts. The hold is re-evaluated every five seconds, so an operator repair (restoring the
+matching database, or removing a stray marker and database to start over) takes effect without
+a restart; fresh main-account observations never lift it.
+The only way back to the JSON is the operator's `POST /api/codex-auth/quota/handoff`
+`{"action":"export"}` (`runQuotaHandoffAction` in `src/codex/quota.ts`): it pauses every store
+write (a save already in flight finishes or fails and is never dropped; a failed one is still in
+memory), writes the hydrated in-memory state, pending hard locks included, to the legacy JSON
+durably (file and directory fsync), bumps the generation, writes the marker `{owner: "json"}`
+durably, and leaves the process in a terminal held state ("exported; restart with the switches
+unset") that never resumes store writes. A failure at any step fails the action, keeps the saves
+paused and the marker on `sqlite`, and the action can be repeated. With the switches unset and
+marker `json` (or no marker) the next start uses the JSON as before. With the switches unset and
+a marker naming `sqlite` (a rollback without an export) the process stays held and alerts rather
+than silently reading the stale JSON. Ordinary JSON saves with the switches off keep their old
+write path; only the marker and an exported JSON use strict directory-sync failures.
 Until the store is read and the process's first whole-state commit is acknowledged, inference
 admission and readiness are held (`src/lib/inference-hold.ts`; routes answer the retryable
 `server_restarting` 503) and `getMainAccountHardLockStatus` reports the existing blocked state.
-A hold lifts only on a fresh observation that itself carries the main window (a weekly reading with a short reading or the short window's explicit absence, or the proven monthly window), and that absence survives a delayed disk replay, and a partial reading made while hydration was pending is replayed over the hydrated policy rather than replacing it. Each store commit is timed from post to acknowledgment on the existing `quota` storage-write histogram, and the first acknowledgment logs the startup-to-ready duration once. With the store on, a shutdown flush that is not acknowledged within two seconds, or whose commit
-failed, rejects and is logged. Hydration retries an I/O failure (at most once a second) and merges the late read beneath live
+The retired short or monthly window a live main observation proved while the disk read was pending stays retired when the late read replays, and a partial reading made while hydration was pending is replayed over the hydrated policy rather than replacing it. Each store commit is timed from post to acknowledgment on the existing `quota` storage-write histogram, and the first acknowledgment logs the startup-to-ready duration once. With the store on, a shutdown flush that is not acknowledged within two seconds, or whose commit
+failed, rejects and is logged. Hydration retries an I/O failure (at most once a second; held ownership every five seconds) and merges the late read beneath live
 updates, explicit clears and a main policy replaced meanwhile; no flush rewrites the JSON while it
 is unread. A clear-all and a queued flush never cross: the coalesced write slot belongs to one clear
 generation. Failed flushes retry with a capped backoff and the shutdown flush retries dirty state.

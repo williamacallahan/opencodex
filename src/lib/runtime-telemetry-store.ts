@@ -209,6 +209,9 @@ export function recordStorageWrite(store: StorageWriteStore, durationMs: number,
   if (failed) storageWriteFailures[store] += 1;
 }
 
+/** A failure with no write to time (a store refused before any write): only the failure counter moves. */
+export function recordStorageFailure(store: StorageWriteStore): void { storageWriteFailures[store] += 1; }
+
 export function classifyAtomicWriteStore(path: string): StorageWriteStore | undefined {
   const file = basename(path).toLowerCase();
   if (file === "config.json" || file.startsWith("config.json.")) return "config";

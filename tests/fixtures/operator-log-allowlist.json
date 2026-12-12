@@ -197,6 +197,7 @@
   "tests/codex-integration/codex-quota-auto-refresh-main-admission.test.ts": ["codex"],
   "tests/codex-integration/codex-quota-auto-refresh.test.ts": ["codex-quota-auto-refresh"],
   "tests/codex-integration/codex-quota-persistence.test.ts": ["codex-quota"],
+  "tests/codex-integration/codex-quota-ownership.test.ts": ["codex-quota"],
   "tests/codex-integration/codex-request-owned-affinity.test.ts": ["codex"],
   "tests/codex-integration/codex-reset-credit-operation-ledger.test.ts": ["opencodex/Reset-credit manual", "opencodex/Reset-credit operation"],
   "tests/codex-integration/codex-retained-root-serialization.test.ts": ["cold-spawn-warmup"],

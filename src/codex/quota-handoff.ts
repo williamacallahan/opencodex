@@ -6,30 +6,38 @@ import type { QuotaStoreContents } from "./quota-store";
 import type { StoredAccountQuota } from "./quota-types";
 
 /**
- * The durable handoff between the two stores, in both directions. The sidecar file names which store
- * owns the data (`sqlite` or `json`) and is written with fsync of the file and its directory; the
- * SQLite meta row repeats it from inside the commit. Enabling authority imports the JSON exactly once
- * (while the sidecar does not say `sqlite`); disabling it exports the store to the JSON exactly once
- * and flips the sidecar to `json`; enabling again imports the JSON written since. No timestamp is read.
+ * Who owns the quota data, decided by one marker file and one database identity, never by a timestamp.
+ *
+ * Ownership moves one way. The only automatic transition is JSON to SQLite, once: the first start with
+ * authority on and no database identity imports the JSON in one transaction that also stamps the store's
+ * identity (`store_id`, `generation = 1`), then writes the marker. The only way back is the operator's
+ * export, which writes the JSON from memory and flips the marker to `json`. Everything that is not an
+ * unambiguous match is held: no store is written and no side is picked.
  */
-const HANDOFF_FILENAME = "codex-quota-handoff.json";
-export interface QuotaHandoff { owner: "sqlite" | "json"; epoch: number }
+const MARKER_FILENAME = "codex-quota-handoff.json";
+export interface QuotaOwnerMarker { owner: "sqlite" | "json"; storeId: string; generation: number }
+export type QuotaMarkerRead =
+  | { kind: "absent" }
+  | { kind: "unreadable"; reason: string }
+  | { kind: "found"; marker: QuotaOwnerMarker };
 
-function readHandoff(dir: string): QuotaHandoff | undefined {
+export function readOwnerMarker(dir: string): QuotaMarkerRead {
   let text: string;
-  try { text = readFileSync(join(dir, HANDOFF_FILENAME), "utf8"); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
+  try { text = readFileSync(join(dir, MARKER_FILENAME), "utf8"); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "absent" };
+    return { kind: "unreadable", reason: `the ownership marker cannot be read (${(error as NodeJS.ErrnoException).code ?? "I/O error"})` };
   }
-  const parsed = parseJson(text) as Partial<QuotaHandoff> | undefined;
-  return parsed && (parsed.owner === "sqlite" || parsed.owner === "json") && Number.isSafeInteger(parsed.epoch) && parsed.epoch! >= 0
-    ? { owner: parsed.owner, epoch: parsed.epoch! } : undefined;
+  const parsed = parseJson(text) as { owner?: unknown; store_id?: unknown; generation?: unknown } | undefined;
+  if (parsed && (parsed.owner === "sqlite" || parsed.owner === "json") && typeof parsed.store_id === "string" && parsed.store_id !== ""
+    && typeof parsed.generation === "number" && Number.isSafeInteger(parsed.generation) && parsed.generation >= 1)
+    return { kind: "found", marker: { owner: parsed.owner, storeId: parsed.store_id, generation: parsed.generation } };
+  return { kind: "unreadable", reason: "the ownership marker is malformed" };
 }
 
 /**
- * The string writer fsyncs neither the file nor its directory, and the handoff decides which store
- * wins after a power loss. The streamed form fsyncs the temp file before the rename and the parent
- * directory after it.
+ * The string writer fsyncs neither the file nor its directory, and the marker decides which store wins
+ * after a power loss. The streamed form fsyncs the temp file before the rename and the parent directory
+ * after it, and the strict flag makes a failed directory sync fail the write.
  */
 export function writeDurableFile(path: string, content: string): void {
   const bytes = Buffer.from(content, "utf8");
@@ -39,42 +47,41 @@ export function writeDurableFile(path: string, content: string): void {
   }, {}, { strictDirectorySync: true });
 }
 
-export function writeHandoff(dir: string, owner: QuotaHandoff["owner"], epoch: number): void {
-  writeDurableFile(join(dir, HANDOFF_FILENAME), `${JSON.stringify({ version: 1, owner, epoch })}\n`);
+export function writeOwnerMarker(dir: string, marker: QuotaOwnerMarker): void {
+  writeDurableFile(join(dir, MARKER_FILENAME), `${JSON.stringify({ version: 2, owner: marker.owner, store_id: marker.storeId, generation: marker.generation })}\n`);
 }
 
-/** The store's own record of the handoff, parsed. */
-export function parseStoreHandoff(value: string | undefined): QuotaHandoff | undefined {
-  const match = value === undefined ? null : /^(sqlite|json):(\d+)$/.exec(value);
-  if (!match) return undefined;
-  const epoch = Number(match[2]);
-  return Number.isSafeInteger(epoch) ? { owner: match[1] as QuotaHandoff["owner"], epoch } : undefined;
-}
+export type QuotaOwnership =
+  | { kind: "json" }
+  | { kind: "import" }
+  | { kind: "load"; storeId: string; generation: number }
+  | { kind: "held"; reason: string };
+
+/** Thrown for ownership the marker and the database do not settle; the caller holds inference and writes nothing. */
+export class QuotaOwnershipAmbiguousError extends Error {}
 
 /**
- * The sidecar marker and the store's committed record, reconciled. A marker naming SQLite is honored
- * only by a database whose committed epoch equals it, so a replacement database (restored, recreated,
- * or one with no quota tables) can never stand in for the one that holds the hard lock. The one
- * legitimate gap is a crash between an import's acknowledged commit (`sqlite:<epoch + 1>`) and its
- * sidecar write. A sidecar lost or left unreadable by a power cut still lets the committed record
- * decide. A mismatch throws, so the caller holds inference and never writes the database.
+ * The marker and the database's own identity, reconciled. `stored` is the database as read (undefined when
+ * there is none); it is only consulted with authority on.
  */
-export function reconcileHandoff(sidecar: QuotaHandoff | undefined, stored: QuotaStoreContents | undefined): QuotaHandoff | undefined {
-  const committed = parseStoreHandoff(stored?.handoff);
-  if (!sidecar) return committed;
-  if (sidecar.owner === "sqlite") {
-    if (committed?.owner === "sqlite" && committed.epoch === sidecar.epoch) return sidecar;
-    throw quotaOwnershipMismatch(sidecar, stored === undefined ? "the database is missing" : stored.handoff === undefined ? "the database carries no ownership epoch" : `the database committed ${stored.handoff}`);
+export function decideOwnership(input: { authority: boolean; marker: QuotaMarkerRead; stored: QuotaStoreContents | undefined }): QuotaOwnership {
+  const { authority, marker, stored } = input;
+  if (marker.kind === "unreadable") return { kind: "held", reason: marker.reason };
+  if (marker.kind === "absent") {
+    if (!authority) return { kind: "json" };
+    return stored?.storeId === undefined ? { kind: "import" }
+      : { kind: "held", reason: `the database carries identity ${stored.storeId} but no marker names an owner` };
   }
-  if (!committed || committed.epoch <= sidecar.epoch) return sidecar;
-  if (committed.owner === "sqlite" && committed.epoch === sidecar.epoch + 1) return committed;
-  throw quotaOwnershipMismatch(sidecar, `the database committed ${stored?.handoff}`);
-}
-
-function quotaOwnershipMismatch(sidecar: QuotaHandoff, reason: string): Error {
-  const message = `quota store ownership epoch does not match the marker (${sidecar.owner}:${sidecar.epoch}; ${reason}); inference stays held and the database is left untouched`;
-  console.error(`[codex-quota] ${message}`);
-  return new Error(message);
+  const { owner, storeId, generation } = marker.marker;
+  if (owner === "json") {
+    return authority ? { kind: "held", reason: "the data was exported to the JSON; restart with both switches unset" } : { kind: "json" };
+  }
+  if (!authority) return { kind: "held", reason: "the marker names SQLite as the owner but the authority switch is unset; the JSON is stale" };
+  if (!stored) return { kind: "held", reason: "the database named by the marker is missing" };
+  if (stored.storeId === undefined) return { kind: "held", reason: "the database carries no identity (empty or replaced)" };
+  if (stored.storeId !== storeId) return { kind: "held", reason: `the database identity ${stored.storeId} is not the marker's ${storeId}` };
+  if ((stored.generation ?? 0) < generation) return { kind: "held", reason: `the database generation ${stored.generation} is older than the marker's ${generation}` };
+  return { kind: "load", storeId, generation };
 }
 
 const parseObject = (text: string | null): Record<string, unknown> | undefined => {
@@ -102,25 +109,8 @@ export function snapshotFromStore(stored: QuotaStoreContents): QuotaDiskFile {
   return { version: 1, quotas, ...(mainPolicy ? { mainPolicyQuota: mainPolicy as MainPolicyQuota } : {}), history: { version: 1, accounts } };
 }
 
-export function readHandoffSafely(dir: string): QuotaHandoff | undefined {
-  try { return readHandoff(dir); } catch { return undefined; }
-}
-
-export type QuotaHandoffAction = "export" | "reimport";
-export interface QuotaHandoffResult { action: QuotaHandoffAction; owner: QuotaHandoff["owner"]; epoch: number; changed: boolean }
-
-/** The JSON an operator edited, which must parse as a snapshot: a malformed edit fails the action, never falls back to the store. */
-export function readEditedSnapshotText(dir: string): string {
-  const path = join(dir, QUOTA_CACHE_FILENAME);
-  let text: string;
-  try { text = readQuotaCacheBounded(path); } catch (error) {
-    throw new Error(`the quota JSON cannot be re-imported: ${(error as NodeJS.ErrnoException).code === "ENOENT" ? "the file is missing" : "it cannot be read"}; ownership is unchanged`);
-  }
-  const parsed = parseJson(text) as QuotaDiskFile | undefined;
-  if (!(parsed && parsed.version === 1 && parsed.quotas && typeof parsed.quotas === "object"))
-    throw new Error("the quota JSON cannot be re-imported: it is not a valid snapshot; ownership is unchanged");
-  return text;
-}
+export type QuotaHandoffAction = "export";
+export interface QuotaHandoffResult { action: QuotaHandoffAction; owner: "json"; generation: number; changed: boolean }
 
 function parseJson(text: string): unknown {
   try { return JSON.parse(text); } catch { return undefined; }

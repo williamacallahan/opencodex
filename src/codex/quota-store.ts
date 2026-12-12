@@ -15,10 +15,13 @@ const MIGRATED_USER_VERSION = 1;
 export interface QuotaRow { accountId: string; quotaJson: string | null; mainPolicyJson: string | null }
 import type { SampleKey, SampleRow } from "./quota-sample-types";
 export type { SampleKey, SampleRow } from "./quota-sample-types";
-export interface QuotaStoreContents { quotas: QuotaRow[]; samples: SampleRow[]; handoff?: string }
+/** `storeId` and `generation` are the identity the import stamped; a shadow-only database carries neither. */
+export interface QuotaStoreContents { quotas: QuotaRow[]; samples: SampleRow[]; storeId?: string; generation?: number }
 export interface QuotaStoreChanges {
-  /** The durable handoff record (`<owner>:<epoch>`) committed with this batch, in the same transaction. */
-  handoff?: string;
+  /** Stamp this identity in the same transaction; fails if the database already carries one (the import happens once). */
+  identity?: { storeId: string; generation: number };
+  /** Fail the whole transaction unless the database still carries this identity, so a replaced database is never written. */
+  expectStoreId?: string;
   /** Delete every row first, in the same transaction: the batch is the whole state. */
   replaceAll?: true;
   quotaUpserts: QuotaRow[];
@@ -86,26 +89,29 @@ export function readQuotaStore(dir: string): QuotaStoreContents | undefined {
     db.exec("PRAGMA busy_timeout=100");
     const tables = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => row.name));
     if (!tables.has("quota") || !tables.has("sample")) return { quotas: [], samples: [] };
-    const handoff = tables.has("meta")
-      ? db.query<{ value: string }, []>("SELECT value FROM meta WHERE name = 'handoff'").get()?.value : undefined;
+    const meta = tables.has("meta") ? readIdentityMeta(db) : {};
     return {
       quotas: db.query<QuotaRow, []>("SELECT accountId, quotaJson, mainPolicyJson FROM quota").all(),
       // Arrival order: replaying by seq reproduces equal-timestamp ordering.
       samples: db.query<SampleRow, []>("SELECT accountId, historyIdentity, observedAt, seq, source, credentialGeneration, windowsJson FROM sample ORDER BY seq").all(),
-      ...(handoff !== undefined ? { handoff } : {}),
+      ...meta,
     };
   } finally { db.close(); }
 }
 
-function writeHandoffMeta(db: Database, handoff: string): void {
-  db.run("INSERT INTO meta(name, value) VALUES('handoff', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value", [handoff]);
+function readIdentityMeta(db: Database): { storeId?: string; generation?: number } {
+  const value = (name: string) => db.query<{ value: string }, [string]>("SELECT value FROM meta WHERE name = ?").get(name)?.value;
+  const storeId = value("store_id");
+  const generation = Number(value("generation"));
+  return storeId !== undefined && Number.isSafeInteger(generation) ? { storeId, generation } : {};
 }
 
-/** Record a handoff in the store's meta table on its own, for the one-off export a rollback start performs. */
-export function recordQuotaStoreHandoff(dir: string, handoff: string): void {
-  const db = openStore(dir, false);
-  if (!db) return;
-  try { writeHandoffMeta(db, handoff); } finally { db.close(); }
+function stampIdentity(db: Database, identity: { storeId: string; generation: number }): void {
+  const existing = readIdentityMeta(db).storeId;
+  // A retried import whose first attempt committed but lost its reply carries the same identity: that is this import.
+  if (existing === identity.storeId) return;
+  if (existing !== undefined) throw new Error("quota store already carries an identity; the import happens once");
+  db.run("INSERT INTO meta(name, value) VALUES('store_id', ?), ('generation', ?)", [identity.storeId, String(identity.generation)]);
 }
 
 /**
@@ -117,8 +123,10 @@ export function commitQuotaStore(dir: string, changes: QuotaStoreChanges): void 
   const db = openStore(dir, true)!;
   try {
     db.exec("BEGIN IMMEDIATE");
+    if (changes.expectStoreId !== undefined && readIdentityMeta(db).storeId !== changes.expectStoreId)
+      throw new Error("quota store identity changed under this process; the commit was refused");
     if (changes.replaceAll) db.exec("DELETE FROM quota; DELETE FROM sample");
-    if (changes.handoff !== undefined) writeHandoffMeta(db, changes.handoff);
+    if (changes.identity) stampIdentity(db, changes.identity);
     const upsertQuota = db.prepare(`INSERT INTO quota(accountId, quotaJson, mainPolicyJson) VALUES(?, ?, ?)
       ON CONFLICT(accountId) DO UPDATE SET quotaJson = excluded.quotaJson, mainPolicyJson = excluded.mainPolicyJson
       WHERE quota.quotaJson IS NOT excluded.quotaJson OR quota.mainPolicyJson IS NOT excluded.mainPolicyJson`);

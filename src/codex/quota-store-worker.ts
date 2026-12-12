@@ -7,6 +7,7 @@ declare const self: Worker;
 // clear-all posted after a flush can never be overtaken by it.
 self.onmessage = (event: MessageEvent<QuotaStoreRequest>) => {
   const request = event.data;
+  if (request.op === "exit") process.exit(1);
   let reply: QuotaStoreReply;
   try {
     if (request.op === "commit") commitQuotaStore(request.dir, request.changes);
