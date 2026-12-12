@@ -302,9 +302,10 @@ function oauthAccounts(identity: QuotaPoolIdentity, provider: string, now: numbe
     };
     const failure = entry?.quotaFailure && entry.quotaFailureIsCurrent?.() === true ? parseQuotaFailureCode(entry.quotaFailure) : undefined;
     if (failure) account.failure = failure;
-    const retainSharedQuota = anthropic !== undefined && (anthropicPool || row.id === set.activeAccountId)
-      && row.credential.refresh === "" && quota !== null && retainsPassiveCapacityQuota(quota, now);
-    return { account, pool: { eligible: row.paused !== true && row.needsReauth !== true, weight: 1, windows, retainSharedQuota } };
+    const estimateEligible = anthropic === undefined || anthropicPool || row.id === set.activeAccountId;
+    const retainSharedQuota = anthropic !== undefined && estimateEligible && row.credential.refresh === ""
+      && quota !== null && retainsPassiveCapacityQuota(quota, now);
+    return { account, pool: { eligible: row.paused !== true && row.needsReauth !== true, weight: 1, windows, retainSharedQuota, estimateEligible } };
   });
 }
 

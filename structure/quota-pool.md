@@ -80,8 +80,9 @@ accounts, and Codex accounts with a `selectionExcludedReason` (plan-excluded, or
 main login). Missing readings and windows whose resets have passed never contribute. The age limit is
 `CODEX_CAPACITY_MAX_QUOTA_AGE_MS` (30 minutes), except that a configured Anthropic OAuth instance's
 shared 5-hour and weekly estimates also count setup-token readings under
-[the dashboard's retention rule](providers/anthropic-account-pool.md#pool-bound-quota). Extended
-retention applies to the active seat alone when proactive pooling is off. It does not extend the freshness limit for exhaustion, availability, family, or account headroom.
+[the dashboard's retention rule](providers/anthropic-account-pool.md#pool-bound-quota). The displayed
+estimate uses only the active seat when proactive Anthropic pooling is off. Its roster and retention
+rules do not change the fresh evidence used for exhaustion, availability, or account headroom.
 Unknown is never averaged as 0%; when nothing contributes, the window is absent. Credits windows pool
 by percent only (`used` and `limit` are not summed).
 

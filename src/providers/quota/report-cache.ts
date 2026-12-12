@@ -4,6 +4,8 @@ import type { DecisionQuotaWindow } from "../quota-decision-snapshot";
 import { createHash } from "node:crypto";
 import { effectiveCodexAuthAccountId, listCodexAuthAccountsSnapshot } from "../../codex/auth-api";
 import { CODEX_EXHAUSTED_USAGE_PERCENT, withoutRetiredCodexQuota, type StoredAccountQuota } from "../../codex/quota";
+import { resetAtToMs } from "../../codex/quota-types";
+import { isStoredCodexMainDuplicate } from "../../codex/collision-identity";
 import { isMainAccountIdentityGenerationLive } from "../../codex/main-account-cache";
 import { codexPlanKey } from "../../codex/plan";
 import { isKeychainReference, resolveProviderApiKey } from "../key-store";
@@ -210,9 +212,10 @@ function cacheKey(config: OcxConfig): string {
 
 export type CodexAuthAccountsSnapshotPromise = ReturnType<typeof listCodexAuthAccountsSnapshot>;
 
-/** Selection-excluded rows are still observed, but do not belong to the dashboard estimate. */
-export function codexDashboardAccounts(snapshot: Awaited<CodexAuthAccountsSnapshotPromise>) {
-  return snapshot.accounts.filter(account => account.selectionExcludedReason === undefined);
+/** Display capacity counts a known Codex membership once, independently of native-login readability. */
+export function codexDashboardAccounts(config: OcxConfig, snapshot: Awaited<CodexAuthAccountsSnapshotPromise>) {
+  const duplicates = new Set(config.codexAccounts?.filter(isStoredCodexMainDuplicate).map(account => account.id));
+  return snapshot.accounts.filter(account => account.selectionExcludedReason === undefined && !duplicates.has(account.id));
 }
 
 export function hasCodexPoolProvider(config: OcxConfig): boolean {
@@ -253,22 +256,32 @@ function quotaSignatureValue(quota: CodexCapacityQuota | null, now: number): unk
 
 export function providerQuotaFromCodexQuota(
   quota: StoredAccountQuota | Omit<StoredAccountQuota, "updatedAt"> | null | undefined,
+  estimateAt?: number,
 ): CodexCapacityQuota | null {
   if (!quota) return null;
   // Direct snapshots bypass account DTOs; sanitize here as well as at ingestion.
   quota = withoutRetiredCodexQuota(quota);
   if (!quota) return null;
+  // Only the estimate stops displaying old counters at reset. Stored observations still
+  // support routing and record the next rollover when a fresh reading arrives.
+  const currentWindow = (resetAt: number | undefined) => estimateAt === undefined
+    || resetAt === undefined || !Number.isFinite(resetAt) || resetAt <= 0 || resetAtToMs(resetAt) > estimateAt;
   const projected: CodexCapacityQuota = {
-    ...(quota.shortPercent !== undefined ? { fiveHourPercent: quota.shortPercent } : {}),
-    ...(quota.shortResetAt !== undefined ? { fiveHourResetAt: quota.shortResetAt } : {}),
-    // Freshness for the reset-less terminal rule. Without it the dashboard evaluates that rule
-    // with no evidence and returns null while routing refuses the same account (#5045).
-    ...(quota.shortObservedAt !== undefined ? { shortObservedAt: quota.shortObservedAt } : {}),
-    ...(quota.weeklyPercent !== undefined ? { weeklyPercent: quota.weeklyPercent } : {}),
-    ...(quota.weeklyResetAt !== undefined ? { weeklyResetAt: quota.weeklyResetAt } : {}),
-    ...(quota.monthlyPercent !== undefined ? { monthlyPercent: quota.monthlyPercent } : {}),
-    ...(quota.monthlyResetAt !== undefined ? { monthlyResetAt: quota.monthlyResetAt } : {}),
-    ...(quota.customWindows !== undefined ? { customWindows: quota.customWindows } : {}),
+    ...(currentWindow(quota.shortResetAt) ? {
+      ...(quota.shortPercent !== undefined ? { fiveHourPercent: quota.shortPercent } : {}),
+      ...(quota.shortResetAt !== undefined ? { fiveHourResetAt: quota.shortResetAt } : {}),
+      // Reset-less short refusals are only current inside their observation horizon.
+      ...(quota.shortObservedAt !== undefined ? { shortObservedAt: quota.shortObservedAt } : {}),
+    } : {}),
+    ...(currentWindow(quota.weeklyResetAt) ? {
+      ...(quota.weeklyPercent !== undefined ? { weeklyPercent: quota.weeklyPercent } : {}),
+      ...(quota.weeklyResetAt !== undefined ? { weeklyResetAt: quota.weeklyResetAt } : {}),
+    } : {}),
+    ...(currentWindow(quota.monthlyResetAt) ? {
+      ...(quota.monthlyPercent !== undefined ? { monthlyPercent: quota.monthlyPercent } : {}),
+      ...(quota.monthlyResetAt !== undefined ? { monthlyResetAt: quota.monthlyResetAt } : {}),
+    } : {}),
+    ...(quota.customWindows !== undefined ? { customWindows: quota.customWindows.filter(window => currentWindow(window.resetAt)) } : {}),
     updatedAt: "updatedAt" in quota ? quota.updatedAt : Date.now(),
   };
   return hasQuotaRows(projected) ? projected : null;
@@ -286,13 +299,13 @@ export function cacheKeyWithAggregationState(
       const activeId = effectiveCodexAuthAccountId(config);
       const snapshot = await (prefetchedSnapshot ?? listCodexAuthAccountsSnapshot(config, false));
       const now = Date.now();
-      const rows = codexDashboardAccounts(snapshot).map(account => ({
+      const rows = codexDashboardAccounts(config, snapshot).map(account => ({
         isMain: account.isMain,
         active: account.id === activeId,
         plan: codexPlanKey(account.plan) ?? null,
         paused: account.paused,
         needsReauth: account.needsReauth === true,
-        quota: quotaSignatureValue(providerQuotaFromCodexQuota(account.quota), now),
+        quota: quotaSignatureValue(providerQuotaFromCodexQuota(account.quota, now), now),
       }));
       const canonicalRows = rows.map(row => JSON.stringify(row)).sort();
       const digest = createHash("sha256").update(JSON.stringify(canonicalRows)).digest("hex").slice(0, 24);

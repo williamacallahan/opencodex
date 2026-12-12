@@ -394,6 +394,9 @@ test("setup-token pool accounts survive idle age and restart hydration with obse
     expect((await sharedWindows())?.map(({ id, usedPercent, observedAt }) => [id, usedPercent, observedAt]).sort())
       .toEqual([["5h", report?.quota.fiveHourPercent, observedAt], ["weekly", report?.quota.weeklyPercent, observedAt]]);
     await setActiveAccount("anthropic", setupIds[0]!);
+    setCachedProviderAccountQuotaForTests("anthropic", renewable.id, {
+      weeklyPercent: 100, weeklyResetAt: Number(resetSec) * 1000, updatedAt: Date.now(),
+    });
     expect((await sharedWindows(false))?.map(window => [window.id, window.usedPercent])).toEqual([["weekly", 60]]);
     clock = Number(resetSec) * 1000;
     expect(await sharedWindows()).toEqual([]);

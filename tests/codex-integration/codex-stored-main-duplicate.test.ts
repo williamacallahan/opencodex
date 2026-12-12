@@ -15,7 +15,8 @@ import { clearThreadAccountMap, clearCodexUpstreamHealth, clearConversationState
 import { CODEX_UNKNOWN_CONVERSATION_STATE_ISSUER } from "../../src/codex/routing/thread-affinity";
 import { accountChangeFileReferenceRefusal } from "../../src/server/responses/account-change-state";
 import { clearAccountQuota } from "../../src/codex/quota";
-import { clearMainAccountInfoCache } from "../../src/codex/main-account-cache";
+import { captureMainAccountIdentityGeneration, clearMainAccountInfoCache } from "../../src/codex/main-account-cache";
+import { codexDashboardAccounts } from "../../src/providers/quota/report-cache";
 import { setMainAccountPlan } from "../../src/codex/main-account";
 import { observeMainCodexCollisionIdentity, sameCodexUploadedFileAccount } from "../../src/codex/collision-identity";
 import type { OcxConfig } from "../../src/types";
@@ -330,10 +331,10 @@ describe("stored Pool duplicate of native main", () => {
     const started = new Promise<void>(resolve => { refreshStarted = resolve; });
     let finishRefresh!: (response: Response) => void;
     const response = new Promise<Response>(resolve => { finishRefresh = resolve; });
-    const fetch = spyOn(globalThis, "fetch").mockImplementation(async () => {
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => {
       refreshStarted();
       return response;
-    });
+    }, { preconnect: globalThis.fetch.preconnect }));
     const pending = resolveCodexAuthContext(new Headers(), config, "pool", {
       accountId: poolId, primeCodexPoolQuotas: async () => {},
     });
@@ -383,8 +384,15 @@ describe("stored Pool duplicate of native main", () => {
     native();
     writeFileSync(join(process.env.CODEX_HOME!, "auth.json"), "{");
     reconcileMainCodexAccountRuntimeState();
-    // Main cannot serve from an unreadable file, so the copy serves meanwhile on retained evidence.
+    // Main cannot serve from an unreadable file, so routing can use the copy. The
+    // display still must not count the same known membership as additional capacity.
     expect(codexAccountUnusableReason(config, poolId)).toBeUndefined();
+    const account = dto();
+    expect(account.selectionExcludedReason).toBeUndefined();
+    const allowNativeReads = forbidNativeReads();
+    try {
+      expect(codexDashboardAccounts(config, { accounts: [account], mainIdentityGeneration: captureMainAccountIdentityGeneration() })).toEqual([]);
+    } finally { allowNativeReads(); }
     native("shared-account", "plus", email, false);
     expect(codexAccountUnusableReason(config, poolId)).toBe("duplicate_main");
     unlinkSync(join(process.env.CODEX_HOME!, "auth.json"));

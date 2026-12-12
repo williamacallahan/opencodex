@@ -2530,6 +2530,29 @@ describe("fetchProviderQuotaReports", () => {
     expect(next.reports.map(report => report.provider).sort()).toEqual(["anthropic", "openai"]);
   });
 
+  test("a short Codex estimate expires at reset without losing the weekly reading", async () => {
+    const config = testConfig();
+    config.providers = { openai: config.providers.openai };
+    const now = Date.now();
+    const resetAt = Math.floor(now / 1000) + 2;
+    globalThis.fetch = Object.assign(async () => Response.json({
+      plan_type: "plus", rate_limit: {
+        primary_window: { used_percent: 60, reset_at: resetAt, limit_window_seconds: 18000 },
+        secondary_window: { used_percent: 20, reset_at: resetAt + 86_400 },
+      },
+    }), { preconnect: originalFetch.preconnect });
+    const before = (await fetchProviderQuotaReports(config, true)).reports.find(row => row.provider === "openai");
+    expect(before?.quota.fiveHourPercent).toBe(60);
+    const beforeKey = await cacheKeyWithAggregationState(config);
+    try {
+      setSystemTime(new Date(resetAt * 1000));
+      expect(await cacheKeyWithAggregationState(config)).not.toBe(beforeKey);
+      const after = (await fetchProviderQuotaReports(config)).reports.find(row => row.provider === "openai");
+      expect(after?.quota.fiveHourPercent).toBeUndefined();
+      expect(after?.quota.weeklyPercent).toBe(20);
+    } finally { setSystemTime(); }
+  });
+
   test("only an exhausted reset-less short window keeps its observation clock in the key (#7956)", async () => {
     const config = testConfig();
     config.providers = { openai: config.providers.openai };

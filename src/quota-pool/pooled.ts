@@ -41,6 +41,8 @@ export interface PooledAccountInput {
   /** Configured capacity weight; plan-calibrated for Codex, 1 where no calibration exists. */
   weight: number;
   windows: readonly QuotaPoolWindow[];
+  /** An inactive Anthropic seat with pooling disabled can still be a routing fallback. */
+  estimateEligible?: boolean;
   /** Setup-token evidence the dashboard still counts in the shared 5-hour and weekly estimates. */
   retainSharedQuota?: boolean;
 }
@@ -148,7 +150,7 @@ export function pooledWindows(accounts: readonly PooledAccountInput[], now: numb
     .map(account => {
       const windows = account.windows.filter(window => current(window, now));
       // Retain the numeric estimate only; older evidence must not create an availability verdict.
-      const estimateWindows = account.retainSharedQuota ? account.windows.filter(window =>
+      const estimateWindows = account.estimateEligible === false ? [] : account.retainSharedQuota ? account.windows.filter(window =>
         current(window, now, window.id === "5h" || window.id === "weekly")) : windows;
       return { weight: account.weight, windows, estimateWindows };
     });

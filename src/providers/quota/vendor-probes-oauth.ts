@@ -71,13 +71,13 @@ export async function fetchChatGptForwardQuota(
   }
   const snapshot = await (prefetchedSnapshot ?? listCodexAuthAccountsSnapshot(config, forceRefresh));
   const activeId = effectiveCodexAuthAccountId(config);
-  const capacityAccounts = codexDashboardAccounts(snapshot).map(account => ({
+  const now = Date.now();
+  const capacityAccounts = codexDashboardAccounts(config, snapshot).map(account => ({
     ...account,
     active: account.id === activeId,
-    quota: providerQuotaFromCodexQuota(account.quota),
+    quota: providerQuotaFromCodexQuota(account.quota, now),
   }));
   const active = capacityAccounts.find(account => account.active);
-  const now = Date.now();
   const capacity = aggregateCodexPoolCapacity(capacityAccounts, now);
   // When the effective seat is excluded, do not present another seat's reading as its own.
   if (!active && capacity.aggregation) delete capacity.aggregation.currentAccount;
