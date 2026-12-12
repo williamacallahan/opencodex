@@ -124,12 +124,13 @@ export interface CodexPoolMove { fromAccountId: string; cause: "pool_usage_limit
 
 /**
  * The pool cause of releasing a bound seat for `reason`, or none. A spent, refused, or rate-limited seat
- * is a usage move; a transient block or a tripped failure streak is a transient one. Reauthentication,
- * pause, plan, generation, and credit holds are not the pool's own decision.
+ * (including a full usage window with credit spending off or empty) is a usage move; a transient block
+ * or a tripped failure streak is a transient one. Reauthentication, pause, plan, and generation holds
+ * are not the pool's own decision.
  */
 export function poolMoveCauseForRelease(reason: CodexAffinityReason, failoverReady: boolean): CodexPoolMove["cause"] | undefined {
   if (reason === "transient" || (reason === "quota_headroom" && failoverReady)) return "pool_transient_detour";
-  return reason === "quota_refusal" || reason === "cooldown" || reason === "quota_avoided" || reason === "quota_headroom"
+  return reason === "quota_refusal" || reason === "cooldown" || reason === "quota_avoided" || reason === "quota_headroom" || reason === "credits_off"
     ? "pool_usage_limit" : undefined;
 }
 

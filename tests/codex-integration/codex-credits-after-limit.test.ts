@@ -8,7 +8,11 @@ import {
   pickLowestUsageCodexAccount,
   previewCodexAccountForRequest,
   resolveCodexAccountForThread,
+  resolveCodexAccountForThreadDetailed,
 } from "../../src/codex/routing";
+import { codexPoolAccountLogLabel } from "../../src/codex/account-label";
+import type { CodexAuthContext } from "../../src/codex/auth-context";
+import { noteCodexSelectionAffinity, type RequestLogContext } from "../../src/server/request-log";
 import { codexAccountBlockReason } from "../../src/codex/routing/selection";
 import {
   codexAccountUsesCreditsAfterLimit,
@@ -148,7 +152,29 @@ describe("codex credits after the usage limit", () => {
 
     setCodexAccountCreditsAfterLimit(config, "spender", false);
 
-    expect(resolveCodexAccountForThread("bound", config)).toBe("saver");
+    const moved = resolveCodexAccountForThreadDetailed("bound", config);
+    expect(moved).toMatchObject({
+      status: "selected",
+      accountId: "saver",
+      affinity: {
+        move: "rebound",
+        reason: "credits_off",
+        poolMove: { fromAccountId: "spender", cause: "pool_usage_limit" },
+      },
+    });
+    const logCtx = {} as RequestLogContext;
+    if (moved.status === "selected") {
+      noteCodexSelectionAffinity(
+        logCtx,
+        { kind: "pool", accountId: moved.accountId, affinityDecision: moved.affinity } as CodexAuthContext,
+        config,
+      );
+    }
+    expect(logCtx.poolMove).toEqual({
+      from: codexPoolAccountLogLabel("spender", config),
+      to: codexPoolAccountLogLabel("saver", config),
+      cause: "pool_usage_limit",
+    });
   });
 
   test.each([undefined, null, { hasCredits: true, balance: 42.5, observedAt: Date.now() - 300_001 }])(
