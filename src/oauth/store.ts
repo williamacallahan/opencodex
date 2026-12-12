@@ -1059,7 +1059,7 @@ function serializeMutation<T>(work: () => Promise<T>, retainedValues: readonly u
   drainOAuthMutations();
   return result;
 }
-export function mutateStore<T>(fn:(store:AuthStore)=>T|Promise<T>, retainedValues: readonly unknown[] = [], options?: { waitMs?: number; assertBeforePersist?: () => void; scrubLegacyBackup?: (result: T) => readonly string[]; finalizeResult?: (result: T, store: AuthStore) => void; afterPersist?: (result: T) => void; withConfigLock?: boolean }):Promise<T>{return serializeMutation(async()=>{const guard=await createOAuthFileLock({path:getAuthStoreLockPath(),staleAfterMs:30000}).acquire();try{
+export function mutateStore<T>(fn:(store:AuthStore)=>T|Promise<T>, retainedValues: readonly unknown[] = [], options?: { waitMs?: number; assertBeforePersist?: () => void; scrubLegacyBackup?: (result: T) => readonly string[]; finalizeResult?: (result: T, store: AuthStore) => void; afterPersist?: (result: T) => void; withConfigLock?: boolean; /** Best-effort writers on a response path fail fast (0) instead of waiting out a held config lock. */ configLockWaitMs?: number }):Promise<T>{return serializeMutation(async()=>{const guard=await createOAuthFileLock({path:getAuthStoreLockPath(),staleAfterMs:30000}).acquire();try{
     const { store, hadLegacy } = loadAuthStoreInternal({ bypassCache: true });
     if (hadLegacy) backupLegacyOnce();
     const selections = new Map(Object.entries(store).map(([provider, set]) => [provider, {
@@ -1096,7 +1096,7 @@ export function mutateStore<T>(fn:(store:AuthStore)=>T|Promise<T>, retainedValue
     // provisional value visible inside their callback. Finalization cannot await or mutate disk.
     options?.finalizeResult?.(result, store);
     if (options?.withConfigLock) {
-      await withConfigMutationLockAsync(async () => { options.assertBeforePersist?.(); await persistAsync(store); });
+      await withConfigMutationLockAsync(async () => { options.assertBeforePersist?.(); await persistAsync(store); }, undefined, options.configLockWaitMs);
     } else {
       await persistAsync(store);
     }
@@ -1827,7 +1827,7 @@ export async function setAccountPaused(
       activeAccountId: set.activeAccountId,
       activeAccountChanged,
     } as const;
-  }, [provider, accountId, paused], { withConfigLock: !!automatic, assertBeforePersist: () => {
+  }, [provider, accountId, paused], { withConfigLock: !!automatic, ...(automatic ? { configLockWaitMs: 0 } : {}), assertBeforePersist: () => {
     automatic?.assertPolicyBeforePersist?.();
     if (automatic?.isCurrent?.() === false) throw new Error("Account auto-pause policy changed before persistence");
   } });
