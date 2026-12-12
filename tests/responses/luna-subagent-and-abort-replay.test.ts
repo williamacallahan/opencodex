@@ -368,7 +368,9 @@ describe("combo/luna subagent Fernet spawn and aborted/incomplete reasoning repl
     ]);
     const refused = await postResponses(cfg, { input, stream: false }, headers);
     expect(refused.status).toBe(409);
-    expect(await refused.text()).toContain("The credential for this send does not own a usable turn state");
+    const refusedText = await refused.text();
+    expect(refusedText).toContain("needs allowMeteredTargets consent");
+    expect(refusedText).not.toContain("usable turn state");
     expect(calls).toEqual([]);
 
     cfg.combos!.luna!.allowMeteredTargets = true;
