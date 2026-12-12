@@ -211,7 +211,7 @@ describe("Codex quota ownership: ambiguity is held, never resolved", () => {
       const jsonBefore = readFileSync(join(home, FILE), "utf8");
       const markerBefore = readFileSync(join(home, MARKER));
       const storeBefore = existsSync(join(home, STORE)) ? readFileSync(join(home, STORE)) : undefined;
-      const failuresBefore = snapshotRuntimeTelemetryCounters().storageWriteFailures.quota;
+      const failuresBefore = snapshotRuntimeTelemetryCounters().storageWriteFailures.quota_store;
       expect(getAccountQuota("pool-a")).toBeNull();
       expect(inferenceHoldActive()).toBe(true);
       expect(quotaEvidenceReadyForAdmission()).toBe(false);
@@ -224,7 +224,7 @@ describe("Codex quota ownership: ambiguity is held, never resolved", () => {
       await settleQuotaPersistenceForTests();
       getAccountQuota("pool-a");
       expect(heldLogs(logs.error)).toHaveLength(2);
-      expect(snapshotRuntimeTelemetryCounters().storageWriteFailures.quota).toBe(failuresBefore + 2);
+      expect(snapshotRuntimeTelemetryCounters().storageWriteFailures.quota_store).toBe(failuresBefore + 2);
       expect(readFileSync(join(home, FILE), "utf8")).toBe(jsonBefore);
       expect(readFileSync(join(home, MARKER)).equals(markerBefore) || name === "the database generation is older than the marker's").toBe(true);
       if (storeBefore) expect(readFileSync(join(home, STORE)).equals(storeBefore)).toBe(true);
@@ -491,11 +491,11 @@ describe("Codex quota ownership: review hardening", () => {
     quietLogs();
     await firstEnable();
     pendHardLock();
-    const before = snapshotRuntimeTelemetryCounters().storageWriteFailures.quota;
+    const before = snapshotRuntimeTelemetryCounters().storageWriteFailures.quota_store;
     const sync = failDirectorySync();
     try { await runQuotaHandoffAction("export").catch(() => undefined); } finally { sync.mockRestore(); }
     expect(inferenceHoldActive()).toBe(true);
-    expect(snapshotRuntimeTelemetryCounters().storageWriteFailures.quota).toBeGreaterThan(before);
+    expect(snapshotRuntimeTelemetryCounters().storageWriteFailures.quota_store).toBeGreaterThan(before);
     expect(marker().owner).toBe("sqlite");
     expect(await runQuotaHandoffAction("export")).toMatchObject({ owner: "json", changed: true });
   });
