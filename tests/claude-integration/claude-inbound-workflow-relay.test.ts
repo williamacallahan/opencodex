@@ -1,9 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { anthropicToResponsesBody } from "../../src/claude/inbound";
 import { withoutWorkflowRelay } from "../../src/claude/workflow-relay";
 import { estimateClaudeRequestTokens, handleClaudeCountTokens, handleClaudeMessages } from "../../src/server/claude-messages";
 import { planMessagesAntigravityDirect } from "../../src/server/messages-antigravity-direct";
 import { createTestTranslatorBudget } from "../helpers/translator-budget";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import type { OcxConfig } from "../../src/types";
 
 // Claude Code's Workflow harness (2.1.336) puts the parent session's latest typed message in front
@@ -89,17 +90,56 @@ test("the messages handler filters only subagent requests before the upstream se
   } finally { upstream.stop(true); }
 });
 
-test("count_tokens keeps the full subagent prompt for a combo that may choose a native child", async () => {
+test("combo count follows the native or translated upstream body", async () => {
+  const releaseSpend = acquireOwnedSpendHome();
+  const sent: string[] = [];
+  const upstream = spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    sent.push(JSON.stringify(await new Request(input, init).json()));
+    return new Response('event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":1,"output_tokens":0}}}\n\nevent: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\nevent: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\nevent: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n', { headers: { "content-type": "text/event-stream" } });
+  });
+  try {
+    for (const on of [true, false]) {
+      const config = { port: 0, defaultProvider: "native", protocols: { rollout: { managedMessagesNative: on } }, providers: {
+        native: { adapter: "anthropic", authMode: "key", baseUrl: "https://api.anthropic.com", apiKey: "k", models: ["claude-sonnet-4-6"] },
+      }, combos: { pair: { strategy: "failover", targets: [{ provider: "native", model: "claude-sonnet-4-6" }] } } } as unknown as OcxConfig;
+      const body = { model: "combo/pair", max_tokens: 128, messages: agentTurn };
+      const headers = { "content-type": "application/json", authorization: "Bearer fixture-admission", "x-api-key": "fixture-caller", "x-claude-code-agent-id": "a1b2c3" };
+      const counted = await handleClaudeCountTokens(new Request("http://localhost/v1/messages/count_tokens", { method: "POST", headers, body: JSON.stringify(body) }), config);
+      expect(counted.status).toBe(200);
+      const expected = on ? body : withoutWorkflowRelay(body, true);
+      expect((await counted.json() as { input_tokens: number }).input_tokens).toBe(estimateClaudeRequestTokens(expected, body.model));
+      const logCtx: import("../../src/server/request-log").RequestLogContext = { model: "", provider: "" };
+      const response = await handleClaudeMessages(new Request("http://localhost/v1/messages", { method: "POST", headers, body: JSON.stringify({ ...body, stream: true }) }), config, logCtx, { requestId: crypto.randomUUID(), start: Date.now() });
+      await response.text();
+      expect(response.status).toBe(200);
+      expect(sent).toHaveLength(on ? 1 : 2);
+      expect(sent.at(-1)?.includes(JSON.stringify(RELAYED_USER_REQUEST).slice(1, -1))).toBe(on);
+    }
+  } finally { upstream.mockRestore(); releaseSpend(); }
+});
+
+test("policy token counts exclude a relay the translated route cannot send", async () => {
   const config = { port: 0, defaultProvider: "mock", providers: {
     mock: { adapter: "openai-chat", baseUrl: "http://127.0.0.1:1/v1", apiKey: "k", allowPrivateNetwork: true },
-    native: { adapter: "anthropic", baseUrl: "http://127.0.0.1:2", apiKey: "k", allowPrivateNetwork: true },
-  }, combos: { pair: { strategy: "failover", targets: [{ provider: "mock", model: "m" }, { provider: "native", model: "m" }] } } } as unknown as OcxConfig;
-  const body = { model: "combo/pair", messages: agentTurn };
+  }, routingProfiles: { daily: { candidates: [{ provider: "mock", model: "m" }] } } } as unknown as OcxConfig;
+  const body = { model: "policy/daily", messages: agentTurn };
   const response = await handleClaudeCountTokens(new Request("http://localhost/v1/messages/count_tokens", {
     method: "POST", headers: { "content-type": "application/json", "x-claude-code-agent-id": "a1b2c3" }, body: JSON.stringify(body),
   }), config);
   expect(response.status).toBe(200);
-  expect((await response.json() as { input_tokens: number }).input_tokens).toBe(estimateClaudeRequestTokens(body, body.model));
+  expect((await response.json() as { input_tokens: number }).input_tokens).toBe(estimateClaudeRequestTokens(withoutWorkflowRelay(body, true), body.model));
+});
+
+test("a physical provider named combo is counted as a fixed translated route", async () => {
+  const config = { port: 0, defaultProvider: "combo", providers: {
+    combo: { adapter: "openai-chat", baseUrl: "http://127.0.0.1:1/v1", apiKey: "k", allowPrivateNetwork: true },
+  } } as unknown as OcxConfig;
+  const body = { model: "combo/m", messages: agentTurn };
+  const response = await handleClaudeCountTokens(new Request("http://localhost/v1/messages/count_tokens", {
+    method: "POST", headers: { "content-type": "application/json", "x-claude-code-agent-id": "a1b2c3" }, body: JSON.stringify(body),
+  }), config);
+  expect(response.status).toBe(200);
+  expect((await response.json() as { input_tokens: number }).input_tokens).toBe(estimateClaudeRequestTokens(withoutWorkflowRelay(body, true), body.model));
 });
 
 test("count_tokens keeps the relay for a directly selected native route", async () => {

@@ -114,8 +114,8 @@ import { directEncodersApply } from "./inference/client-encoder-delivery";
 import type { ClientEncoderOption } from "./responses/core-options";
 import { handleResponses } from "./responses";
 import { mayApplyMainHardLockFallback } from "./responses/main-hard-lock-routing";
-import { resolveComboId } from "../combos";
-import { POLICY_NAMESPACE, resolvePolicyProfileId } from "../routing/profile";
+import { preservesPhysicalComboProvider, resolveComboId } from "../combos";
+import { resolvePolicyProfileId } from "../routing/profile";
 import { previewXaiOauthWireModel } from "./responses/core-normalize";
 import { upstreamWireForAdapter } from "../protocols/contract";
 import { createProtocolEnvelope, type ProtocolEnvelope } from "../protocols/envelope";
@@ -1980,12 +1980,12 @@ async function handleClaudeCountTokensInner(
       config, cc, raw, { fastRow: countFastRow !== null }, captureAnthropicClientIdentity(req.headers),
     );
     const selector = resolveInboundModel(model, cc);
-    // Combos and policies may repick a native child at dispatch, so count the full prompt as an upper bound.
-    const unsettled = resolveComboId(config, selector) !== null || resolvePolicyProfileId(config, selector) !== null || selector.startsWith(`${POLICY_NAMESPACE}/`);
+    const comboId = preservesPhysicalComboProvider(config) || resolvePolicyProfileId(config, selector) !== null ? null : resolveComboId(config, selector);
+    const nativeCombo = comboId !== null && (await import("./responses/core-combo-native")).comboMaySendNativeMessages(config, comboId, raw, { fastRow: countFastRow !== null, claudeCode: cc });
     const inputTokens = estimateClaudeRequestTokens(
-      unsettled ? raw : nativeCountBody ?? withoutWorkflowRelay(raw, claudeCodeAgentId(req.headers) !== undefined),
+      nativeCombo ? raw : nativeCountBody ?? withoutWorkflowRelay(raw, claudeCodeAgentId(req.headers) !== undefined),
       model,
-      unsettled ? CLAUDE_NATIVE_THINKING : thinkingProjectionForPreview(config, model),
+      nativeCombo ? CLAUDE_NATIVE_THINKING : thinkingProjectionForPreview(config, model),
     );
     return new Response(JSON.stringify({ input_tokens: inputTokens }), {
       status: 200,

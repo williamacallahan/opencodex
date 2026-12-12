@@ -88,6 +88,29 @@ import { markClientWire } from "../inference/client-wire";
 type Rec = Record<string, unknown>;
 type ComboTarget = { provider: string; model: string };
 
+function nativeMessagesComboEligible(config: OcxConfig, comboId: string, route: RouteResult, body: Rec, selector: NativeMessagesSelector): boolean {
+  const combo = getCombo(config, comboId);
+  const domain = credentialDomainFor(route.provider);
+  return !!combo && combo.strategy === "failover" && !comboDefaultEffort(config, comboId)
+    && combo.reasoningEffortMode === "strict" && !!domain
+    && (route.provider.authMode !== "oauth" || domain.firstPartyAnthropic)
+    && supportedLadderFor({ provider: route.provider, modelId: route.modelId })?.length !== 0
+    && nativeMessagesDeclineReason(route, body, config, selector) === undefined;
+}
+
+export function comboMaySendNativeMessages(config: OcxConfig, comboId: string, body: Rec, selector: NativeMessagesSelector): boolean {
+  const combo = getCombo(config, comboId);
+  return !!combo && combo.targets.some(target => {
+    const model = `${target.provider}/${target.model}`;
+    try {
+      const route = routeConcreteModel(config, model);
+      route.staticPolicy = captureRouteStaticPolicy(route.providerName, route.modelId, route.provider, route.staticPolicy.effectiveAlias, "anthropic");
+      route.provider = resolveWireProtocolOverride(route.providerName, route.modelId, route.provider, "anthropic", route.staticPolicy);
+      return nativeMessagesComboEligible(config, comboId, route, { ...body, model }, { ...selector, routeSelector: model });
+    } catch { return false; }
+  });
+}
+
 /** What the source needs to run one native child on the combo's open attempt. */
 export interface NativeComboChildRun {
   route: RouteResult;
@@ -196,20 +219,9 @@ export function createComboProtocolLanes(input: {
   // no copy and can never refuse the turn on the translator budget. Only a dispatch takes a copy.
   const nativeEligible = (target: ComboTarget, route: RouteResult | undefined): route is RouteResult => {
     if (!route || route.provider.adapter !== (inbound === "messages" ? "anthropic" : "openai-chat")) return false;
-    if (inbound === "messages") {
-      const combo = getCombo(config, comboId);
-      // ponytail: exact replay supports no combo effort rewrite; the existing bridge owns those policies.
-      const domain = credentialDomainFor(route.provider);
-      if (!combo || combo.strategy !== "failover" || comboDefaultEffort(config, comboId)
-        || combo.reasoningEffortMode !== "strict" || !domain
-        || (route.provider.authMode === "oauth" && !domain.firstPartyAnthropic)
-        || supportedLadderFor({ provider: route.provider, modelId: route.modelId })?.length === 0) return false;
-    }
-    // The concrete selector, as the bridge child's body carries it; the wire model comes from
-    // the route either way, and the pinned-effort lookup reads this.
     const body = { ...envelope.readBody(), model: selector(target) };
     return inbound === "messages"
-      ? nativeMessagesDeclineReason(route, body, config, { ...(source.inbound === "messages" ? source.selector : undefined), routeSelector: selector(target) }) === undefined
+      ? nativeMessagesComboEligible(config, comboId, route, body, { ...(source.inbound === "messages" ? source.selector : undefined), routeSelector: selector(target) })
       : isNativeChatRouteEligible(route, body, config);
   };
 
