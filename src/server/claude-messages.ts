@@ -115,6 +115,7 @@ import type { ClientEncoderOption } from "./responses/core-options";
 import { handleResponses } from "./responses";
 import { mayApplyMainHardLockFallback } from "./responses/main-hard-lock-routing";
 import { resolveComboId } from "../combos";
+import { POLICY_NAMESPACE, resolvePolicyProfileId } from "../routing/profile";
 import { previewXaiOauthWireModel } from "./responses/core-normalize";
 import { upstreamWireForAdapter } from "../protocols/contract";
 import { createProtocolEnvelope, type ProtocolEnvelope } from "../protocols/envelope";
@@ -1978,13 +1979,13 @@ async function handleClaudeCountTokensInner(
     const nativeCountBody = ingress.hybridMessages ? undefined : (await import("./messages-native")).nativeMessagesCountBody(
       config, cc, raw, { fastRow: countFastRow !== null }, captureAnthropicClientIdentity(req.headers),
     );
-    // A count answers for the prompt a real turn from this model would forward, so it projects
-    // the same unserialized content that turn's `message_start` floor does. Counting the raw
-    // caller body instead reported replayed thinking this route never sends (#4857 family).
+    const selector = resolveInboundModel(model, cc);
+    // Combos and policies may repick a native child at dispatch, so count the full prompt as an upper bound.
+    const unsettled = resolveComboId(config, selector) !== null || resolvePolicyProfileId(config, selector) !== null || selector.startsWith(`${POLICY_NAMESPACE}/`);
     const inputTokens = estimateClaudeRequestTokens(
-      nativeCountBody ?? withoutWorkflowRelay(raw, claudeCodeAgentId(req.headers) !== undefined),
+      unsettled ? raw : nativeCountBody ?? withoutWorkflowRelay(raw, claudeCodeAgentId(req.headers) !== undefined),
       model,
-      thinkingProjectionForPreview(config, model),
+      unsettled ? CLAUDE_NATIVE_THINKING : thinkingProjectionForPreview(config, model),
     );
     return new Response(JSON.stringify({ input_tokens: inputTokens }), {
       status: 200,

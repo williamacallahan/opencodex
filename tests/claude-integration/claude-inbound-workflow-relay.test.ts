@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { anthropicToResponsesBody } from "../../src/claude/inbound";
 import { withoutWorkflowRelay } from "../../src/claude/workflow-relay";
-import { estimateClaudeRequestTokens, handleClaudeCountTokens } from "../../src/server/claude-messages";
+import { estimateClaudeRequestTokens, handleClaudeCountTokens, handleClaudeMessages } from "../../src/server/claude-messages";
 import { planMessagesAntigravityDirect } from "../../src/server/messages-antigravity-direct";
 import { createTestTranslatorBudget } from "../helpers/translator-budget";
 import type { OcxConfig } from "../../src/types";
@@ -59,6 +59,59 @@ describe("workflow agent requests on a translated route", () => {
     ];
     expect(bridgeTexts(messages, true)).toEqual([PROJECT_CONTEXT, COMPUTED_TASK, RELAYED_USER_REQUEST, COMPUTED_TASK]);
   });
+});
+
+test("the messages handler filters only subagent requests before the upstream send", async () => {
+  const sent: string[] = [];
+  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+    sent.push(JSON.stringify(await req.json()));
+    return new Response('data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      { headers: { "content-type": "text/event-stream" } });
+  } });
+  const config = { port: 0, defaultProvider: "mock", providers: {
+    mock: { adapter: "openai-chat", baseUrl: `${upstream.url}v1`, apiKey: "k", allowPrivateNetwork: true },
+  } } as unknown as OcxConfig;
+  try {
+    for (const agent of [true, false]) {
+      const response = await handleClaudeMessages(new Request("http://localhost/v1/messages", {
+        method: "POST", headers: { "content-type": "application/json", ...(agent ? { "x-claude-code-agent-id": "a1b2c3" } : {}) },
+        body: JSON.stringify({ model: "mock/test-model", max_tokens: 128, messages: agentTurn }),
+      }), config, { model: "", provider: "" });
+      expect(response.status).toBe(200);
+      await response.text();
+    }
+    const relay = JSON.stringify(RELAYED_USER_REQUEST).slice(1, -1);
+    const task = JSON.stringify(COMPUTED_TASK).slice(1, -1);
+    expect(sent[0]).not.toContain(relay);
+    expect(sent[0]).toContain(task);
+    expect(sent[1]).toContain(relay);
+    expect(sent[1]).toContain(task);
+  } finally { upstream.stop(true); }
+});
+
+test("count_tokens keeps the full subagent prompt for a combo that may choose a native child", async () => {
+  const config = { port: 0, defaultProvider: "mock", providers: {
+    mock: { adapter: "openai-chat", baseUrl: "http://127.0.0.1:1/v1", apiKey: "k", allowPrivateNetwork: true },
+    native: { adapter: "anthropic", baseUrl: "http://127.0.0.1:2", apiKey: "k", allowPrivateNetwork: true },
+  }, combos: { pair: { strategy: "failover", targets: [{ provider: "mock", model: "m" }, { provider: "native", model: "m" }] } } } as unknown as OcxConfig;
+  const body = { model: "combo/pair", messages: agentTurn };
+  const response = await handleClaudeCountTokens(new Request("http://localhost/v1/messages/count_tokens", {
+    method: "POST", headers: { "content-type": "application/json", "x-claude-code-agent-id": "a1b2c3" }, body: JSON.stringify(body),
+  }), config);
+  expect(response.status).toBe(200);
+  expect((await response.json() as { input_tokens: number }).input_tokens).toBe(estimateClaudeRequestTokens(body, body.model));
+});
+
+test("count_tokens keeps the relay for a directly selected native route", async () => {
+  const config = { port: 0, defaultProvider: "native", protocols: { rollout: { managedMessagesNative: true } }, providers: {
+    native: { adapter: "anthropic", authMode: "key", baseUrl: "https://native.example/v1", apiKey: "k", models: ["m"] },
+  } } as unknown as OcxConfig;
+  const body = { model: "native/m", messages: agentTurn };
+  const response = await handleClaudeCountTokens(new Request("http://localhost/v1/messages/count_tokens", {
+    method: "POST", headers: { "content-type": "application/json", "x-claude-code-agent-id": "a1b2c3" }, body: JSON.stringify(body),
+  }), config);
+  expect(response.status).toBe(200);
+  expect((await response.json() as { input_tokens: number }).input_tokens).toBe(estimateClaudeRequestTokens(body, body.model));
 });
 
 describe("the other readers of the same request agree with the bridge", () => {
