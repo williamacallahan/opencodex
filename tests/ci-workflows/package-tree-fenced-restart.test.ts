@@ -23,7 +23,7 @@ import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
-import { currentServerFixtureConfig, settleServerAuthFixture } from "../helpers/server-auth-fixture";
+import { currentServerFixtureConfig, teardownServerAuthFixture } from "../helpers/server-auth-fixture";
 
 const TEST_DIR = join(import.meta.dir, ".tmp-package-tree-fenced-restart");
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
@@ -101,12 +101,17 @@ afterEach(async () => {
   server = null;
   setSystemRestartIoForTests();
   resetLifecycleDrainStateForTests();
-  await settleServerAuthFixture(TEST_DIR, isolatedCodexHome?.path);
-  if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
-  else process.env.OPENCODEX_HOME = previousOpencodexHome;
-  isolatedCodexHome?.restore();
-  isolatedCodexHome = null;
-  if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+  await teardownServerAuthFixture({
+    configDir: TEST_DIR,
+    codexHome: isolatedCodexHome?.path,
+    removeDirs: [TEST_DIR],
+    restore: () => {
+      if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = previousOpencodexHome;
+      isolatedCodexHome?.restore();
+      isolatedCodexHome = null;
+    },
+  });
 });
 
 /** Liveness bound to this home's runtime record for the live listener. */

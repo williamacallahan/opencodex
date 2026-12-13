@@ -3,8 +3,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { flushNativeMainStartupReleases } from "../../src/codex/native-profile-startup";
 import * as codexRuntime from "../../src/codex/runtime";
 import { deriveStartupHealth } from "../../src/codex/autostart-health";
-import { clearAccountNeedsReauth, clearAccountQuota } from "../../src/codex/auth-api";
-import { flushQuotaPersistence, settleQuotaPersistenceForTests } from "../../src/codex/quota";
+import { clearAccountNeedsReauth } from "../../src/codex/auth-api";
 import { clearCodexUpstreamHealth, clearThreadAccountMap } from "../../src/codex/routing";
 import { resetCodexModelEntitlementCacheForTests } from "../../src/codex/model-entitlements";
 import { saveConfig } from "../../src/config";
@@ -19,6 +18,7 @@ import { startServer, waitForFailedStartRollback } from "../../src/server";
 import { stopServerListener } from "../../src/server/lifecycle";
 import type { OcxConfig } from "../../src/types";
 import { ownedServiceHomeInspection } from "./owned-service-home-inspection";
+import { settleQuotaProducers, teardownQuotaFixture, type QuotaSettlement } from "./quota-settlement";
 import { removeTreeWithRetry } from "./remove-tree";
 
 export { currentServerFixtureConfig } from "./current-server-fixture-config";
@@ -108,16 +108,17 @@ export async function startManagementServerFixture(
   }
 }
 
-/** Reset fixture evidence and settle producers while the caller still owns both homes. */
-export async function settleServerAuthFixture(configDir: string, codexHome?: string): Promise<void> {
+/**
+ * Reset fixture evidence and settle producers while the caller still owns both homes. Quota
+ * settlement is bounded and reported, never thrown, so the caller can decide what it is still
+ * safe to remove (`teardownServerAuthFixture`).
+ */
+async function settleFixtureProducers(configDir: string, codexHome?: string): Promise<QuotaSettlement> {
   clearCodexUpstreamHealth();
   clearThreadAccountMap();
   clearAccountNeedsReauth("pool-a");
   clearAccountNeedsReauth("pool-b");
-  await flushQuotaPersistence();
-  await settleQuotaPersistenceForTests();
-  clearAccountQuota();
-  await settleQuotaPersistenceForTests();
+  const settlement = await settleQuotaProducers();
   resetCodexModelEntitlementCacheForTests();
   resetDebugSettingsForTests();
   resetDebugLogBufferForTests();
@@ -129,4 +130,25 @@ export async function settleServerAuthFixture(configDir: string, codexHome?: str
   closeRequestHistoryIndex();
   await flushWindowsSecretAclReapsBeforeRemoval(configDir);
   if (codexHome) await flushWindowsSecretAclReapsBeforeRemoval(codexHome);
+  return settlement;
+}
+
+/** Settle for a caller that removes nothing itself: a stalled or failed quota write fails the case at its deadline. */
+export async function settleServerAuthFixture(configDir: string, codexHome?: string): Promise<void> {
+  const settlement = await settleFixtureProducers(configDir, codexHome);
+  if (settlement.failure) throw settlement.failure;
+}
+
+/** The server-auth fixture's `afterEach` tail: see `teardownQuotaFixture`. */
+export function teardownServerAuthFixture(options: {
+  configDir: string;
+  codexHome?: string;
+  removeDirs: readonly string[];
+  restore: () => void;
+}): Promise<void> {
+  return teardownQuotaFixture({
+    removeDirs: options.removeDirs,
+    restore: options.restore,
+    settle: () => settleFixtureProducers(options.configDir, options.codexHome),
+  });
 }
