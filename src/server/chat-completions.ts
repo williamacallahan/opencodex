@@ -81,7 +81,7 @@ import { createFinalRequestLog, type FinalRequestLog } from "./inference/final-l
 import { clientWireLogOf, clientWireOf } from "./inference/client-wire";
 import { attachAdvisorReasoning } from "./inference/advisor-diagnostics";
 import { directEncodersApply } from "./inference/client-encoder-delivery";
-import { responseWithDeferredRequestLog } from "./relay";
+import { chatRequestLogTerminal, responseWithDeferredRequestLog } from "./relay";
 import { handleResponses } from "./responses";
 import { mayApplyMainHardLockFallback } from "./responses/main-hard-lock-routing";
 import { previewXaiOauthWireModel } from "./responses/core-normalize";
@@ -650,7 +650,11 @@ async function handleChatCompletionsWithBudget(
     ...(inheritedAdmissionScope ? { admissionScope: inheritedAdmissionScope } : {}),
     translatorBudget,
     ...(logIds ? { onFirstOutput: () => recordFirstOutput(logCtx, logIds.start) } : {}),
-    onNativePassthroughTerminal: status => finalizeNativeLog(httpStatusForRequestLogTerminal(status, logCtx), { terminalStatus: status, closeReason: "terminal" }),
+    onNativePassthroughTerminal: origin => {
+      const row = chatRequestLogTerminal(logCtx, origin);
+      if (origin === "completed" && row !== origin) finalLog.noteCompletedOrigin(200);
+      finalizeNativeLog(httpStatusForRequestLogTerminal(row, logCtx), { terminalStatus: row, closeReason: "terminal" });
+    },
     onNativePassthroughCancel: () => finalizeNativeLog(499, { closeReason: "client_cancel" }),
     // The direct lane answers through the direct encoder whatever `directEncoders` says: the
     // point of the lane is that neither direction passes through the internal Responses body.

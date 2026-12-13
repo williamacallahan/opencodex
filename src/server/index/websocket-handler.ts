@@ -435,7 +435,7 @@ export function createWebsocketHandler(
                 observeLog(payload);
               },
               onTerminal: (status, source, flushed) => {
-                const completed = source === "upstream" && status === "completed";
+                const completed = source === "upstream" && status === "completed" && flushed !== false;
                 if (pumpReader && completed && flushed) {
                   // Release the turn normally. The socket owns only this bounded receipt,
                   // not the origin's accounting, admission lease, or a second send.

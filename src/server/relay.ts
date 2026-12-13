@@ -1,4 +1,4 @@
-import { confirmedResponsesEvent, rejectedCompletionFailure } from "../responses/completion";
+import { confirmedResponsesEvent } from "../responses/completion";
 import type { PrefixBodyReader } from "../usage/outbound-prefix";
 import { publicHeaderValue } from "../lib/http-response-semantics";
 import { carryProxyError } from "../lib/client-error-body";
@@ -340,6 +340,7 @@ export type SseTerminalOutputBoundaryOptions = CodexSafetyBufferingFilterOptions
  */
 export function createSseTerminalOutputBoundary(
   options?: SseTerminalOutputBoundaryOptions,
+  prefixReader?: PrefixBodyReader,
 ): SseTerminalOutputBoundary {
   const dropSafetyBuffering = options?.dropCodexSafetyBuffering === true;
   const maxInputBytes = options?.maxInputBytes;
@@ -411,13 +412,12 @@ export function createSseTerminalOutputBoundary(
       const policyError = parsed !== undefined && isPolicyRewriteType(parsed)
         ? cyberPolicyTerminalError(parsed)
         : undefined;
-      const status = !responsesTerminal && payload ? terminalStatusFromParsed(parsed) : null;
-      const rejected = status === "failed" ? rejectedCompletionFailure(parsed) : undefined;
+      const status = !responsesTerminal && payload ? outputTerminalStatus(parsed, prefixReader) : null;
       const policyPayload = policyError ? policyFailurePayload(policyError, parsed) : undefined;
-      let outboundBlock = rejected ? encoder.encode(`event: response.failed\ndata: ${JSON.stringify(rejected)}`) : policyPayload !== undefined
+      let outboundBlock = policyPayload !== undefined
         ? encoder.encode(rewritePolicyTerminalBlock(decoder.decode(frame.block), policyPayload))
         : frame.block;
-      if (!rejected && safetyBuffering === "strip") {
+      if (safetyBuffering === "strip") {
         outboundBlock = encoder.encode(stripCodexSafetyBufferingField(
           decoder.decode(outboundBlock),
           policyPayload !== undefined ? parseSsePayload(policyPayload) : parsed,
@@ -523,7 +523,7 @@ export function relaySseWithFailedTail(
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const encoder = new TextEncoder();
-  const terminalBoundary = createSseTerminalOutputBoundary(opts?.terminalBoundary);
+  const terminalBoundary = createSseTerminalOutputBoundary(opts?.terminalBoundary, opts?.clientRead);
   let closed = false;
   const relayChunk = (
     controller: ReadableStreamDefaultController<Uint8Array>,
@@ -745,9 +745,16 @@ export function doneFrame(encoder: TextEncoder): Uint8Array {
   return encoder.encode(DONE_SSE_FRAME_TEXT);
 }
 
-export function terminalStatusFromSsePayload(payload: string): ResponsesTerminalStatus | null {
+/** A delivered malformed snapshot vetoes only the prefix receipt, never the reported terminal. */
+function outputTerminalStatus(parsed: unknown, reader?: PrefixBodyReader): ResponsesTerminalStatus | null {
+  const status = terminalStatusFromParsed(parsed);
+  if (reader && status === "completed" && !confirmedResponsesEvent(parsed)) reader.finish(false);
+  return status;
+}
+
+export function terminalStatusFromSsePayload(payload: string, reader?: PrefixBodyReader): ResponsesTerminalStatus | null {
   if (payload === "[DONE]") return null;
-  return terminalStatusFromParsed(parseSsePayload(payload));
+  return outputTerminalStatus(parseSsePayload(payload), reader);
 }
 
 /** True when a native Responses SSE payload carries the FIRST kind of non-empty model output. */
@@ -789,11 +796,17 @@ function createFirstOutputReporter(onFirstOutput?: () => void): {
   };
 }
 
-export function terminalStatusFromParsed(parsed: unknown): ResponsesTerminalStatus | null {
-  const type = asJsonRecord(parsed)?.type;
+// A combo child and its parent share the answering attempt, not their log contexts. This
+// projection belongs only to the Chat row; it cannot change native routing, bytes or health.
+const chatRowOverrides = new WeakMap<object, ResponsesTerminalStatus>();
+export function chatRequestLogTerminal(logCtx: RequestLogContext, origin: ResponsesTerminalStatus): ResponsesTerminalStatus {
+  return chatRowOverrides.get(logCtx.activeAttempt ?? logCtx) ?? origin;
+}
+
+export function terminalStatusFromParsed(parsed: unknown, type: unknown = asJsonRecord(parsed)?.type): ResponsesTerminalStatus | null {
   switch (type) {
     case "response.completed":
-      return confirmedResponsesEvent(parsed) ? "completed" : "failed";
+      return "completed";
     case "response.failed":
       return "failed";
     case "response.incomplete":
@@ -821,7 +834,7 @@ export function completedResponseFromSsePayload(payload: string): { id?: unknown
 export function completedResponseFromParsedEvent(
   json: unknown,
 ): { id?: unknown; output?: unknown; status?: unknown } | null {
-  if (!confirmedResponsesEvent(json)) return null;
+  if (asJsonRecord(json)?.type !== "response.completed") return null;
   const response = (json as { response?: unknown }).response;
   if (!response || typeof response !== "object" || Array.isArray(response)) return null;
   return response as { id?: unknown; output?: unknown; status?: unknown };
@@ -848,6 +861,7 @@ export function trackSseForRequestLog(
   // unterminated upstream frame or parse the same event once per observer.
   const inspector = createSseInspector({
     onTerminal: status => reportTerminal(status),
+    chatCompletion: logCtx?.inboundProtocol === "chat",
     logCtx,
     onFirstOutput,
   });
@@ -961,10 +975,11 @@ export function responseWithDeferredRequestLog(
     status => {
       if (logged) return;
       logged = true;
-      addFinalRequestLog(requestId, start, logCtx, httpStatusForRequestLogTerminal(status, logCtx), {
-        terminalStatus: status,
+      const row = logCtx.inboundProtocol === "chat" ? chatRequestLogTerminal(logCtx, status) : status;
+      addFinalRequestLog(requestId, start, logCtx, httpStatusForRequestLogTerminal(row, logCtx), {
+        terminalStatus: row,
         closeReason: "terminal",
-      }, addLog);
+      }, addLog, row === status ? undefined : httpStatusForRequestLogTerminal(status, logCtx));
     },
     () => {
       if (logged) return;
@@ -1098,6 +1113,8 @@ export type SseInspector = {
 };
 
 export type SseInspectorHandlers = {
+  /** Only the translated Chat row follows its encoder rather than the native event type. */
+  chatCompletion?: boolean;
   onTerminal?: (status: ResponsesTerminalStatus, httpStatusOverride?: number) => void;
   logCtx?: RequestLogContext;
   onCompletedResponse?: (response: { id?: unknown; output?: unknown; status?: unknown }) => void;
@@ -1310,7 +1327,9 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
     );
   };
 
-  const scanPayload = (payload: string | null, sourceBytes: number): void => {
+  const scanFrame = (frame: string, sourceBytes: number): void => {
+    const named: { event?: string } | undefined = handlers.chatCompletion ? {} : undefined;
+    const payload = sseDataPayload(frame, named);
     if (!payload) return;
     let parsed: unknown | undefined;
     if (payload !== "[DONE]") {
@@ -1335,6 +1354,15 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
     }
     reportFirstOutput.parsed(parsed);
     const status = terminalStatusFromParsed(parsed);
+    if (named && handlers.logCtx && !sawTerminal && parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const type = named.event || (parsed as { type?: unknown }).type;
+      if (type === "response.completed" || status === "completed") {
+        const chat = type === "response.completed" ? (confirmedResponsesEvent(parsed, type) ? "completed" : "failed")
+          : terminalStatusFromParsed(parsed, type) ?? "failed";
+        const owner = handlers.logCtx.activeAttempt ?? handlers.logCtx;
+        if (chat !== status && !chatRowOverrides.has(owner)) chatRowOverrides.set(owner, chat);
+      }
+    }
     type ParsedSseEvent = { type?: unknown; output_index?: unknown; item?: unknown; response?: unknown };
     const parsedEvent = parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? parsed as ParsedSseEvent
@@ -1460,7 +1488,7 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
     if (reported && !handlers.onCompletedResponse && !handlers.onTerminalResponse) return;
     const decoded = decoder!.decode(frame);
     try { handlers.onFrame?.(decoded); } catch { /* inspection must never throw into the pump */ }
-    scanPayload(sseDataPayload(decoded), sourceBytes);
+    scanFrame(decoded, sourceBytes);
   };
 
   const scanChunk = (chunk: Uint8Array): void => {
@@ -1518,7 +1546,7 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
           const sourceBytes = candidateBytes;
           const decoded = decoder!.decode(takeCandidate());
           try { handlers.onFrame?.(decoded); } catch { /* inspection must never throw into the pump */ }
-          scanPayload(decoded.trim() ? sseDataPayload(decoded) : null, sourceBytes);
+          scanFrame(decoded, sourceBytes);
         }
       } finally {
         clearFrameState();
@@ -1534,6 +1562,7 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
 export type InspectionDrainBounds = { ms: number; bytes: number };
 
 export type InspectionConsumerOptions = {
+  chatCompletion?: boolean;
   onBodyProgress?: () => void;
   clientGoneSignal?: AbortSignal;
   drainBounds?: Partial<InspectionDrainBounds>;
@@ -1715,6 +1744,7 @@ export function consumeForInspection(
   let bareUpstreamError: string | undefined;
   const inspector = (options?.inspectorFactory ?? createSseInspector)({
     onTerminal,
+    chatCompletion: options?.chatCompletion === true,
     logCtx,
     onCompletedResponse,
     onParsedPayload: payload => {
@@ -1775,6 +1805,7 @@ export function consumeForResponseLogMetadata(
   // reproducing this consumer's unconditional logCtx inspection.
   const inspector = (options?.inspectorFactory ?? createSseInspector)({
     logCtx,
+    chatCompletion: options?.chatCompletion === true,
     onCompletedResponse,
     onParsedPayload: options?.onParsedPayload,
     onFirstOutput,

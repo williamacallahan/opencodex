@@ -117,18 +117,15 @@ describe("WS endpoint re-framer (120/132)", () => {
     expect(cancelled).toBe(true);
   });
 
-  test.each([false, true])("an invalid completion cannot be sent or superseded by a success (untilEof=%s)", async untilEof => {
+  test.each([false, true])("a malformed completion keeps its WebSocket bytes and terminal ownership (untilEof=%s)", async untilEof => {
     const { ws, sent } = mockWs(), observed: string[] = [], terminals: string[] = [];
-    const usage = { input_tokens: 11, output_tokens: 7 };
-    const response = { usage: { ...usage, extension: "x".repeat(5000) }, error: { message: "x".repeat(5000) } };
-    await pumpResponsesSseToWebSocket(ws, sseStream([
-      `data: ${JSON.stringify({ type: "response.completed", response })}\n\n`, 'data: {"type":"response.completed"}\n\n',
-    ]), { untilEof, onTerminal: status => terminals.push(status), onSsePayload: value => observed.push(value) });
-    expect(terminals).toEqual(["failed"]);
-    expect(sent).toHaveLength(1);
+    const valid = '{ "type": "response.completed" }', invalid = '{ "type" : "response.completed", "response": null }';
+    await pumpResponsesSseToWebSocket(ws, sseStream([`data: ${invalid}\n\n`, `data: ${valid}\n\n`]), {
+      untilEof, onTerminal: (status, source, delivery) => terminals.push(`${status}:${source}:${delivery !== false}`), onSsePayload: v => observed.push(v),
+    });
+    expect(sent).toEqual(untilEof ? [invalid, valid] : [invalid]);
     expect(observed).toEqual(sent);
-    expect(JSON.parse(sent[0]!)).toMatchObject({ type: "response.failed", response: { status: "failed", usage } });
-    expect(sent[0]).not.toContain("x".repeat(100));
+    expect(terminals).toEqual([`completed:upstream:${untilEof}`]);
   });
 
   test("reports failed terminal status exactly once while pumping SSE to WebSocket", async () => {
@@ -455,13 +452,13 @@ describe("WS endpoint re-framer (120/132)", () => {
     expect(JSON.parse(sent[0]).response.id).toBe("mislabelled");
   });
 
-  test.each(["queued", "in_progress"])("buffered %s JSON can finish client framing but is not an upstream completion", async status => {
+  test.each(["queued", "in_progress"])("buffered %s JSON keeps the completed row but cannot confirm delivery for prefix history", async status => {
     const { ws, sent } = mockWs();
     const source: string[] = [];
     await sendResponseToWebSocket(ws, Response.json({ id: "r", object: "response", status, output: [] }), () => true,
-      { onTerminal: (terminal, origin) => { source.push(`${terminal}:${origin}`); } });
+      { onTerminal: (terminal, origin, delivery) => { source.push(`${terminal}:${origin}:${delivery !== false}`); } });
     expect(JSON.parse(sent.at(-1)!).type).toBe("response.completed");
-    expect(source).toEqual(["completed:synthetic"]);
+    expect(source).toEqual(["completed:upstream:false"]);
   });
   test("converts application/json 200 responses into event sequence", async () => {
     const { ws, sent } = mockWs();

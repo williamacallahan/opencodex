@@ -1,4 +1,4 @@
-import { rejectedCompletionFailure } from "../responses/completion";
+import { confirmedResponsesEvent } from "../responses/completion";
 import type { EncodedPrefixBody } from "../usage/outbound-prefix";
 import type { UpstreamConditionEvidence } from "../lib/upstream-condition";
 import { ownedAnthropicErrorPayload, messagesOverflowPresentation } from "../lib/messages-error-body";
@@ -724,8 +724,6 @@ export function responsesSseToAnthropicSse(
 
       let progressMirrorId: string | undefined;
       const handleFrame = (eventName: string, data: Rec) => {
-        const rejected = rejectedCompletionFailure(data, eventName);
-        if (rejected) { eventName = rejected.type; data = rejected; }
         const frameItem = isRec(data.item) ? data.item : null;
         if (progressMirrorId && (data.item_id === progressMirrorId || frameItem?.id === progressMirrorId)) {
           if (eventName === "response.output_item.done") progressMirrorId = undefined;
@@ -974,7 +972,7 @@ export function responsesSseToAnthropicSse(
               fail(529, "upstream turn ended without a final answer", true, undefined, true);
               break;
             }
-            finish(sawToolUse ? "tool_use" : "end_turn", response.usage, true);
+            finish(sawToolUse ? "tool_use" : "end_turn", response.usage, !opts.encoding || confirmedResponsesEvent(data, eventName));
             break;
           }
           case "response.incomplete": {

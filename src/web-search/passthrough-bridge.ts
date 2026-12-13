@@ -1,4 +1,4 @@
-import { rejectedCompletionFailure } from "../responses/completion";
+import { confirmedResponsesEvent } from "../responses/completion";
 import type { PrefixObservation } from "../usage/outbound-prefix";
 /**
  * Hosted-web-search bridge for the KEY-auth Responses passthrough (#3761).
@@ -509,8 +509,6 @@ async function* readSseBlocks(
     reader.cancel().catch(() => {});
   }
 }
-type RejectedCompletion = NonNullable<ReturnType<typeof rejectedCompletionFailure>>;
-
 interface LegDecision {
   kind: "end" | "endAfterSearch" | "endWithoutSearch" | "continue" | "fail";
   searches: InterceptedSearchCall[];
@@ -656,7 +654,7 @@ class BridgeStreamState {
    * call events are withheld. The terminal is held: whether it ends the turn is only decided once
    * the whole leg has been read.
    */
-  consume(block: string, isFirstLeg: boolean, onOriginCompleted?: PrefixObservation): string[] | RejectedCompletion {
+  consume(block: string, isFirstLeg: boolean, onOriginCompleted?: PrefixObservation): string[] {
     const data = sseDataPayload(block);
     if (data === null) return [block];
     if (data === "[DONE]") return [];
@@ -675,10 +673,9 @@ class BridgeStreamState {
     if (payload.type === "response.completed"
       || payload.type === "response.incomplete"
       || payload.type === "response.failed") {
-      if (payload.type === "response.completed") {
-        const rejected = rejectedCompletionFailure(payload);
-        if (rejected) { onOriginCompleted?.veto?.(); return rejected; }
-        onOriginCompleted?.();
+      if (onOriginCompleted && payload.type === "response.completed") {
+        if (confirmedResponsesEvent(payload)) onOriginCompleted();
+        else onOriginCompleted.veto?.();
       }
       this.terminalPayload = payload;
       return [];
@@ -774,13 +771,12 @@ class BridgeStreamState {
   }
 
   /** Fail before executing this leg's searches, closing every cell already shown to the client. */
-  *failLegFrames(code: string, message: string, terminal?: RejectedCompletion): Generator<string> {
+  *failLegFrames(code: string, message: string): Generator<string> {
     this.dropHeldCalls();
     for (const call of this.searches) {
       yield* this.searchEndFrames(call, [], { text: "", sources: [], error: message });
     }
-    if (terminal) { yield this.render(terminal.type, terminal); yield "data: [DONE]"; }
-    else yield* this.failureFrames(code, message);
+    yield* this.failureFrames(code, message);
   }
 
   /** Decide what the leg's terminal means once the whole leg has been read. */
@@ -1091,12 +1087,9 @@ async function* bridgeStreamBlocks(
   for (;;) {
     state.beginLeg();
     const originCompleted = options.originTerminalForLeg?.(isFirstLeg);
-    let rejected: RejectedCompletion | undefined;
     try {
       for await (const { block } of readSseBlocks(leg, originCompleted?.progress)) {
-        const result = state.consume(block, isFirstLeg, originCompleted);
-        if (!Array.isArray(result)) { rejected = result; break; } // Release the leg reader before yielding to the caller.
-        yield* emit(result);
+        yield* emit(state.consume(block, isFirstLeg, originCompleted));
         if (aborted()) return;
       }
     } catch (error) {
@@ -1115,11 +1108,6 @@ async function* bridgeStreamBlocks(
     isFirstLeg = false;
     if (aborted()) return;
 
-    if (rejected) {
-      const { error } = rejected.response;
-      yield* emit(state.failLegFrames(error.code, error.message, rejected));
-      return;
-    }
     const decision = state.decide(legsRemaining);
     if (decision.kind === "fail") {
       yield* emit(state.failLegFrames(decision.code!, decision.message!));

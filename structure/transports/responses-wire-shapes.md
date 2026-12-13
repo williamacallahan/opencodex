@@ -515,8 +515,8 @@ bytes are observed. The Grok-only `response.created_at` and `response.completed_
 rewrite is limited to `response.*` events with nonnegative safe integer values and leaves invalid or
 byte-identical payloads unchanged.
 
-The first Responses terminal wins in both relay modes. HTTP and WebSocket replace a rejected completion with one `response.failed` carrying bounded numeric usage, not the rejected output or diagnostic text.
-Web search cancels that leg without waiting for EOF, marks visible cells failed, drops held calls, and sends no continuation.
+The first Responses terminal wins in both relay modes. A malformed completion does not turn into a retryable failure: native HTTP and WebSocket keep their wire behavior and record the completed terminal.
+Web search still completes hosted cells and follows its ordinary continuation policy. An invalid origin snapshot cannot advance prefix history.
 High-confidence policy errors in `response.incomplete`, `response.failed`, or top-level `error` become one `response.failed / cyber_policy` event with the same refusal outcome. A clean HTTP 200 EOF with no terminal
 instead emits one `response.incomplete` with `adapter_eof`, followed by one `[DONE]`. Delimiter-less
 EOF candidates follow the owning repair policy: the native boundary accepts a structurally valid

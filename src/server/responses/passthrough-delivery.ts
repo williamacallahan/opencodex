@@ -1252,6 +1252,7 @@ export async function deliverPassthroughResponse(
         }
         const effectInspector = createSseInspector({
           onTerminal: reportNativeTerminal,
+          chatCompletion: options.inboundWire === "chat",
           logCtx,
           onParsedPayload: inspected,
           onFirstOutput: options.onFirstOutput,
@@ -1339,6 +1340,7 @@ export async function deliverPassthroughResponse(
           : undefined;
         const inspector = (requiredStreamInspector?.inspectorFactory ?? createSseInspector)({
           onTerminal: reportNativeTerminal,
+          chatCompletion: options.inboundWire === "chat",
           logCtx,
           onCompletedResponse: rememberPassthroughResponse && !grokUpstreamEchoEnabled && responseEffects.plaintextV2AgentMessageToolNames.size === 0 ? rememberPassthroughResponseChecked : undefined,
           onParsedPayload: inspected,
@@ -1415,6 +1417,7 @@ export async function deliverPassthroughResponse(
       linkAbortSignal(upstream, turnAc.signal);
       registerTurn(turnAc, options.turnAdmissionLease);
       const inspectionConsumerOptions = {
+        chatCompletion: options.inboundWire === "chat",
         ...(requiredStreamInspector ? { inspectorFactory: requiredStreamInspector.inspectorFactory } : {}),
         // Request abort can reject the fetch body before the response cancel hook runs.
         clientGoneSignal, onBodyProgress,

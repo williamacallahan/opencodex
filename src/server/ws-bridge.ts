@@ -1,4 +1,4 @@
-import { confirmedResponsesJson, rejectedCompletionFailure } from "../responses/completion";
+import { confirmedResponsesEvent, confirmedResponsesJson } from "../responses/completion";
 import { isolateCodexPoolAccountHeaders } from "../codex/forward-transport-headers";
 import type { NativeResponseControl } from "./responses/native-response-control";
 import type { ServerWebSocket } from "bun";
@@ -24,7 +24,9 @@ import type { UsageClient } from "../usage/client";
 export { safeResponseHeaders } from "./safe-response-headers";
 
 const OPEN = 1;
-type ResponsesTerminalReporter = (status: ResponsesTerminalStatus, source: NonNullable<RequestLogContext["terminalSource"]>, flushed?: Promise<boolean>) => void;
+// Status and source describe accounting. Only the optional third argument controls prefix credit:
+// false vetoes it, a promise waits for drain, and undefined needs no further acknowledgement.
+type ResponsesTerminalReporter = (status: ResponsesTerminalStatus, source: NonNullable<RequestLogContext["terminalSource"]>, flushed?: Promise<boolean> | false) => void;
 type ResponsesPayloadObserver = (payload: string) => void;
 
 export interface WsData {
@@ -310,20 +312,18 @@ export async function pumpResponsesSseToWebSocket(
   const framer = new BoundedSseFrameBuffer();
   let terminalSeen = false;
   let lastTerminal: ResponsesTerminalStatus | undefined;
-  let lastFlush: Promise<boolean> | undefined;
+  let lastFlush: Promise<boolean> | false | undefined;
 
   const handlePayload = (payload: string): boolean => {
     if (!isCurrent()) return true;
     if (payload === "[DONE]") return false;
     const parsed = parsedWsEvent(payload);
-    const rejected = rejectedCompletionFailure(parsed);
-    const outbound = rejected ? JSON.stringify(rejected) : payload;
     try {
-      options.onSsePayload?.(outbound);
+      options.onSsePayload?.(payload);
     } catch {
       /* payload observation must not affect WebSocket delivery */
     }
-    const type = (rejected ?? parsed)?.type;
+    const type = parsed?.type;
     if (!type) {
       reportTerminal("incomplete", "synthetic");
       sendProtocolError(ws, 502, "Invalid JSON payload in upstream SSE frame");
@@ -332,14 +332,15 @@ export async function pumpResponsesSseToWebSocket(
       return true;
     }
     if (terminalSeen) return true;
-    const sent = sendTextFrame(ws, outbound);
+    const sent = sendTextFrame(ws, payload);
     if (options.untilEof && type === "response.created") {
       lastTerminal = undefined; lastFlush = undefined; ws.data.finishTerminalDrain?.(false);
     }
     const terminalStatus = type === "error" && options.untilEof ? "failed" : terminalStatusFromType(type);
     if (terminalStatus) {
-      const flushed = terminalStatus === "completed" ? terminalDrain(ws, sent, options.terminalDrainMs) : undefined;
-      if (options.untilEof && !rejected) { lastTerminal = terminalStatus; lastFlush = flushed; return false; }
+      const flushed = terminalStatus === "completed"
+        ? confirmedResponsesEvent(parsed) && terminalDrain(ws, sent, options.terminalDrainMs) : undefined;
+      if (options.untilEof) { lastTerminal = terminalStatus; lastFlush = flushed; return false; }
       reportTerminal(terminalStatus, "upstream", flushed);
       terminalSeen = true;
       void reader.cancel().catch(() => {});
@@ -416,13 +417,12 @@ export function sendResponsesJsonAsEvents(
   const finalStatus = response.status === "failed" || response.status === "incomplete"
     ? response.status
     : "completed";
-  const source = finalStatus === "completed" && !confirmedResponsesJson(response) ? "synthetic" : "upstream";
-  let flushed: Promise<boolean> | undefined;
+  let flushed: Promise<boolean> | false | undefined;
   for (const frame of responsesJsonEventSequence(response)) {
     const sent = sendObservedFrame(frame);
-    if (source === "upstream" && frame.type === "response.completed") flushed = terminalDrain(ws, sent, terminalDrainMs);
+    if (frame.type === "response.completed") flushed = confirmedResponsesJson(response) && terminalDrain(ws, sent, terminalDrainMs);
   }
-  onTerminal?.(finalStatus, source, flushed);
+  onTerminal?.(finalStatus, "upstream", flushed);
 }
 
 function errorPayloadFromText(text: string): Record<string, unknown> {

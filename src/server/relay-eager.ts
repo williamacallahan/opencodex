@@ -128,7 +128,7 @@ export function relaySseEagerBounded(
   const terminalEncoder = new TextEncoder();
   const adapterEofFrame = adapterEofIncompleteFrame(terminalEncoder);
   const terminalSentinel = doneFrame(terminalEncoder);
-  const terminalBoundary = createSseTerminalOutputBoundary(opts?.terminalBoundary);
+  const terminalBoundary = createSseTerminalOutputBoundary(opts?.terminalBoundary, hooks.clientRead);
   const activeRewrite: SseBlockRewrite | undefined = hooks.rewriteBlocks
     ?? (hooks.rewritePayload ? payloadRewriteAsBlockRewrite(hooks.rewritePayload) : undefined);
   const encodeFailedTail = (error: unknown): Uint8Array | null => {
@@ -169,7 +169,7 @@ export function relaySseEagerBounded(
     // a misleading string in a tool result is still decided by the parsed event type.
     if (!/response\.(?:completed|failed|incomplete)|\\u|"error"/.test(block)) return;
     const payload = sseDataPayload(block);
-    if (payload) outputTerminal = terminalStatusFromSsePayload(payload) ?? undefined;
+    if (payload) outputTerminal = terminalStatusFromSsePayload(payload, hooks.clientRead) ?? undefined;
   };
   const queuedOutput = (chunk: Uint8Array): void => {
     if (!hooks.onDeliveredTerminal || delivered || successChunk) return;

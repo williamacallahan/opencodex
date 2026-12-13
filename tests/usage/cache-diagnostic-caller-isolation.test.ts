@@ -1,3 +1,5 @@
+import { providerConfigSeed } from "../../src/providers/derive";
+import { getProviderRegistryEntry } from "../../src/providers/registry";
 import { createServeOptions } from "../../src/server/index/serve-options";
 import { setRelayPlatformForTests } from "../../src/server/responses/passthrough-delivery";
 import { GROK_FORBIDDEN_TOOL_CALL_REASON } from "../../src/server/grok-responses-snapshot-repair";
@@ -359,25 +361,27 @@ describe("cache diagnostic authenticated caller isolation", () => {
     }
   });
 
-  test.each(["responses", "messages"] as const)("%s sends a failed terminal and records its usage once", async protocol => {
-    const usage = { input_tokens: 89, output_tokens: 13, input_tokens_details: { cached_tokens: 5 } };
+  test.each(["responses", "messages"] as const)("%s preserves the terminal but a rejected snapshot cannot become history", async protocol => {
+    const usage = { input_tokens: 89, output_tokens: 13 };
+    const invalid = 'data: { "type" : "response.completed", "response" : null, "usage" : {"input_tokens":89,"output_tokens":13} }\n\n';
+    let malformed = true;
     const provide = () => new Response(event({ type: "response.output_text.delta", delta: "partial" })
-      + event({ type: "response.completed", response: null, usage: { ...usage, extension: "untrusted-extension" } }), { headers: streamHeaders });
-    const reply = protocol === "messages" ? await translatedCombo("messages", provide)() : await publicHttp(config(provide))(
-      new Request("http://localhost/v1/responses", { method: "POST", headers: { authorization: `Bearer ${CALLER_A}`,
-        "content-type": "application/json" }, body: JSON.stringify({ model: "fixture/model", stream: true, input: "hello" }) }));
-    const wire = await reply.text(), rows = rowsFor(reply);
-    expect(reply.status).toBe(200);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ status: 502, terminalStatus: "failed", usage: { inputTokens: 89, outputTokens: 13, cachedInputTokens: 5 } });
-    const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${rows[0]!.requestId} .* final=502(?: |$)`);
-    expectedFailedTurns.push(warning);
-    expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
-    const frames = wire.split(/\r?\n/).filter(line => line.startsWith("data: ") && line !== "data: [DONE]").map(line => JSON.parse(line.slice(6)));
-    expect(frames.filter(frame => ["response.failed", "response.completed", "error", "message_stop"].includes(frame.type)).map(frame => frame.type))
-      .toEqual([protocol === "messages" ? "error" : "response.failed"]);
-    if (protocol === "responses") expect(frames.find(frame => frame.type === "response.failed").response.usage).toEqual(usage);
-    expect(wire).not.toContain("untrusted-extension");
+      + (malformed ? invalid + event(completed) : event({ ...completed, response: { ...completed.response, usage } })), { headers: streamHeaders });
+    const request = protocol === "messages" ? translatedCombo("messages", provide) : nativeHttp(provide);
+    for (const verdict of ["uncomparable", "first", "match"]) {
+      malformed = verdict === "uncomparable";
+      const reply = await request(true), wire = await reply.text();
+      expect(reply.status).toBe(200);
+      expect(rowsFor(reply)).toHaveLength(1);
+      expect(rowsFor(reply)[0]).toMatchObject({ status: 200, terminalStatus: "completed", usage: { inputTokens: 89, outputTokens: 13 } });
+      if (protocol === "responses" && malformed) {
+        expect(wire).toContain(invalid);
+        expect(wire.match(/"response\.completed"/g)).toHaveLength(1); // The valid record behind the terminal is not the answer.
+      }
+      if (protocol === "messages") { expect(wire).toContain('"stop_reason":"end_turn"'); expect(wire).toContain("event: message_stop"); }
+      expect(wire).not.toContain("response.failed"); expect(wire).not.toContain("event: error");
+      expect(latestPrefix()).toBe(verdict);
+    }
   });
 
   test("Chat and the origin row reject invalid completion snapshots and accept sparse completions", async () => {
@@ -409,6 +413,24 @@ describe("cache diagnostic authenticated caller isolation", () => {
       expect(rowsFor(accepted)).toHaveLength(1);
       expect(rowsFor(accepted)[0]).toMatchObject({ status: 200, terminalStatus: "completed" });
       expect(latestPrefix()).toBe("response" in valid ? "match" : "first");
+    }
+  });
+
+  test("Chat uses the explicit terminal event name for both its wire and its request row", async () => {
+    let valid = false;
+    const request = translatedCombo("chat", () => new Response(event({ type: "response.output_text.delta", delta: "partial" })
+      + `event: response.completed\ndata: ${JSON.stringify({ type: "response.output_text.delta", response: valid ? completed.response : null })}\n\n`, { headers: streamHeaders }));
+    for (valid of [false, true]) {
+      const reply = await request(), wire = await reply.text(), rows = rowsFor(reply);
+      expect(wire.includes("data: [DONE]")).toBe(valid);
+      expect(wire.includes('"error"')).toBe(!valid);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ status: valid ? 200 : 502, terminalStatus: valid ? "completed" : "failed" });
+      if (!valid) {
+        const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${rows[0]!.requestId} .* final=502(?: |$)`);
+        expectedFailedTurns.push(warning);
+        expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
+      }
     }
   });
 
@@ -500,6 +522,45 @@ describe("cache diagnostic authenticated caller isolation", () => {
       expect((await follow.json()).status).toBe("completed");
       expect(latestPrefix()).toBe("match");
     } finally { setRelayPlatformForTests(undefined); }
+  });
+
+  test.each([false, true])("web search keeps a malformed leg and quarantines only its prefix (repair=%s)", async repair => {
+    const call = { type: "function_call", id: "fc", call_id: "call", name: "web_search", arguments: '{"query":"fixture"}' };
+    const invalid = { type: "response.completed", response: null, usage: { input_tokens: 89, output_tokens: 13 } };
+    const first = [event({ type: "response.output_item.added", output_index: 0, item: call }),
+      event({ type: "response.output_item.done", output_index: 0, item: call }), event(invalid)].join("");
+    let sends = 0, searches = 0;
+    const provide = () => new Response(++sends === 1 ? first : event(sends === 2 ? invalid : completed), { headers: streamHeaders });
+    const cfg = config(provide), denied = globalThis.fetch;
+    const model = repair ? "deepseek/deepseek-v4-flash" : "fixture/model";
+    if (repair) cfg.providers.deepseek = { ...providerConfigSeed(getProviderRegistryEntry("deepseek")!), apiKey: PROVIDER_KEY,
+      webSearchBridge: { enabled: true, backend: "exa" } };
+    else cfg.providers.fixture!.webSearchBridge = { enabled: true, backend: "exa" };
+    cfg.webSearchSidecar = { exaApiKey: "fixture-search" };
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.hostname === "api.exa.ai" && url.pathname === "/search") { searches++; return Response.json({ results: [] }); }
+      if (repair && url.hostname === "api.deepseek.com") return provide();
+      return denied(input, init);
+    }, { preconnect: denied.preconnect });
+    const post = publicHttp(cfg), thread = crypto.randomUUID();
+    try {
+      for (const [i, verdict] of ["uncomparable", "first", "match"].entries()) {
+        const reply = await post(new Request("http://localhost/v1/responses", { method: "POST", headers: {
+          authorization: `Bearer ${CALLER_A}`, "thread-id": thread, "content-type": "application/json" },
+          body: JSON.stringify({ model, stream: true, input: [{ role: "user", content: "one" }], tools: [{ type: "web_search" }] }) }));
+        const wire = await reply.text();
+        const frames = wire.split(/\r?\n/).filter(l => l.startsWith("data: ") && l !== "data: [DONE]").map(l => JSON.parse(l.slice(6)));
+        const terminals = frames.filter(f => f.type === "response.failed" || f.type === "response.completed");
+        expect(terminals).toHaveLength(1);
+        expect(terminals[0]).toMatchObject(i === 0 ? invalid : { type: "response.completed", response: { status: "completed" } });
+        if (i === 0) expect(frames).toContainEqual(expect.objectContaining({ type: "response.output_item.done", item: expect.objectContaining({ type: "web_search_call" }) }));
+        expect(rowsFor(reply)).toHaveLength(1);
+        expect(rowsFor(reply)[0]).toMatchObject({ status: 200, terminalStatus: "completed", usage: { inputTokens: 89, outputTokens: 13 } });
+        expect(latestPrefix()).toBe(verdict);
+        expect(sends).toBe(i + 2); expect(searches).toBe(1);
+      }
+    } finally { globalThis.fetch = denied; }
   });
 
   test("a web-search continuation inherits the outer reader's deadline instead of buying 30 more minutes", async () => {

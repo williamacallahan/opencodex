@@ -1,5 +1,5 @@
 import { isPausedTurn } from "../lib/client-error-body";
-import { confirmedResponsesJson, rejectedCompletionFailure } from "../responses/completion";
+import { confirmedResponsesJson } from "../responses/completion";
 import { isOutputLimitOrFilter } from "../responses/truncated-stop-reason";
 import { discardOutboundPrefix, type OutboundPrefixDelivery, settleOutboundPrefix, transferOutboundPrefix } from "../usage/outbound-prefix";
 import { existsSync, readFileSync } from "node:fs";
@@ -1044,14 +1044,13 @@ export function catalogModelSupportsServiceTier(modelId: string, serviceTier: st
 export function applyResponseLogMetadata(logCtx: RequestLogContext, payload: unknown): void {
   if (!payload || typeof payload !== "object") return;
   const eventType = (payload as { type?: unknown }).type;
-  const rejected = eventType === "response.completed" ? rejectedCompletionFailure(payload) : undefined;
   if (logCtx.observedTerminalStatus === undefined) {
     const response = (payload as { response?: unknown }).response;
     const responseStatus = response && typeof response === "object"
       ? (response as { status?: unknown }).status
       : (payload as { status?: unknown }).status;
     if (eventType === "response.completed") {
-      logCtx.observedTerminalStatus = rejected ? "failed" : "completed";
+      logCtx.observedTerminalStatus = "completed";
     } else if (eventType === "response.failed") {
       logCtx.observedTerminalStatus = "failed";
     } else if (eventType === "response.incomplete") {
@@ -1061,7 +1060,7 @@ export function applyResponseLogMetadata(logCtx: RequestLogContext, payload: unk
     }
   }
   const source = "response" in payload && typeof (payload as { response?: unknown }).response === "object"
-    ? (payload as { response?: unknown }).response ?? (rejected ? payload : undefined)
+    ? (payload as { response?: unknown }).response ?? payload
     : payload;
   if (!source || typeof source !== "object") return;
   recordObservedServedModel(logCtx, (source as { model?: unknown }).model);
@@ -1073,7 +1072,7 @@ export function applyResponseLogMetadata(logCtx: RequestLogContext, payload: unk
   } else if (Object.prototype.hasOwnProperty.call(source, "service_tier")) {
     logCtx.activeTierMetadata?.observeResponseServiceTier(serviceTier);
   }
-  const usage = usageFromResponsesPayload(rejected ? rejected.response.usage : (source as { usage?: unknown }).usage);
+  const usage = usageFromResponsesPayload((source as { usage?: unknown }).usage ?? (payload as { usage?: unknown }).usage);
   if (usage && !logCtx.usageFromBridge) {
     if (!recordKeyWireAttemptUsage(logCtx, usage)) {
       logCtx.usage = usage;
