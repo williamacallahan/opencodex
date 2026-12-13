@@ -587,7 +587,7 @@ export async function preflightComboStreamResponse(
   if (options?.signal?.aborted) cancelRead();
   else options?.signal?.addEventListener("abort", cancelRead, { once: true });
   const buffered: Uint8Array[] = [];
-  const replay = (chunks: Uint8Array[], pending?: ReturnType<typeof reader.read>) =>
+  const replay = (chunks: Uint8Array[], pending?: ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>) =>
     replayBufferedResponse(response, reader, chunks, pending, prefix);
   let bufferedBytes = 0;
   let outputCommitted = false;
