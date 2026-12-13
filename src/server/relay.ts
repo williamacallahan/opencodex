@@ -1764,9 +1764,17 @@ function startBoundedInspectionPump(options: InspectionPumpOptions): void {
   void pump();
 }
 
+/**
+ * Where a terminal reported by `consumeForInspection` came from. A caller that answers the client
+ * from the status must not read a status as proof of what the upstream sent: `observed` is a terminal
+ * event the inspector parsed from the stream, `eof` is a clean end of body with none, and `read_error`
+ * is a read rejection (a reset, or the lease cut that errors a tracked body) reported as a failure.
+ */
+export type InspectionTerminalOrigin = "observed" | "eof" | "read_error";
+
 export function consumeForInspection(
   body: ReadableStream<Uint8Array>,
-  onTerminal: (status: ResponsesTerminalStatus, httpStatusOverride?: number) => void,
+  onTerminal: (status: ResponsesTerminalStatus, httpStatusOverride?: number, origin?: InspectionTerminalOrigin) => void,
   signal?: AbortSignal,
   onDone?: () => void,
   logCtx?: RequestLogContext,
@@ -1778,7 +1786,7 @@ export function consumeForInspection(
   const reader = body.getReader();
   let bareUpstreamError: string | undefined;
   const inspector = (options?.inspectorFactory ?? createSseInspector)({
-    onTerminal,
+    onTerminal: (status, httpStatusOverride) => onTerminal(status, httpStatusOverride, "observed"),
     chatCompletion: options?.chatCompletion === true,
     logCtx,
     onCompletedResponse,
@@ -1801,9 +1809,9 @@ export function consumeForInspection(
       if (!inspector.reported()) {
         if (logCtx) logCtx.terminalSource = "synthetic";
         if (bareUpstreamError !== undefined) {
-          onTerminal("failed", httpStatusForRequestLogTerminal("failed", logCtx));
+          onTerminal("failed", httpStatusForRequestLogTerminal("failed", logCtx), "eof");
         } else {
-          onTerminal("incomplete");
+          onTerminal("incomplete", undefined, "eof");
         }
       }
     },
@@ -1820,7 +1828,7 @@ export function consumeForInspection(
           // (codex-router #139).
           if (logCtx.activeAttempt) logCtx.activeAttempt.streamAborted = true;
         }
-        onTerminal("failed", 502);
+        onTerminal("failed", 502, "read_error");
       }
     },
   });

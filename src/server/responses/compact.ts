@@ -218,6 +218,7 @@ import {
 import type { AttemptRecoveryKind } from "../../usage/log";
 import {
   consumeForInspection,
+  type InspectionTerminalOrigin,
   consumeForResponseLogMetadata,
   markNativePassthroughSseResponse,
   relaySseWithFailedTail,
@@ -1854,12 +1855,12 @@ export async function handleResponsesCompact(
       if (!response.body) {
         return formatErrorResponse(502, "server_error", "compaction turn returned an empty event stream");
       }
-      const terminal = { status: "incomplete" as "completed" | "failed" | "incomplete" };
+      const terminal = { status: "incomplete" as "completed" | "failed" | "incomplete", origin: undefined as InspectionTerminalOrigin | undefined };
       let completed: { id?: unknown; output?: unknown; status?: unknown } | undefined;
       await new Promise<void>(resolve => {
         consumeForInspection(
           response.body!,
-          status => { terminal.status = status; },
+          (status, _override, origin) => { terminal.status = status; terminal.origin = origin; },
           req.signal,
           resolve,
           undefined,
@@ -1871,8 +1872,9 @@ export async function handleResponsesCompact(
         return formatErrorResponse(499, "client_cancelled", "Client cancelled compact request");
       }
       if (terminal.status !== "completed" || !completed) {
-        // An accepted terminal keeps its own answer; a stream the restart cut before one is the restart.
-        const restartCut = terminal.status === "incomplete" ? routedRestartCut() : undefined;
+        // An observed upstream terminal keeps its own answer. A synthetic one (a clean end with none, or a
+        // read rejection such as the cut erroring a tracked body) is not proof of what the upstream sent.
+        const restartCut = terminal.origin !== "observed" ? routedRestartCut() : undefined;
         if (restartCut) return restartCut;
         return formatErrorResponse(502, "upstream_error", `compaction turn did not complete (status: ${terminal.status})`);
       }
