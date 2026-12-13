@@ -145,6 +145,27 @@ const hostedCall = { type: "custom_tool_call", id: "ctc_search", call_id: "xs_ca
   name: "x_keyword_search", input: "{}", status: "completed" };
 const clientTool = { type: "function", name: "x_keyword_search", parameters: { type: "object", properties: {} } };
 
+test("a rejected completion is sent and recorded as one WebSocket failure", async () => {
+  const target = client(config("https://provider.example/v1"));
+  const usage = { input_tokens: 11, output_tokens: 7 };
+  upstream = () => new Response(`data: ${JSON.stringify({ type: "response.completed", response: {
+    status: "in_progress", usage: { prompt_tokens: 11, completion_tokens: 7 }, output: ["rejected-output"], error: { message: "rejected-message" },
+  } })}\n\n`, { headers: { "content-type": "text/event-stream" } });
+  const log = captureConsole(["info", "warn"]);
+  try {
+    target.handler.message(target.ws, JSON.stringify({ type: "response.create", model: "fixture/grok-4.6", input: "hi" }));
+    await until(() => getRequestLogEntries().length > 0 && !target.ws.data.cancel);
+    expect(target.sent.filter(frame => ["error", "response.completed", "response.failed"].includes(frame.type))).toEqual([
+      expect.objectContaining({ type: "response.failed", response: expect.objectContaining({ status: "failed", usage }) }),
+    ]);
+    expect(JSON.stringify(target.sent)).not.toContain("rejected-output");
+    expect(JSON.stringify(target.sent)).not.toContain("rejected-message");
+    expect(getRequestLogEntries()).toHaveLength(1);
+    expect(getRequestLogEntries()[0]).toMatchObject({ status: 502, terminalStatus: "failed", usage: { inputTokens: 11, outputTokens: 7 } });
+    expect(log.lines("warn").filter(line => line.includes("level=warn upstream failure "))).toHaveLength(1);
+  } finally { log.restore(); }
+});
+
 test("a raw completion behind an untyped SSE event is accounted but never credited as sent on the WebSocket", async () => {
   const settings = config("https://provider.example/v1");
   settings.hostname = "0.0.0.0";

@@ -359,6 +359,27 @@ describe("cache diagnostic authenticated caller isolation", () => {
     }
   });
 
+  test.each(["responses", "messages"] as const)("%s sends a failed terminal and records its usage once", async protocol => {
+    const usage = { input_tokens: 89, output_tokens: 13, input_tokens_details: { cached_tokens: 5 } };
+    const provide = () => new Response(event({ type: "response.output_text.delta", delta: "partial" })
+      + event({ type: "response.completed", response: null, usage: { ...usage, extension: "untrusted-extension" } }), { headers: streamHeaders });
+    const reply = protocol === "messages" ? await translatedCombo("messages", provide)() : await publicHttp(config(provide))(
+      new Request("http://localhost/v1/responses", { method: "POST", headers: { authorization: `Bearer ${CALLER_A}`,
+        "content-type": "application/json" }, body: JSON.stringify({ model: "fixture/model", stream: true, input: "hello" }) }));
+    const wire = await reply.text(), rows = rowsFor(reply);
+    expect(reply.status).toBe(200);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: 502, terminalStatus: "failed", usage: { inputTokens: 89, outputTokens: 13, cachedInputTokens: 5 } });
+    const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${rows[0]!.requestId} .* final=502(?: |$)`);
+    expectedFailedTurns.push(warning);
+    expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
+    const frames = wire.split(/\r?\n/).filter(line => line.startsWith("data: ") && line !== "data: [DONE]").map(line => JSON.parse(line.slice(6)));
+    expect(frames.filter(frame => ["response.failed", "response.completed", "error", "message_stop"].includes(frame.type)).map(frame => frame.type))
+      .toEqual([protocol === "messages" ? "error" : "response.failed"]);
+    if (protocol === "responses") expect(frames.find(frame => frame.type === "response.failed").response.usage).toEqual(usage);
+    expect(wire).not.toContain("untrusted-extension");
+  });
+
   test("Chat and the origin row reject invalid completion snapshots and accept sparse completions", async () => {
     let payload: { type: string; response?: unknown } = completed;
     const request = translatedCombo("chat", () => new Response(event(payload), { headers: streamHeaders }));

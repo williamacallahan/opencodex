@@ -515,10 +515,9 @@ bytes are observed. The Grok-only `response.created_at` and `response.completed_
 rewrite is limited to `response.*` events with nonnegative safe integer values and leaves invalid or
 byte-identical payloads unchanged.
 
-The client-facing boundary treats the first Responses terminal as authoritative in both relay
-shapes. High-confidence policy errors carried as `response.incomplete`, `response.failed`, or a
-top-level `error` are normalized to one `response.failed / cyber_policy` event without changing the
-refusal outcome; later bytes cannot create a second terminal. A clean HTTP 200 EOF with no terminal
+The first Responses terminal wins in both relay modes. HTTP and WebSocket replace a rejected completion with one `response.failed` carrying bounded numeric usage, not the rejected output or diagnostic text.
+Web search cancels that leg without waiting for EOF, marks visible cells failed, drops held calls, and sends no continuation.
+High-confidence policy errors in `response.incomplete`, `response.failed`, or top-level `error` become one `response.failed / cyber_policy` event with the same refusal outcome. A clean HTTP 200 EOF with no terminal
 instead emits one `response.incomplete` with `adapter_eof`, followed by one `[DONE]`. Delimiter-less
 EOF candidates follow the owning repair policy: the native boundary accepts a structurally valid
 terminal tail, while an opted-in terminal repair keeps its unframed suffix tainted and emits

@@ -117,6 +117,20 @@ describe("WS endpoint re-framer (120/132)", () => {
     expect(cancelled).toBe(true);
   });
 
+  test.each([false, true])("an invalid completion cannot be sent or superseded by a success (untilEof=%s)", async untilEof => {
+    const { ws, sent } = mockWs(), observed: string[] = [], terminals: string[] = [];
+    const usage = { input_tokens: 11, output_tokens: 7 };
+    const response = { usage: { ...usage, extension: "x".repeat(5000) }, error: { message: "x".repeat(5000) } };
+    await pumpResponsesSseToWebSocket(ws, sseStream([
+      `data: ${JSON.stringify({ type: "response.completed", response })}\n\n`, 'data: {"type":"response.completed"}\n\n',
+    ]), { untilEof, onTerminal: status => terminals.push(status), onSsePayload: value => observed.push(value) });
+    expect(terminals).toEqual(["failed"]);
+    expect(sent).toHaveLength(1);
+    expect(observed).toEqual(sent);
+    expect(JSON.parse(sent[0]!)).toMatchObject({ type: "response.failed", response: { status: "failed", usage } });
+    expect(sent[0]).not.toContain("x".repeat(100));
+  });
+
   test("reports failed terminal status exactly once while pumping SSE to WebSocket", async () => {
     const { ws } = mockWs();
     const terminals: string[] = [];

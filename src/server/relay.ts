@@ -1,4 +1,4 @@
-import { confirmedResponsesEvent } from "../responses/completion";
+import { confirmedResponsesEvent, rejectedCompletionFailure } from "../responses/completion";
 import type { PrefixBodyReader } from "../usage/outbound-prefix";
 import { publicHeaderValue } from "../lib/http-response-semantics";
 import { carryProxyError } from "../lib/client-error-body";
@@ -411,11 +411,13 @@ export function createSseTerminalOutputBoundary(
       const policyError = parsed !== undefined && isPolicyRewriteType(parsed)
         ? cyberPolicyTerminalError(parsed)
         : undefined;
+      const status = !responsesTerminal && payload ? terminalStatusFromParsed(parsed) : null;
+      const rejected = status === "failed" ? rejectedCompletionFailure(parsed) : undefined;
       const policyPayload = policyError ? policyFailurePayload(policyError, parsed) : undefined;
-      let outboundBlock = policyPayload !== undefined
+      let outboundBlock = rejected ? encoder.encode(`event: response.failed\ndata: ${JSON.stringify(rejected)}`) : policyPayload !== undefined
         ? encoder.encode(rewritePolicyTerminalBlock(decoder.decode(frame.block), policyPayload))
         : frame.block;
-      if (safetyBuffering === "strip") {
+      if (!rejected && safetyBuffering === "strip") {
         outboundBlock = encoder.encode(stripCodexSafetyBufferingField(
           decoder.decode(outboundBlock),
           policyPayload !== undefined ? parseSsePayload(policyPayload) : parsed,
@@ -436,7 +438,6 @@ export function createSseTerminalOutputBoundary(
       // Preserve every frame through the first Responses terminal. Every
       // later non-DONE frame is dropped.
       if (!responsesTerminal) appendOutput(outboundBlock, frame.delimiter);
-      const status = !responsesTerminal && payload ? terminalStatusFromParsed(parsed) : null;
       if (status) {
         forwardedStatus = policyPayload !== undefined ? "failed" : status;
         responsesTerminal = true;

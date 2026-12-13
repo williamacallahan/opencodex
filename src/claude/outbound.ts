@@ -1,3 +1,4 @@
+import { rejectedCompletionFailure } from "../responses/completion";
 import type { EncodedPrefixBody } from "../usage/outbound-prefix";
 import type { UpstreamConditionEvidence } from "../lib/upstream-condition";
 import { ownedAnthropicErrorPayload, messagesOverflowPresentation } from "../lib/messages-error-body";
@@ -723,6 +724,8 @@ export function responsesSseToAnthropicSse(
 
       let progressMirrorId: string | undefined;
       const handleFrame = (eventName: string, data: Rec) => {
+        const rejected = rejectedCompletionFailure(data, eventName);
+        if (rejected) { eventName = rejected.type; data = rejected; }
         const frameItem = isRec(data.item) ? data.item : null;
         if (progressMirrorId && (data.item_id === progressMirrorId || frameItem?.id === progressMirrorId)) {
           if (eventName === "response.output_item.done") progressMirrorId = undefined;

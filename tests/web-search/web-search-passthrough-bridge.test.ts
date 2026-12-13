@@ -973,6 +973,32 @@ describe("the bridged client stream", () => {
     expect(events.filter(event => event.type === "response.failed")).toHaveLength(1);
   });
 
+  test.each([false, true])("a rejected completion stops the open search leg immediately (held client call: %s)", async held => {
+    let pulls = 0, cancelled = false, searches = 0, sends = 0;
+    const usage = { input_tokens: 11, output_tokens: 7 };
+    const records = [frame("response.output_item.added", { output_index: 0, item: searchCall }),
+      ...(held ? [frame("response.output_item.added", { output_index: 1, item: { ...searchCall, id: "held", call_id: "local", name: "local_tool" } })] : []),
+      frame("response.completed", { response: { status: "in_progress", usage } })];
+    const firstLeg = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (++pulls === 1) c.enqueue(new TextEncoder().encode(records.join("\n\n") + "\n\n"));
+        else c.close(); // The old bridge needs this extra read to see EOF and then bills a search.
+      }, cancel() { cancelled = true; },
+    }, { highWaterMark: 0 });
+    const body = await new Response(createPassthroughWebSearchBridgeStream({ plan, firstLeg, requestBody: initialBody,
+      execute: async () => { searches++; return { text: "unexpected", sources: [] }; },
+      send: async () => { sends++; return new Response(streamFromText(answerLeg())); },
+    })).text();
+    const events = clientEvents(body), cells = events.filter(e => e.type === "response.output_item.added" || e.type === "response.output_item.done");
+    expect(cells.map(e => (e.item as { status: string }).status)).toEqual(["in_progress", "failed"]);
+    expect((cells[0]!.item as { id: string }).id).toBe((cells[1]!.item as { id: string }).id);
+    expect(events.filter(e => e.type === "response.failed" || e.type === "response.completed")).toEqual([
+      expect.objectContaining({ type: "response.failed", response: expect.objectContaining({ status: "failed", usage }) }),
+    ]);
+    expect(body).not.toContain("local_tool");
+    expect({ pulls, cancelled, searches, sends }).toEqual({ pulls: 1, cancelled: true, searches: 0, sends: 0 });
+  });
+
   test("already-hosted web_search_call items pass through without a proxy search", async () => {
     let sends = 0;
     let executes = 0;

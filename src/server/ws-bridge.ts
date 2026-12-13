@@ -1,4 +1,4 @@
-import { confirmedResponsesJson } from "../responses/completion";
+import { confirmedResponsesJson, rejectedCompletionFailure } from "../responses/completion";
 import { isolateCodexPoolAccountHeaders } from "../codex/forward-transport-headers";
 import type { NativeResponseControl } from "./responses/native-response-control";
 import type { ServerWebSocket } from "bun";
@@ -232,13 +232,11 @@ export function buildWsErrorFrame(
   };
 }
 
-function payloadType(payload: string): string | null {
+function parsedWsEvent(payload: string): { type: string } | undefined {
   try {
-    const json = JSON.parse(payload) as { type?: unknown };
-    return typeof json.type === "string" ? json.type : null;
-  } catch {
-    return null;
-  }
+    const event = JSON.parse(payload);
+    return typeof event?.type === "string" ? event : undefined;
+  } catch { return undefined; }
 }
 
 function terminalStatusFromType(type: string): ResponsesTerminalStatus | null {
@@ -317,12 +315,15 @@ export async function pumpResponsesSseToWebSocket(
   const handlePayload = (payload: string): boolean => {
     if (!isCurrent()) return true;
     if (payload === "[DONE]") return false;
+    const parsed = parsedWsEvent(payload);
+    const rejected = rejectedCompletionFailure(parsed);
+    const outbound = rejected ? JSON.stringify(rejected) : payload;
     try {
-      options.onSsePayload?.(payload);
+      options.onSsePayload?.(outbound);
     } catch {
       /* payload observation must not affect WebSocket delivery */
     }
-    const type = payloadType(payload);
+    const type = (rejected ?? parsed)?.type;
     if (!type) {
       reportTerminal("incomplete", "synthetic");
       sendProtocolError(ws, 502, "Invalid JSON payload in upstream SSE frame");
@@ -331,14 +332,14 @@ export async function pumpResponsesSseToWebSocket(
       return true;
     }
     if (terminalSeen) return true;
-    const sent = sendTextFrame(ws, payload);
+    const sent = sendTextFrame(ws, outbound);
     if (options.untilEof && type === "response.created") {
       lastTerminal = undefined; lastFlush = undefined; ws.data.finishTerminalDrain?.(false);
     }
     const terminalStatus = type === "error" && options.untilEof ? "failed" : terminalStatusFromType(type);
     if (terminalStatus) {
       const flushed = terminalStatus === "completed" ? terminalDrain(ws, sent, options.terminalDrainMs) : undefined;
-      if (options.untilEof) { lastTerminal = terminalStatus; lastFlush = flushed; return false; }
+      if (options.untilEof && !rejected) { lastTerminal = terminalStatus; lastFlush = flushed; return false; }
       reportTerminal(terminalStatus, "upstream", flushed);
       terminalSeen = true;
       void reader.cancel().catch(() => {});
@@ -361,7 +362,7 @@ export async function pumpResponsesSseToWebSocket(
       const payload = parseSseBlock(decoder.decode(tail));
       if (payload) handlePayload(payload);
     }
-    if (options.untilEof && lastTerminal && isCurrent() && !clientCancelled) {
+    if (options.untilEof && !terminalSeen && lastTerminal && isCurrent() && !clientCancelled) {
       reportTerminal(lastTerminal, "upstream", lastFlush);
       terminalSeen = true;
     }

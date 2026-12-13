@@ -523,7 +523,7 @@
   "tests/server/server-combo-stream-required-tool.test.ts": ["combo"],
   "tests/server/server-combo-stream-send-contract.test.ts": ["combo"],
   "tests/server/server-combo-tool-loop-continuation.test.ts": ["combo", "upstream-retry"],
-  "tests/server/server-combo-zero-output-failover.test.ts": ["combo", "opencodex/a"],
+  "tests/server/server-combo-zero-output-failover.test.ts": ["combo", "opencodex/a", "opencodex/info/prompt_cache.outcome"],
   "tests/server/server-dashboard-trusted-proxy.test.ts": ["openai-provider-migration"],
   "tests/server/server-generic-oauth-affinity.test.ts": ["opencodex/OAuth credentials", "opencodex/OAuth refresh"],
   "tests/server/server-images.test.ts": ["codex"],

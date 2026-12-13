@@ -1,4 +1,5 @@
-import { confirmedResponsesEvent, confirmedResponsesJson } from "../responses/completion";
+import { isPausedTurn } from "../lib/client-error-body";
+import { confirmedResponsesJson, rejectedCompletionFailure } from "../responses/completion";
 import { isOutputLimitOrFilter } from "../responses/truncated-stop-reason";
 import { discardOutboundPrefix, type OutboundPrefixDelivery, settleOutboundPrefix, transferOutboundPrefix } from "../usage/outbound-prefix";
 import { existsSync, readFileSync } from "node:fs";
@@ -1042,14 +1043,15 @@ export function catalogModelSupportsServiceTier(modelId: string, serviceTier: st
 
 export function applyResponseLogMetadata(logCtx: RequestLogContext, payload: unknown): void {
   if (!payload || typeof payload !== "object") return;
+  const eventType = (payload as { type?: unknown }).type;
+  const rejected = eventType === "response.completed" ? rejectedCompletionFailure(payload) : undefined;
   if (logCtx.observedTerminalStatus === undefined) {
-    const eventType = (payload as { type?: unknown }).type;
     const response = (payload as { response?: unknown }).response;
     const responseStatus = response && typeof response === "object"
       ? (response as { status?: unknown }).status
       : (payload as { status?: unknown }).status;
     if (eventType === "response.completed") {
-      logCtx.observedTerminalStatus = confirmedResponsesEvent(payload) ? "completed" : "failed";
+      logCtx.observedTerminalStatus = rejected ? "failed" : "completed";
     } else if (eventType === "response.failed") {
       logCtx.observedTerminalStatus = "failed";
     } else if (eventType === "response.incomplete") {
@@ -1059,7 +1061,7 @@ export function applyResponseLogMetadata(logCtx: RequestLogContext, payload: unk
     }
   }
   const source = "response" in payload && typeof (payload as { response?: unknown }).response === "object"
-    ? (payload as { response?: unknown }).response
+    ? (payload as { response?: unknown }).response ?? (rejected ? payload : undefined)
     : payload;
   if (!source || typeof source !== "object") return;
   recordObservedServedModel(logCtx, (source as { model?: unknown }).model);
@@ -1071,7 +1073,7 @@ export function applyResponseLogMetadata(logCtx: RequestLogContext, payload: unk
   } else if (Object.prototype.hasOwnProperty.call(source, "service_tier")) {
     logCtx.activeTierMetadata?.observeResponseServiceTier(serviceTier);
   }
-  const usage = usageFromResponsesPayload((source as { usage?: unknown }).usage);
+  const usage = usageFromResponsesPayload(rejected ? rejected.response.usage : (source as { usage?: unknown }).usage);
   if (usage && !logCtx.usageFromBridge) {
     if (!recordKeyWireAttemptUsage(logCtx, usage)) {
       logCtx.usage = usage;
@@ -1592,7 +1594,7 @@ function writeFinalRequestLog(
     logCtx.localTerminalReason !== undefined,
   );
   const ordinaryCutoff = effectiveStatus >= 200 && effectiveStatus < 300 && logCtx.terminalHttpStatus === undefined
-    && logCtx.terminalSource !== "synthetic" && isOutputLimitOrFilter(logCtx.terminalIncompleteReason);
+    && logCtx.terminalSource !== "synthetic" && !isPausedTurn(logCtx) && isOutputLimitOrFilter(logCtx.terminalIncompleteReason);
   const terminalFailed = meta?.terminalStatus === "failed" || (meta?.terminalStatus === "incomplete" && !ordinaryCutoff);
   const requestFailed = effectiveStatus !== 499 && (effectiveStatus >= 400 || terminalFailed);
   if (requestFailed || logCtx.attempts?.some(attempt => attempt.status >= 400 && attempt.status !== 499)) {
