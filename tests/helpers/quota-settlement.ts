@@ -2,7 +2,8 @@ import { existsSync, mkdirSync } from "node:fs";
 import { settleBackgroundWork } from "../../src/lib/background-work";
 import { clearAccountQuota, flushQuotaPersistence, settleQuotaPersistenceForTests } from "../../src/codex/quota";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "./isolated-codex-home";
-import { assertQuotaFixtureDrained, markQuotaFixtureUndrained } from "./quota-fixture-drain";
+import { guardExternalFetch } from "./codex-usage-fetch-guard";
+import { assertQuotaFixtureDrained, markQuotaFixtureUndrained, quotaFixtureUndrainedReason } from "./quota-fixture-drain";
 import { removeTreeWithRetry } from "./remove-tree";
 
 export interface QuotaSettlement {
@@ -79,6 +80,8 @@ export async function teardownQuotaFixture(options: {
   let settlement: QuotaSettlement | undefined;
   try {
     settlement = await (options.settle ?? settleQuotaProducers)();
+    // Marked before the globals are restored, so `restore` can see that a writer may still be running.
+    if (!settlement.settled) markQuotaFixtureUndrained(settlement.failure?.message ?? "settlement did not complete");
   } catch (error) {
     markQuotaFixtureUndrained(error instanceof Error ? error.message : String(error));
     throw error;
@@ -89,13 +92,20 @@ export async function teardownQuotaFixture(options: {
       options.codexHome?.restoreEnvironment();
     }
   }
-  if (!settlement.settled) {
-    markQuotaFixtureUndrained(settlement.failure?.message ?? "settlement did not complete");
-  } else {
+  if (settlement.settled) {
     for (const dir of options.removeDirs) if (existsSync(dir)) removeTreeWithRetry(dir);
     options.codexHome?.removeAfterDrain();
   }
   if (settlement.failure) throw settlement.failure;
+}
+
+/**
+ * The fetch a fixture leaves installed once its case is over: the real one after a clean settlement, and
+ * the guarded one (usage answered locally, every external host refused) while a quota producer may still
+ * be running, so a late probe can never reach the network for the rest of the file.
+ */
+export function fixtureFetchAfterTeardown(realFetch: typeof fetch): typeof fetch {
+  return quotaFixtureUndrainedReason() === undefined ? realFetch : guardExternalFetch(realFetch);
 }
 
 /**

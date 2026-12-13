@@ -314,6 +314,7 @@
   "cursor-local-installer.test.ts": "providers/cursor", "codex-quota-query-backoff.test.ts": "codex-integration",
   "quota-fixture-settlement.test.ts": "codex-integration",
   "codex-usage-fetch-guard.test.ts": "codex-integration",
+  "pool-retry-harness-guard.test.ts": "codex-integration",
   "link-relay-bound-transport.test.ts": "clients", "link-peer-compatibility.test.ts": "clients", "pnpm-command-isolation.test.ts": "update",
   "dsh-login.test.ts": "oauth",
   "dsh-account.test.ts": "providers",

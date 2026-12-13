@@ -10,6 +10,11 @@ export function markQuotaFixtureUndrained(reason: string): void {
   undrained ??= reason;
 }
 
+/** Why the fixture is undrained, or undefined when every producer has settled. */
+export function quotaFixtureUndrainedReason(): string | undefined {
+  return undrained;
+}
+
 export function assertQuotaFixtureDrained(): void {
   if (undrained !== undefined) {
     throw new Error(`a previous case left quota producers running, so this case cannot take over the globals: ${undrained}`);
