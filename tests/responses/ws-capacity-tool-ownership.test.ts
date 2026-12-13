@@ -95,7 +95,7 @@ function config(baseUrl = "https://api.x.ai/v1", injectXSearch = false): OcxConf
   } } } as OcxConfig;
 }
 
-function client(settings = config()): Client {
+function client(settings = config(), write?: (frame: Frame) => number, buffered = () => 0): Client {
   const lease = tryReserveCodexWebSocket();
   expect(lease).not.toBeNull();
   const handler = createWebsocketHandler({ config: settings, deps: {} } as ServeOptionsContext);
@@ -105,8 +105,8 @@ function client(settings = config()): Client {
   const ws = {
     data: { admissionLease: lease!, headers: new Headers({ "thread-id": `tool-ownership-${clients.length}` }) } as WsData,
     get readyState() { return state; },
-    getBufferedAmount: () => 0,
-    send(text: string) { sent.push(JSON.parse(text)); return 1; },
+    getBufferedAmount: buffered,
+    send(text: string) { const frame = JSON.parse(text); sent.push(frame); return write?.(frame) ?? 1; },
     close(code = 1000, reason = "") {
       if (state === 3) return;
       state = 3;
@@ -169,6 +169,51 @@ test("a raw completion behind an untyped SSE event is accounted but never credit
     }
   } finally { log.restore(); }
 });
+
+for (const json of [false, true]) test.each(["drain", "close", "supersede", "timeout"] as const)(
+  `queued ${json ? "JSON" : "SSE"} completion: %s settles only the queued turn, without delaying origin usage`, async action => {
+    const settings = config("https://provider.example/v1");
+    settings.hostname = "0.0.0.0";
+    if (action === "timeout") settings.stallTimeoutSec = 1;
+    settings.apiKeys = [{ id: "tracked", name: "tracked", key: "fixture-tracked", createdAt: "2026-01-01" }];
+    const thread = crypto.randomUUID(), headers = new Headers({ authorization: "Bearer fixture-tracked" });
+    let queue = true, buffered = 0;
+    const connect = () => {
+      const target = client(settings, frame => {
+        if (frame.type !== "response.completed" || !queue) return 1;
+        queue = false; buffered = 12; return -1;
+      }, () => buffered);
+      target.ws.data.headers!.set("thread-id", thread);
+      target.ws.data.admission = resolveResponsesApiAuth(new Request("http://localhost/v1/responses", { headers }), settings)!;
+      return target;
+    };
+    const snapshot = { id: "r", status: "completed", output: [], usage: { input_tokens: 89, output_tokens: 13 } };
+    upstream = () => json ? Response.json(snapshot) : new Response(`data: ${JSON.stringify({ type: "response.completed", response: snapshot })}\n\n`, { headers: { "content-type": "text/event-stream" } });
+    let target = connect();
+    const first = target, log = captureConsole(["info"]);
+    try {
+      await turn(target, {});
+      const rows = getRequestLogEntries(); expect(rows).toHaveLength(1);
+      const id = rows[0]!.requestId;
+      expect(rows[0]).toMatchObject({ status: 200, terminalStatus: "completed", usage: { inputTokens: 89, outputTokens: 13 } });
+      const records = () => log.lines("info").filter(line => line.includes(`request_id=${id}`));
+      expect(records()).toEqual([expect.stringContaining("event=prompt_cache.outcome ")]);
+      first.handler.drain(first.ws); // Writable again, but the terminal bytes are still queued.
+      await Promise.resolve(); expect(records()).toHaveLength(1);
+      if (action === "close") { first.ws.close(1000, "before drain"); target = connect(); }
+      if (action === "supersede") await turn(target, {});
+      if (action === "timeout") await until(() => records().length === 2);
+      buffered = 0; first.handler.drain(first.ws); first.handler.drain(first.ws);
+      await until(() => records().length === 2);
+      expect(records()[1]).toContain(`outbound_prefix=${action === "drain" ? "first" : "uncomparable"}`);
+      // A superseding turn was the first written completion; a later stale drain cannot credit its predecessor.
+      if (action === "supersede") expect(log.lines("info").filter(line => line.includes("event=prompt_cache.outcome ")).at(-1)).toContain("outbound_prefix=first");
+      await turn(target, {});
+      expect(log.lines("info").filter(line => line.includes("event=prompt_cache.outcome ")).at(-1))
+        .toContain(`outbound_prefix=${action === "drain" || action === "supersede" ? "match" : "first"}`);
+    } finally { log.restore(); }
+  },
+);
 
 test.each([false, true])("completed xAI hosted search is reclaimable; route-injected declaration=%s", async injected => {
   const target = client(config(injected ? "https://cli-chat-proxy.grok.com/v1" : "https://api.x.ai/v1", injected));

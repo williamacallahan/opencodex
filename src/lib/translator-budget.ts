@@ -420,14 +420,14 @@ export function finalizeTranslatorBudgetResponse(response: Response, budget: Tra
       try {
         const result = await reader.read();
         if (result.done) {
-          if (!finalized && encoding?.materialized) encoding.reader.finish(true);
+          if (!finalized && encoding?.completeAtEof()) encoding.reader.finish(true);
           finalize();
           controller.close();
         } else {
           controller.enqueue(result.value);
           if (encoding && !finalized) {
             consumed = result.value.byteLength > 0;
-            if (encoding.terminal.has(result.value)) encoding.reader.finish(true);
+            if (encoding.tookTerminal(result.value)) encoding.reader.finish(true);
           }
         }
       } catch (error) {

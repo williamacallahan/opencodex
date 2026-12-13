@@ -1505,6 +1505,9 @@ export async function deliverPassthroughResponse(
         return formatErrorResponse(502, "upstream_error", "upstream JSON response stalled before completing");
       }
       const text = bounded.text;
+      if (logCtx.outboundPrefixTranscript && (options.inboundWire === "anthropic" || options.inboundWire === "chat")) {
+        logCtx.outboundPrefixDelivery ??= new OutboundPrefixDelivery();
+      }
       inspectResponseLogJson(logCtx, text, originCompleted);
       let plaintextV2RestoreFailed = false;
       let clientJson = (() => {

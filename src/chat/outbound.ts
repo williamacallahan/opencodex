@@ -852,14 +852,13 @@ export function responsesSseToChatCompletionsSse(
               break;
             }
             const record = next.value;
-            const eventName = record.event ?? "";
             const dataLine = record.data.trim();
-            if (!eventName || !dataLine) continue;
+            if (!dataLine || dataLine === "[DONE]") continue;
             let data: unknown;
             try { data = JSON.parse(dataLine); } catch { continue; }
-            if (!isRec(data)) continue;
-            if (terminated) continue;
-            handleFrame(eventName, data);
+            if (!isRec(data) || terminated) continue;
+            const eventName = record.event || data.type;
+            if (typeof eventName === "string" && eventName) handleFrame(eventName, data);
           }
         } catch (err) {
           if (isTranslatorBudgetExceededError(err)) {

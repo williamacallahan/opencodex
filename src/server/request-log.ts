@@ -1496,10 +1496,11 @@ export function addFinalRequestLog(
   status: number,
   meta?: Pick<RequestLogEntry, "terminalStatus" | "closeReason">,
   addLog: (entry: RequestLogEntry) => void = addRequestLog,
+  attemptStatus?: number,
 ): void {
   const intercept = finalRequestLogInterceptors.get(logCtx);
-  if (intercept) { intercept(status, meta); return; }
-  writeFinalRequestLog(requestId, start, logCtx, status, meta, addLog);
+  if (intercept) { intercept(attemptStatus ?? status, meta); return; }
+  writeFinalRequestLog(requestId, start, logCtx, status, meta, addLog, attemptStatus);
 }
 
 function writeFinalRequestLog(

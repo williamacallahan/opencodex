@@ -397,7 +397,7 @@ export class OutboundPrefixDelivery {
 }
 
 /** The encoder identifies the successful final frame; the outer response reader acknowledges it.
- * Buffered projections publish atomically and use EOF instead. No frame is copied or reparsed. */
+ * A prebuilt body can instead identify the last byte of its validated output. No frame is reparsed. */
 export class EncodedPrefixBody {
   static forStream(context: OutboundPrefixContext & { outboundPrefixDelivery?: OutboundPrefixDelivery }, materialized: boolean) {
     if (!context.outboundPrefixTranscript) return undefined;
@@ -405,6 +405,23 @@ export class EncodedPrefixBody {
     return delivery.encode(materialized, context.activeAttempt);
   }
   readonly terminal = new WeakSet<Uint8Array>();
+  #remaining?: number;
+
+  // The Blob both supplies the final response bytes and gives their exact UTF-8 length. A
+  // reader that takes the last byte and cancels instead of asking for EOF still took the terminal.
+  body(text: string): Blob {
+    const body = new Blob([text]);
+    this.#remaining = body.size;
+    return body;
+  }
+
+  tookTerminal(chunk: Uint8Array): boolean {
+    if (this.#remaining === undefined) return this.terminal.has(chunk);
+    this.#remaining -= chunk.byteLength;
+    return chunk.byteLength > 0 && this.#remaining === 0;
+  }
+
+  completeAtEof(): boolean { return this.materialized && (this.#remaining ?? 0) === 0; }
   constructor(readonly reader: PrefixBodyReader, readonly materialized: boolean) {}
 }
 

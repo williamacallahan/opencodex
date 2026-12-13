@@ -56,6 +56,7 @@ async function streamFixture(output: unknown[], status = "completed", cancel = f
     const rows = getRequestLogEntries().filter(entry => entry.requestId === requestId);
     expect(rows).toHaveLength(1);
     expect(rows[0]?.status).toBe(delivery.error ? 502 : 200);
+    if (status === "completed" && delivery.error) expect(rows[0]?.attempts?.at(-1)?.status).toBe(200);
     const persisted = readUsageEntries().filter(entry => entry.requestId === requestId);
     expect(persisted).toHaveLength(1);
     expect(persisted[0]?.status).toBe(delivery.error ? 502 : 200);

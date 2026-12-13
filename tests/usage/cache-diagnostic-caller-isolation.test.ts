@@ -196,14 +196,23 @@ function expectPrivacy(): void {
 }
 
 describe("cache diagnostic authenticated caller isolation", () => {
-  const latestPrefix = () => captured.lines("info").filter(line => line.includes("event=prompt_cache.outcome")).at(-1)?.match(/\boutbound_prefix=(\w+)/)?.[1];
+  const prefixVerdicts = () => {
+    const lines = captured.lines("info");
+    return lines.filter(line => line.includes("event=prompt_cache.outcome ")).map(origin => {
+      const id = origin.match(/ request_id=(ocx-[0-9a-f]{32})(?: |$)/)?.[1];
+      const verdicts = id ? lines.filter(line => line.includes(`event=prompt_cache.prefix request_id=${id} `)) : [origin];
+      expect(verdicts.length).toBeLessThanOrEqual(1);
+      return verdicts[0]?.match(/\boutbound_prefix=(\w+)/)?.[1];
+    });
+  };
+  const latestPrefix = () => prefixVerdicts().at(-1);
   test("Claude agents in one session have separate predecessors; a Desktop system cohort has none", async () => {
     const cfg = config();
     const session = crypto.randomUUID();
     for (const agent of ["worker-a", "worker-b", "worker-a"]) {
       await send("messages", cfg, CALLER_A, "authorization", false, { session_id: session, "x-claude-code-agent-id": agent });
     }
-    expect(captured.lines("info").filter(line => line.includes("event=prompt_cache.outcome")).map(line => line.match(/\boutbound_prefix=(\w+)/)?.[1])).toEqual(["first", "first", "match"]);
+    expect(prefixVerdicts()).toEqual(["first", "first", "match"]);
     for (let turn = 0; turn < 2; turn++) {
       await send("messages", cfg, CALLER_A, "authorization", false, { session_id: "" }, { system: "shared desktop instructions" });
       expect(latestPrefix()).toBe("uncomparable");
@@ -254,21 +263,60 @@ describe("cache diagnostic authenticated caller isolation", () => {
   const streamHeaders = { "content-type": "text/event-stream" };
   const rowsFor = (response: Response) => getRequestLogEntries().filter(row => row.requestId === response.headers.get("x-opencodex-request-id"));
 
+  function translatedCombo(protocol: "chat" | "messages", provide: () => Response) {
+    const cfg = config(provide), session = crypto.randomUUID();
+    cfg.combos = { prefix: { strategy: "failover", targets: [{ provider: "fixture", model: "model" }] } };
+    const fetch = publicHttp(cfg);
+    return (stream = true) => fetch(new Request(`http://localhost/v1/${protocol === "chat" ? "chat/completions" : "messages"}`, {
+      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${CALLER_A}`,
+        "anthropic-version": "2023-06-01", "thread-id": session, session_id: session, "x-claude-code-agent-id": "worker-a" },
+      body: JSON.stringify({ model: "combo/prefix", stream, max_tokens: 32, messages: [{ role: "user", content: "same input" }] }),
+    }));
+  }
+
+  for (const protocol of ["messages", "chat"] as const) test.each([false, true])(
+    `${protocol}: bounded Responses JSON confirms only after the client takes the successful projection (stream=%s)`, async stream => {
+      let invalid = false;
+      const request = translatedCombo(protocol, () => Response.json(invalid ? { ...completed.response, end_turn: false } : completed.response));
+      for (const mode of protocol === "messages" ? ["unread", "invalid", "first", "match"] : ["unread", "first", "match"]) {
+        invalid = mode === "invalid";
+        const response = await request(stream), id = response.headers.get("x-opencodex-request-id");
+        expect(id).toMatch(/^ocx-/);
+        const entries = () => captured.lines("info").filter(line => line.includes(`request_id=${id}`));
+        expect(rowsFor(response)).toHaveLength(1);
+        expect(rowsFor(response)[0]).toMatchObject({ status: 200, terminalStatus: "completed", usage: { inputTokens: 89, outputTokens: 13 } });
+        expect(response.status).toBe(invalid ? 529 : 200);
+        if (invalid) expect((await response.json()).error).toBeDefined();
+        else {
+          expect(entries()).toEqual([expect.stringContaining("event=prompt_cache.outcome ")]);
+          const reader = response.body!.getReader();
+          if (mode !== "unread") {
+            const decoder = new TextDecoder(); let text = "";
+            for (;;) {
+              const part = await reader.read(); expect(part.done).toBe(false);
+              text += decoder.decode(part.value, { stream: true });
+              if (stream ? text.includes(protocol === "messages" ? "event: message_stop" : "data: [DONE]") : text.endsWith("}")) break;
+              expect(entries()).toHaveLength(1);
+            }
+            if (!stream) expect(JSON.parse(text)).toBeDefined();
+          }
+          await reader.cancel(); // No extra EOF read after the terminal bytes.
+        }
+        await Promise.resolve();
+        expect(entries()).toEqual([expect.stringContaining("event=prompt_cache.outcome "),
+          expect.stringContaining(`outbound_prefix=${invalid || mode === "unread" ? "uncomparable" : mode}`)]);
+      }
+    },
+  );
+
   test.each(["messages", "chat"] as const)("%s combo: origin completion waits for a successful terminal on the final wire", async protocol => {
     let broken = false;
     const provide = () => {
       const snapshot = !broken ? completed.response : protocol === "messages" ? { ...completed.response, end_turn: false }
         : { ...completed.response, output: [{ type: "message", content: [{ type: "refusal", refusal: 7 }] }] };
-      return new Response("event: response.completed\n" + event({ ...completed, response: snapshot }), { headers: streamHeaders });
+      return new Response(event({ ...completed, response: snapshot }), { headers: streamHeaders });
     };
-    const cfg = config(provide), session = crypto.randomUUID();
-    cfg.combos = { prefix: { strategy: "failover", targets: [{ provider: "fixture", model: "model" }] } };
-    const fetch = publicHttp(cfg);
-    const request = () => fetch(new Request(`http://localhost/v1/${protocol === "chat" ? "chat/completions" : "messages"}`, {
-      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${CALLER_A}`,
-        "anthropic-version": "2023-06-01", "thread-id": session, session_id: session, "x-claude-code-agent-id": "worker-a" },
-      body: JSON.stringify({ model: "combo/prefix", stream: true, max_tokens: 32, messages: [{ role: "user", content: "same input" }] }),
-    }));
+    const request = translatedCombo(protocol, provide);
     for (const mode of ["unread", "partial", "invalid", "first", "match"]) {
       broken = mode === "invalid";
       const response = await request(), id = response.headers.get("x-opencodex-request-id");

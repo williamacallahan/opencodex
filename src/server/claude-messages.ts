@@ -1496,7 +1496,7 @@ async function handleClaudeMessagesWithBudget(
   // via the terminal callbacks; routed streams get the Responses-vocabulary log tap
   // BEFORE translation (the translated Anthropic stream has no response.completed
   // frame, so tapping it records a bogus 502 with no usage/cache detail).
-  const finalizeNativeLog = createFinalRequestLog(logIds, logCtx).finish;
+  const { finish: finalizeNativeLog, finished: originLogged } = createFinalRequestLog(logIds, logCtx);
   const rememberCacheGroup = () => {
     if (claudeBridgePoolSession && servedCacheGroup) rememberServedClaudeCacheGroup(claudeBridgePoolSession, servedCacheGroup);
   };
@@ -1594,10 +1594,12 @@ async function handleClaudeMessagesWithBudget(
     translatorBudget.releaseObservedRequestCopies();
   });
   // Native combo children report through gated callbacks, not the Responses log inspector.
-  if (clientWireOf(upstream) === "messages" && upstream.ok && settledRoute?.combo) return upstream;
-  const response = logIds ? responseWithDeferredRequestLog(upstream, logIds.requestId, logIds.start, logCtx) : upstream;
-  // Already in the Messages wire (direct encoder): no conversion.
-  if (clientWireOf(upstream) === "messages") return response;
+  const nativeMessages = clientWireOf(upstream) === "messages";
+  if (nativeMessages && upstream.ok && settledRoute?.combo) return upstream;
+  const jsonEncoding = !nativeMessages && upstream.ok && upstream.headers.get("content-type")?.includes("application/json")
+    ? EncodedPrefixBody.forStream(logCtx, true) : undefined;
+  const response = logIds && !originLogged() ? responseWithDeferredRequestLog(upstream, logIds.requestId, logIds.start, logCtx) : upstream;
+  if (nativeMessages) return response;
 
   if (!response.ok) {
     // Read the shared provenance verdict before consuming and re-wrapping the body. A refusal
@@ -1792,19 +1794,14 @@ async function handleClaudeMessagesWithBudget(
     if (!isTranslatorBudgetExceededError(err)) throw err;
     return anthropicErrorResponse(413, "upstream translation buffer exceeded the safe limit", "request_too_large", "translation_buffer_limit");
   }
-  if ((message as Rec).type === "error") {
-    return new Response(JSON.stringify(message), {
-      status: 529,
-      headers: { "Content-Type": "application/json", "Retry-After": "2" },
-    });
-  }
-  if (status === "completed") { rememberCacheGroup(); logCtx.outboundPrefixDelivery?.encode(true); }
-  else logCtx.outboundPrefixDelivery?.finish(false);
+  if (message.type === "error") return Response.json(message, { status: 529, headers: { "Retry-After": "2" } });
+  if (status === "completed") rememberCacheGroup();
+  else jsonEncoding?.reader.finish(false);
   if (!stream) {
-    return new Response(JSON.stringify(message), { status: 200, headers: { "Content-Type": "application/json" } });
+    const text = JSON.stringify(message);
+    return new Response(jsonEncoding?.body(text) ?? text, { headers: { "Content-Type": "application/json" } });
   }
   // Streaming client + JSON upstream: synthesize a minimal valid Anthropic stream.
-  const encoder = new TextEncoder();
   const frames: string[] = [];
   const emit = (name: string, data: Rec) => frames.push(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
   emit("message_start", { type: "message_start", message: { ...message, content: [], stop_reason: null, usage: { input_tokens: 0, output_tokens: 0 } } });
@@ -1815,8 +1812,8 @@ async function handleClaudeMessagesWithBudget(
   });
   emit("message_delta", { type: "message_delta", delta: { stop_reason: (message as Rec).stop_reason ?? "end_turn", stop_sequence: null }, usage: (message as Rec).usage ?? {} });
   emit("message_stop", { type: "message_stop" });
-  return new Response(encoder.encode(frames.join("")), {
-    status: 200,
+  const text = frames.join("");
+  return new Response(jsonEncoding?.body(text) ?? text, {
     headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" },
   });
 }

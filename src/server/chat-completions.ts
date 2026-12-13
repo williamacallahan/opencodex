@@ -76,7 +76,7 @@ import {
   recordRequestBodyRead,
   type RequestLogContext,
 } from "./request-log";
-import { createFinalRequestLog } from "./inference/final-log";
+import { createFinalRequestLog, type FinalRequestLog } from "./inference/final-log";
 import { clientWireLogOf, clientWireOf } from "./inference/client-wire";
 import { attachAdvisorReasoning } from "./inference/advisor-diagnostics";
 import { directEncodersApply } from "./inference/client-encoder-delivery";
@@ -157,8 +157,9 @@ export async function handleChatCompletions(
   assignNativeLogConversationId(logCtx, nativeLogConversationIdFromHeaders(req.headers));
   fillHermesLogConversationFallback(logCtx, req.headers);
   const translatorBudget = createTranslatorBudget();
+  const finalLog = createFinalRequestLog(logIds, logCtx);
   try {
-    let response = await handleChatCompletionsWithBudget(req, config, logCtx, translatorBudget, logIds);
+    let response = await handleChatCompletionsWithBudget(req, config, logCtx, translatorBudget, finalLog, logIds);
     if (isInternalCallCapability(req.headers.get(ADVISOR_INTERNAL_CAPABILITY_HEADER))) response = attachAdvisorReasoning(response, logCtx);
     return finalizeTranslatorBudgetResponse(
       response,
@@ -170,11 +171,11 @@ export async function handleChatCompletions(
     logCtx.outboundPrefixDelivery?.finish(false);
     translatorBudget.dispose();
     if (isTranslatorBudgetExceededError(error)) {
-      if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 502, { closeReason: "non_stream" });
+      finalLog.finish(502, { closeReason: "non_stream" });
       return chatCompletionsErrorResponse(502, "upstream translation buffer exceeded the safe limit", "upstream_error", "translation_buffer_limit");
     }
     if (isChatCompletionsStreamError(error)) {
-      if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, error.status, { closeReason: "non_stream" });
+      finalLog.finish(error.status, { closeReason: "non_stream" });
       return ownedChatErrorResponse(error.status, error.message, error.type, error.code);
     }
     throw error;
@@ -186,6 +187,7 @@ async function handleChatCompletionsWithBudget(
   config: OcxConfig,
   logCtx: RequestLogContext,
   translatorBudget: TranslatorBudget,
+  finalLog: FinalRequestLog,
   logIds?: {
     requestId: string; start: number; turnAdmissionLease?: AdmissionLease; admission?: DataPlaneAdmission;
     advisorAdmissionPolicy?: CapturedAdmissionPolicy;
@@ -597,7 +599,7 @@ async function handleChatCompletionsWithBudget(
   });
   linkRequestSessionLane(req, internalReq);
 
-  const finalizeNativeLog = createFinalRequestLog(logIds, logCtx).finish;
+  const finalizeNativeLog = finalLog.finish;
   const upstream = await handleResponses(internalReq, config, logCtx, {
     clientModelLabel: clientFacingModelLabel(requestedModel),
     openAiSidecarAuth,
@@ -799,9 +801,7 @@ async function handleChatCompletionsWithBudget(
   }
 
   const contentType = upstream.headers.get("content-type") ?? "";
-  // JSON is not complete for the client until its Chat projection succeeds.
-  // Logging the upstream JSON body here would persist 200 before a later
-  // conversion/serialization error, double-counting both the request and usage.
+  // JSON below has a bounded parser and a finish-once origin logger; do not tap its body twice.
   const response = logIds && contentType.includes("text/event-stream")
     ? responseWithDeferredRequestLog(upstream, logIds.requestId, logIds.start, logCtx)
     : upstream;
@@ -840,7 +840,8 @@ async function handleChatCompletionsWithBudget(
     }
   }
 
-  // Defensive: JSON despite stream:true.
+  // A translated JSON body (including synthesized SSE) has not reached the caller at upstream EOF.
+  const jsonEncoding = EncodedPrefixBody.forStream(logCtx, true);
   const finishJson = (result: Response): Response => {
     finalizeNativeLog(result.status, { closeReason: "non_stream" });
     return result;
@@ -852,6 +853,8 @@ async function handleChatCompletionsWithBudget(
     return finishJson(ownedChatErrorResponse(502, "internal replay returned a non-JSON response", "server_error"));
   }
   const status = (json as Rec)?.status;
+  if (logCtx.observedTerminalStatus === "completed") finalLog.noteCompletedOrigin(upstream.status);
+  if (status !== "completed") jsonEncoding?.reader.finish(false);
   if (status === "failed") {
     const error = (json as { error?: { message?: string; type?: string; code?: string | null } }).error;
     const message = redactSecretString(error?.message ?? "upstream request failed");
@@ -892,14 +895,12 @@ async function handleChatCompletionsWithBudget(
       classified.code,
     ));
   }
-  if (status === "completed") logCtx.outboundPrefixDelivery?.encode(true);
-  else logCtx.outboundPrefixDelivery?.finish(false);
   const completion = responsesJsonToChatCompletion(json, requestedModel, translatorBudget);
   const body = stream
     ? jsonCompletionSse(completion, requestedModel, translatorBudget)
     : JSON.stringify(completion);
   if (!stream) translatorBudget.chargeRetained(Buffer.byteLength(body) * 2, { kind: "live_transient" });
-  return finishJson(new Response(body, {
+  return finishJson(new Response(jsonEncoding?.body(body) ?? body, {
     status: 200,
     headers: stream
       ? { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache", Connection: "keep-alive" }
