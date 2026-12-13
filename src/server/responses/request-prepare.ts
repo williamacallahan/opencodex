@@ -1261,7 +1261,7 @@ export async function prepareResponsesRequest(
         (body as { input?: unknown } | undefined)?.input,
         agentTaskRecovery,
         config,
-        { parentThreadId, abortSignal: options.abortSignal },
+        { parentThreadId, abortSignal: options.abortSignal, dispatchReceipt: options.dispatchReceipt },
       );
       recovered = result.recovered;
       recoveryFailureReason = result.recovered ? undefined : result.reason;

@@ -62,6 +62,7 @@ import { trackStreamLifetime } from "../lifecycle";
 import { isAntigravityRawValidationRefusal } from "./antigravity-validation-refusal";
 import { createSidecarSendBudget } from "./sidecar-send-budget";
 import { stripReplayedSearchPairs } from "../../web-search/sidecar-search-replay";
+import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
 
 /** One responsibility of the Responses request pipeline; state owners are explicit. */
 export async function executeResponsesSidecars(
@@ -203,6 +204,7 @@ export async function executeResponsesSidecars(
       admissionScope,
       admissionPolicy: requestState.advisorAdmissionPolicy,
       abortSignal: options.abortSignal,
+      dispatchReceipt: options.dispatchReceipt,
     });
   // Preflight only on real worker turns: a routed-compaction turn is a summarization request,
   // and injecting advice into it would pollute the summary Codex replaces its history with.
@@ -569,7 +571,7 @@ export async function executeResponsesSidecars(
       route.provider,
       options.codexWsRuntimeIdentity,
       {
-        prefixContext: logCtx, providerName: route.providerName,
+        dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, providerName: route.providerName,
         modelId: route.modelId,
         onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
         ...sidecarBudget.fetchOptions(transportState.adapter),
@@ -582,7 +584,7 @@ export async function executeResponsesSidecars(
       chatRawReasoningVisible: options.chatRawReasoningVisible,
       ...(transportState.adapter.name === "anthropic" ? { thinkingRecovery } : {}),
       clientToolCatalogRestriction: route.provider.authMode === "forward" ? undefined : requestState.clientToolCatalogRestriction,
-      incomingMeta: { headers: requestState.selectedForwardHeaders, providerName: route.providerName, attribution: options.admission?.attribution, abortSignal: options.abortSignal, translatorBudget, ...(options.comboInitialSend ? { providerFetch: imageProviderFetch } : {}), ...sidecarBudget.incomingMeta },
+      incomingMeta: { dispatchReceipt: requireDispatchReceipt(options), headers: requestState.selectedForwardHeaders, providerName: route.providerName, attribution: options.admission?.attribution, abortSignal: options.abortSignal, translatorBudget, ...(options.comboInitialSend ? { providerFetch: imageProviderFetch } : {}), ...sidecarBudget.incomingMeta },
       onProducerStart: sidecarBudget.takeProducerOwnership,
       onProducerEnd: sidecarBudget.release,
       onIterationEnd: sidecarBudget.releaseUnsentHop,
@@ -604,7 +606,7 @@ export async function executeResponsesSidecars(
       fetchImpl: imageProviderFetch.unpacedFetch ?? imageProviderFetch,
       fetchForRequest: (request, iterParsed, adapter, recovery) => {
         const fetch = providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-          prefixContext: logCtx, dispatchOverride: oauthDispatch(request, iterParsed),
+          dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, dispatchOverride: oauthDispatch(request, iterParsed),
           providerName: route.providerName, modelId: route.modelId, ...sidecarBudget.fetchOptions(adapter),
           onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
           ...thinkingReceipt(request, adapter, recovery),
@@ -709,7 +711,7 @@ export async function executeResponsesSidecars(
     // one pre-rotation providerFetch would keep the old credential and transport pin.
     const routedProviderFetch = ((input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) =>
       providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-        prefixContext: logCtx, providerName: route.providerName,
+        dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, providerName: route.providerName,
         modelId: route.modelId,
         onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
         ...sidecarBudget.fetchOptions(transportState.adapter),
@@ -725,12 +727,13 @@ export async function executeResponsesSidecars(
       clientToolCatalogRestriction: route.provider.authMode === "forward" ? undefined : requestState.clientToolCatalogRestriction,
       onIterationEnd: sidecarBudget.releaseUnsentHop,
       fetchForRequest: (request, iterParsed, adapter, recovery) => providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-        prefixContext: logCtx, dispatchOverride: oauthDispatch(request, iterParsed),
+        dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, dispatchOverride: oauthDispatch(request, iterParsed),
         providerName: route.providerName, modelId: route.modelId, ...sidecarBudget.fetchOptions(adapter),
         onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
         ...thinkingReceipt(request, adapter, recovery),
       }),
       incomingMeta: {
+        dispatchReceipt: requireDispatchReceipt(options),
         headers: requestState.selectedForwardHeaders,
         providerName: route.providerName, attribution: options.admission?.attribution,
         abortSignal: options.abortSignal,

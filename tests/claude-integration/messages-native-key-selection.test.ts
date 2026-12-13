@@ -11,10 +11,13 @@ import { clearKeyCooldowns, forgetApiKeyRotationCursor, getKeyCooldownUntil, rec
 import { providerRequestPacingStatus, resetProviderRequestPacingForTest, waitForProviderRequestSlot } from "../../src/providers/request-pacing";
 import { handleClaudeMessages } from "../../src/server/claude-messages";
 import { getRequestLogEntries } from "../../src/server/request-log";
+import type { RequestLogContext } from "../../src/server/request-log";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { tryAdmitTurn } from "../../src/server/lifecycle";
 
 const NAME = "native-key-selection";
 const KEYS = ["fixture-key-alpha", "fixture-key-beta", "fixture-key-gamma"];
@@ -388,3 +391,29 @@ for (const cancel of [false, true]) test(`active manual key switch readmits the 
     noLeaks(config);
   } finally { abort.abort(); heldA.release(); heldB.release(); await pending.catch(() => undefined); }
 }, 10_000);
+
+test("a restart cut during a native Messages 429 backoff answers the Anthropic post-send refusal and stops waiting", async () => {
+  const config = fixture(1, false, true, [429, 200]);
+  const provider = config.providers[NAME]!;
+  delete provider.apiKeyPool; delete provider.requestPacing;
+  provider.retryOn429 = { attempts: 1, intervalMs: 30_000, respectRetryAfter: false };
+  saveConfig(config);
+  const lease = tryAdmitTurn()!;
+  const logCtx: RequestLogContext = { model: "", provider: "" };
+  const req = new Request("http://localhost/v1/messages", { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: `${NAME}/claude-x`, max_tokens: 16, messages: [{ role: "user", content: "fixture question" }] }) });
+  const pending = handleClaudeMessages(req, config, logCtx, { requestId: "fixture-messages-cut", start: Date.now(), turnAdmissionLease: lease })
+    .then(async response => ({ response, text: await response.text() }));
+  void pending.catch(() => {});
+  try {
+    while (seen.length === 0) await Bun.sleep(5);
+    await Bun.sleep(20);
+    lease.cancel(new ServerShutdownError());
+    const result = await Promise.race([pending, Bun.sleep(2_000).then(() => { throw new Error("the backoff outlived the cut"); })]);
+    expect(result.response.status).toBe(429);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(result.response.headers.has("retry-after")).toBe(false);
+    expect(result.text).toContain("OpenCodex was restarting");
+    expect(seen).toHaveLength(1);
+  } finally { lease.release(); await pending.catch(() => undefined); }
+});

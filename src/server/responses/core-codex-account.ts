@@ -108,6 +108,7 @@ import { codexAuthContextLogLabel } from "../../codex/account-label";
 import { reserveWorkflowSend, workflowSendCeilingReached } from "../../lib/workflow-budget";
 import { currentWorkflowBudgetPolicy } from "../../lib/workflow-budget-config";
 import type { ResponsesTerminalStatus } from "../../bridge";
+import { requireDispatchReceipt, type TurnDispatchReceipt } from "../../lib/provider-admission-wait";
 
 export function sidecarOutcomeRecorder(
   config: OcxConfig,
@@ -562,6 +563,7 @@ export interface CodexPoolAccountRetryArgs {
     codexWsRuntimeIdentity?: BunRuntimeGateInput;
     translatorBudget: TranslatorBudget;
     turnAdmissionLease?: AdmissionLease;
+    dispatchReceipt: TurnDispatchReceipt;
     resolveCodexModelEntitlements?: typeof resolveCodexModelEntitlements;
     /** The logical request's execution budget: the account move is its fourth send. */
     sendBudget?: TransientSendBudget;
@@ -1152,7 +1154,7 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
                 connectMs,
                 stream,
                 providerFetch(retryProvider, options.codexWsRuntimeIdentity, {
-                  prefixContext: logCtx, httpOnly,
+                  dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, httpOnly,
                   providerName: route.providerName,
                   modelId: route.modelId,
                   onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),

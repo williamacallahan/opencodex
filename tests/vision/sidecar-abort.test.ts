@@ -7,6 +7,10 @@ import { headersForCodexAuthContext } from "../../src/codex/auth-context";
 import type { ProviderAdapter } from "../../src/adapters/base";
 import type { OcxProviderConfig } from "../../src/types";
 import { createTestTranslatorBudget } from "../helpers/translator-budget";
+import { describeImagesInPlace } from "../../src/vision";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { tryAdmitTurn } from "../../src/server/lifecycle";
+import { turnCutResponse } from "../../src/server/responses/core-errors";
 
 function runWithWebSearch(
   deps: Omit<WebSearchLoopDeps, "incomingMeta"> & { incomingMeta?: WebSearchLoopDeps["incomingMeta"] },
@@ -616,4 +620,45 @@ for (const backend of ["search", "vision"] as const) for (const present of [fals
   expect(seen.get(key)).toBe(selected.get(key));
   expect(seen.has(key)).toBe(present);
   expect(seen.has("x-oai-attestation")).toBe(false);
+});
+
+test("the turn receipt commits before a vision description is requested, so a cut after it is not resendable", async () => {
+  const lease = tryAdmitTurn()!;
+  let committedAtFetch: boolean | undefined;
+  globalThis.fetch = (async () => {
+    committedAtFetch = lease.dispatchReceipt.mayHaveSent;
+    lease.cancel(new ServerShutdownError());
+    return new Response("{}", { status: 500 });
+  }) as unknown as typeof fetch;
+  const parsed = { modelId: "fixture", stream: false, options: {}, context: { messages: [
+    { role: "user" as const, content: [{ type: "image" as const, imageUrl: "data:image/png;base64,iVBORw0KGgo=" }] },
+  ] } };
+  try {
+    await describeImagesInPlace(parsed, {
+      backend: "routed", routedModel: "fixture/describer", routedConfig: { port: 10_100 },
+      settings: { model: "fixture", reasoning: "low", timeoutMs: 1_000 }, maxDescriptionsPerTurn: 1,
+    }, new Headers(), undefined, undefined, undefined, lease.dispatchReceipt);
+    expect(committedAtFetch).toBe(true);
+    const refusal = turnCutResponse(new ServerShutdownError(), lease.dispatchReceipt);
+    expect(refusal.status).toBe(429);
+    expect(refusal.headers.get("x-should-retry")).toBe("false");
+    expect(refusal.headers.has("retry-after")).toBe(false);
+  } finally { lease.release(); }
+});
+
+test("an image the backend refuses locally leaves the turn receipt unset", async () => {
+  const lease = tryAdmitTurn()!;
+  let fetched = false;
+  globalThis.fetch = (async () => { fetched = true; return new Response("{}"); }) as unknown as typeof fetch;
+  const parsed = { modelId: "fixture", stream: false, options: {}, context: { messages: [
+    { role: "user" as const, content: [{ type: "image" as const, imageUrl: "ftp://fixture.test/image.png" }] },
+  ] } };
+  try {
+    await describeImagesInPlace(parsed, {
+      backend: "routed", routedModel: "fixture/describer", routedConfig: { port: 10_100 },
+      settings: { model: "fixture", reasoning: "low", timeoutMs: 1_000 }, maxDescriptionsPerTurn: 1,
+    }, new Headers(), undefined, undefined, undefined, lease.dispatchReceipt);
+    expect(fetched).toBe(false);
+    expect(lease.dispatchReceipt.mayHaveSent).toBe(false);
+  } finally { lease.release(); }
 });

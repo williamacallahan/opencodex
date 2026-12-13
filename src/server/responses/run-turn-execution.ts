@@ -61,6 +61,9 @@ import { orderDevinMessagesOutput } from "../../claude/devin-output-order";
 import { unboundPoolSpendRefusalMessage } from "../workflow-refusal";
 import { claudeUsagePreflight } from "../../adapters/claude-cli/usage-admission";
 import { responsesHasInstructionImage } from "../../adapters/claude-cli/instruction-images";
+import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
+import { ServerShutdownError } from "../../lib/abort";
+import { turnCutResponse } from "./core-errors";
 
 // LOCAL PATCH (runturn-websearch): top-level fields route binding or the
 // adapter itself may write during a turn. Iteration-local `turnParsed` objects
@@ -344,6 +347,7 @@ export async function executeResponsesRunTurn(
           route.provider,
           options.codexWsRuntimeIdentity,
           {
+            dispatchReceipt: requireDispatchReceipt(options),
             providerName: route.providerName,
             modelId: route.modelId,
             prefixContext: logCtx,
@@ -361,9 +365,12 @@ export async function executeResponsesRunTurn(
           cleanupProducerAbort = linkAbortSignal(producerAbort, runTurnAbort.signal);
           devinProducers.add(producerAbort);
         }
+        // An adapter that does not commit the receipt at its own handoff is an opaque send on entry.
+        if (!transportState.runTurnAdapter.commitsDispatchReceipt) requireDispatchReceipt(options).commit();
         await transportState.runTurnAdapter.runTurn?.(
           turnParsed,
           {
+            dispatchReceipt: requireDispatchReceipt(options),
             headers: requestState.selectedForwardHeaders,
             abortSignal: producerAbort.signal,
             comboAttempt: options.comboAttempt === true,
@@ -1008,6 +1015,15 @@ export async function executeResponsesRunTurn(
     try {
     await runTurn();
     const firstAttemptEvents = await queue.collect();
+    // A recorded forced-restart cut outranks whatever the aborted producer left behind (a synthetic
+    // error, an empty queue) while no response has been committed; a genuine terminal still wins.
+    if (runTurnAbort.signal.reason instanceof ServerShutdownError && !firstAttemptEvents.some(event => event.type === "done" || event.type === "incomplete")) {
+      cancelResponseCompletion();
+      queue.close();
+      cleanupRunTurnAbort();
+      releaseSearchProbeLease();
+      return turnCutResponse(runTurnAbort.signal.reason, requireDispatchReceipt(options));
+    }
     let runTurnEvents: AdapterEvent[] = firstAttemptEvents;
     if (runTurnFailoverArmed()) {
       runTurnEvents = [];

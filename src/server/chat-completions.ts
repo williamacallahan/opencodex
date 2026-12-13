@@ -52,6 +52,8 @@ import {
   REPLAY_REFUSAL_CLIENT_HEADERS,
   REPLAY_REFUSED_STATUS,
   retainReplayRefusal,
+  isShutdownInterrupted,
+  markShutdownInterrupted,
   UPSTREAM_RESET_REPLAY_REFUSED_CODE,
   REASONING_LOOP_ERROR_CODE,
 } from "../lib/upstream-retry";
@@ -765,6 +767,9 @@ async function handleChatCompletionsWithBudget(
       // below could never restore this one -- the translated client was told the provider
       // throttled the turn, and handed a two-second wait to send it again.
       classified.code = UPSTREAM_RESET_REPLAY_REFUSED_CODE;
+    } else if (upstreamCode === "server_shutdown") {
+      // A forced restart that stopped the turn before any send: the explicit code, not capacity.
+      classified.code = "server_shutdown";
     } else if (upstreamCode === REASONING_LOOP_ERROR_CODE) {
       classified.code = REASONING_LOOP_ERROR_CODE;
     } else if (upstreamCode === "claude_subscription_cooldown") {
@@ -804,6 +809,7 @@ async function handleChatCompletionsWithBudget(
     const rewritten = new Response(proxyAuthored ? legacyEnvelope : JSON.stringify(ownedChatErrorPayload({ status, type: classified.type, code: classified.code,
       evidence: { status: upstream.status, type: upstreamType, code: upstreamCode ?? undefined, message },
       localReason,
+      ...(isShutdownInterrupted(upstream) ? { contract: "shutdown_interrupted" as const } : {}),
     })), {
       status,
       headers: {
@@ -813,6 +819,7 @@ async function handleChatCompletionsWithBudget(
       },
     });
     if (replayRefusal) retainReplayRefusal(rewritten);
+    if (isShutdownInterrupted(upstream)) markShutdownInterrupted(rewritten);
     carryWorkflowRefusal(upstream, rewritten);
     return logIds
       // Deferred logging re-wraps this response and carries the verdict with it.

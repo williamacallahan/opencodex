@@ -5,6 +5,7 @@ import { boundedBodyDecodeFailure, readBoundedResponseBody } from "../../lib/bou
 import { isTransientUpstreamStatus, retryBackoffDelayMs, sleepWithAbort } from "../../lib/upstream-retry";
 import { isApiAuthRequired, isProxyAdmissionSecret } from "../auth-cors";
 import { MAX_AGENT_TASK_CIPHERTEXT_BYTES, MAX_AGENT_TASK_ENCRYPTED_PARTS, structurallyValidFernetTokens, tailAgentMessageIndex } from "./encrypted-payload";
+import type { TurnDispatchReceipt } from "../../lib/provider-admission-wait";
 import {
   cachedAgentTaskRecovery,
   discardCachedAgentTaskRecovery,
@@ -565,7 +566,7 @@ export async function recoverEncryptedAgentTask(
   input: unknown,
   options: AgentTaskRecoveryOptions,
   config: OcxConfig,
-  context: { parentThreadId?: string | null; abortSignal?: AbortSignal } = {},
+  context: { parentThreadId?: string | null; abortSignal?: AbortSignal; dispatchReceipt?: TurnDispatchReceipt } = {},
 ): Promise<boolean> {
   return (await recoverEncryptedAgentTaskWithResult(req, input, options, config, context)).recovered;
 }
@@ -576,7 +577,7 @@ export async function recoverEncryptedAgentTaskWithResult(
   input: unknown,
   options: AgentTaskRecoveryOptions,
   config: OcxConfig,
-  context: { parentThreadId?: string | null; abortSignal?: AbortSignal } = {},
+  context: { parentThreadId?: string | null; abortSignal?: AbortSignal; dispatchReceipt?: TurnDispatchReceipt } = {},
 ): Promise<AgentTaskRecoveryResult> {
   // Admission is deliberately checked before cache access. A cache hit must not
   // turn this process into a plaintext oracle for an unauthenticated caller.
@@ -586,7 +587,8 @@ export async function recoverEncryptedAgentTaskWithResult(
   const result = await resolveCachedAgentTaskRecoveryWithResult(
     cacheKey,
     options.cacheEntries ?? 200,
-    signal => requestRecovery(admission, envelope, options, signal),
+    // The cache runs this only on a miss: a hit sends nothing, so the receipt commits here.
+    signal => { context.dispatchReceipt?.commit(); return requestRecovery(admission, envelope, options, signal); },
     context.abortSignal,
   );
   if (!result.recovered) {

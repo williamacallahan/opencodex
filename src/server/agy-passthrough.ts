@@ -1335,6 +1335,8 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       if (status === undefined && !draining) logCtx.causeHint = "transport-ambiguous";
       settle(status ?? 503);
       if (status === 499) return refuseLocal(499, "request cancelled", "client-abort", {}, true);
+      // A forced restart after the request was handed to the origin may already have run it: say so, and ask the client not to resend.
+      if (status === 503 && lease.dispatchReceipt.mayHaveSent) return refuseLocal(429, "the hub restarted after the request was sent; it was not retried", "hub-cancelled", { "x-should-retry": "false" }, true);
       if (status === 503) return refuseLocal(503, "hub ended the request", "hub-cancelled", {}, true);
       if (draining) return refuseLocal(503, "hub is restarting", "draining", {}, true);
       return refuseLocal(503, "could not reach Google Cloud Code", "upstream-unreachable", {}, true);
@@ -1372,6 +1374,8 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       });
       inferenceAttempt.seal(logCtx.accountLogLabel);
       try {
+        // The last hub-controlled handoff of this turn, after every local check above.
+        lease.dispatchReceipt.commit();
         const sent = await resolveAndSendExactly(
           targetUrl,
           headers,

@@ -40,6 +40,7 @@ import { normalizeDevinSessionToken } from "../adapters/devin/cloud-direct/metad
 import { encodeMessage, encodeString } from "../adapters/devin/cloud-direct/wire";
 import { oauthAccountLogLabel } from "../codex/account-label";
 import type { OcxConfig, OcxProviderConfig } from "../types";
+import { ServerShutdownError } from "../lib/abort";
 
 const DEVIN_PROVIDER = "devin";
 const MAX_DEVIN_REQUEST_BYTES = 32 * 1024 * 1024;
@@ -529,6 +530,8 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
 
     let upstream: ExactResponse;
     try {
+      // The last hub-controlled handoff of this turn, after every local check above.
+      lease.dispatchReceipt.commit();
       const sent = await resolveAndSendExactly(
         targetUrl,
         headers,
@@ -560,6 +563,8 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
       }
       failLog("unknown", error);
       settle(isDraining() ? 503 : cancelled ? 499 : 502);
+      // A forced restart after the request was handed to the origin may already have run it.
+      if (lease.dispatchReceipt.mayHaveSent && controller.signal.reason instanceof ServerShutdownError) return refuse(429, "the hub restarted after the request was sent; it was not retried", { "x-should-retry": "false" });
       if (isDraining()) return refuse(503, "hub is restarting");
       return cancelled ? refuse(499, "request cancelled") : refuse(503, "could not reach Devin upstream");
     }

@@ -123,7 +123,9 @@ import type { ComboProtocolSource } from "./responses/core-combo-native";
 import type { ProtocolEnvelope } from "../protocols/envelope";
 import { observeNativeMessagesReplayBoundary, preflightNativeMessagesResponse } from "./messages-native-preflight";
 import { createFinalRequestLog, type FinalRequestLogMeta } from "./inference/final-log";
-import { registerTurn, unregisterTurn } from "./lifecycle";
+import { linkTurnCancellation, registerTurn, unregisterTurn } from "./lifecycle";
+import { ServerShutdownError } from "../lib/abort";
+import { shutdownCutResponse } from "./anthropic-native-passthrough";
 import { nativeMessagesDeclineReason, type NativeMessagesSelector } from "./messages-native-eligibility";
 import { messagesSecondaryInstanceUnavailable } from "./messages-native-selector";
 import { guardNativeMessagesEmptyToolCatalog, nativeMessagesClientToolName, nativeMessagesInlineToolNames } from "./messages-native-tool-guard";
@@ -162,6 +164,7 @@ import { clientFacingModelLabel } from "../lib/error-destination";
 import { nativeMessagesToolScopeDenial } from "./messages-native-scope";
 import { retainUpstreamMessagesRequestId } from "./messages-response-headers";
 import { conversationIdFromClaudeMetadata, normalizeLogConversationId } from "./request-log-conversation";
+import { dispatchReceiptOf } from "./lifecycle";
 
 export {
   isNativeMessagesRouteEligible,
@@ -615,7 +618,11 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   initialBody = undefined;
 
   const upstream = new AbortController();
-  const cleanupAbort = linkAbortSignal(upstream, req.signal);
+  const unlinkClientAbort = linkAbortSignal(upstream, req.signal);
+  // A forced restart cuts the lease, not the caller's signal: link it so a pre-response wait stops,
+  // and the failure below answers by the turn's receipt in the Anthropic envelope.
+  const unlinkLeaseCut = linkTurnCancellation(upstream, turnAdmissionLease);
+  const cleanupAbort = () => { unlinkClientAbort(); unlinkLeaseCut(); };
   let streamTurnRegistered = false;
   const transferTurnToStream = () => {
     const lease = turnAdmissionLease;
@@ -829,6 +836,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
         0, // Final physical send owns the header clock after queued credential/destination refresh.
         requestedStream && !isStrictIntegrity,
         providerFetch(activeProvider, undefined, {
+          dispatchReceipt: dispatchReceiptOf(turnAdmissionLease),
           providerName: route.providerName,
           modelId: route.modelId,
           onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
@@ -1204,6 +1212,10 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
     releaseRetainedRequest();
     cleanupAbort();
     upstream.abort();
+    if (!req.signal.aborted && upstream.signal.reason instanceof ServerShutdownError) {
+      finishLog(503, "Proxy shutdown interrupted this request");
+      return shutdownCutResponse(dispatchReceiptOf(turnAdmissionLease));
+    }
     if (req.signal.aborted) return fail(499, "Client cancelled request", "api_error");
     settleDistributedFailure();
     const sendError = error instanceof UpstreamRetryEvidenceError ? error.cause : error;

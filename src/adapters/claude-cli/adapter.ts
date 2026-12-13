@@ -188,6 +188,7 @@ export function createClaudeCliAdapter(provider: OcxProviderConfig, deps: Claude
     buildRequest(): AdapterRequest {
       return { url: provider.baseUrl, method: "POST", headers: {}, body: "" };
     },
+    commitsDispatchReceipt: true,
     async *parseStream(): AsyncGenerator<AdapterEvent> {
       yield { type: "error", message: "Claude Code CLI adapter uses runTurn; the fetch/parseStream path is disabled." };
     },

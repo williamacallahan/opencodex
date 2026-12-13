@@ -139,6 +139,8 @@ export async function consultAdvisor(
   baseUrlOverride?: string,
   admissionScope?: AdmissionModelScope,
   admissionPolicy?: CapturedAdmissionPolicy,
+  /** Runs once, immediately before the consultation request leaves, after every local refusal. */
+  beforeDispatch?: () => void,
 ): Promise<AdvisorConsultationResult> {
   const t0 = Date.now();
   // A low-level guard as well as the plan check: never fall back to task context or pay for an empty question.
@@ -191,6 +193,7 @@ export async function consultAdvisor(
   try {
     policyRegistration = registerAdvisorAdmissionPolicy(admissionPolicy ?? captureAdmissionPolicy(config, undefined, admissionScope), linkedSignal.signal);
     headers[ADVISOR_ADMISSION_POLICY_HEADER] = policyRegistration.token;
+    beforeDispatch?.();
     const res = await fetch(`${baseUrlOverride ?? advisorBaseUrl(config)}/v1/chat/completions`, {
       method: "POST",
       headers,

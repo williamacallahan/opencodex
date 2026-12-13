@@ -20,10 +20,9 @@ import {
   type RequestLogContext,
 } from "../../src/server/request-log";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
+import { fetchWithHeaderDeadline, readBoundedPassthroughBody } from "../../src/server/anthropic-native-passthrough";
 import {
-  fetchWithHeaderDeadline,
   handleClaudeMessages,
-  readBoundedPassthroughBody,
   resolvePassthroughBodyGuard,
   tapAnthropicSseForLog,
 } from "../../src/server/claude-messages";

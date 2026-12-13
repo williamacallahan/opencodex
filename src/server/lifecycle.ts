@@ -27,6 +27,7 @@ import {
 import type { CodexAccountSelectionAdmission } from "../codex/auth-context";
 import { releaseNativeMainStartupLifecycle } from "../codex/native-profile-startup";
 import { ServerShutdownError } from "../lib/abort";
+import { createTurnDispatchReceipt, type TurnDispatchReceipt } from "../lib/provider-admission-wait";
 import { usageLedgerAdmissionStatus, usageLedgerUnderPressure } from "../usage/ledger-admission";
 
 // ---------------------------------------------------------------------------
@@ -39,6 +40,8 @@ export const MAX_ACTIVE_SESSION_LANES = MAX_ACTIVE_TURNS * 3 / 4;
 export const SESSION_LANE_ID_BYTES = 32;
 const turnGate = createAdmissionGate("active_turns", MAX_ACTIVE_TURNS);
 export interface ActiveTurnLease extends AdmissionLease {
+  /** The turn's single answer to "may this turn already have run?"; capacity release never clears it. */
+  readonly dispatchReceipt: TurnDispatchReceipt;
   attach(lease: AdmissionLease): void;
   /** Claim a conversation lane once its authenticated identity becomes known. */
   claimSessionLane(sessionLaneId: string): boolean;
@@ -46,6 +49,12 @@ export interface ActiveTurnLease extends AdmissionLease {
   bindAbortSignal(signal: AbortSignal): () => void;
   bindAbortController(ac: AbortController): void;
   unbindAbortController(ac: AbortController): void;
+  /**
+   * Abort `ac` when this lease is cancelled, without holding the lease open: unlike
+   * `bindAbortController`, unlinking never releases the turn. A cancellation recorded before
+   * the link aborts `ac` at once, so work that starts after a forced cut never sends.
+   */
+  linkCancellation(ac: AbortController): () => void;
   beginCodexAccountSelection(): CodexAccountSelectionAdmission;
   isTransferred(): boolean;
 }
@@ -233,11 +242,15 @@ function admitTurnLease(sessionLaneId?: string, clientSignal?: AbortSignal, canc
   const controllers = new Set<AbortController>();
   const attachedLeases = new Set<AdmissionLease>();
   const abortListeners = new Map<AbortSignal, () => void>();
+  const cancellationLinks = new Set<AbortController>();
+  let cancelled = false;
   let cancellationReason: unknown;
   let active = true;
   let transferred = false;
   let nativeMainClaimed = false;
+  const dispatchReceipt = createTurnDispatchReceipt(() => cancelled ? { reason: cancellationReason } : undefined);
   const lease: ActiveTurnLease = {
+    dispatchReceipt,
     attach(attachedLease) {
       if (!active) attachedLease.release();
       else attachedLeases.add(attachedLease);
@@ -261,11 +274,21 @@ function admitTurnLease(sessionLaneId?: string, clientSignal?: AbortSignal, canc
     },
     cancel(reason) {
       if (!active) return;
+      cancelled = true;
       cancellationReason = reason;
       if (cancellationContext) cancellationContext.cancellationReason = reason;
-      const boundControllers = [...controllers];
+      const boundControllers = [...controllers, ...cancellationLinks];
       lease.release();
       for (const controller of boundControllers) controller.abort(reason);
+    },
+    linkCancellation(ac) {
+      if (cancelled) {
+        ac.abort(cancellationReason);
+        return () => {};
+      }
+      if (!active) return () => {};
+      cancellationLinks.add(ac);
+      return () => { cancellationLinks.delete(ac); };
     },
     bindAbortSignal(signal) {
       if (!active || abortListeners.has(signal)) return () => {};
@@ -340,6 +363,7 @@ function admitTurnLease(sessionLaneId?: string, clientSignal?: AbortSignal, canc
         if (activeTurns.get(controller) === lease) activeTurns.delete(controller);
       }
       controllers.clear();
+      cancellationLinks.clear();
       for (const attachedLease of attachedLeases) attachedLease.release();
       attachedLeases.clear();
       nativeMainTurns.delete(lease);
@@ -390,6 +414,14 @@ export function tryAcquireNativeMainProfileClaim(): AdmissionLease | null {
 
 export function registerTurn(ac: AbortController, lease?: AdmissionLease): void {
   if (lease && "bindAbortController" in lease) (lease as ActiveTurnLease).bindAbortController(ac);
+}
+/** The receipt of an admitted turn; an entry with no admission owns a fresh one at its outer boundary. */
+export function dispatchReceiptOf(lease?: AdmissionLease): TurnDispatchReceipt {
+  return lease && "dispatchReceipt" in lease ? (lease as ActiveTurnLease).dispatchReceipt : createTurnDispatchReceipt();
+}
+/** Cut `ac` with the lease's recorded cancellation (shutdown included); a no-op for a lease-less turn. */
+export function linkTurnCancellation(ac: AbortController, lease?: AdmissionLease): () => void {
+  return lease && "linkCancellation" in lease ? (lease as ActiveTurnLease).linkCancellation(ac) : () => {};
 }
 export function unregisterTurn(ac: AbortController): void {
   const lease = activeTurns.get(ac);

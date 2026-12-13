@@ -127,7 +127,10 @@ describe("agy passthrough abort and upload attribution", () => {
       await reached;
       abortAndReleaseAllTurns();
       const res = await pending;
-      expect(res.status).toBe(503);
+      // Google already had the request, so the restart cannot say it did not run: not a resendable 503.
+      expect(res.status).toBe(429);
+      expect(res.headers.get("x-should-retry")).toBe("false");
+      expect(res.headers.has("retry-after")).toBe(false);
       expect(lastRefusal(warnSpy)).toMatchObject({ reason: "hub-cancelled", stage: "post-admission" });
       expect(getRequestLogEntries()).toContainEqual(expect.objectContaining({ status: 503 }));
       expect(getRequestLogEntries()).not.toContainEqual(expect.objectContaining({ status: 499 }));

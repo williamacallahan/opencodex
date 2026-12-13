@@ -1,5 +1,6 @@
 import type { ComboExclusionReasons } from "../../combos/resolve";
 import { markProxyError } from "../../lib/client-error-body";
+import { ServerShutdownError } from "../../lib/abort";
 import { appendClientRetryIn, formatClientRetryAfter } from "../../lib/client-retry-after";
 import { inspectedReserveRefusal } from "./reserve-refusal-body";
 import { cancelResponseBodyBestEffort } from "../../lib/upstream-retry";
@@ -9,7 +10,8 @@ import { isCyberPolicyCode, standalonePolicyRefusal, terminalPolicyError } from 
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { formatErrorResponse, formatUsageLimitReachedResponse } from "../../bridge";
 import type { PreviousResponseReplayFailure } from "../../responses/state";
-import { markResponseNonReplayable } from "../../lib/upstream-retry";
+import { markResponseNonReplayable, replayRefusalResponse } from "../../lib/upstream-retry";
+import type { TurnDispatchReceipt } from "../../lib/provider-admission-wait";
 import { markLocalRequestLogRefusal, type RequestLogContext } from "../request-log";
 import {
   UnsupportedContentEncodingError,
@@ -156,6 +158,31 @@ export function comboUnavailable(comboId: string, now = Date.now(), reasons?: Co
  */
 export function clientCancelledResponse(): Response {
   return markProxyError(formatErrorResponse(499, "client_cancelled", "Client cancelled request"));
+}
+
+/**
+ * The answer to a turn cut before its response. A forced restart is the proxy's own decision, never
+ * the caller's 499. The wire code is explicit because Codex reads `server_is_overloaded` as model
+ * capacity.
+ *
+ * Only a turn proven unsent gets the restart 503 with `Retry-After`, which invites a resend. A turn
+ * that may already have run must not: Codex resends any 5xx by status and the Messages route turns a
+ * 503 into a retryable 529, so that case reuses the replay refusal, whose status and
+ * `x-should-retry: false` no client resends. Shutdown attribution stays in the request log, which
+ * reads the lease's recorded reason rather than this body. Unlike the pre-admission refusal there is
+ * no restarting marker, which would let a holding gate replay a turn that already started.
+ */
+export function turnCutResponse(reason: unknown, receipt: TurnDispatchReceipt): Response {
+  if (!(reason instanceof ServerShutdownError)) return clientCancelledResponse();
+  if (receipt.mayHaveSent) return replayRefusalResponse("shutdown");
+  const response = markProxyError(new Response(JSON.stringify({
+    error: { type: "server_error", code: "server_shutdown", message: "Proxy shutdown interrupted this request" },
+  }), {
+    status: 503,
+    headers: { "Content-Type": "application/json", "Retry-After": "5" },
+  }));
+  markResponseNonReplayable(response);
+  return response;
 }
 
 /**

@@ -48,6 +48,8 @@ export interface LocalChatCompletionRequest {
   readonly abortSignal?: AbortSignal;
   /** Test seam; production always self-fetches the resolved local destination. */
   readonly baseUrlOverride?: string;
+  /** Runs once, immediately before the request leaves. */
+  readonly beforeDispatch?: () => void;
 }
 
 export type LocalChatCompletionOutcome = { text: string; error?: string };
@@ -96,6 +98,7 @@ export async function postLocalChatCompletion(request: LocalChatCompletionReques
   const sidecarExit = sidecarEnter(logTag);
   const t0 = Date.now();
   try {
+    request.beforeDispatch?.();
     const res = await fetch(`${request.baseUrlOverride ?? localChatCompletionBaseUrl(config)}/v1/chat/completions`, {
       method: "POST",
       headers,

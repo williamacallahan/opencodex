@@ -195,7 +195,7 @@ import { stampApiKeyAccountLabel } from "../../providers/label";
 import { shouldAttemptImageTierRetry } from "../image-retry";
 import { resolveProviderTransport } from "../../providers/xai-transport";
 import type { WsData } from "../ws-bridge";
-import { codexAccountSelectionForTurn, registerTurn, trackStreamLifetime, unregisterTurn } from "../lifecycle";
+import { codexAccountSelectionForTurn, dispatchReceiptOf, linkTurnCancellation, registerTurn, trackStreamLifetime, unregisterTurn } from "../lifecycle";
 import type { AdmissionLease } from "../../lib/admission";
 import { redactSecretString } from "../../lib/redact";
 import { readBoundedResponseBytes } from "../../lib/bounded-body";
@@ -231,7 +231,8 @@ import type { EffectiveSubagentRoster, SpawnAgentSurface } from "../../codex/cat
 import { codexAuthContextLogLabel } from "../../codex/account-label";
 import { rebindPoolCreditPolicy } from "../../codex/pool-credit-policy";
 import { poolReserveWireBody } from "../../codex/pool-reserve";
-import { clientCancelledResponse } from "./core-errors";
+import { clientCancelledResponse, turnCutResponse } from "./core-errors";
+import { ServerShutdownError } from "../../lib/abort";
 
 import {
   codexAccountGatedCanonicalWireModel,
@@ -1123,6 +1124,10 @@ export async function handleResponsesCompact(
           : undefined,
       });
     };
+    // A forced restart cuts the lease, not the caller's signal: link it into the send and its waits.
+    const turnCut = new AbortController();
+    linkTurnCancellation(turnCut, turnAdmissionLease);
+    const sendSignal = AbortSignal.any([req.signal, turnCut.signal]);
     // Two recovery modes, mirroring retryCodexPoolOnAlternateAccount() on the regular
     // path (core.ts:396). The first account keeps the full ladder — transient-5xx retry
     // wrapping reset retry — because those retries happen before any alternate is even
@@ -1262,12 +1267,13 @@ export async function handleResponsesCompact(
           headers: wireHeaders,
           body: JSON.stringify(buildCompactSendBody()),
         }, upstreamRecovery),
-        req.signal,
+        sendSignal,
         // Keyed sends can refresh their destination after pacing. Their physical send below
         // owns the header clock; the outer wrapper owns pacing and client cancellation only.
         sendProvider.authMode !== "forward" && sendProvider.apiKey ? 0 : connectMs(),
         false,
         providerFetch(sendProvider, undefined, {
+          dispatchReceipt: dispatchReceiptOf(turnAdmissionLease),
           providerName: route.providerName,
           modelId: route.modelId,
           onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
@@ -1307,7 +1313,7 @@ export async function handleResponsesCompact(
                   await reacquirePacing(current, route.modelId);
                 }
               }
-              if (req.signal.aborted) throw req.signal.reason;
+              if (sendSignal.aborted) throw sendSignal.reason;
               stampApiKeyAccountLabel(logCtx, route.providerName, sendProvider);
               if (!rebindPhysicalSend(sendBudget, { poolId: logCtx.spendPoolId ?? route.providerName,
                 identityId: logCtx.accountLogLabel })) throw new SendBudgetExhaustedError(errorDestinationLabel(compactUrl));
@@ -1316,7 +1322,7 @@ export async function handleResponsesCompact(
                 physicalInit, { providerName: route.providerName, provider: sendProvider })) as typeof fetch;
               return fetchWithHeaderTimeout(compactUrl,
                 { ...init, headers: sendHeaders, body: JSON.stringify(buildCompactSendBody()) },
-                init.signal ?? req.signal, connectMs(), false, physicalFetch);
+                init.signal ?? sendSignal, connectMs(), false, physicalFetch);
             } : undefined,
           // The one place a compact send stamps its attempt identity, for key and forward sends alike:
           // the log label can carry an account namespace the registry cannot resolve, so the
@@ -1338,7 +1344,7 @@ export async function handleResponsesCompact(
       return recovery === "single"
         ? sendSingleCompactAttempt(doFetch)
         : fetchWithTransientRetry(doFetch, {
-          abortSignal: req.signal,
+          abortSignal: sendSignal,
           label: safeHostLabel(compactUrl), destination: errorDestinationLabel(compactUrl),
           // Key-auth policy is a logical-request total; canonical forward keeps its default
           // ladder. Both intersect the same shared base remainder as ordinary Responses.
@@ -1388,6 +1394,7 @@ export async function handleResponsesCompact(
       upstream = await sendCompactAttempt(compactProvider, headers, "normal", authCtx);
     } catch (err) {
       notePendingUpstreamResponseHeaders(logCtx, undefined);
+      if (!req.signal.aborted && turnCut.signal.reason instanceof ServerShutdownError) return turnCutResponse(turnCut.signal.reason, dispatchReceiptOf(turnAdmissionLease));
       if (req.signal.aborted) {
         recordCompactPoolOutcome(outcomeCtx, 499);
         return formatErrorResponse(499, "client_cancelled", "Client cancelled compact request");

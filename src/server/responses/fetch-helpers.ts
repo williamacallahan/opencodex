@@ -1,6 +1,6 @@
 import { outboundPrefixResponses, bindOutboundPrefix, captureOutboundPrefix, upstreamPrefixTerminal, OutboundPrefixExchange, type OutboundPrefixContext } from "../../usage/outbound-prefix";
 import type { NativeResponseControl } from "./native-response-control";
-import { BEFORE_DISPATCH_COMMIT, captureBeforeDispatchCommits, ownsDispatchReceipt, physicalAdmission, PHYSICAL_DISPATCH, PHYSICAL_DISPATCH_OBSERVATION, settlePhysicalDispatch, PROVIDER_HEADER_DEADLINE as HEADER_DEADLINE, type ProviderHeaderDeadline as HeaderDeadline } from "../../lib/provider-admission-wait";
+import { BEFORE_DISPATCH_COMMIT, DISPATCH_RECEIPT, dispatchReceiptOfInit, captureBeforeDispatchCommits, ownsDispatchReceipt, physicalAdmission, PHYSICAL_DISPATCH, PHYSICAL_DISPATCH_OBSERVATION, settlePhysicalDispatch, PROVIDER_HEADER_DEADLINE as HEADER_DEADLINE, type ProviderHeaderDeadline as HeaderDeadline } from "../../lib/provider-admission-wait";
 import { isCodexWsUpstreamResponse } from "./codex-ws-response-evidence";
 import type { CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
 import type { Server } from "bun";
@@ -11,6 +11,7 @@ import {
   type BunRuntimeGateInput,
 } from "./ws-upstream";
 import type { OcxProviderConfig } from "../../types";
+import type { TurnDispatchReceipt } from "../../lib/provider-admission-wait";
 import type { WsData } from "../ws-bridge";
 import {
   registerProviderResponseProvenance,
@@ -315,6 +316,12 @@ export function sendWithConnectionPolicy(
       if (queued) wireInit = observeDispatch(physicalInit, observe);
       else observe();
     }
+    // The last hub-controlled handoff: every fallible local check and observer above has run, so a
+    // cut that landed in any await since pacing granted the slot still stops the send, and nothing
+    // sits between the commit and the executor.
+    // A transport that owns its own queue (or a nested checked executor) still has its final handoff
+    // ahead; it receives the receipt on the init and commits there.
+    if (!queued) dispatchReceiptOfInit(init)?.commit();
     return physicalFetch(input, wireInit).then(response => {
       const quotaCooldownAt = activeEgress
         ? observeProviderResponseQuotaHeaders(
@@ -347,6 +354,8 @@ export const codexWsExecutorBinding = (execute: unknown): CodexWsExecutor | unde
 
 export interface ProviderFetchOptions {
   prefixContext?: OutboundPrefixContext;
+  /** The admitted turn's receipt, committed at the final physical handoff; absent for work that is not a turn. */
+  dispatchReceipt?: TurnDispatchReceipt;
   accountAutoPause?: (name: string, provider: OcxProviderConfig, headers: Headers) => AccountAutoPauseObserver | undefined;
   /**
    * Keep this send on HTTP even where the WebSocket upstream would normally be selected.
@@ -460,6 +469,7 @@ export function providerFetch(
       let notified = false;
       const dispatchInit = { ...withUpstreamHttpVersion(input, init, provider), timeout: 0,
         ...(commitBeforeDispatch ? { [BEFORE_DISPATCH_COMMIT]: commitBeforeDispatch } : {}),
+        ...(options.dispatchReceipt ? { [DISPATCH_RECEIPT]: options.dispatchReceipt } : {}),
         ...(sharedReceipt ? { [PHYSICAL_DISPATCH]: sharedReceipt } : options.onPhysicalDispatch ? { [PHYSICAL_DISPATCH]: (body: BodyInit | null | undefined) => {
           if (!notified) { options.onPhysicalDispatch!(body); notified = true; }
         } } : {}),
@@ -563,6 +573,7 @@ export function providerFetch(
         const exchange = options.prefixContext && new OutboundPrefixExchange(options.prefixContext);
         const send = () => codexWsUpstreamFetch(String(url), {
           ...withAdvisoryTurnState(wsInit ?? init).init,
+          ...(options.dispatchReceipt ? { [DISPATCH_RECEIPT]: options.dispatchReceipt } : {}),
           [TURN_STATE_BINDING_INIT]: dialHeaders => turnStateBinding(providerName, dialHeaders),
           ...(advisoryTarget
             ? { [TURN_STATE_OBSERVER_INIT]: (binding: string, value: string) => rememberAdvisoryTurnState(advisoryKey, binding, value) }
@@ -636,10 +647,15 @@ export function providerFetch(
       const deadline = (init as Record<symbol, HeaderDeadline> | undefined)?.[HEADER_DEADLINE];
       deadline?.pause();
       try {
-        slot = await waitForProviderRequestSlot(providerName, refreshed, modelId, deadline?.clientSignal ?? init?.signal ?? undefined);
+        const waitSignal = deadline?.clientSignal ?? init?.signal ?? undefined;
+        slot = await waitForProviderRequestSlot(providerName, refreshed, modelId, waitSignal);
+        waitSignal?.throwIfAborted();
       } finally { deadline?.resume(); }
     };
     try {
+      // A lease cut or client abort can land in the same turn a slot is granted, after the
+      // queued wait already resolved; refuse before the send receipt is committed.
+      init?.signal?.throwIfAborted();
       const response = await unpaced(input, init, reacquirePacing);
       return trackProviderRequestSlotBody(slot, response);
     } catch (error) {

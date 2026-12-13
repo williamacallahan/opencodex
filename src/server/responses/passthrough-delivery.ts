@@ -64,7 +64,7 @@ import { codexProbeLeaseId, codexProbeQuotaScope, codexTransientProbeGrant, rele
 import { isOwnerCapacityRefusal } from "./owner-capacity-refusal";
 import { upstreamEnvelopeRootCode } from "../../combos/failover";
 import { consumeComboFailure } from "./core-combo-failure";
-import { clientCancelledResponse, normalizeUpstreamErrorText, readDisplaySafeErrorText } from "./core-errors";
+import { clientCancelledResponse, turnCutResponse, normalizeUpstreamErrorText, readDisplaySafeErrorText } from "./core-errors";
 import { streamingContextOverflowResponse, jsonContextOverflowResponse } from "./context-overflow";
 import { formatPassthroughUpstreamError } from "./passthrough-error";
 import { rewriteUpstreamPolicyRefusal } from "./policy-refusal";
@@ -194,6 +194,7 @@ import {
   type BufferedResponsesSseResult,
 } from "./buffered-sse-json";
 import { bufferedResetSelectionStartedAt } from "./passthrough-completion";
+import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
 
 const PLAINTEXT_V2_SSE_PREFIX_LIMIT = 4096;
 
@@ -820,7 +821,7 @@ export async function deliverPassthroughResponse(
               providerFetch(route.provider, options.codexWsRuntimeIdentity, {
                 // Pacing can outlive a manual selection change. A continuation must retain the
                 // first leg's key and appended search result, never rebuild from the original turn.
-                prefixContext: logCtx, beforeDispatch: () => {
+                dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, beforeDispatch: () => {
                   if (webSearchBridgeBinding?.kind !== "api-key"
                     || !providerApiKeySelectionIsCurrent(config, route.providerName, webSearchBridgeBinding.provider)) {
                     throw new Error("API key selection changed during a web-search continuation");
@@ -1141,6 +1142,13 @@ export async function deliverPassthroughResponse(
             signal, terminalBoundary: codexSafetyBufferingOptions, read: bufferedRead, retainTranscript: true, onBodyProgress,
           });
         if (!raw.ok) {
+          // A lease cut aborts the upstream body mid-read; that is the lifecycle's shutdown, not an
+          // upstream failure, unless the origin's own terminal was already observed.
+          if (upstream.signal.reason instanceof ServerShutdownError && logCtx.terminalSource !== "upstream") {
+            responseEffects.responseCompletionCancelled = true;
+            options.onNativePassthroughCancel?.();
+            return turnCutResponse(upstream.signal.reason, requireDispatchReceipt(options));
+          }
           if (raw.kind === "aborted" || signal.aborted) {
             responseEffects.responseCompletionCancelled = true;
             options.onNativePassthroughCancel?.();
@@ -1503,7 +1511,15 @@ export async function deliverPassthroughResponse(
       // without limit. This path is no longer rare — WebSocket turns for models whose
       // streaming terminal event is unreliable are deliberately answered with bounded JSON.
       // Oversize and stall deadlines both fail closed; a partial body is never parsed.
-      const bounded = await readBoundedResponseBody(upstreamResponse, UPSTREAM_JSON_BODY_READ_OPTIONS);
+      let bounded: Awaited<ReturnType<typeof readBoundedResponseBody>>;
+      try { bounded = await readBoundedResponseBody(upstreamResponse, UPSTREAM_JSON_BODY_READ_OPTIONS); }
+      catch (error) {
+        // A lease cut aborts the upstream body mid-read: the turn was sent, so answer the post-send refusal.
+        if (!(upstream.signal.reason instanceof ServerShutdownError) || logCtx.terminalSource === "upstream") throw error;
+        responseEffects.responseCompletionCancelled = true;
+        options.onNativePassthroughCancel?.();
+        return turnCutResponse(upstream.signal.reason, requireDispatchReceipt(options));
+      }
       if (bounded.oversized) {
         return formatErrorResponse(502, "upstream_error", "upstream JSON response exceeded the safe body limit");
       }

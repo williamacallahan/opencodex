@@ -62,6 +62,8 @@ export interface IncomingMeta {
    * from the request's sendCount.
    */
   onPhysicalSend?: (send: { ordinal: number; recovery?: AttemptRecoveryKind }) => void;
+  /** The turn's dispatch receipt; an adapter that sets `commitsDispatchReceipt` commits it beside its handoff. */
+  dispatchReceipt?: import("../lib/provider-admission-wait").TurnDispatchReceipt;
   /**
    * Recovery refusals for runTurn adapters. A refused replay is not a send, so this separate
    * channel explains why recovery stopped without inflating physical-send telemetry.
@@ -88,6 +90,12 @@ export interface ProviderAdapter {
    * boundary where it is actually dispatched.
    */
   reportsPhysicalSends?: boolean;
+  /**
+   * Set when the adapter commits the turn's dispatch receipt itself, at the last handoff it controls
+   * (through the injected executor, or immediately before spawning its child). Without it the caller
+   * treats entering `runTurn` as an opaque send, which can only make the retry advice more cautious.
+   */
+  commitsDispatchReceipt?: boolean;
 
   /**
    * Convert an already-read provider HTTP error into client-safe text. This hook must be pure and

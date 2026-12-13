@@ -49,6 +49,7 @@ import {
 import { nativeHarnessOnly, VIBE_PROVIDER_ID } from "../lib/native-harness";
 import { sanitizeLogMetadataString } from "../lib/redact";
 import type { OcxConfig, OcxUsage } from "../types";
+import { ServerShutdownError } from "../lib/abort";
 
 const MAX_VIBE_REQUEST_BYTES = 32 * 1024 * 1024;
 const VIBE_UPLOAD_DEADLINE_MS = 60_000;
@@ -495,11 +496,17 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
         logCtx.terminalSource = "synthetic";
       }
       settle(isDraining() ? 503 : cancelled ? 499 : 502);
+      // A forced restart after the request was handed to the origin may already have run it.
+      if (lease.dispatchReceipt.mayHaveSent && controller.signal.reason instanceof ServerShutdownError) {
+        return responseFor(refuse(429, "the hub restarted after the request was sent; it was not retried", { "x-should-retry": "false" }));
+      }
       return responseFor(isDraining() ? refuse(503, "hub is restarting") : cancelled
         ? refuse(499, "request cancelled") : phase === "body"
           ? refuse(502, "Mistral upstream response failed") : refuse(503, "could not reach Mistral upstream"));
     };
     try {
+      // The last hub-controlled handoff of this turn, after every local check above.
+      lease.dispatchReceipt.commit();
       const sent = await resolveAndSendExactly(
         route.targetUrl,
         outgoingHeaders,

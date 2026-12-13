@@ -167,6 +167,7 @@ export async function describeImageAnthropic(
   settings: VisionSettings,
   abortSignal?: AbortSignal,
   config?: OcxConfig,
+  beforeDispatch?: () => void,
 ): Promise<DescribeOutcome> {
   if (nativeHarnessOnly()) return { text: "", error: new NativeHarnessRefusal("anthropic").message };
   const image = buildImageBlock(imageUrl);
@@ -225,13 +226,16 @@ export async function describeImageAnthropic(
   const startedAt = Date.now();
   try {
     const res = await fetchWithResetRetry(
-      recovery => dispatch(url, applyUpstreamRecoveryInit({
-        method: "POST",
-        redirect: "manual",
-        headers,
-        body: JSON.stringify(body),
-        signal: linkedSignal.signal,
-      }, recovery)),
+      recovery => {
+        beforeDispatch?.();
+        return dispatch(url, applyUpstreamRecoveryInit({
+          method: "POST",
+          redirect: "manual",
+          headers,
+          body: JSON.stringify(body),
+          signal: linkedSignal.signal,
+        }, recovery));
+      },
       { replaySafe: true, abortSignal: linkedSignal.signal, label: "vision-sidecar-anthropic" },
     );
     if (!res.ok) {

@@ -57,6 +57,8 @@ export interface AdvisorRuntimeDeps {
   admissionScope?: AdmissionModelScope;
   admissionPolicy?: import("../types/admission-policy").CapturedAdmissionPolicy;
   abortSignal?: AbortSignal;
+  /** The enclosing turn's receipt: committed before a consultation is sent on its behalf. */
+  dispatchReceipt?: import("../lib/provider-admission-wait").TurnDispatchReceipt;
   /** Test seam; production always self-fetches the resolved local destination. */
   baseUrlOverride?: string;
   /** Test seam; production uses the process-wide ledger. */
@@ -239,6 +241,8 @@ export function createAdvisorRuntimePlan(deps: AdvisorRuntimeDeps): AdvisorRunti
         deps.baseUrlOverride,
         deps.admissionScope,
         deps.admissionPolicy,
+        // Claim, budget, consent and scope checks have passed: the request itself is next.
+        () => deps.dispatchReceipt?.commit(),
       );
     } catch (error) {
       activities.finish(activityId, { status: "failed", durationMs: Math.max(0, now() - startedAt) });
