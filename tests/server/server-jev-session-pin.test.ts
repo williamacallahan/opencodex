@@ -6,6 +6,7 @@ import { admittedLane, loopbackAdmission } from "../helpers/combo-recall-admissi
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { clearComboSelectionState, clearComboTargetCooldowns, coolComboTarget } from "../../src/combos";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
+import { createTurnDispatchReceipt } from "../../src/lib/provider-admission-wait";
 import { resolveProviderApiKey } from "../../src/providers/api-key-resolve";
 import { publishDecisionKeyQuota } from "../../src/providers/quota-decision-snapshot";
 import type { DataPlaneAdmission } from "../../src/server/auth-cors";
@@ -106,6 +107,7 @@ async function turn(config: OcxConfig, options: {
   try {
     return await executeComboResponses(request, body, "auto", config, options.log ?? { model: "", provider: "" }, {
       translatorBudget: budget,
+      dispatchReceipt: createTurnDispatchReceipt(),
       admission: options.admission ?? loopbackAdmission,
       claudeBridgePoolSession: admittedLane(request.headers, options.admission),
       ...(options.signal ? { abortSignal: options.signal } : {}),
