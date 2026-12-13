@@ -1,3 +1,4 @@
+import { bindOutboundPrefix, captureOutboundPrefix, type OutboundPrefixContext } from "../../usage/outbound-prefix";
 import type { NativeResponseControl } from "./native-response-control";
 import { BEFORE_DISPATCH_COMMIT, captureBeforeDispatchCommits, ownsDispatchReceipt, physicalAdmission, PHYSICAL_DISPATCH, settlePhysicalDispatch, PROVIDER_HEADER_DEADLINE as HEADER_DEADLINE, type ProviderHeaderDeadline as HeaderDeadline } from "../../lib/provider-admission-wait";
 import type { CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
@@ -97,6 +98,8 @@ export function physicalSendObserverInit(observer: AccountAutoPauseObserver | un
 export function physicalSendGuardInit(guard: (destination: string, headers: Headers) => void): Record<symbol, unknown> {
   return { [PHYSICAL_SEND_GUARD]: guard };
 }
+const PREFIX_CONTEXT = Symbol("outbound-prefix-context");
+type PrefixRequestInit = RequestInit & { [PREFIX_CONTEXT]?: OutboundPrefixContext };
 // One WS attempt and its HTTP fallback are one logical physical-send receipt.
 const WS_FALLBACK_RECEIPT = Symbol.for("opencodex.ws-fallback-receipt");
 
@@ -267,7 +270,7 @@ export function sendWithConnectionPolicy(
   const largeCodexBody = !compressed && typeof body === "string"
     && isCanonicalCodexResponsesUrl(target)
     && Buffer.byteLength(body, "utf8") >= 1024 * 1024;
-  const physicalInit: RequestInit = {
+  const physicalInit: PrefixRequestInit = {
     ...init,
     ...(compressed ? { body: compressed.body } : largeCodexBody ? { body: Buffer.from(body, "utf8") } : {}),
     headers,
@@ -290,7 +293,14 @@ export function sendWithConnectionPolicy(
   const activeEgress = alreadyDecided ? undefined : egress;
   const mask = outboundCredentials().remember(headers, egress?.provider.headers);
   const apiKeyEntryId = (activeEgress?.provider as Pick<OcxProviderConfig, "_apiKeyAttempt"> | undefined)?._apiKeyAttempt?.entryId;
+  // The first policy pass has the final rebuilt JSON before optional HTTP compression. A nested
+  // executor carries UPSTREAM_REWRITTEN and must not re-observe its already-coded body.
+  const prefix = physicalInit[PREFIX_CONTEXT];
+  if (prefix) delete physicalInit[PREFIX_CONTEXT]; // A provider transport does not receive the log context.
+  const attempt = !rewriteDone ? prefix?.activeAttempt : undefined;
+  const receipt = attempt ? captureOutboundPrefix(prefix?.outboundPrefixTranscript, body) : undefined;
   return physicalFetch(input, physicalInit).then(response => {
+    if (response.ok && attempt && receipt !== undefined) bindOutboundPrefix(attempt, receipt);
     const quotaCooldownAt = activeEgress
       ? observeProviderResponseQuotaHeaders(
         activeEgress.providerName,
@@ -320,6 +330,7 @@ export const codexWsExecutorBinding = (execute: unknown): CodexWsExecutor | unde
   typeof execute === "function" ? codexWsExecutors.get(execute) : undefined;
 
 export interface ProviderFetchOptions {
+  prefixContext?: OutboundPrefixContext;
   accountAutoPause?: (name: string, provider: OcxProviderConfig, headers: Headers) => AccountAutoPauseObserver | undefined;
   /**
    * Keep this send on HTTP even where the WebSocket upstream would normally be selected.
@@ -448,6 +459,7 @@ export function providerFetch(
   // else keeps the provider's HTTP fetch. See ws-upstream.ts for the details.
   const unobserved = async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit & TurnStateConstrained,
     reacquirePacing?: (provider: OcxProviderConfig, modelId?: string) => Promise<void>) => {
+    if (options.prefixContext) init = Object.assign({ ...init }, { [PREFIX_CONTEXT]: options.prefixContext });
     // Turn-state handles are redeemed here, at the send, where the admitted caller, the provider and
     // the outbound account are all settled; a handle bound to anything else is not forwarded.
     const sendHeaders = (sent?: RequestInit) => new Headers(sent?.headers ?? (input instanceof Request ? input.headers : undefined));
@@ -540,7 +552,11 @@ export function providerFetch(
             : {}),
         },
         fallback, runtime, options.onCodexWsQuota, wsBeforeDispatch, options.nativeControl,
-        async () => { (await waitForPacing(init.signal ?? undefined))?.release(); }, notifyOnce, options.preOutputRefusalHold, options.onContinuationDispatch, provider.headers),
+        async () => { (await waitForPacing(init.signal ?? undefined))?.release(); }, body => {
+          notifyOnce(body);
+          const ctx = options.prefixContext;
+          if (ctx?.activeAttempt) bindOutboundPrefix(ctx.activeAttempt, captureOutboundPrefix(ctx.outboundPrefixTranscript, body));
+        }, options.preOutputRefusalHold, options.onContinuationDispatch, provider.headers),
         binding);
       // A WS frame is a physical send like any other, so it runs the same override: that is where a
       // key-auth send is committed to its attempt row and the send budget is rebound to the

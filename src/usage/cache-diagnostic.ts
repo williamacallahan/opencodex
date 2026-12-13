@@ -1,5 +1,5 @@
 /** Privacy-bounded, process-local cache diagnostics. Enable with OPENCODEX_CACHE_DEBUG=1. */
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { codexConversationIdentity } from "../codex/lineage";
@@ -313,50 +313,6 @@ export function rebindCacheDiagnosticBodyAlias(body: unknown, draft: CacheDiagno
   if (!isCacheDiagnosticEnabled() || !draft) return;
   if (staleDraft(draft)) return;
   if (body && typeof body === "object") bodyDrafts.set(body, draft);
-}
-
-const OUTBOUND_PREFIX_MAX_ITEMS = 4096;
-const OUTBOUND_PREFIX_HISTORY_MAX = 4096;
-interface OutboundPrefixMemory { items: number; finalHash: string }
-export interface OutboundPrefixResult { items: number; verdict: "first" | "match" | "changed" | "shorter" | "truncated" | "not_sampled" }
-const outboundPrefixHistory = new Map<string, OutboundPrefixMemory>();
-
-export function observeOutboundPrefix(body: unknown): OutboundPrefixResult | undefined {
-  try {
-    if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
-    const record = body as Record<string, unknown>;
-    const rawInput = record.input;
-    const items = Array.isArray(rawInput) ? rawInput : typeof rawInput === "string" ? [rawInput] : undefined;
-    const rawKey = typeof record.prompt_cache_key === "string" && record.prompt_cache_key.length > 0 ? record.prompt_cache_key : undefined;
-    if (!items || items.length === 0 || !rawKey) return undefined;
-    const key = createHash("sha256").update(rawKey).digest("hex").slice(0, 16);
-    const limit = Math.min(items.length, OUTBOUND_PREFIX_MAX_ITEMS);
-    // Compare every turn for 1/16 of keys. Sampling turns instead would compare against a stale predecessor.
-    if (!key.startsWith("0")) return { items: limit, verdict: "not_sampled" };
-    const prev = outboundPrefixHistory.get(key);
-    let hash = "";
-    let atPrev: string | undefined;
-    for (let i = 0; i < limit; i++) {
-      hash = createHash("sha256").update(hash).update("\0").update(canonicalJson(items[i])).digest("hex");
-      if (prev !== undefined && i + 1 === prev.items) atPrev = hash;
-    }
-    const truncated = items.length > OUTBOUND_PREFIX_MAX_ITEMS;
-    const verdict: "first" | "match" | "changed" | "shorter" | "truncated" = prev === undefined ? "first"
-      : truncated ? "truncated"
-        : prev.items > limit ? "shorter"
-          : atPrev !== undefined && atPrev === prev.finalHash ? "match"
-            : "changed";
-    outboundPrefixHistory.delete(key);
-    outboundPrefixHistory.set(key, { items: limit, finalHash: hash });
-    while (outboundPrefixHistory.size > OUTBOUND_PREFIX_HISTORY_MAX) {
-      const oldest = outboundPrefixHistory.keys().next().value;
-      if (oldest === undefined) break;
-      outboundPrefixHistory.delete(oldest);
-    }
-    return { items: limit, verdict };
-  } catch {
-    return undefined;
-  }
 }
 
 export function observeOutbound(

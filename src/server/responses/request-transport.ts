@@ -1024,7 +1024,7 @@ export async function prepareResponsesTransport(
           sent = true;
         };
         const fetch = providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-          providerName: route.providerName, modelId: route.modelId, pacingSlotAcquired: true,
+          prefixContext: logCtx, providerName: route.providerName, modelId: route.modelId, pacingSlotAcquired: true,
           onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
           pacingSlot: attemptSlot,
           turnScopedPacing: true,

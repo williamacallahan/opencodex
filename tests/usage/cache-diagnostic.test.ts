@@ -1,3 +1,4 @@
+import { bindOutboundPrefix, captureOutboundPrefix, outboundTranscript, settleOutboundPrefix } from "../../src/usage/outbound-prefix";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,7 +15,6 @@ import {
   observe,
   observeInbound,
   observeOutbound,
-  observeOutboundPrefix,
   rebindCacheDiagnosticBodyAlias,
   tagCacheDiagnosticValue,
   type CacheDiagnosticFinalFacts,
@@ -792,39 +792,47 @@ test("registered cache diagnostic hook retains its live enabled contract", () =>
   expect(hook?.enabled()).toBe(false);
 });
 
-describe("outbound-prefix telemetry", () => {
-  test("a key outside the sample reports its item count without inspecting the input items", () => {
-    const prompt_cache_key = "prefix-key-0"; // SHA-256 starts with c.
-    expect(observeOutboundPrefix({ prompt_cache_key, input: ["first turn"] }))
-      .toEqual({ items: 1, verdict: "not_sampled" });
-    const unreadItem = { get content(): string { throw new Error("inspected an unsampled item"); } };
-    expect(observeOutboundPrefix({ prompt_cache_key, input: ["first turn", unreadItem] }))
-      .toEqual({ items: 2, verdict: "not_sampled" });
+describe("outbound wire prefix", () => {
+  const scope = (id: string) => outboundTranscript(TEST_PRINCIPAL, id, "responses");
+  const stage = (transcript: string | undefined, wire: string, attempt = {}) => {
+    bindOutboundPrefix(attempt, captureOutboundPrefix(transcript, wire));
+    return attempt;
+  };
+  test("compares finalized item bytes, including property order, without confusing nested fields or quoted delimiters", () => {
+    const transcript = scope(crypto.randomUUID());
+    const first = { text: 'escaped " ] , [ \\ and 雪', other: 1 };
+    const send = (input: unknown[]) => settleOutboundPrefix(stage(transcript, JSON.stringify({ metadata: { input: ["ignore"] }, input })));
+    expect(send([first])).toEqual({ items: 1, verdict: "first" });
+    expect(send([first, false])).toEqual({ items: 2, verdict: "match" });
+    expect(send([{ other: 1, text: first.text }, false])).toEqual({ items: 2, verdict: "changed" });
+    expect(send([first])).toEqual({ items: 1, verdict: "shorter" });
+    expect(settleOutboundPrefix(stage(undefined, JSON.stringify({ input: [first], prompt_cache_key: "shared" })))).toEqual({ verdict: "uncomparable" });
   });
-
-  test("first, match on pure append, changed on an early rewrite, shorter on shrink", () => {
-    const key = "prefix-key-46"; // SHA-256 starts with 0: every turn is measured.
-    const base = [
-      { type: "message", role: "user", content: "a" },
-      { type: "message", role: "assistant", content: "b" },
-    ];
-    expect(observeOutboundPrefix({ model: "gpt-6-luna", prompt_cache_key: key, input: base }))
-      .toEqual({ items: 2, verdict: "first" });
-    // A pure append keeps the earlier items byte-identical.
-    expect(observeOutboundPrefix({
-      model: "gpt-6-luna", prompt_cache_key: key,
-      input: [...base, { type: "message", role: "user", content: "c" }],
-    })).toEqual({ items: 3, verdict: "match" });
-    // An earlier item rewritten — the hub-reserialization signature the telemetry exists to catch.
-    expect(observeOutboundPrefix({
-      model: "gpt-6-luna", prompt_cache_key: key,
-      input: [{ type: "message", role: "assistant", content: "edited" }, base[1]!, { type: "message", role: "user", content: "c" }],
-    })).toEqual({ items: 3, verdict: "changed" });
-    // A body shorter than the prior turn's cannot be a prefix extension.
-    expect(observeOutboundPrefix({ model: "gpt-6-luna", prompt_cache_key: key, input: [base[0]!] }))
-      .toEqual({ items: 1, verdict: "shorter" });
-    // Without a stable key or input there is nothing to compare.
-    expect(observeOutboundPrefix({ model: "gpt-6-luna", input: base })).toBeUndefined();
-    expect(observeOutboundPrefix({ model: "gpt-6-luna", prompt_cache_key: key })).toBeUndefined();
+  test("only the answering send advances history; an older completion cannot rewind it", () => {
+    const transcript = scope(crypto.randomUUID());
+    const send = (input: string[], attempt?: object) => stage(transcript, JSON.stringify({ input }), attempt);
+    const losingLeg = send(["discarded"]);
+    const first = send(["selected"]);
+    const second = send(["selected", "append"]);
+    expect(settleOutboundPrefix(first)?.verdict).toBe("first");
+    expect(settleOutboundPrefix(second)?.verdict).toBe("match");
+    expect(settleOutboundPrefix(second)).toBeUndefined();
+    expect(settleOutboundPrefix(losingLeg)?.verdict).toBe("uncomparable");
+    const retry = send(["rejected"]);
+    send(["selected", "append", "retry answered"], retry);
+    expect(settleOutboundPrefix(retry)?.verdict).toBe("match");
+  });
+  test("a successful ambiguous payload breaks the chain instead of comparing across the gap", () => {
+    const transcript = scope(crypto.randomUUID());
+    const known = '{"input":["a"]}';
+    expect(settleOutboundPrefix(stage(transcript, known))?.verdict).toBe("first");
+    expect(settleOutboundPrefix(stage(transcript, '{"messages":["b"],"input":["a"]}'))?.verdict).toBe("uncomparable");
+    expect(settleOutboundPrefix(stage(transcript, known))?.verdict).toBe("first");
+  });
+  test("an item outside the inspection limit never earns a match", () => {
+    const transcript = scope(crypto.randomUUID());
+    const wire = JSON.stringify({ input: Array(4097).fill(0) });
+    expect(settleOutboundPrefix(stage(transcript, wire))?.verdict).toBe("truncated");
+    expect(settleOutboundPrefix(stage(transcript, wire))?.verdict).toBe("truncated");
   });
 });

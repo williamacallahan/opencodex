@@ -124,12 +124,13 @@ function rows(): DiagnosticRow[] {
 }
 
 async function send(protocol: Protocol, cfg: OcxConfig, key: string, header: CredentialHeader,
-  appended = false, extraHeaders: Record<string, string> = {}): Promise<string | undefined> {
+  appended = false, extraHeaders: Record<string, string> = {},
+  outbound?: { system: string } | { model: string; prompt_cache_key: string; input: { type: string; role: string; id: string; content: string }[] }): Promise<string | undefined> {
   const messages = [{ role: "user", content: "synthetic shared prefix" },
     ...(appended ? [{ role: "assistant", content: "synthetic first answer" },
       { role: "user", content: "synthetic next turn" }] : [])];
   const body = { model: "fixture/model", stream: false, max_tokens: 32,
-    ...(protocol === "responses" ? { input: messages } : { messages }) };
+    ...(protocol === "responses" ? { input: messages } : { messages }), ...outbound };
   const req = new Request(`http://localhost/v1/${protocol === "chat" ? "chat/completions" : protocol}`, {
     method: "POST", headers: { "content-type": "application/json", session_id: "synthetic-shared-session",
       [header]: header === "authorization" ? `Bearer ${key}` : key, ...extraHeaders }, body: JSON.stringify(body),
@@ -189,6 +190,41 @@ function expectPrivacy(): void {
 }
 
 describe("cache diagnostic authenticated caller isolation", () => {
+  const latestPrefix = () => captured.lines("info").filter(line => line.includes("event=prompt_cache.outcome")).at(-1)?.match(/\boutbound_prefix=(\w+)/)?.[1];
+  test("Claude agents in one session have separate predecessors; a Desktop system cohort has none", async () => {
+    const cfg = config();
+    const session = crypto.randomUUID();
+    for (const agent of ["worker-a", "worker-b", "worker-a"]) {
+      await send("messages", cfg, CALLER_A, "authorization", false, { session_id: session, "x-claude-code-agent-id": agent });
+    }
+    expect(captured.lines("info").filter(line => line.includes("event=prompt_cache.outcome")).map(line => line.match(/\boutbound_prefix=(\w+)/)?.[1])).toEqual(["first", "first", "match"]);
+    for (let turn = 0; turn < 2; turn++) {
+      await send("messages", cfg, CALLER_A, "authorization", false, { session_id: "" }, { system: "shared desktop instructions" });
+      expect(latestPrefix()).toBe("uncomparable");
+    }
+  });
+  for (const route of ["fixture/model", "combo/prefix"]) {
+    test(`${route}: the answering wire, not the input to preparation, owns one verdict per caller and thread`, async () => {
+      const cfg = config();
+      cfg.combos = { prefix: { strategy: "failover", targets: [{ provider: "fixture", model: "model" }] } };
+      const thread = crypto.randomUUID();
+      const turn = async (caller: string, ownThread: string, id: string, content: string) => {
+        const headers: Record<string, string> = { "x-codex-parent-thread-id": "shared-parent" };
+        if (ownThread) headers["thread-id"] = ownThread;
+        await send("responses", cfg, caller, "authorization", false, headers, {
+          model: route, prompt_cache_key: "prefix-key-0", input: [{ type: "message", role: "user", id, content }],
+        });
+        expect(JSON.stringify(wireBodies.at(-1))).not.toContain(id); // the adapter strips the invalid message id
+        return latestPrefix();
+      };
+      expect(await turn(CALLER_A, thread, "invalid-first-id", "first")).toBe("first");
+      expect(await turn(CALLER_A, thread, "invalid-second-id", "first")).toBe("match");
+      expect(await turn(CALLER_B, thread, "invalid-first-id", "other caller")).toBe("first");
+      expect(await turn(CALLER_A, `${thread}-sibling`, "invalid-first-id", "other child")).toBe("first");
+      expect(await turn(CALLER_A, thread, "invalid-first-id", "edited")).toBe("changed");
+      expect(await turn(CALLER_A, "", "invalid-first-id", "unidentified sibling")).toBe("uncomparable");
+    });
+  }
   for (const protocol of ["responses", "chat", "messages"] as const) {
     const acceptedHeaders: CredentialHeader[] = protocol === "messages"
       ? ["authorization", "x-opencodex-api-key", "x-api-key"] : ["authorization", "x-opencodex-api-key"];

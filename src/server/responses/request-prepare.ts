@@ -97,7 +97,7 @@ import { configuredAnthropicInstance } from "../../providers/anthropic-instance"
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { bindTurnTerminationScope, rememberDeliveredFinalAnswer } from "../../responses/turn-termination";
 import { noteCodexSelectionAffinity, observeCacheDiagnosticInbound, rebindCacheDiagnosticBody, recordRequestBodyRead, requestLogSpeedLabel, readConfiguredCodexServiceTier } from "../request-log";
-import { observeOutboundPrefix } from "../../usage/cache-diagnostic";
+import { outboundTranscript } from "../../usage/outbound-prefix";
 import type { RouteResult } from "../../router";
 import {
   captureRouteStaticPolicy,
@@ -309,10 +309,6 @@ export async function prepareResponsesRequest(
       : options.promptCacheKeyIsSharedCohort === false ? "metadata-derived" : "caller",
     contextPrincipalIdOf(options.admission),
   );
-  // Incident #1579: record whether this turn's outbound ordered input extends the prior turn's
-  // byte-for-byte, so a provider cache re-read can be told apart from a hub rewrite on the outcome line.
-  const outboundPrefix = observeOutboundPrefix(body);
-  if (outboundPrefix) logCtx.outboundPrefix = outboundPrefix;
   if (!concreteSelection && !options.compactionRoutingOverride && inboundWire === "responses") {
     options.compactionRoutingOverride = applyCompactionRoutingOverride(body, req.headers, config, {
       endpoint: "responses",
@@ -716,6 +712,9 @@ export async function prepareResponsesRequest(
     threadIdHeader: req.headers.get("thread-id"),
     cursorConversationId: parsed._cursorConversationId,
   });
+  // A parent thread or a session synthesized from prompt_cache_key can be shared by siblings.
+  const transcript = inboundWire === "anthropic" ? options.claudeBridgePoolSession : inboundOwnThreadId ?? parsed._cursorConversationId;
+  logCtx.outboundPrefixTranscript = outboundTranscript(inboundClientPrincipalId, transcript, inboundWire);
   bindTurnTerminationScope(parsed, resolvedConversationId);
   const rememberKiroDeliveredFinalAnswer = (adapterName: string, response: unknown): void => {
     if (adapterName === "kiro") rememberDeliveredFinalAnswer(parsed, response);

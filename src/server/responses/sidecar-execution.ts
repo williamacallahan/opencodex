@@ -569,7 +569,7 @@ export async function executeResponsesSidecars(
       route.provider,
       options.codexWsRuntimeIdentity,
       {
-        providerName: route.providerName,
+        prefixContext: logCtx, providerName: route.providerName,
         modelId: route.modelId,
         onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
         ...sidecarBudget.fetchOptions(transportState.adapter),
@@ -604,7 +604,7 @@ export async function executeResponsesSidecars(
       fetchImpl: imageProviderFetch.unpacedFetch ?? imageProviderFetch,
       fetchForRequest: (request, iterParsed, adapter, recovery) => {
         const fetch = providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-          dispatchOverride: oauthDispatch(request, iterParsed),
+          prefixContext: logCtx, dispatchOverride: oauthDispatch(request, iterParsed),
           providerName: route.providerName, modelId: route.modelId, ...sidecarBudget.fetchOptions(adapter),
           onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
           ...thinkingReceipt(request, adapter, recovery),
@@ -709,7 +709,7 @@ export async function executeResponsesSidecars(
     // one pre-rotation providerFetch would keep the old credential and transport pin.
     const routedProviderFetch = ((input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) =>
       providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-        providerName: route.providerName,
+        prefixContext: logCtx, providerName: route.providerName,
         modelId: route.modelId,
         onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
         ...sidecarBudget.fetchOptions(transportState.adapter),
@@ -725,7 +725,7 @@ export async function executeResponsesSidecars(
       clientToolCatalogRestriction: route.provider.authMode === "forward" ? undefined : requestState.clientToolCatalogRestriction,
       onIterationEnd: sidecarBudget.releaseUnsentHop,
       fetchForRequest: (request, iterParsed, adapter, recovery) => providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-        dispatchOverride: oauthDispatch(request, iterParsed),
+        prefixContext: logCtx, dispatchOverride: oauthDispatch(request, iterParsed),
         providerName: route.providerName, modelId: route.modelId, ...sidecarBudget.fetchOptions(adapter),
         onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
         ...thinkingReceipt(request, adapter, recovery),
