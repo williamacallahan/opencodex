@@ -39,7 +39,8 @@ export function redirectCanonicalCodexTo(baseUrl: string): void {
     const url = new URL(requestUrl);
     if (url.hostname === "chatgpt.com" && url.pathname.startsWith(prefix)) {
       const target = new URL(`${url.pathname.slice(prefix.length)}${url.search}`, baseUrl);
-      return originalGlobalFetch(target, init);
+      // The rewritten address is the fixture itself; the guard still dials it as loopback, off any proxy, and refuses a redirect away from it.
+      return guardedGlobalFetch(target, init);
     }
     return guardedGlobalFetch(input, init);
   }) as typeof fetch;
