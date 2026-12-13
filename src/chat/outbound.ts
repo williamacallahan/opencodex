@@ -1,3 +1,4 @@
+import type { EncodedPrefixBody } from "../usage/outbound-prefix";
 import { boundedServiceTier } from "../lib/response-service-tier";
 import { isLikelyRealAnthropicThinkingSignature } from "../responses/reasoning-envelope";
 import { ownedChatErrorPayload, CLIENT_ERROR_CONTRACTS, hasProxyErrorMessage, hasProxyIncomplete, type ClientErrorContract } from "../lib/client-error-body";
@@ -298,7 +299,7 @@ function refusalTranslationError(): ChatCompletionsStreamError {
 export function responsesSseToChatCompletionsSse(
   upstream: ReadableStream<Uint8Array>,
   model: string,
-  opts: { translatorBudget: TranslatorBudget; failureVerdictSink?: FailureVerdictSink; proxyErrorContext?: object },
+  opts: { translatorBudget: TranslatorBudget; failureVerdictSink?: FailureVerdictSink; proxyErrorContext?: object; encoding?: EncodedPrefixBody },
 ): ReadableStream<Uint8Array> {
   const translatorBudget = opts.translatorBudget;
   const encoder = new TextEncoder();
@@ -590,7 +591,7 @@ export function responsesSseToChatCompletionsSse(
           );
         }
       };
-      const finish = (finishReason: string, usage: unknown) => {
+      const finish = (finishReason: string, usage: unknown, completed: boolean) => {
         if (terminated) return;
         // Admit every pending role/tool/refusal/finish/DONE frame before exposing any
         // of this terminal batch. Serialization and encoded bytes coexist and both count.
@@ -624,6 +625,9 @@ export function responsesSseToChatCompletionsSse(
           queuedLiveFrameBytes.push(staged.frame.byteLength);
           emittedFrames++;
         }
+        // The sentinel is the last staged frame. Admission and enqueue of the complete batch succeeded.
+        if (completed) opts.encoding?.terminal.add(batch[batch.length - 1]!.frame);
+        else opts.encoding?.reader.finish(false);
         terminated = true;
         releaseRefusals();
       };
@@ -631,6 +635,7 @@ export function responsesSseToChatCompletionsSse(
         if (terminated) return;
         terminated = true;
         failed = true;
+        opts.encoding?.reader.finish(false);
         releaseRefusals();
         closeToolCalls();
         upstreamAbort.abort(new Error("upstream chat translation failed"));
@@ -792,7 +797,7 @@ export function responsesSseToChatCompletionsSse(
           case "response.completed": {
             const response = isRec(data.response) ? data.response : {};
             snapshotRefusals(response);
-            finish(sawToolUse ? "tool_calls" : "stop", response.usage);
+            finish(sawToolUse ? "tool_calls" : "stop", response.usage, true);
             break;
           }
           case "response.incomplete": {
@@ -802,7 +807,7 @@ export function responsesSseToChatCompletionsSse(
             if ("finishReason" in outcome) {
               // Truthful OpenAI-compatible finish reasons: the turn ended, just early.
               snapshotRefusals(response);
-              finish(outcome.finishReason, response.usage);
+              finish(outcome.finishReason, response.usage, false);
             } else {
               // upstream_stall_timeout / adapter_eof / proxy-synthesized incompletes are
               // failures, not early finishes: emit an error frame and close WITHOUT

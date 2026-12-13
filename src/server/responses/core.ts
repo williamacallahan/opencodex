@@ -66,6 +66,9 @@ export async function handleResponses(
       ? await withAdvisoryTurnStateKey(advisoryTurnStateKey, runRecovery)
       : await runRecovery();
     const finalResponse = ownsBudget ? finalizeOwnedTranslatorBudget(response, translatorBudget, abortSignal) : response;
+    if (!options.comboAttempt && (options.inboundWire ?? "responses") === "responses" && options.inboundTransport !== "websocket") {
+      logCtx.outboundPrefixDelivery?.publish();
+    }
     if (!accountLoad.lease) { release(); return finalResponse; }
     return finalizeAccountLease(finalResponse, release);
   } catch (error) {

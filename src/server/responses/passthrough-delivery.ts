@@ -1244,7 +1244,11 @@ export async function deliverPassthroughResponse(
             options.onNativePassthroughTerminal?.(status);
           }
           : undefined;
-        delivery?.finish(client.terminal.status === "completed");
+        // A buffered native HTTP projection was validated above. A translator or WS pump
+        // still has to deliver its own terminal; a validated intermediate failure always vetoes.
+        if (client.terminal.status !== "completed" || ((options.inboundWire ?? "responses") === "responses" && options.inboundTransport !== "websocket")) {
+          delivery?.finish(client.terminal.status === "completed");
+        }
         const effectInspector = createSseInspector({
           onTerminal: reportNativeTerminal,
           logCtx,

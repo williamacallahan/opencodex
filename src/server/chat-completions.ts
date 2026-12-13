@@ -1,3 +1,4 @@
+import { EncodedPrefixBody } from "../usage/outbound-prefix";
 import { projectLocalModelRefusalLog } from "./request-log-failure-detail";
 import { carryWorkflowRefusal } from "./workflow-refusal";
 import { clientFacingModelLabel, clientFacingModelText, type ClientFacingModelLabel } from "../lib/error-destination";
@@ -163,8 +164,10 @@ export async function handleChatCompletions(
       response,
       translatorBudget,
       req.signal,
+      logCtx.outboundPrefixDelivery?.publishEncoding(response.ok),
     );
   } catch (error) {
+    logCtx.outboundPrefixDelivery?.finish(false);
     translatorBudget.dispose();
     if (isTranslatorBudgetExceededError(error)) {
       if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 502, { closeReason: "non_stream" });
@@ -805,7 +808,8 @@ async function handleChatCompletionsWithBudget(
 
   if (contentType.includes("text/event-stream") && response.body) {
     const failureVerdictSink: FailureVerdictSink = {};
-    const chatSse = responsesSseToChatCompletionsSse(response.body, requestedModel, { translatorBudget, failureVerdictSink, proxyErrorContext: logCtx });
+    const encoding = EncodedPrefixBody.forStream(logCtx, !stream);
+    const chatSse = responsesSseToChatCompletionsSse(response.body, requestedModel, { translatorBudget, failureVerdictSink, proxyErrorContext: logCtx, encoding });
     if (stream) {
       // Stream failures surface as an error SSE frame then abort the body — never a
       // success completion that embeds `[error] ...` + clean [DONE].
@@ -888,6 +892,8 @@ async function handleChatCompletionsWithBudget(
       classified.code,
     ));
   }
+  if (status === "completed") logCtx.outboundPrefixDelivery?.encode(true);
+  else logCtx.outboundPrefixDelivery?.finish(false);
   const completion = responsesJsonToChatCompletion(json, requestedModel, translatorBudget);
   const body = stream
     ? jsonCompletionSse(completion, requestedModel, translatorBudget)

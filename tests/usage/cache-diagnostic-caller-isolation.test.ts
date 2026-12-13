@@ -227,28 +227,107 @@ describe("cache diagnostic authenticated caller isolation", () => {
   });
   // Only the listener and the provider are fixtures. Authentication, serialization, rewrite,
   // HTTP finalization, attempt selection, usage persistence and prefix logging run normally.
-  function nativeHttp(provide: () => Response, combo = false) {
-    const cfg = config(provide);
-    if (combo) cfg.combos = { prefix: { strategy: "failover", targets: [{ provider: "fixture", model: "model" }] } };
-    cfg.providers.fixture!.responsesStreamOnly = true;
+  function publicHttp(cfg: OcxConfig) {
     const options = createServeOptions({ config: cfg, deps: {}, managementApiDeps: {}, ingressForServer: () => "public",
       packageTreeIntegrity: { status: () => ({ ok: true }) },
       runAdmittedHttpTurn: (_request: Request, _policy: unknown, run: () => Promise<Response>) => run(),
     } as unknown as Parameters<typeof createServeOptions>[0]);
     const listener = { timeout() {}, requestIP: () => null } as unknown as Parameters<typeof options.fetch>[1];
+    return (req: Request) => options.fetch(req, listener);
+  }
+  function nativeHttp(provide: () => Response, combo = false) {
+    const cfg = config(provide);
+    if (combo) cfg.combos = { prefix: { strategy: "failover", targets: [{ provider: "fixture", model: "model" }] } };
+    cfg.providers.fixture!.responsesStreamOnly = true;
+    const fetch = publicHttp(cfg);
     const conversation = crypto.randomUUID();
-    return (stream: boolean, tool_choice = "auto") => options.fetch(new Request("http://localhost/v1/responses", {
+    return (stream: boolean, tool_choice = "auto") => fetch(new Request("http://localhost/v1/responses", {
       method: "POST", headers: { authorization: `Bearer ${CALLER_A}`, "content-type": "application/json",
         "x-opencodex-grok": "1", "x-grok-conv-id": conversation },
       body: JSON.stringify({ model: combo ? "combo/prefix" : "fixture/model", stream, input: [{ role: "user", content: "one" }],
         tools: [{ type: "function", name: "lookup", parameters: { type: "object", properties: {} } }], tool_choice }),
-    }), listener);
+    }));
   }
   const event = (payload: unknown) => `data: ${JSON.stringify(payload)}\n\n`;
   const completed = { type: "response.completed", response: { ...responsesSuccess("ok", "model"),
     usage: { input_tokens: 89, output_tokens: 13, total_tokens: 102 } } };
   const streamHeaders = { "content-type": "text/event-stream" };
   const rowsFor = (response: Response) => getRequestLogEntries().filter(row => row.requestId === response.headers.get("x-opencodex-request-id"));
+
+  test.each(["messages", "chat"] as const)("%s combo: origin completion waits for a successful terminal on the final wire", async protocol => {
+    let broken = false;
+    const provide = () => {
+      const snapshot = !broken ? completed.response : protocol === "messages" ? { ...completed.response, end_turn: false }
+        : { ...completed.response, output: [{ type: "message", content: [{ type: "refusal", refusal: 7 }] }] };
+      return new Response("event: response.completed\n" + event({ ...completed, response: snapshot }), { headers: streamHeaders });
+    };
+    const cfg = config(provide), session = crypto.randomUUID();
+    cfg.combos = { prefix: { strategy: "failover", targets: [{ provider: "fixture", model: "model" }] } };
+    const fetch = publicHttp(cfg);
+    const request = () => fetch(new Request(`http://localhost/v1/${protocol === "chat" ? "chat/completions" : "messages"}`, {
+      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${CALLER_A}`,
+        "anthropic-version": "2023-06-01", "thread-id": session, session_id: session, "x-claude-code-agent-id": "worker-a" },
+      body: JSON.stringify({ model: "combo/prefix", stream: true, max_tokens: 32, messages: [{ role: "user", content: "same input" }] }),
+    }));
+    for (const mode of ["unread", "partial", "invalid", "first", "match"]) {
+      broken = mode === "invalid";
+      const response = await request(), id = response.headers.get("x-opencodex-request-id");
+      expect(id).toMatch(/^ocx-/);
+      const records = () => captured.lines("info").filter(line => line.includes(`request_id=${id}`));
+      expect(rowsFor(response)).toHaveLength(1);
+      expect(rowsFor(response)[0]).toMatchObject({ status: 200, terminalStatus: "completed", usage: { inputTokens: 89, outputTokens: 13 } });
+      if (mode === "unread" || mode === "partial") {
+        const reader = response.body!.getReader();
+        if (mode === "partial") {
+          const head = new TextDecoder().decode((await reader.read()).value);
+          expect(head).not.toContain(protocol === "messages" ? "event: message_stop" : "data: [DONE]");
+        }
+        expect(records()).toEqual([expect.stringContaining("event=prompt_cache.outcome ")]);
+        await reader.cancel();
+      } else if (broken) {
+        const wire = await response.text();
+        expect(wire).toContain('"error"');
+        expect(wire).not.toContain(protocol === "messages" ? "event: message_stop" : "data: [DONE]");
+      } else {
+        const reader = response.body!.getReader(), terminal = protocol === "messages" ? "event: message_stop" : "data: [DONE]";
+        for (;;) {
+          expect(records()).toHaveLength(1);
+          const part = await reader.read(); expect(part.done).toBe(false);
+          if (new TextDecoder().decode(part.value).includes(terminal)) break;
+        }
+        await reader.cancel(); // The caller need not request EOF after taking the wire terminal.
+      }
+      await Promise.resolve();
+      expect(records()).toEqual([expect.stringContaining("event=prompt_cache.outcome "),
+        expect.stringContaining(`outbound_prefix=${mode === "first" || mode === "match" ? mode : "uncomparable"}`)]);
+    }
+  });
+
+  test("upstream keepalives preserve a combo while preflight holds its head for 32 minutes", async () => {
+    let now = performance.now();
+    const clock = spyOn(performance, "now").mockImplementation(() => now);
+    const ready = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>(), encoder = new TextEncoder();
+    let first = true, published = false;
+    const request = nativeHttp(() => {
+      if (!first) return new Response(event(completed), { headers: streamHeaders });
+      first = false;
+      return new Response(new ReadableStream<Uint8Array>({ start(c) { ready.resolve(c); } }), { headers: streamHeaders });
+    }, true);
+    try {
+      const head = request(true).then(response => { published = true; return response; });
+      const source = await ready.promise;
+      source.enqueue(encoder.encode(": start\n\n")); await Bun.sleep(0);
+      for (const stamp of [1, 2]) {
+        now += 16 * 60_000; source.enqueue(encoder.encode(`: keepalive ${stamp}\n\n`)); await Bun.sleep(0);
+        expect(published).toBe(false); // Reading was impossible; the client was not idle.
+      }
+      source.enqueue(encoder.encode(event(completed))); source.close();
+      const replay = await head;
+      expect(await replay.text()).toContain("response.completed");
+      const follow = await request(false); await follow.text();
+      expect(latestPrefix()).toBe("match");
+    } finally { clock.mockRestore(); }
+  });
 
   test("a buffered Grok tool-choice refusal keeps one origin success with provider usage but no predecessor", async () => {
     const item = { id: "fc_lookup", call_id: "call_lookup", type: "function_call", name: "lookup", arguments: "{}", status: "completed" };
@@ -312,6 +391,55 @@ describe("cache diagnostic authenticated caller isolation", () => {
       expect((await follow.json()).status).toBe("completed");
       expect(latestPrefix()).toBe("match");
     } finally { setRelayPlatformForTests(undefined); }
+  });
+
+  test("a web-search continuation inherits the outer reader's deadline instead of buying 30 more minutes", async () => {
+    let now = performance.now();
+    const clock = spyOn(performance, "now").mockImplementation(() => now);
+    const searchStarted = Promise.withResolvers<void>(), releaseSearch = Promise.withResolvers<void>();
+    const allowedSearch = "https://ollama.com/api/web_search", deniedFetch = globalThis.fetch;
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) !== allowedSearch) return deniedFetch(input, init);
+      searchStarted.resolve(); await releaseSearch.promise;
+      return Response.json({ results: [{ title: "fixture", url: "https://example.invalid", content: "one" }] });
+    }, { preconnect: deniedFetch.preconnect });
+    const search = { type: "function_call", id: "fc_search", call_id: "call_search", name: "web_search", arguments: '{"query":"fixture"}' };
+    const firstLeg = [
+      { type: "response.created", response: { id: "search", status: "in_progress" } },
+      { type: "response.output_item.added", output_index: 0, item: { ...search, arguments: "" } },
+      { type: "response.function_call_arguments.done", item_id: search.id, output_index: 0, arguments: search.arguments },
+      { type: "response.output_item.done", output_index: 0, item: search },
+      { type: "response.completed", response: { id: "search", status: "completed", output: [search] } },
+    ].map(event).join("");
+    let sends = 0;
+    const cfg = config(() => new Response(++sends === 1 ? firstLeg : event(completed), { headers: streamHeaders }));
+    cfg.providers.fixture!.baseUrl = "https://ollama.com/v1";
+    cfg.providers.fixture!.webSearchBridge = { enabled: true, backend: "ollama" };
+    const post = publicHttp(cfg), thread = crypto.randomUUID();
+    const request = () => post(new Request("http://localhost/v1/responses", { method: "POST",
+      headers: { authorization: `Bearer ${CALLER_A}`, "thread-id": thread, "content-type": "application/json" },
+      body: JSON.stringify({ model: "fixture/model", stream: true, input: [{ role: "user", content: "one" }], tools: [{ type: "web_search" }] }),
+    }));
+    try {
+      const response = await request(), reader = response.body!.getReader();
+      expect((await reader.read()).done).toBe(false); // Last downstream progress is at minute zero.
+      await searchStarted.promise;
+      now += 29 * 60_000; releaseSearch.resolve();
+      for (let i = 0; i < 100 && !rowsFor(response).length; i++) await Bun.sleep(1);
+      expect(sends).toBe(2);
+      expect(wireBodies[1]).toMatchObject({ input: expect.arrayContaining([expect.objectContaining({ type: "function_call_output", call_id: search.call_id })]) });
+      expect(rowsFor(response)).toHaveLength(1);
+      now += 2 * 60_000;
+      while (!(await reader.read()).done) { /* The continuation is two minutes old; the client has been idle for 31. */ }
+      const id = response.headers.get("x-opencodex-request-id");
+      expect(captured.lines("info").filter(line => line.includes(`event=prompt_cache.prefix request_id=${id} `)))
+        .toEqual([expect.stringContaining("outbound_prefix=uncomparable")]);
+      const beforeNext = captured.lines("info").length;
+      const next = await request(); await next.text();
+      expect(rowsFor(next)).toHaveLength(1);
+      expect(captured.lines("info").slice(beforeNext).filter(line => line.includes("outbound_prefix=")))
+        .toEqual([expect.stringContaining("outbound_prefix=first")]);
+    } finally { releaseSearch.resolve(); clock.mockRestore(); globalThis.fetch = deniedFetch; }
   });
 
   test("HTTP inspection cannot renew an idle tee by reading keepalives ahead of the client", async () => {
