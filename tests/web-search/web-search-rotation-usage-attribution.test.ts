@@ -4,7 +4,7 @@
  * the search round billed account 0, the answer round billed account 1. Reporting the loop's
  * total once at the end put both rounds on account 1 and left account 0's row empty.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +12,8 @@ import { clearGenericFailoverHealth } from "../../src/oauth/generic-account-fail
 import { getAccountSet, saveCredential, setActiveAccount } from "../../src/oauth/store";
 import { addFinalRequestLog, type RequestLogContext, type RequestLogEntry } from "../../src/server/request-log";
 import type { OcxConfig } from "../../src/types";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { tryAdmitTurn } from "../../src/server/lifecycle";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 
@@ -114,4 +116,44 @@ test("each attempt row carries the usage of the account that served its rounds",
   expect(rows).toHaveLength(2);
   expect(rows[0]!.accountLogLabel).not.toBe(rows[1]!.accountLogLabel);
   expect(rows.map(row => [row.usage?.inputTokens, row.usage?.outputTokens])).toEqual([[100, 10], [300, 30]]);
+});
+
+test("a restart cut during the first web-search backoff answers by the receipt, and a client abort stays 499", async () => {
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  const info = spyOn(console, "info").mockImplementation(() => {});
+  const run = async (cut: "restart" | "client", tool = "web_search") => {
+    let sends = 0;
+    const config = {
+      port: 0, defaultProvider: "fixture", ...(tool === "image_generation" ? { images: { bridgeEnabled: true } } : {}),
+      providers: { xai: { adapter: "openai-chat", baseUrl: "https://api.x.ai/v1", apiKey: "xai-test-token" }, fixture: { adapter: "openai-chat", baseUrl: "https://fixture.test/v1", authMode: "key", apiKey: "fixture-key", models: ["model"],
+        retryOn429: { attempts: 1, intervalMs: 30_000, respectRetryAfter: false },
+        fetch: (async () => { sends += 1; return new Response("rate limited", { status: 429 }); }) as typeof fetch } },
+    } as unknown as OcxConfig;
+    const client = new AbortController();
+    const lease = tryAdmitTurn(undefined, client.signal, { model: "", provider: "" })!;
+    const pending = handleResponses(new Request("http://localhost/v1/responses", { method: "POST", signal: client.signal,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "fixture/model", input: "search", stream: true, tools: [{ type: tool }] }) }),
+      config, { model: "", provider: "" } as RequestLogContext, { turnAdmissionLease: lease }).then(async response => ({ response, text: await response.text() }));
+    void pending.catch(() => {});
+    try {
+      while (sends === 0) await Bun.sleep(5);
+      await Bun.sleep(20);
+      if (cut === "restart") lease.cancel(new ServerShutdownError()); else client.abort();
+      return await Promise.race([pending, Bun.sleep(2_000).then(() => { throw new Error("the backoff outlived the cut"); })]);
+    } finally { lease.release(); await pending.catch(() => undefined); }
+  };
+  try {
+    const restart = await run("restart");
+    expect(restart.response.status).toBe(429);
+    expect(restart.response.headers.get("x-should-retry")).toBe("false");
+    expect(restart.response.headers.has("retry-after")).toBe(false);
+    expect(restart.text).toContain("upstream_reset_replay_refused");
+    expect((await run("client")).response.status).toBe(499);
+    // The image and video loop converts the same abort the same way.
+    const image = await run("restart", "image_generation");
+    expect(image.response.status).toBe(429);
+    expect(image.text).toContain("upstream_reset_replay_refused");
+    expect((await run("client", "image_generation")).response.status).toBe(499);
+  } finally { warn.mockRestore(); info.mockRestore(); }
 });
