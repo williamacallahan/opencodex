@@ -451,15 +451,75 @@ describe("cache diagnostic authenticated caller isolation", () => {
     }
   });
 
+  const failureCount = () => snapshotRuntimeTelemetryCounters().upstreamFailures.reduce((sum, row) => sum + row.count, 0);
+
+  // A change of SSE spelling cannot change persisted attribution or meter another failed attempt.
+  const complete = [200, "completed", null, null, 0], cutoff = [200, "incomplete", null, null, 0];
+  const badCompletion = [502, "failed", "upstream-fault", "upstream_server_error", 0];
+  const failed = [502, "failed", "upstream-fault", "upstream_server_error", 1];
+  const incomplete = [502, "incomplete", null, "upstream_server_error", 1];
+  const quota = [429, "failed", "rate-limit", "rate_limit_exceeded", 1];
+  const quotaStop = [429, "incomplete", null, "rate_limit_exceeded", 1];
+  const policy = [400, "failed", "payload-rejected", "cyber_policy", 1];
+  const profiles = [
+    ["output limit", "max_output_tokens", undefined, complete, cutoff, failed],
+    ["content filter", "content_filter", undefined, complete, cutoff, failed],
+    ["policy rejection", "content_filter", "cyber_policy", badCompletion, policy, policy],
+    ["other policy code", "content_filter", "bio_policy", badCompletion, incomplete, failed],
+    ["rate-limited cutoff", "max_output_tokens", "rate_limit_exceeded", badCompletion, quotaStop, quota],
+    ["quota", "insufficient_quota", "insufficient_quota", badCompletion, quotaStop, quota],
+    ["server error", undefined, "server_error", badCompletion, incomplete, failed],
+    ["message-only error", undefined, null, badCompletion, incomplete, failed],
+    ["missing reason", undefined, undefined, complete, incomplete, failed],
+    ["adapter EOF", "adapter_eof", undefined, complete, incomplete, failed],
+  ] as const;
+  for (const [index, kind] of (["completed", "incomplete", "failed"] as const).entries()) {
+    test.each(profiles)(`typed and name-only response.${kind} agree for %s`, async (_label, reason, code, ...expected) => {
+      const response = { status: kind, output: [], usage: completed.response.usage,
+        ...(reason && { incomplete_details: { reason } }),
+        ...(code !== undefined && { error: { ...(code && { code }), message: "Try again later" } }) };
+      const type = `response.${kind}`;
+      setRelayPlatformForTests("darwin");
+      try {
+        for (const close of [false, true]) for (const stream of [false, true]) {
+          const outcomes = [];
+          for (const named of [false, true]) {
+            const form = named ? `event: ${type}\ndata: ${JSON.stringify({ response })}\n\n` : event({ type, response });
+            const cfg = config(() => new Response(new ReadableStream<Uint8Array>({ start(c) {
+              c.enqueue(new TextEncoder().encode(event({ type: "response.output_text.delta", delta: "answer" }) + form));
+              if (close) c.close();
+            } }), { headers: streamHeaders }));
+            cfg.streamMode = "eager-relay";
+            const before = failureCount();
+            const reply = await publicHttp(cfg)(new Request("http://localhost/v1/chat/completions", { method: "POST",
+              headers: { "content-type": "application/json", authorization: `Bearer ${CALLER_A}` },
+              body: JSON.stringify({ model: "fixture/model", stream, messages: [{ role: "user", content: "hello" }] }) }));
+            await reply.arrayBuffer();
+            const rows = rowsFor(reply); expect(rows).toHaveLength(1);
+            const row = rows[0]!;
+            outcomes.push([row.status, row.terminalStatus, row.failureCause ?? null, row.errorCode ?? null, failureCount() - before]);
+            if (row.status >= 400) {
+              const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${row.requestId} .* final=${row.status}(?: |$)`);
+              expectedFailedTurns.push(warning);
+              expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
+            }
+          }
+          expect(outcomes).toEqual([expected[index], expected[index]]);
+        }
+      } finally { setRelayPlatformForTests(undefined); }
+    });
+  }
+
   const neutralRateLimit = { response: { status: "failed", error: { code: "rate_limit_exceeded", message: "Try again later" }, usage: completed.response.usage } };
   test.each([
     ["response.failed", neutralRateLimit, "failed", 429, completed, 200],
+    ["response.failed", { response: { status: "failed", error: { code: "server_error", message: "Try again later" } } }, "failed", 502,
+      { type: "response.failed", response: { status: "failed", error: { code: "insufficient_quota", message: "Try again later" } } }, 429],
     ["response.failed", neutralRateLimit, "failed", 429,
       { type: "response.failed", response: { status: "failed", error: { code: "invalid_api_key", message: "Try again later" } } }, 401],
     ["response.incomplete", { response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } }, "incomplete", 200, completed, 200],
     ["response.incomplete", { response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } }, "incomplete", 200, null, 200],
   ] as const)("eager Chat keeps the first named %s ahead of the native terminal or EOF", async (name, payload, terminalStatus, status, later, originStatus) => {
-    const failureCount = () => snapshotRuntimeTelemetryCounters().upstreamFailures.reduce((sum, row) => sum + row.count, 0);
     const before = failureCount();
     const chunk = event({ type: "response.output_text.delta", delta: "partial" }) + `event: ${name}\ndata: ${JSON.stringify(payload)}\n\n` + (later ? event(later) : "");
     const cfg = config(() => new Response(chunk, { headers: streamHeaders }));
@@ -478,11 +538,12 @@ describe("cache diagnostic authenticated caller isolation", () => {
       expect(row).toMatchObject({ status, terminalStatus, terminalSource: "upstream" });
       expect(row.attempts?.at(-1)?.status).toBe(originStatus); // The physical attempt still uses its native terminal.
       if (terminalStatus === "failed") {
-        const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${row.requestId} .* final=429(?: |$)`);
+        const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${row.requestId} .* final=${status}(?: |$)`);
         expectedFailedTurns.push(warning); expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
-        expect(row.upstreamErrorCode).toBe("rate_limit_exceeded");
+        expect(row.upstreamErrorCode).toBe(status === 502 ? "server_error" : "rate_limit_exceeded");
+        expect(row.failureCause).toBe(status === 502 ? "upstream-fault" : "rate-limit");
       } else expect(wire).toContain('"finish_reason":"length"');
-      expect(failureCount() - before).toBe(originStatus === 401 ? 1 : 0);
+      expect(failureCount() - before).toBe(originStatus >= 400 ? 1 : 0);
     } finally { setRelayPlatformForTests(undefined); }
   });
 
@@ -497,7 +558,7 @@ describe("cache diagnostic authenticated caller isolation", () => {
     failed: { name: "response.failed", data: { response: { status: "failed", error: { type: "rate_limit_error", code: "rate_limit_exceeded", message: "rate limit" }, usage: completed.response.usage } }, row: "failed", status: 429, finish: null },
     neutralFailed: { name: "response.failed", data: neutralRateLimit, row: "failed", status: 429, finish: null },
     typedFailed: { name: "response.failed", data: { type: "response.failed", ...neutralRateLimit }, row: "failed", status: 429, finish: null },
-    truncated: { name: "response.incomplete", data: { response: { status: "incomplete", incomplete_details: { reason: "adapter_eof" } } }, row: "failed", status: 502, finish: null },
+    truncated: { name: "response.incomplete", data: { response: { status: "incomplete", incomplete_details: { reason: "adapter_eof" } } }, row: "incomplete", status: 502, finish: null },
   } as const;
   test.each([["buffered", "completed"], ["buffered", "malformed"], ["stream-eof", "completed"], ["stream-cancel", "completed"], ["stream-eof", "malformed"],
     ["buffered", "typedQuotaCutoff"], ["stream-eof", "typedQuotaCutoff"], ["buffered", "namedQuotaCutoff"], ["stream-eof", "namedQuotaCutoff"],

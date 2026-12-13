@@ -1,5 +1,4 @@
-import type { ResponsesTerminalStatus } from "../bridge";
-import { confirmedResponsesEvent } from "../responses/completion";
+import { confirmedResponsesEvent, namedResponsesTerminal } from "../responses/completion";
 import type { EncodedPrefixBody } from "../usage/outbound-prefix";
 import { boundedServiceTier } from "../lib/response-service-tier";
 import { isLikelyRealAnthropicThinkingSignature } from "../responses/reasoning-envelope";
@@ -323,7 +322,7 @@ export function responsesSseToChatCompletionsSse(
   model: string,
   opts: { translatorBudget: TranslatorBudget; failureVerdictSink?: FailureVerdictSink; proxyErrorContext?: object; encoding?: EncodedPrefixBody;
     /** A terminal chosen by event name, not the payload type that stops the native relay. */
-    onNamedTerminal?: (terminal: ResponsesTerminalStatus, status: number, event: Rec & { type: string }) => void },
+    onNamedTerminal?: (event: Rec & { type: string }) => void },
 ): ReadableStream<Uint8Array> {
   const translatorBudget = opts.translatorBudget;
   const encoder = new TextEncoder();
@@ -665,7 +664,7 @@ export function responsesSseToChatCompletionsSse(
         else opts.encoding?.reader.finish(false);
         terminated = true;
         releaseRefusals();
-        if (namedTerminal) opts.onNamedTerminal?.(completed ? "completed" : "incomplete", 200, namedTerminal);
+        if (namedTerminal) opts.onNamedTerminal?.(namedTerminal);
         void stopSource();
       };
       const fail = (message: string, details?: ChatCompletionsStreamFailure) => {
@@ -700,17 +699,13 @@ export function responsesSseToChatCompletionsSse(
           opts.failureVerdictSink.contract = details?.contract;
           opts.failureVerdictSink.proxyAuthored = details?.proxyAuthored;
         }
-        if (namedTerminal) opts.onNamedTerminal?.("failed", decision.status, namedTerminal);
+        if (namedTerminal) opts.onNamedTerminal?.(namedTerminal);
         try { controller.close(); } catch { /* already closed */ }
         void stopSource(new Error("upstream chat translation failed"));
       };
 
       const handleFrame = (eventName: string, data: Rec) => {
-        if (opts.onNamedTerminal && data.type !== eventName
-          && (eventName === "response.completed" || eventName === "response.incomplete" || eventName === "response.failed")) {
-          // Normalize only this private Chat decode, not the raw bytes or the native inspector.
-          namedTerminal = Object.assign(data, { type: eventName });
-        }
+        if (opts.onNamedTerminal) namedTerminal = namedResponsesTerminal(data, eventName);
         if (isRec(data.response) && typeof data.response.service_tier === "string") {
           serviceTier = data.response.service_tier;
         }

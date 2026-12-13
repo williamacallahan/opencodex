@@ -84,7 +84,7 @@ import { createFinalRequestLog, type FinalRequestLog } from "./inference/final-l
 import { clientWireLogOf, clientWireOf } from "./inference/client-wire";
 import { attachAdvisorReasoning } from "./inference/advisor-diagnostics";
 import { directEncodersApply } from "./inference/client-encoder-delivery";
-import { captureNamedChatRow, chatRequestLogTerminal, type ChatRowTerminal, isNativePassthroughSseResponse, responseWithDeferredRequestLog } from "./relay";
+import { chatTerminalRow, chatRequestLogTerminal, type ChatRowTerminal, isNativePassthroughSseResponse, responseWithDeferredRequestLog } from "./relay";
 import { handleResponses } from "./responses";
 import { mayApplyMainHardLockFallback } from "./responses/main-hard-lock-routing";
 import { previewXaiOauthWireModel } from "./responses/core-normalize";
@@ -607,8 +607,12 @@ async function handleChatCompletionsWithBudget(
   // A named Chat terminal can precede the payload-type terminal awaited by the native reader.
   const projectionSource = new AbortController();
   let namedOutcome: ChatRowTerminal | undefined;
-  const finishNamed = ({ terminalStatus, status }: ChatRowTerminal) => {
-    finalizeNativeLog(status, { terminalStatus, closeReason: "terminal" });
+  const finishRow = ({ terminalStatus, status, originStatus, terminalFacts }: ChatRowTerminal) => {
+    if (originStatus !== undefined) finalLog.noteOriginStatus(originStatus);
+    finalizeNativeLog(status, { terminalStatus, terminalFacts, closeReason: "terminal" });
+  };
+  const finishNamed = (row: ChatRowTerminal) => {
+    finishRow(row);
     projectionSource.abort();
   };
   const upstream = await handleResponses(internalReq, config, logCtx, {
@@ -663,12 +667,7 @@ async function handleChatCompletionsWithBudget(
     ...(logIds ? { onFirstOutput: () => recordFirstOutput(logCtx, logIds.start) } : {}),
     onNativePassthroughTerminal: origin => {
       const originStatus = httpStatusForRequestLogTerminal(origin, logCtx);
-      const observedOrigin = origin === "completed" || logCtx.terminalSource === "upstream";
-      const row = chatRequestLogTerminal(logCtx, origin, originStatus);
-      if (observedOrigin && (row.terminalStatus !== origin || row.status !== originStatus)) {
-        finalLog.noteOriginStatus(originStatus);
-      }
-      finalizeNativeLog(row.status, { terminalStatus: row.terminalStatus, closeReason: "terminal" });
+      finishRow(chatRequestLogTerminal(logCtx, origin, originStatus));
     },
     onNativePassthroughCancel: () => {
       if (namedOutcome === undefined || req.signal.aborted) finalizeNativeLog(499, { closeReason: "client_cancel" });
@@ -838,8 +837,8 @@ async function handleChatCompletionsWithBudget(
     const encoding = EncodedPrefixBody.forStream(logCtx, !stream);
     const chatSse = responsesSseToChatCompletionsSse(response.body, requestedModel, {
       translatorBudget, failureVerdictSink, proxyErrorContext: logCtx, encoding,
-      ...(isNativePassthroughSseResponse(upstream) ? { onNamedTerminal: (terminal, status, event) => {
-        namedOutcome = captureNamedChatRow(logCtx, event, terminal, status);
+      ...(isNativePassthroughSseResponse(upstream) ? { onNamedTerminal: event => {
+        namedOutcome = chatTerminalRow(event);
         // Buffered callers can still fail while folding; live callers already have their terminal batch.
         if (stream) finishNamed(namedOutcome);
       } } : {}),
@@ -857,7 +856,7 @@ async function handleChatCompletionsWithBudget(
       });
     }
     const finishCollected = (reply: Response) => {
-      if (namedOutcome) finishNamed(reply.ok || namedOutcome.terminalStatus === "failed" ? namedOutcome
+      if (namedOutcome) finishNamed(reply.ok || failureVerdictSink.verdict ? namedOutcome
         : { terminalStatus: "failed", status: reply.status });
       return reply;
     };

@@ -1,6 +1,5 @@
-import { chatCompletionsIncompleteOutcome, chatCompletionsStreamErrorPayload } from "../chat/outbound";
 import { isOutputLimitOrFilter } from "../responses/truncated-stop-reason";
-import { confirmedResponsesEvent } from "../responses/completion";
+import { confirmedResponsesEvent, namedResponsesTerminal } from "../responses/completion";
 import type { PrefixBodyReader } from "../usage/outbound-prefix";
 import { publicHeaderValue } from "../lib/http-response-semantics";
 import { carryProxyError } from "../lib/client-error-body";
@@ -30,6 +29,7 @@ import {
   recordFirstOutput,
   type RequestLogContext,
   type RequestLogEntry,
+  type RequestLogTerminalFacts,
 } from "./request-log";
 import {
   BoundedSseFrameBuffer,
@@ -800,44 +800,39 @@ function createFirstOutputReporter(onFirstOutput?: () => void): {
 
 // A combo child and its parent share the answering attempt, not their log contexts. This
 // projection belongs only to the Chat row; it cannot change native routing, bytes or health.
-export type ChatRowTerminal = { terminalStatus: ResponsesTerminalStatus; status: number; cutoff?: string; beforeNative?: true };
+export type ChatRowTerminal = { terminalStatus: ResponsesTerminalStatus; status: number; originStatus?: number; terminalFacts?: RequestLogTerminalFacts; beforeNative?: true };
 const chatRowOverrides = new WeakMap<object, ChatRowTerminal>();
 export function chatRequestLogTerminal(logCtx: RequestLogContext, origin: ResponsesTerminalStatus, originStatus: number): ChatRowTerminal {
   const first = chatRowOverrides.get(logCtx.activeAttempt ?? logCtx);
-  if (first?.cutoff !== undefined) logCtx.terminalIncompleteReason = first.cutoff;
+  if (!first) return { terminalStatus: origin, status: originStatus };
+  const observedOrigin = origin === "completed" || logCtx.terminalSource === "upstream";
   // EOF is synthetic for the native wire, not for a Chat terminal the inspector already saw.
-  if (first?.beforeNative && logCtx.terminalSource === "synthetic") logCtx.terminalSource = "upstream";
-  return first ?? { terminalStatus: origin, status: originStatus };
+  if (first.beforeNative && logCtx.terminalSource === "synthetic") logCtx.terminalSource = "upstream";
+  // A later observed native terminal owns the attempt, even if it agrees with the Chat row.
+  return observedOrigin ? { ...first, originStatus } : first;
 }
 
-/** Use the origin's classified status for the row, not the status inferred for the client from its message. */
-export function captureNamedChatRow(facts: Pick<RequestLogContext, "terminalHttpStatus" | "terminalIncompleteReason">,
-  event: UpstreamErrorPayload, terminalStatus: ResponsesTerminalStatus, fallback: number): ChatRowTerminal {
-  captureUpstreamTerminalDiagnostics(facts, event);
-  const status = terminalStatus === "incomplete" ? httpStatusForRequestLogTerminal(terminalStatus, facts)
-    : terminalStatus === "failed" ? facts.terminalHttpStatus ?? fallback : fallback;
-  return { terminalStatus, status,
-    ...(terminalStatus === "incomplete" && isOutputLimitOrFilter(facts.terminalIncompleteReason) ? { cutoff: facts.terminalIncompleteReason } : {}) };
+/** Classify the normalized provider event exactly as the native inspector does. Only Chat's
+ * rejection of an invalid completion changes the logical row, never the origin's status. */
+export function chatTerminalRow(event: UpstreamErrorPayload): ChatRowTerminal {
+  const terminalFacts: RequestLogTerminalFacts = {};
+  captureUpstreamTerminalDiagnostics(terminalFacts, event);
+  // Only a recognized cutoff affects the row; never retain an open-ended provider reason.
+  if (!isOutputLimitOrFilter(terminalFacts.terminalIncompleteReason)) delete terminalFacts.terminalIncompleteReason;
+  const origin = terminalStatusFromParsed(event);
+  const terminalStatus = origin === "completed" && !confirmedResponsesEvent(event) ? "failed" : origin ?? "failed";
+  return { terminalStatus, terminalFacts, status: httpStatusForRequestLogTerminal(terminalStatus, terminalFacts),
+    ...(origin && origin !== terminalStatus ? { originStatus: httpStatusForRequestLogTerminal(origin, terminalFacts) } : {}) };
 }
 
 /** Reserve only the row projection, never the native inspector's terminal or account-health evidence. */
 function observeChatRowTerminal(logCtx: RequestLogContext, parsed: JsonRecord, name: string | undefined, raw: ResponsesTerminalStatus | null): void {
-  const type = name || parsed.type;
-  if (raw !== "completed" && (!name || type === parsed.type)) return;
+  const named = namedResponsesTerminal(parsed, name);
+  if (!named && (raw !== "completed" || confirmedResponsesEvent(parsed, name))) return;
   const owner = logCtx.activeAttempt ?? logCtx;
   if (chatRowOverrides.has(owner)) return;
-  let terminal: ResponsesTerminalStatus, failureStatus = 502;
-  if (type === "response.completed") terminal = confirmedResponsesEvent(parsed, type) ? "completed" : "failed";
-  else if (type === "response.failed") terminal = "failed";
-  else if (type === "response.incomplete") {
-    const details = asJsonRecord(asJsonRecord(parsed.response)?.incomplete_details);
-    const outcome = chatCompletionsIncompleteOutcome(details?.reason, details?.message);
-    terminal = "finishReason" in outcome ? "incomplete" : "failed";
-    if ("originalFailMessage" in outcome) failureStatus = chatCompletionsStreamErrorPayload(outcome.originalFailMessage, { contract: "stream_incomplete" }).verdict.status;
-  } else if (raw === "completed") terminal = "failed"; // Native closure without a Chat terminal.
-  else return;
-  if (terminal === raw && type === parsed.type) return;
-  const first = captureNamedChatRow({}, type === parsed.type ? parsed : { ...parsed, type }, terminal, terminal === "failed" ? failureStatus : 200);
+  // A nonterminal name overriding a typed completion leaves Chat without a terminal.
+  const first = chatTerminalRow(named ?? (name && name !== parsed.type ? { ...parsed, type: name } : parsed));
   if (raw === null) first.beforeNative = true;
   chatRowOverrides.set(owner, first);
 }
@@ -1015,11 +1010,10 @@ export function responseWithDeferredRequestLog(
       if (logged) return;
       logged = true;
       const originStatus = httpStatusForRequestLogTerminal(status, logCtx);
-      const observedOrigin = logCtx.terminalSource !== "synthetic";
       const row = logCtx.inboundProtocol === "chat" ? chatRequestLogTerminal(logCtx, status, originStatus) : { terminalStatus: status, status: originStatus };
       addFinalRequestLog(requestId, start, logCtx, row.status, {
-        terminalStatus: row.terminalStatus, closeReason: "terminal",
-      }, addLog, observedOrigin && (row.terminalStatus !== status || row.status !== originStatus) ? originStatus : undefined);
+        terminalStatus: row.terminalStatus, terminalFacts: row.terminalFacts, closeReason: "terminal",
+      }, addLog, row.originStatus);
     },
     () => {
       if (logged) return;

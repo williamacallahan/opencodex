@@ -1469,17 +1469,19 @@ export function recordKeyWireAttemptUsage(logCtx: RequestLogContext, usage: OcxU
   return true;
 }
 
-type FinalRequestLogMetaArg = Pick<RequestLogEntry, "terminalStatus" | "closeReason">;
-const finalRequestLogInterceptors = new WeakMap<RequestLogContext, (status: number, meta?: FinalRequestLogMetaArg) => void>();
+/** An outer projection can describe a different terminal than the physical attempt. */
+export type RequestLogTerminalFacts = Pick<RequestLogContext, "terminalHttpStatus" | "terminalIncompleteReason" | "terminalErrorCode" | "causeHint" | "upstreamErrorCode" | "upstreamErrorType">;
+export type FinalRequestLogMeta = Pick<RequestLogEntry, "terminalStatus" | "closeReason"> & { terminalFacts?: RequestLogTerminalFacts };
+const finalRequestLogInterceptors = new WeakMap<RequestLogContext, (status: number, meta?: FinalRequestLogMeta) => void>();
 
 /** Route inner final-log requests to an outer owner (native ingress) instead of writing them. */
-export function interceptFinalRequestLog(logCtx: RequestLogContext, onRequest: (status: number, meta?: FinalRequestLogMetaArg) => void): void {
+export function interceptFinalRequestLog(logCtx: RequestLogContext, onRequest: (status: number, meta?: FinalRequestLogMeta) => void): void {
   finalRequestLogInterceptors.set(logCtx, onRequest);
 }
 
 /** The outer owner's write: request-level status from the outer outcome, the physical attempt's from the inner one. */
 export function commitInterceptedFinalRequestLog(
-  requestId: string, start: number, logCtx: RequestLogContext, status: number, meta: FinalRequestLogMetaArg | undefined,
+  requestId: string, start: number, logCtx: RequestLogContext, status: number, meta: FinalRequestLogMeta | undefined,
   attemptStatus: number, addLog: (entry: RequestLogEntry) => void = addRequestLog,
 ): void {
   writeFinalRequestLog(requestId, start, logCtx, status, meta, addLog, attemptStatus);
@@ -1490,7 +1492,7 @@ export function addFinalRequestLog(
   start: number,
   logCtx: RequestLogContext,
   status: number,
-  meta?: Pick<RequestLogEntry, "terminalStatus" | "closeReason">,
+  meta?: FinalRequestLogMeta,
   addLog: (entry: RequestLogEntry) => void = addRequestLog,
   attemptStatus?: number,
 ): void {
@@ -1504,7 +1506,7 @@ function writeFinalRequestLog(
   start: number,
   logCtx: RequestLogContext,
   status: number,
-  meta?: Pick<RequestLogEntry, "terminalStatus" | "closeReason">,
+  meta?: FinalRequestLogMeta,
   addLog: (entry: RequestLogEntry) => void = addRequestLog,
   attemptStatus?: number,
 ): void {
@@ -1526,13 +1528,18 @@ function writeFinalRequestLog(
     ? 499
     : status === 502 && meta?.terminalStatus === "failed" && logCtx.terminalSource === "synthetic" && logCtx.bareContextOverflow
       ? 400 : status;
+  const terminalFacts = meta?.terminalFacts ?? logCtx;
+  // The reserved event owns its code and cause; a later physical terminal owns only its attempt.
+  const { causeHint } = terminalFacts;
+  const diagnostics = meta?.terminalFacts ? { ...meta.terminalFacts,
+    upstreamRequestId: logCtx.upstreamRequestId, oauthLoginProvider: logCtx.oauthLoginProvider } : logCtx;
   // Locally assigned codes name proxy refusals that status and upstream text cannot reconstruct.
-  const errorCode = logCtx.upstreamErrorCode === REASONING_LOOP_ERROR_CODE && effectiveStatus >= 400
+  const errorCode = diagnostics.upstreamErrorCode === REASONING_LOOP_ERROR_CODE && effectiveStatus >= 400
     ? REASONING_LOOP_ERROR_CODE : logCtx.errorCode ?? requestLogErrorCode(
     effectiveStatus,
     logCtx.upstreamError,
-    logCtx.terminalErrorCode,
-    logCtx.causeHint === "transport-ambiguous" && logCtx.terminalSource === "synthetic",
+    terminalFacts.terminalErrorCode,
+    causeHint === "transport-ambiguous" && logCtx.terminalSource === "synthetic",
   );
   // A response.failed whose classified status is 499 is still a client cancel, not an upstream
   // terminal failure — keep /api/logs closeReason aligned with that.
@@ -1568,7 +1575,7 @@ function writeFinalRequestLog(
     ...(logCtx.transportPhase ? { transportPhase: logCtx.transportPhase } : {}),
     ...(logCtx.terminalSource ? { terminalSource: logCtx.terminalSource } : {}),
     outputObserved: logCtx.firstOutputMs !== undefined,
-    ...(logCtx.causeHint ? { causeHint: logCtx.causeHint } : {}),
+    ...(causeHint ? { causeHint } : {}),
     locallyAnswered: logCtx.localTerminalReason !== undefined,
     // A coordinated write derives the request pair from a copy and re-derives the attempt's own.
     ...(logCtx.activeAttempt ? { attempt: attemptStatus === undefined ? logCtx.activeAttempt : { ...logCtx.activeAttempt } } : {}),
@@ -1592,8 +1599,8 @@ function writeFinalRequestLog(
     contextWindowForModel(logCtx.providerAdapter ?? logCtx.provider, logCtx.model),
     logCtx.localTerminalReason !== undefined,
   );
-  const ordinaryCutoff = effectiveStatus >= 200 && effectiveStatus < 300 && logCtx.terminalHttpStatus === undefined
-    && logCtx.terminalSource !== "synthetic" && !isPausedTurn(logCtx) && isOutputLimitOrFilter(logCtx.terminalIncompleteReason);
+  const ordinaryCutoff = effectiveStatus >= 200 && effectiveStatus < 300 && terminalFacts.terminalHttpStatus === undefined
+    && logCtx.terminalSource !== "synthetic" && !isPausedTurn(logCtx) && isOutputLimitOrFilter(terminalFacts.terminalIncompleteReason);
   const terminalFailed = meta?.terminalStatus === "failed" || (meta?.terminalStatus === "incomplete" && !ordinaryCutoff);
   const requestFailed = effectiveStatus !== 499 && (effectiveStatus >= 400 || terminalFailed);
   if (requestFailed || logCtx.attempts?.some(attempt => attempt.status >= 400 && attempt.status !== 499)) {
@@ -1620,7 +1627,7 @@ function writeFinalRequestLog(
     route: logCtx.route ?? logCtx.metricsProtocol ?? logCtx.inboundProtocol,
     terminal: terminalFailed ? "failure" : meta?.terminalStatus === "incomplete" ? "cutoff" : undefined,
     preservedSuccessfulAttempt: attemptStatus !== undefined && attemptStatus >= 200 && attemptStatus < 300 ? logCtx.activeAttempt : undefined,
-    attempts: logCtx.attempts, diagnostics: logCtx, localRefusals: logCtx.attempts?.map(attemptLocalRefusalOf),
+    attempts: logCtx.attempts, diagnostics, localRefusals: logCtx.attempts?.map(attemptLocalRefusalOf),
     attemptErrorType: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptProviderErrorTypeOf(attempt); },
     attemptUpstreamRequestId: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptUpstreamRequestIdOf(attempt); },
     ...(attribution.failureCause ? { failureCause: attribution.failureCause } : {}),
@@ -1719,7 +1726,7 @@ function writeFinalRequestLog(
     ...(closeReason ? { closeReason } : {}),
     ...(logCtx.upstreamError && !upstreamErrorIsLocal(logCtx) ? { upstreamError: logCtx.upstreamError } : {}), ...(logCtx.failureDetail ? { failureDetail: logCtx.failureDetail } : {}),
     ...(logCtx.upstreamCondition ? { upstreamCondition: logCtx.upstreamCondition } : {}),
-    ...upstreamDiagnosticLogFields(logCtx),
+    ...upstreamDiagnosticLogFields(diagnostics),
     usageStatus,
     ...(loggedUsage ? { usage: loggedUsage } : {}),
     ...(totalTokens !== undefined ? { totalTokens } : {}),
