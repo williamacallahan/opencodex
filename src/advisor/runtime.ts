@@ -224,8 +224,6 @@ export function createAdvisorRuntimePlan(deps: AdvisorRuntimeDeps): AdvisorRunti
     const startedAt = now();
     const activityId = activities.start({ trigger: reason, workerModel: deps.workerModelId, advisorModel: current.model, requestedEffort: current.effort }, startedAt);
     try {
-      // Claim, budget and consent checks have passed: the next step is the consultation request.
-      deps.dispatchReceipt?.commit();
       result = await consultAdvisor(
         {
           parsed,
@@ -243,6 +241,8 @@ export function createAdvisorRuntimePlan(deps: AdvisorRuntimeDeps): AdvisorRunti
         deps.baseUrlOverride,
         deps.admissionScope,
         deps.admissionPolicy,
+        // Claim, budget, consent and scope checks have passed: the request itself is next.
+        () => deps.dispatchReceipt?.commit(),
       );
     } catch (error) {
       activities.finish(activityId, { status: "failed", durationMs: Math.max(0, now() - startedAt) });

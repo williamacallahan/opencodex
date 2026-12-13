@@ -584,13 +584,11 @@ export async function recoverEncryptedAgentTaskWithResult(
   const admitted = admittedRecovery(req, input, config, context.parentThreadId);
   if (!admitted.admitted) return { recovered: false, reason: admitted.reason };
   const { admission, cacheKey, envelope } = admitted.recovery;
-  // Past the admission checks, before the cache lookup that may send the recovery request: the turn's
-  // own auxiliary inference. A cache hit commits too, which only errs toward "possibly sent".
-  context.dispatchReceipt?.commit();
   const result = await resolveCachedAgentTaskRecoveryWithResult(
     cacheKey,
     options.cacheEntries ?? 200,
-    signal => requestRecovery(admission, envelope, options, signal),
+    // The cache runs this only on a miss: a hit sends nothing, so the receipt commits here.
+    signal => { context.dispatchReceipt?.commit(); return requestRecovery(admission, envelope, options, signal); },
     context.abortSignal,
   );
   if (!result.recovered) {

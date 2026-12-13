@@ -238,9 +238,9 @@ async function executeDescription(
   recordSidecarOutcome?: SidecarOutcomeRecorder,
   dispatchReceipt?: TurnDispatchReceipt,
 ): Promise<DescribeOutcome> {
-  // Every backend (routed self-fetch, Anthropic, OpenAI forward) sends on this turn's behalf from
-  // here; a cut after this point may already have reached a provider.
-  dispatchReceipt?.commit();
+  // Every backend (routed self-fetch, Anthropic, OpenAI forward) refuses a bad image or an unavailable
+  // plan locally first; the receipt commits only in the callback each runs right before its send.
+  const commit = () => dispatchReceipt?.commit();
   if (plan.backend === "routed") {
     if (!plan.routedModel || !plan.routedConfig) return { text: "", error: "routed vision sidecar is unavailable" };
     return describeImageRouted(
@@ -253,6 +253,7 @@ async function executeDescription(
       abortSignal,
       undefined,
       plan.advisorAdmissionPolicy,
+      commit,
     );
   }
   if (plan.backend === "anthropic") {
@@ -267,9 +268,11 @@ async function executeDescription(
       plan.settings,
       abortSignal,
       sidecar.config,
+      commit,
     );
   }
   if (!plan.forwardSidecar) return { text: "", error: "OpenAI vision sidecar is unavailable" };
+  const forwardBeforeDispatch = plan.forwardSidecar.beforeDispatch;
   return describeImage(
     job.imageUrl,
     job.detail,
@@ -279,7 +282,7 @@ async function executeDescription(
     plan.settings,
     abortSignal,
     recordSidecarOutcome,
-    plan.forwardSidecar.beforeDispatch,
+    () => { commit(); forwardBeforeDispatch?.(); },
   );
 }
 

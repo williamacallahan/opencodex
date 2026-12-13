@@ -115,6 +115,23 @@ describe("advisor plan — turn dispatch receipt", () => {
       expect(refusal.headers.has("retry-after")).toBe(false);
     } finally { lease.release(); }
   });
+
+  test("a consultation refused locally for an oversized admission scope leaves the receipt unset", async () => {
+    const lease = tryAdmitTurn()!;
+    let fetched = false;
+    globalThis.fetch = (async () => { fetched = true; return new Response("{}"); }) as unknown as typeof fetch;
+    try {
+      const config = configWith({ enabled: true, model: "expert/m", policy: "manual", contextSharingConsent: "v1" });
+      const plan = createAdvisorRuntimePlan({
+        config, workerIdentity: "worker", workerModelId: "w", baseUrlOverride: "http://advisor.test", dispatchReceipt: lease.dispatchReceipt,
+        admissionScope: { providers: ["p".repeat(20_000)], models: [] },
+      })!;
+      await plan.consult(orientedParsed(), "manual");
+      expect(fetched).toBe(false);
+      expect(lease.dispatchReceipt.mayHaveSent).toBe(false);
+      expect(turnCutResponse(new ServerShutdownError(), lease.dispatchReceipt).status).toBe(503);
+    } finally { lease.release(); }
+  });
 });
 
 describe("advisor plan — eligibility", () => {

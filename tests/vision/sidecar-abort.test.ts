@@ -645,3 +645,20 @@ test("the turn receipt commits before a vision description is requested, so a cu
     expect(refusal.headers.has("retry-after")).toBe(false);
   } finally { lease.release(); }
 });
+
+test("an image the backend refuses locally leaves the turn receipt unset", async () => {
+  const lease = tryAdmitTurn()!;
+  let fetched = false;
+  globalThis.fetch = (async () => { fetched = true; return new Response("{}"); }) as unknown as typeof fetch;
+  const parsed = { modelId: "fixture", stream: false, options: {}, context: { messages: [
+    { role: "user" as const, content: [{ type: "image" as const, imageUrl: "ftp://fixture.test/image.png" }] },
+  ] } };
+  try {
+    await describeImagesInPlace(parsed, {
+      backend: "routed", routedModel: "fixture/describer", routedConfig: { port: 10_100 },
+      settings: { model: "fixture", reasoning: "low", timeoutMs: 1_000 }, maxDescriptionsPerTurn: 1,
+    }, new Headers(), undefined, undefined, undefined, lease.dispatchReceipt);
+    expect(fetched).toBe(false);
+    expect(lease.dispatchReceipt.mayHaveSent).toBe(false);
+  } finally { lease.release(); }
+});

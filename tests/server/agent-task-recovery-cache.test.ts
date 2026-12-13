@@ -392,4 +392,23 @@ describe("agent task recovery turn dispatch receipt", () => {
       expect(refusal.headers.has("retry-after")).toBe(false);
     } finally { lease.release(); }
   });
+
+  test("a recovery answered from the cache sends nothing and leaves the receipt unset", async () => {
+    const first = tryAdmitTurn()!;
+    let fetches = 0;
+    globalThis.fetch = (async () => { fetches += 1; return new Response(recoverySse("Recovered assignment.")); }) as typeof fetch;
+    const req = new Request("http://localhost/v1/responses", { headers: codexHeaders() });
+    try {
+      await recoverEncryptedAgentTaskWithResult(req, encryptedInput(), {}, routedConfig(), { dispatchReceipt: first.dispatchReceipt });
+      expect(fetches).toBe(1);
+      expect(first.dispatchReceipt.mayHaveSent).toBe(true);
+    } finally { first.release(); }
+    const second = tryAdmitTurn()!;
+    try {
+      const hit = await recoverEncryptedAgentTaskWithResult(req, encryptedInput(), {}, routedConfig(), { dispatchReceipt: second.dispatchReceipt });
+      expect(hit.recovered).toBe(true);
+      expect(fetches).toBe(1);
+      expect(second.dispatchReceipt.mayHaveSent).toBe(false);
+    } finally { second.release(); }
+  });
 });

@@ -87,6 +87,7 @@ export async function describeImageRouted(
   abortSignal?: AbortSignal,
   baseUrlOverride?: string,
   advisorAdmissionPolicy?: CapturedAdmissionPolicy,
+  beforeDispatch?: () => void,
 ): Promise<DescribeOutcome> {
   const invalid = validateImageUrl(imageUrl);
   if (invalid) return { text: "", error: invalid };
@@ -101,6 +102,7 @@ export async function describeImageRouted(
     admissionPolicy: advisorAdmissionPolicy ?? captureAdmissionPolicy(config),
     abortSignal,
     baseUrlOverride,
+    beforeDispatch,
     body: {
       model: routedModel,
       messages: [
