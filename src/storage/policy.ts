@@ -74,7 +74,7 @@ export interface PolicyRunDeps {
    * land before completion merges run metadata.
    */
   holdAfterLoadMs?: number;
-  /** Test-only Worker barrier: 0=pending, 1=policy loaded, 2=released. */
+  /** Test-only Worker barrier: 0=pending, 1=policy loaded, 2=released, -1=expired. */
   holdAfterLoadGate?: Int32Array;
 }
 
@@ -506,6 +506,7 @@ export function runStorageCleanupPolicy(deps: PolicyRunDeps): PolicyRunResult {
     Atomics.compareExchange(deps.holdAfterLoadGate, 0, 0, 1);
     Atomics.notify(deps.holdAfterLoadGate, 0);
     if (Atomics.wait(deps.holdAfterLoadGate, 0, 1, 10_000) === "timed-out") {
+      Atomics.compareExchange(deps.holdAfterLoadGate, 0, 1, -1);
       throw new Error("policy_test_load_gate_timeout");
     }
   }

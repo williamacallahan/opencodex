@@ -31,6 +31,7 @@ import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { installIsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { createTurnDispatchReceipt } from "../../src/lib/provider-admission-wait";
 
 const salt = "6".repeat(64);
 const pool = (id: string) => createHash("sha256").update(salt).update("\0pool\0").update(id).digest("hex").slice(0, 32);
@@ -302,7 +303,7 @@ test("combo A to B prepays only a slot and never excludes a competing booking", 
     const body = { model: "combo/spend", input: [], max_output_tokens: 10 };
     const result = await executeComboResponses(new Request("http://localhost/v1/responses", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-    }), body, "spend", config, ctx, { sendBudget: budget, translatorBudget }, {
+    }), body, "spend", config, ctx, { sendBudget: budget, dispatchReceipt: createTurnDispatchReceipt(), translatorBudget }, {
       handleResponses: async (_req, _config, child, options) => {
         const provider = ctx.spendPoolId!;
         visited.push(provider);

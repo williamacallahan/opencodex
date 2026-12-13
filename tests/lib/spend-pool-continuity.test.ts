@@ -21,6 +21,7 @@ import { resolvePoolAliases } from "../../src/lib/spend-pool-continuity";
 import { admitWorkflowTurn, listWorkflowBudgetEvents, resetWorkflowBudgetsForTest, workflowDenialSummary, workflowSpendCeilingReached } from "../../src/lib/workflow-budget";
 import { createRequestSpendTracker } from "../../src/server/responses/request-spend";
 import type { RequestLogContext } from "../../src/server/request-log";
+import { createTurnDispatchReceipt } from "../../src/lib/provider-admission-wait";
 
 const salt = "5".repeat(64);
 const alias = (kind: string, id: string) => createHash("sha256").update(salt).update("\0").update(kind).update("\0").update(id).digest("hex").slice(0, 32);
@@ -702,7 +703,7 @@ test("actual combo dispatch forwards only its own prepaid permit into the child 
     let sends = 0;
     const response = await executeComboResponses(new Request("https://fixture.example.test/v1/responses", {
       method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" },
-    }), body, "prepaid", config, logCtx, { sendBudget, translatorBudget }, {
+    }), body, "prepaid", config, logCtx, { sendBudget, dispatchReceipt: createTurnDispatchReceipt(), translatorBudget }, {
       handleResponses: async (req, _config, childLog, options) => {
         const child = createResponsesSendBudget({ req, logCtx: childLog, options: options! });
         expect(child).not.toBeInstanceOf(Response);
