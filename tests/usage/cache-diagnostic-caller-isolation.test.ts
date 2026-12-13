@@ -450,15 +450,49 @@ describe("cache diagnostic authenticated caller isolation", () => {
     }
   });
 
+  const neutralRateLimit = { response: { status: "failed", error: { code: "rate_limit_exceeded", message: "Try again later" }, usage: completed.response.usage } };
+  test.each([
+    ["response.failed", neutralRateLimit, "failed", 429, completed, 200],
+    ["response.failed", neutralRateLimit, "failed", 429,
+      { type: "response.failed", response: { status: "failed", error: { code: "invalid_api_key", message: "Try again later" } } }, 401],
+    ["response.incomplete", { response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } }, "incomplete", 200, completed, 200],
+    ["response.incomplete", { response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } }, "incomplete", 200, null, 200],
+  ] as const)("eager Chat keeps the first named %s ahead of the native terminal or EOF", async (name, payload, terminalStatus, status, later, originStatus) => {
+    const chunk = event({ type: "response.output_text.delta", delta: "partial" }) + `event: ${name}\ndata: ${JSON.stringify(payload)}\n\n` + (later ? event(later) : "");
+    const cfg = config(() => new Response(chunk, { headers: streamHeaders }));
+    cfg.streamMode = "eager-relay";
+    setRelayPlatformForTests("darwin"); // Explicit eager mode also handles inline rewrites on this platform.
+    try {
+      const reply = await publicHttp(cfg)(new Request("http://localhost/v1/chat/completions", { method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${CALLER_A}` },
+        body: JSON.stringify({ model: "fixture/model", stream: true, messages: [{ role: "user", content: "hello" }] }) }));
+      const wire = await reply.text(), rows = rowsFor(reply);
+      expect(reply.status).toBe(200); expect(wire).toContain('"content":"partial"');
+      expect(wire.includes('"error"')).toBe(terminalStatus === "failed");
+      expect(wire.includes("data: [DONE]")).toBe(terminalStatus === "incomplete");
+      expect(rows).toHaveLength(1);
+      const row = rows[0]!;
+      expect(row).toMatchObject({ status, terminalStatus, terminalSource: "upstream" });
+      expect(row.attempts?.at(-1)?.status).toBe(originStatus); // The physical attempt still uses its native terminal.
+      if (terminalStatus === "failed") {
+        const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${row.requestId} .* final=429(?: |$)`);
+        expectedFailedTurns.push(warning); expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
+        expect(row.upstreamErrorCode).toBe("rate_limit_exceeded");
+      } else expect(wire).toContain('"finish_reason":"length"');
+    } finally { setRelayPlatformForTests(undefined); }
+  });
+
   const namedTerminals = {
     completed: { name: "response.completed", data: { type: "response.output_text.delta", response: completed.response }, row: "completed", status: 200, finish: "stop" },
     malformed: { name: "response.completed", data: { type: "response.output_text.delta", response: null }, row: "failed", status: 502, finish: null },
     limit: { name: "response.incomplete", data: { response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, usage: completed.response.usage } }, row: "incomplete", status: 200, finish: "length" },
     failed: { name: "response.failed", data: { response: { status: "failed", error: { type: "rate_limit_error", code: "rate_limit_exceeded", message: "rate limit" }, usage: completed.response.usage } }, row: "failed", status: 429, finish: null },
+    neutralFailed: { name: "response.failed", data: neutralRateLimit, row: "failed", status: 429, finish: null },
+    typedFailed: { name: "response.failed", data: { type: "response.failed", ...neutralRateLimit }, row: "failed", status: 429, finish: null },
     truncated: { name: "response.incomplete", data: { response: { status: "incomplete", incomplete_details: { reason: "adapter_eof" } } }, row: "failed", status: 502, finish: null },
   } as const;
   test.each([["buffered", "completed"], ["buffered", "malformed"], ["stream-eof", "completed"], ["stream-cancel", "completed"], ["stream-eof", "malformed"],
-    ["buffered", "limit"], ["stream-eof", "limit"], ["stream-cancel", "limit"], ["buffered", "failed"], ["stream-eof", "failed"], ["stream-eof", "truncated"]] as const)(
+    ["buffered", "limit"], ["stream-eof", "limit"], ["stream-cancel", "limit"], ["buffered", "failed"], ["stream-eof", "failed"], ["buffered", "neutralFailed"], ["stream-eof", "neutralFailed"], ["buffered", "typedFailed"], ["stream-eof", "typedFailed"], ["stream-eof", "truncated"]] as const)(
     "%s Chat finishes a named terminal while the provider still holds SSE open (%s)", async (mode, kind) => {
       const terminal = namedTerminals[kind];
       const terminalBytes = new TextEncoder().encode(`event: ${terminal.name}\ndata: ${JSON.stringify(terminal.data)}\n\n`);
@@ -476,7 +510,8 @@ describe("cache diagnostic authenticated caller isolation", () => {
           timer = setTimeout(() => reject(new Error("Chat waited for provider EOF after its terminal")), 3000);
         });
         const reply = await Promise.race([pending, stalled]), { finish, status } = terminal;
-        expect(reply.status).toBe(stream ? 200 : status);
+        const neutral = kind === "neutralFailed" || kind === "typedFailed";
+        expect(reply.status).toBe(stream ? 200 : neutral ? 502 : status); // Only the row uses the structured code.
         if (stream) {
           const reader = reply.body!.getReader(), decoder = new TextDecoder(); let wire = "";
           const readUntil = async (marker: string) => {
@@ -497,7 +532,8 @@ describe("cache diagnostic authenticated caller isolation", () => {
         expect(rowsFor(reply)).toHaveLength(1);
         const row = rowsFor(reply)[0]!;
         expect(row).toMatchObject({ status, terminalStatus: terminal.row, closeReason: "terminal" });
-        if (kind === "limit" || kind === "failed") expect(row.usage).toMatchObject({ inputTokens: 89, outputTokens: 13 });
+        if (neutral) expect(row.upstreamErrorCode).toBe("rate_limit_exceeded");
+        if (kind === "limit" || kind === "failed" || neutral) expect(row.usage).toMatchObject({ inputTokens: 89, outputTokens: 13 });
         expect(await Promise.race([cancelled.promise, stalled])).toBe(row.requestId);
         if (!finish) {
           expect(reply.headers.get("x-should-retry")).toBe(!stream && kind === "malformed" ? "false" : null);
