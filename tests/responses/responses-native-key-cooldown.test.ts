@@ -9,6 +9,9 @@ import { markResponseNonReplayable } from "../../src/lib/upstream-retry";
 import { captureProviderApiKeySelection } from "../../src/providers/api-key-selection";
 import { clearKeyCooldowns, forgetApiKeyRotationCursor, getKeyCooldownUntil, recordDistributedKeyFailure } from "../../src/providers/key-failover";
 import { providerRequestPacingStatus, resetProviderRequestPacingForTest, setProviderRequestPacingLimitsForTest, waitForProviderRequestSlot } from "../../src/providers/request-pacing";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { beginShutdownDrain, getActiveTurnCount, resetLifecycleDrainStateForTests, tryAdmitTurn } from "../../src/server/lifecycle";
+import type { RequestLogContext } from "../../src/server/request-log";
 import { handleResponses } from "../../src/server/responses";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
@@ -33,6 +36,7 @@ afterEach(async () => {
   globalThis.fetch = originalFetch;
   releaseOwner();
   clearKeyCooldowns(); forgetApiKeyRotationCursor(); resetProviderRequestPacingForTest();
+  resetLifecycleDrainStateForTests();
   await removeCompactionFixture(home);
   if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = previousHome;
@@ -274,3 +278,63 @@ test("native Responses rotates a non-distributed key pool on 429 before output",
   expect(seen).toEqual([`Bearer ${KEYS[0]}`, `Bearer ${KEYS[1]}`]);
   expect(getKeyCooldownUntil(NAME, "k1")).toBeGreaterThan(Date.now());
 });
+
+// A forced restart cuts the admitted turn's lease and frees its capacity without touching the
+// client's request signal; a send still queued for a pacing slot must not leave afterwards.
+async function leasedPacingWait(config: OcxConfig) {
+  const provider = config.providers[NAME]!;
+  const client = new AbortController();
+  const logCtx: RequestLogContext = { model: "", provider: "" };
+  const lease = tryAdmitTurn(undefined, client.signal, logCtx)!;
+  const held = [await waitForProviderRequestSlot(NAME, provider), await waitForProviderRequestSlot(NAME, { ...provider, apiKey: KEYS[1] })];
+  const req = new Request("http://localhost/v1/responses", { method: "POST", signal: client.signal,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: `${NAME}/test`, input: "fixture question", stream: false, store: false }),
+  });
+  const pending = handleResponses(req, config, logCtx, { turnAdmissionLease: lease })
+    .then(async response => ({ response, text: await response.text() }));
+  void pending.catch(() => {});
+  await queued(config);
+  return { client, logCtx, lease, held, pending };
+}
+test("a lease cut while a send waits for its pacing slot answers 503 and never sends", async () => {
+  const config = fixture();
+  intercept(completed);
+  const { client, logCtx, lease, held, pending } = await leasedPacingWait(config);
+  try {
+    lease.cancel(new ServerShutdownError());
+    expect(client.signal.aborted).toBe(false);
+    for (const slot of held) slot.release();
+    const result = await pending;
+    expect(result.response.status).toBe(503);
+    expect(result.text).toContain("Proxy shutdown interrupted this request");
+    expect(logCtx.cancellationReason).toBeInstanceOf(ServerShutdownError);
+    expect(seen).toEqual([]);
+    expect(getActiveTurnCount()).toBe(0);
+    unchanged(config);
+  } finally { client.abort(); for (const slot of held) slot.release(); await pending.catch(() => undefined); }
+}, 10_000);
+test("a client abort while a send waits for its pacing slot keeps its 499", async () => {
+  const config = fixture();
+  intercept(completed);
+  const { client, held, pending } = await leasedPacingWait(config);
+  try {
+    client.abort();
+    for (const slot of held) slot.release();
+    expect((await pending).response.status).toBe(499);
+    expect(seen).toEqual([]);
+    expect(getActiveTurnCount()).toBe(0);
+  } finally { client.abort(); for (const slot of held) slot.release(); await pending.catch(() => undefined); }
+}, 10_000);
+test("graceful draining alone leaves a send waiting for its pacing slot to send when the slot opens", async () => {
+  const config = fixture();
+  intercept(completed);
+  const { client, lease, held, pending } = await leasedPacingWait(config);
+  try {
+    beginShutdownDrain();
+    for (const slot of held) slot.release();
+    const result = await pending;
+    expect(result.response.status).toBe(200);
+    expect(seen).toHaveLength(1);
+  } finally { client.abort(); lease.release(); for (const slot of held) slot.release(); await pending.catch(() => undefined); }
+}, 10_000);

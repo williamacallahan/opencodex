@@ -1,5 +1,6 @@
 import type { ComboExclusionReasons } from "../../combos/resolve";
 import { markProxyError } from "../../lib/client-error-body";
+import { ServerShutdownError } from "../../lib/abort";
 import { appendClientRetryIn, formatClientRetryAfter } from "../../lib/client-retry-after";
 import { inspectedReserveRefusal } from "./reserve-refusal-body";
 import { cancelResponseBodyBestEffort } from "../../lib/upstream-retry";
@@ -156,6 +157,16 @@ export function comboUnavailable(comboId: string, now = Date.now(), reasons?: Co
  */
 export function clientCancelledResponse(): Response {
   return markProxyError(formatErrorResponse(499, "client_cancelled", "Client cancelled request"));
+}
+
+/**
+ * The answer to a turn cut before its response: a forced restart is the proxy's own 503, never the
+ * caller's 499, so the client retries on the replacement instead of treating itself as gone.
+ */
+export function turnCutResponse(reason: unknown): Response {
+  return reason instanceof ServerShutdownError
+    ? markProxyError(formatErrorResponse(503, "server_error", "Proxy shutdown interrupted this request"))
+    : clientCancelledResponse();
 }
 
 /**

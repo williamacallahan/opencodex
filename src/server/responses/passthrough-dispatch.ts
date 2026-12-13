@@ -104,7 +104,9 @@ import {
   safeHostLabel,
 } from "./fetch-helpers";
 import { classifyPoolRecoveryDispatch } from "../../routing/probe-lease";
-import { anthropicPoolCooldownResponse, clientCancelledResponse } from "./core-errors";
+import { anthropicPoolCooldownResponse, clientCancelledResponse, turnCutResponse } from "./core-errors";
+import { linkTurnCancellation } from "../lifecycle";
+import { ServerShutdownError } from "../../lib/abort";
 import {
   upstreamHostCircuitOpenResponse,
   usesCodexForwardPoolAuth,
@@ -767,7 +769,11 @@ export async function preparePassthroughExchange(
     // consumer's cancel to a signalled fetch, so we pass the signal and relay through relayWithAbort,
     // whose cancel() aborts the upstream — preventing leaked connections (RC2, passthrough path).
     const upstream = new AbortController();
-    const cleanupUpstreamAbort = linkAbortSignal(upstream, options.abortSignal ?? req.signal);
+    const unlinkClientAbort = linkAbortSignal(upstream, options.abortSignal ?? req.signal);
+    // A forced restart cuts the lease, not the client signal: without this link a request waiting
+    // on a pacing slot would still send upstream once the slot opens, after its capacity was freed.
+    const unlinkLeaseCut = linkTurnCancellation(upstream, options.turnAdmissionLease);
+    const cleanupUpstreamAbort = () => { unlinkClientAbort(); unlinkLeaseCut(); };
     const sendConnectMs = () => route.provider.authMode === "forward" ? resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream: isLocalUpstream(request.url) }) : 0;
     const connectMs = resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream: isLocalUpstream(route.provider.baseUrl) });
     const { transientSendPolicy, transientSendAttempts, configuredTransientSendBudgetExhausted } = createTransientSendPolicy(
@@ -928,10 +934,10 @@ export async function preparePassthroughExchange(
       cleanupUpstreamAbort();
       upstream.abort();
       onResponseHeaders(undefined);
-      if (options.abortSignal?.aborted || req.signal.aborted) {
+      if (options.abortSignal?.aborted || req.signal.aborted || upstream.signal.reason instanceof ServerShutdownError) {
         releaseHostLease();
         releaseCodexAuthContextProbeLease(admissionState.authCtx);
-        return clientCancelledResponse();
+        return turnCutResponse(upstream.signal.reason);
       }
       if (lastDistributedResponse) recordDistributedResponseFailure(lastDistributedResponse, config, route.providerName, options.abortSignal);
       // A budget refusal is a proxy decision, not an upstream fault. Reporting it as
@@ -1586,7 +1592,7 @@ export async function preparePassthroughExchange(
           // replay so the wire never starts work for a request the client already abandoned.
           if (options.abortSignal?.aborted || upstream.signal.aborted) {
             upstream.abort();
-            return clientCancelledResponse();
+            return turnCutResponse(upstream.signal.reason);
           }
           const failoverAccounting = nativeSendAccounting();
           try {
