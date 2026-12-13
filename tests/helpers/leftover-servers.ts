@@ -1,6 +1,7 @@
 import { startServer as startServerUntracked } from "../../src/server";
+import { runListenerShutdown } from "../../src/server/lifecycle";
 
-type StartedServer = ReturnType<typeof startServerUntracked>;
+type StoppableServer = Pick<ReturnType<typeof startServerUntracked>, "stop">;
 
 /**
  * `startServer` for a file whose cases stop their own server in `finally`. Bun abandons a case
@@ -10,22 +11,21 @@ type StartedServer = ReturnType<typeof startServerUntracked>;
  * later `stop()` shares the same settlement instead of tearing the server down twice.
  */
 export function createServerTracker() {
-  const live = new Set<StartedServer>();
-  const startServer: typeof startServerUntracked = (...args) => {
-    const server = startServerUntracked(...args);
+  const live = new Set<StoppableServer>();
+  function track<T extends StoppableServer>(server: T): T {
     const stop = server.stop.bind(server);
     let stopping: Promise<void> | undefined;
+    const stopTracked = async (closeActiveConnections?: boolean) => {
+      try { await stop(closeActiveConnections); } finally { live.delete(server); }
+    };
     live.add(server);
     Object.defineProperty(server, "stop", {
       configurable: true,
-      value: (closeActiveConnections?: boolean): Promise<void> => {
-        return stopping ??= Promise.resolve(stop(closeActiveConnections)).then(() => { live.delete(server); });
-      },
+      value: (closeActiveConnections?: boolean) => stopping ??= stopTracked(closeActiveConnections),
     });
     return server;
-  };
-  const stopLeftoverServers = async (): Promise<void> => {
-    for (const server of [...live]) await server.stop(true);
-  };
-  return { startServer, stopLeftoverServers };
+  }
+  const startServer: typeof startServerUntracked = (...args) => track(startServerUntracked(...args));
+  const stopLeftoverServers = () => runListenerShutdown([...live].map(server => () => server.stop(true)), async () => {});
+  return { track, startServer, stopLeftoverServers };
 }

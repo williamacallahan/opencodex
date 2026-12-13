@@ -261,6 +261,19 @@ function installPoolUpstream(respondToHttpTurn?: (request: Request) => Response)
   }, { preconnect() {} });
 }
 
+test("teardown stops the remaining servers and does not carry a stop failure into the next case", async () => {
+  const tracker = createServerTracker();
+  const failure = new Error("fixture listener failed to stop");
+  const failedServer = tracker.track({ stop: async () => { throw failure; } });
+  let otherServerStopped = false;
+  tracker.track({ stop: async () => { otherServerStopped = true; } });
+
+  await expect(tracker.stopLeftoverServers()).rejects.toBe(failure);
+  expect(otherServerStopped).toBe(true);
+  await expect(failedServer.stop()).rejects.toBe(failure);
+  await tracker.stopLeftoverServers();
+});
+
 describe("a turn-state handle obtained from an upstream response is redeemed on the next request", () => {
   test("HTTP: the handle in the response header maps back to the upstream token", async () => {
     const server = startServer(0, { inspectNativeCodexOwnership });
@@ -515,13 +528,18 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       expect(sentTurns[0]?.accountId).toBe("acct-a");
       expect(forwardedTurnState(0)).toBeUndefined();
 
-      // Turn 2 on the same session and account echoes the retained token; per-response metadata refreshes it.
       nextUpgradeTurnState = undefined;
       suppressMetadataTurnState = false;
+      const otherSession = await claudePost("other-session", "claude-sess-2");
+      expect(otherSession.status, await otherSession.text()).toBe(200);
+      expect(sentTurns[1]?.accountId).toBe("acct-a");
+      expect(forwardedTurnState(1)).toBeUndefined();
+
+      // The intervening session must not overwrite the original session's token either.
       const second = await claudePost("claude-turn-2");
       expect(second.status).toBe(200);
       await second.text();
-      expect(forwardedTurnState(1)).toBe("upgrade-turn-state-1");
+      expect(forwardedTurnState(2)).toBe("upgrade-turn-state-1");
 
       // WS 4xx error frames and failed streams never overwrite an existing healthy advisory token.
       nextWsMode = "error_frame";
@@ -538,11 +556,11 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       const recovered = await claudePost("claude-turn-3");
       expect(recovered.status).toBe(200);
       await recovered.text();
-      expect(forwardedTurnState(4)).toBe("upstream-turn-claude-turn-2");
+      expect(forwardedTurnState(5)).toBe("upstream-turn-claude-turn-2");
 
       // Native /v1/responses on the same session headers never borrows the translated advisory token.
       await httpTurn(server, "a", "native-no-echo", undefined, { threadId: "claude-sess-1" });
-      expect(forwardedTurnState(5)).toBeUndefined();
+      expect(forwardedTurnState(6)).toBeUndefined();
 
       // Switching the outbound account on the same translated session misses silently without turn_state_binding_mismatch.
       const pauseResponse = await fetch(new URL("/api/codex-auth/accounts/pause", server.url), {
@@ -554,8 +572,8 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       const moved = await claudePost("claude-turn-moved");
       expect(moved.status).toBe(200);
       await moved.text();
-      expect(sentTurns[6]?.accountId).toBe("acct-b");
-      expect(forwardedTurnState(6)).toBeUndefined();
+      expect(sentTurns[7]?.accountId).toBe("acct-b");
+      expect(forwardedTurnState(7)).toBeUndefined();
       expect(logs.lines("warn")).not.toContain(TURN_STATE_MISMATCH_NOTICE);
     } finally { await server.stop(true); }
   });
