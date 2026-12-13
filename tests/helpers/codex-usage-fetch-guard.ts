@@ -27,16 +27,39 @@ function requestUrl(input: RequestInfo | URL): URL {
   return new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
 }
 
-/** Wrap `realFetch`: usage URL answered locally, loopback passed through, any other host refused and recorded. */
+/** A request the guard lets through: an address a wildcard bind answers on is dialed as the loopback address it is reached by. */
+function dialLoopback(input: RequestInfo | URL, url: URL): RequestInfo | URL {
+  if (url.hostname !== "0.0.0.0") return input;
+  const dialed = new URL(url.href);
+  dialed.hostname = "127.0.0.1";
+  return input instanceof Request ? new Request(dialed, input) : dialed;
+}
+
+const MAX_FIXTURE_REDIRECTS = 5;
+
+/**
+ * Wrap `realFetch`: usage URL answered locally, loopback passed through (never via an environment proxy, and
+ * redirects judged hop by hop), any other host refused and recorded.
+ */
 export function guardExternalFetch(realFetch: typeof fetch, usage: () => Response = unavailableUsageResponse): typeof fetch {
-  return Object.assign((input: RequestInfo | URL, init?: RequestInit) => {
+  const guarded = async (input: RequestInfo | URL, init?: RequestInit, hops = 0): Promise<Response> => {
     const url = requestUrl(input);
-    if (`${url.origin}${url.pathname}` === CODEX_USAGE_URL) return Promise.resolve(usage());
-    if (LOOPBACK_HOSTNAMES.has(url.hostname)) return realFetch(input, init);
-    const target = `${url.origin}${url.pathname}`;
-    unexpectedExternalFetches.push(target);
-    return Promise.reject(new Error(`unexpected external fetch in a fixture that redirects its upstream: ${target}`));
-  }, { preconnect: realFetch.preconnect }) as typeof fetch;
+    if (`${url.origin}${url.pathname}` === CODEX_USAGE_URL) return usage();
+    if (!LOOPBACK_HOSTNAMES.has(url.hostname)) {
+      const target = `${url.origin}${url.pathname}`;
+      unexpectedExternalFetches.push(target);
+      throw new Error(`unexpected external fetch in a fixture that redirects its upstream: ${target}`);
+    }
+    // Followed here, one hop at a time, so a redirect off the fixture is refused like any other external request.
+    const wantsFollow = (init?.redirect ?? (input instanceof Request ? input.redirect : "follow")) === "follow";
+    const response = await realFetch(dialLoopback(input, url), { ...init, proxy: false, redirect: "manual" } as RequestInit);
+    const location = response.headers.get("location");
+    if (!wantsFollow || response.status < 300 || response.status >= 400 || location === null) return response;
+    if (hops >= MAX_FIXTURE_REDIRECTS) throw new TypeError("too many redirects in a fixture fetch");
+    await response.body?.cancel().catch(() => undefined);
+    return guarded(new URL(location, url), { ...init, redirect: "follow" }, hops + 1);
+  };
+  return Object.assign((input: RequestInfo | URL, init?: RequestInit) => guarded(input, init), { preconnect: realFetch.preconnect }) as typeof fetch;
 }
 
 /** The hosts the guard refused since the last call; a case's `afterEach` expects this to be empty. */
