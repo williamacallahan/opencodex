@@ -33,7 +33,8 @@ import { upstreamWireForAdapter } from "../../protocols/contract";
 import { markAttemptProtocolPath } from "../../protocols/trace";
 import { deliveryModeForLane, requestPathForLane } from "../../protocols/path";
 import { resolveProtocolSettings } from "../../protocols/settings";
-import { trackStreamLifetime } from "../lifecycle";
+import { dispatchReceiptOf, trackStreamLifetime } from "../lifecycle";
+import { restartCutAnswer } from "../restart-cut-answer";
 import type { RequestLogContext } from "../request-log";
 import type { ClientEncoderOption, HandleResponsesOptions } from "../responses/core-options";
 import { attachClientWireLog, createClientWireLog, markClientWire } from "./client-wire";
@@ -238,7 +239,8 @@ export async function deliverClientEncodedResponse(input: ClientEncodedDelivery)
       get localUpstream() { return input.localUpstream; },
       ...(encoder.inputTokenFloor !== undefined ? { inputTokenFloor: encoder.inputTokenFloor } : {}),
     });
-  const tracked = trackStreamLifetime(encoded, new AbortController(), input.onStreamDone, input.turnAdmissionLease);
+  const trackedCut = new AbortController();
+  const tracked = trackStreamLifetime(encoded, trackedCut, input.onStreamDone, input.turnAdmissionLease);
 
   let response: Response;
   if (encoder.stream) {
@@ -248,6 +250,11 @@ export async function deliverClientEncodedResponse(input: ClientEncodedDelivery)
     response = encoder.protocol === "chat"
       ? await collectChatCompletionResponse(tracked, encoder.model, translatorBudget, failureVerdictSink)
       : await collectAnthropicMessageResponse(tracked, encoder.model, translatorBudget, messagesFailureVerdictSink);
+    // A fold the restart cut is a failed fold whatever its frames say: the recorded cut and the receipt
+    // decide, so a turn that may have run is never answered with a retryable 502.
+    const restartCut = response.ok ? undefined : restartCutAnswer({ cutSignal: trackedCut.signal,
+      receipt: dispatchReceiptOf(input.turnAdmissionLease), envelope: encoder.protocol === "chat" ? "openai" : "anthropic" });
+    if (restartCut) return markClientWire(restartCut, encoder.protocol);
   }
   return attachClientWireLog(markClientWire(response, encoder.protocol), log);
 }

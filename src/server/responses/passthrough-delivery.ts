@@ -64,7 +64,7 @@ import { codexProbeLeaseId, codexProbeQuotaScope, codexTransientProbeGrant, rele
 import { isOwnerCapacityRefusal } from "./owner-capacity-refusal";
 import { upstreamEnvelopeRootCode } from "../../combos/failover";
 import { consumeComboFailure } from "./core-combo-failure";
-import { clientCancelledResponse, turnCutResponse, normalizeUpstreamErrorText, readDisplaySafeErrorText } from "./core-errors";
+import { clientCancelledResponse, turnCutResponse, normalizeUpstreamErrorText, readDisplaySafeErrorBody } from "./core-errors";
 import { streamingContextOverflowResponse, jsonContextOverflowResponse } from "./context-overflow";
 import { formatPassthroughUpstreamError } from "./passthrough-error";
 import { rewriteUpstreamPolicyRefusal } from "./policy-refusal";
@@ -195,6 +195,7 @@ import {
 } from "./buffered-sse-json";
 import { bufferedResetSelectionStartedAt } from "./passthrough-completion";
 import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
+import { restartCutAnswer } from "../restart-cut-answer";
 
 const PLAINTEXT_V2_SSE_PREFIX_LIMIT = 4096;
 
@@ -685,7 +686,12 @@ export async function deliverPassthroughResponse(
       }
       // The bounded reader owns the original body, deadline, abort settlement, and lock.
       // Unsafe partial data falls back to #452's non-empty status-only JSON.
-      const errorText = await readDisplaySafeErrorText(upstreamResponse, upstream.signal, "");
+      const errorRead = await readDisplaySafeErrorBody(upstreamResponse, upstream.signal, "");
+      const errorText = errorRead.text;
+      // A held error body cut by a forced restart is the restart, not the upstream's status.
+      const restartCut = errorRead.interrupted
+        ? restartCutAnswer({ cutSignal: upstream.signal, receipt: requireDispatchReceipt(options), envelope: "openai" }) : undefined;
+      if (restartCut) return restartCut;
       const verdict = codexWsPreludeVerdict(upstreamResponse);
       if (verdict === "confirmed-capacity") confirmCapacity?.();
       else if (confirmCapacity && verdict === undefined) {

@@ -405,8 +405,8 @@ The writers are `src/server/claude-messages.ts`, `src/server/anthropic-native-pa
 Anthropic passthrough's local failures), `src/server/messages-native.ts`,
 `src/claude/outbound.ts` and `src/protocols/encoders/messages.ts`.
 Every collector or body read that waits on an upstream stream or body for a caller (translated and native
-Chat, translated and native Messages, native compact, the web-search and image loops, and the Responses
-fold) answers a forced restart through `restartCutAnswer` in `src/server/restart-cut-answer.ts`: the
+Chat, translated and native Messages, the direct client encoders, native compact, the web-search and image
+loops, the Responses folds and the direct and translated Responses error-body reads) answers a forced restart through `restartCutAnswer` in `src/server/restart-cut-answer.ts`: the
 recorded lease cut first, then the turn's receipt, then the route's own envelope (the no-retry 429 refusal
 once a send may have happened, the retryable shutdown answer before one). A collector that remembered an
 error frame and kept reading to EOF does not prove which came first; the receipt makes that safe.

@@ -57,8 +57,8 @@ afterEach(async () => {
   else process.env.OPENCODEX_HOME = previousHome;
 });
 
-function config(adapter: string, extra: Record<string, unknown> = {}, baseUrl = "https://gateway.example/v1", name = NAME): OcxConfig {
-  const built = { port: 0, defaultProvider: name, protocols: { rollout: { managedMessagesNative: true } }, providers: { [name]: {
+function config(adapter: string, extra: Record<string, unknown> = {}, baseUrl = "https://gateway.example/v1", name = NAME, direct = false): OcxConfig {
+  const built = { port: 0, defaultProvider: name, protocols: { rollout: { managedMessagesNative: true, ...(direct ? { directEncoders: true } : {}) } }, providers: { [name]: {
     adapter, baseUrl, authMode: "key", apiKey: KEY, apiKeySelectionRevision: "fixture-revision", models: ["test", "claude-x"],
     allowPrivateNetwork: true, ...extra,
   } } } as unknown as OcxConfig;
@@ -90,6 +90,8 @@ const CHAT_SSE = { status: 200, type: "text/event-stream",
 const ANTHROPIC_SSE = { status: 200, type: "text/event-stream",
   first: 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-x","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}\n\n' };
 const PARTIAL_JSON = { status: 200, type: "application/json", first: '{"id":"partial","choices":[' };
+const CHAT_FINISHED = { status: 200, type: "text/event-stream",
+  first: 'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}\n\n' };
 const PARTIAL_ERROR = { status: 503, type: "application/json", first: '{"error":{"message":"fixture over' };
 
 const ROWS: readonly Row[] = [
@@ -104,6 +106,13 @@ const ROWS: readonly Row[] = [
   { name: "Responses SSE fold (handleResponses non-streaming)", envelope: "openai", upstream: RESPONSES_SSE, config: () => config("openai-responses", { responsesStreamOnly: true }), call: responses },
   { name: "native compact buffer (compact-buffer.ts bufferCompactResponse)", envelope: "openai", upstream: PARTIAL_JSON,
     config: () => config("openai-responses", {}, "https://api.openai.com/v1", "openai-apikey"), call: compact },
+  // Mechanism sweep (restart-cut inventory): the direct encoders and the direct Responses error-body reads.
+  { name: "direct-encoder Chat (client-encoder-delivery.ts collectChatCompletionResponse)", envelope: "openai", upstream: CHAT_SSE, config: () => config("openai-chat", {}, undefined, undefined, true), call: chat },
+  { name: "direct-encoder Messages (client-encoder-delivery.ts collectAnthropicMessageResponse)", envelope: "anthropic", upstream: CHAT_SSE, config: () => config("openai-chat", {}, undefined, undefined, true), call: messages("test") },
+  { name: "Responses native error body (passthrough-delivery.ts readDisplaySafeErrorBody)", envelope: "openai", upstream: PARTIAL_ERROR, config: () => config("openai-responses"), call: responses },
+  { name: "Responses translated error body (adapter-dispatch.ts readDisplaySafeErrorBody)", envelope: "openai", upstream: PARTIAL_ERROR, config: () => config("openai-chat"), call: responses },
+  { name: "Responses translated fold (adapter-delivery.ts non-streaming buffer)", envelope: "openai", upstream: CHAT_SSE, config: () => config("openai-chat"), call: responses },
+  { name: "routed compact fallback (compact.ts routed fold)", envelope: "openai", upstream: CHAT_SSE, config: () => config("openai-chat"), call: compact },
 ];
 
 function heldFetch(upstream: Row["upstream"]): typeof fetch {
@@ -166,3 +175,27 @@ for (const row of ROWS) {
     } finally { restore(); lease.release(); }
   }, 10_000);
 }
+
+/**
+ * Native Chat with a parsed finish_reason but no [DONE] or EOF when the cut arrives. The relay has not
+ * delivered a terminal yet, so the collected completion is not served: the receipt's answer wins over
+ * the buffered prefix, and no finish_reason in hand turns a turn that may have run into a 200 or a
+ * retryable failure. (A terminal the relay already accepted keeps precedence; that ordering is not
+ * provable here because the collector keeps reading to EOF, which is why the receipt decides.)
+ */
+test("native Chat with a parsed finish_reason but no [DONE] at the cut is the no-retry refusal", async () => {
+  const restore = quietLogs();
+  globalThis.fetch = heldFetch(CHAT_FINISHED);
+  const lease = tryAdmitTurn()!;
+  const pending = chat(config("openai-chat"), lease).then(async response => ({ response, text: await response.text() }));
+  void pending.catch(() => {});
+  try {
+    while (sends === 0) await Bun.sleep(5);
+    await Bun.sleep(60);
+    lease.cancel(new ServerShutdownError());
+    const { response, text } = await Promise.race([pending, Bun.sleep(3_000).then(() => { throw new Error("the collector outlived the cut"); })]);
+    expect(response.status).toBe(429);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(text).toContain("upstream_reset_replay_refused");
+  } finally { restore(); lease.release(); await pending.catch(() => undefined); }
+}, 10_000);
