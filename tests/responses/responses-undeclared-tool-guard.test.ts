@@ -1,5 +1,4 @@
 import { setRelayPlatformForTests } from "../../src/server/responses/passthrough-delivery";
-import { settleOutboundPrefix } from "../../src/usage/outbound-prefix";
 import type { RequestLogContext } from "../../src/server/request-log";
 /**
  * #1700: the native Responses passthrough relayed a routed provider's call to a tool the request
@@ -1084,7 +1083,7 @@ describe("a refused turn does not become continuation state", () => {
     expect(expandedInputLength("resp_refused")).toBe(1);
   });
 
-  test.each(["win32", "darwin"] as const)("%s: a refused stream cannot install a prefix or continuation even with an empty origin terminal snapshot", async platform => {
+  test.each(["win32", "darwin"] as const)("%s: a refused stream cannot install a continuation even with an empty origin terminal snapshot", async platform => {
     // The terminal-snapshot check alone misses this shape: the undeclared call is announced in
     // `response.output_item.added` (which trips the client guard) and the stream then closes with
     // a `response.completed` carrying an EMPTY output. The client sees `response.failed`, the
@@ -1127,7 +1126,6 @@ describe("a refused turn does not become continuation state", () => {
     const clientStream = await response.text();
     expect(clientStream).toContain("response.failed");
     expect(await origin.promise).toBe("completed");
-    expect((await settleOutboundPrefix(log.activeAttempt!, log.outboundPrefixDelivery))?.verdict).toBe("uncomparable");
 
     // Nothing to inherit: the follow-up keeps only its own single input item.
     expect(expandedInputLength(responseId)).toBe(1);

@@ -1424,6 +1424,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
       let currentToolCallJson = "";
       let pendingUsage: PendingAnthropicUsage;
       let pendingStopReason: string | undefined;
+      let malformedAfterStop = false;
       let emittedDone = false;
       let sawVisibleText = false;
       let servedModel: string | undefined;
@@ -1463,7 +1464,9 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
       };
 
       try {
-      for await (const record of decodeServerSentEvents(response.body, { includeComments: true, translatorBudget: budget })) {
+      for await (const record of decodeServerSentEvents(response.body, { includeComments: true, translatorBudget: budget,
+        onEventWithoutData: name => { if (name !== "ping" && pendingStopReason !== undefined) malformedAfterStop = true; },
+      })) {
         // Anthropic's streaming API sends `event: ping` / `{"type":"ping"}` records alongside
         // SSE comments ("Event streams may also include any number of ping events"). Both mean the
         // upstream is still alive, so a long silent thinking block must not look like a dead
@@ -1473,12 +1476,13 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
           continue;
         }
         const payload = record.data.trim();
-        if (!payload) continue;
+        if (!payload) { if (pendingStopReason !== undefined) malformedAfterStop = true; continue; }
 
         let parsed: unknown;
         try {
           parsed = JSON.parse(payload);
         } catch {
+          if (pendingStopReason !== undefined) malformedAfterStop = true;
           replayCapture?.invalidate();
           debugDroppedFrame("anthropic", payload);
           continue;
@@ -1487,6 +1491,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
         // it and the `data.type` read below crashed the stream. Drop a non-record frame the same
         // way an unparseable one is dropped, so the message_stop check still governs the outcome.
         if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          if (pendingStopReason !== undefined) malformedAfterStop = true;
           replayCapture?.invalidate();
           debugDroppedFrame("anthropic", payload);
           continue;
@@ -1653,7 +1658,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
                 break;
               }
               case "message_stop": {
-                yield* emitDone(true);
+                yield* emitDone(!malformedAfterStop);
                 return;
               }
               case "ping": {
@@ -1723,7 +1728,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
             usage: usageFromAnthropic(pendingUsage),
             ...(pendingStopReason ? { stopReason: pendingStopReason } : {}),
             ...(servedModel ? { servedModel } : {}),
-          }, pendingStopReason === "end_turn" || pendingStopReason === "tool_use" || pendingStopReason === "stop_sequence");
+          }, !malformedAfterStop && (pendingStopReason === "end_turn" || pendingStopReason === "tool_use" || pendingStopReason === "stop_sequence"));
         } else if (provider.anthropicEofTolerance === true) {
           // AgentRouter-style compatibility profile (#658): the upstream can close the stream
           // after valid content without terminal frames. Complete only when visible text was

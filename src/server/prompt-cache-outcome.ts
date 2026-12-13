@@ -297,10 +297,11 @@ function prefixFields(result?: OutboundPrefixResult): string {
 }
 
 export function logPromptCacheOutcome(input: PromptCacheOutcomeInput, logCtx: RequestLogContext,
-  prefix: OutboundPrefixResult | Promise<OutboundPrefixResult> | undefined): void {
-  // Freeze the line and account for reuse at origin completion; never retain the request context
-  // in a pending diagnostic or let client backpressure delay the request log or usage accounting.
+  prefix: OutboundPrefixResult | Promise<OutboundPrefixResult> | undefined, requestId: string): void {
   const line = promptCacheOutcomeLine(input, logCtx);
-  if (prefix instanceof Promise) void prefix.then(result => console.info(line + prefixFields(result)));
-  else console.info(line + prefixFields(prefix));
+  if (!(prefix instanceof Promise)) { console.info(line + prefixFields(prefix)); return; }
+  const correlation = ` request_id=${logfmtValue(requestId)}`;
+  console.info(line + correlation);
+  // No second outcome or usage sample. Retain only the request correlation until delivery or expiry.
+  void prefix.then(result => console.info(`[opencodex] level=info event=prompt_cache.prefix${correlation}${prefixFields(result)}`));
 }

@@ -147,6 +147,25 @@ describe("relaySseEagerBounded — inline payload rewrite (#864)", () => {
     expect(eager).toMatch(/reader\.cancel\(upstream\.signal\.reason\)/);
   });
 
+  test("origin completion can precede two reads; only taking the terminal chunk confirms delivery", async () => {
+    const up = controlledUpstream(), { hooks, rec } = makeHooks();
+    const stopped = Promise.withResolvers<void>(), delivered: string[] = [];
+    const body = relaySseEagerBounded(up.stream, new AbortController(), { ...hooks,
+      onDeliveredTerminal: status => delivered.push(status), onDone: () => stopped.resolve(),
+    });
+    up.push(sse(DELTA)); up.push(sse(COMPLETED));
+    await stopped.promise;
+    expect(rec.terminals.map(entry => entry.status)).toEqual(["completed"]);
+    expect(delivered).toEqual([]);
+    const reader = body.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain("response.output_text.delta");
+    expect(delivered).toEqual([]);
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain("response.completed");
+    expect(delivered).toEqual(["completed"]);
+    await reader.cancel();
+    expect(delivered).toEqual(["completed"]);
+  });
+
   test("a terminal frame settling in the same tick as abort is still recorded", async () => {
     // Post-cancel drain: the terminal arrives, and the drain deadline aborts
     // upstream in the same tick. Honoring the signal before examining the settled

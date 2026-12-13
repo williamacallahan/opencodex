@@ -138,7 +138,11 @@ export function guardResponseBodyInactivity(
   }, { highWaterMark: 0 });
 
   const guarded = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
-  if (observation) outboundPrefixResponses.set(guarded, observation);
+  if (observation) {
+    // The read above already renewed the physical receipt; consumers of this response may replay
+    // bytes or insert local keepalives. Carry completion/veto without another progress callback.
+    outboundPrefixResponses.set(guarded, Object.assign(() => observation(), { veto: observation.veto }));
+  }
   return {
     response: guarded,
     dispose: () => {

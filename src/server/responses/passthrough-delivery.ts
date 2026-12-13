@@ -1,4 +1,4 @@
-import { confirmedResponsesEvent, OutboundPrefixDelivery, upstreamPrefixTerminal } from "../../usage/outbound-prefix";
+import { confirmedResponsesEvent, OutboundPrefixDelivery, outboundPrefixResponses, type PrefixObservation, upstreamPrefixTerminal } from "../../usage/outbound-prefix";
 import { clientFacingModelText } from "../../lib/error-destination";
 import { resolveAdmissionModelScope } from "../admission-model-scope";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";
@@ -484,7 +484,12 @@ export async function deliverPassthroughResponse(
   const { openAiSidecar } = sidecarState;
   const { requestBindings } = transportState;
 
-  const originCompleted = isCodexWsUpstreamResponse(nativeExchange.upstreamResponse) ? undefined : upstreamPrefixTerminal(logCtx.activeAttempt);
+  const wsResponse = isCodexWsUpstreamResponse(nativeExchange.upstreamResponse);
+  const physical = !wsResponse && outboundPrefixResponses.get(nativeExchange.upstreamResponse);
+  const terminalOnly = !wsResponse && !physical && upstreamPrefixTerminal(logCtx.activeAttempt);
+  // A reset-selection wrapper may replay bytes or supply local heartbeats. Its underlying guarded
+  // reader owns physical progress. Keep terminal evidence, never renew a lease from the wrapper.
+  const originCompleted: PrefixObservation | undefined = physical || (terminalOnly ? () => terminalOnly() : undefined);
   let upstreamResponse = nativeExchange.upstreamResponse;
   const maskCredential = responseCredentialMask(upstreamResponse, nativeExchange.request?.headers);
   // Judge the restored native payload before display projection can erase hosted-call evidence.
@@ -867,10 +872,11 @@ export async function deliverPassthroughResponse(
         : passthroughSseBody;
       // The repair and web-search bridge inspect their own raw inputs. Their rendered terminal is not evidence.
       const inspected = originCompleted && !terminalRepairPolicy && !webSearchBridgePlan ? (payload: unknown) => {
-        originCompleted.progress?.();
         if (confirmedResponsesEvent(payload)) originCompleted();
         noteInspectedPayload(payload);
       } : noteInspectedPayload;
+      // A rendered bridge heartbeat is not physical activity. Repair/search renew at their own raw reader.
+      const onBodyProgress = !terminalRepairPolicy && !webSearchBridgePlan ? originCompleted?.progress : undefined;
       const repairConfig = route.provider.responsesItemIdRepair;
       // Grok Build renders deltas live but reconstructs its durable assistant
       // turn from the completed response snapshot. Native Responses streams
@@ -1030,6 +1036,12 @@ export async function deliverPassthroughResponse(
         : undefined;
       const needsClientRewrite = clientBlockRewrite !== undefined;
 
+      // Keep origin status and usage on the inspector. Only prefix settlement needs the
+      // client outcome, including when the finalizer selects a later physical leg.
+      const delivery = needsClientRewrite && logCtx.outboundPrefixTranscript ? new OutboundPrefixDelivery() : undefined;
+      logCtx.outboundPrefixDelivery = delivery;
+      const onDeliveredTerminal = delivery ? (status: ResponsesTerminalStatus) => delivery.finish(status === "completed") : undefined;
+
       if (streamOnlyBufferedJson) {
         const signal = options.abortSignal ?? req.signal;
         // A turn whose head waited on reset selection keeps the deadline that wait already spent.
@@ -1126,7 +1138,7 @@ export async function deliverPassthroughResponse(
         let raw: BufferedResponsesSseResult | undefined = preflight?.kind === "buffered-read-failed"
           ? preflight.failure
           : await collectBufferedResponsesSse(preflight?.response.body ?? passthroughSseBody, upstream, {
-            signal, terminalBoundary: codexSafetyBufferingOptions, read: bufferedRead, retainTranscript: true,
+            signal, terminalBoundary: codexSafetyBufferingOptions, read: bufferedRead, retainTranscript: true, onBodyProgress,
           });
         if (!raw.ok) {
           if (raw.kind === "aborted" || signal.aborted) {
@@ -1233,6 +1245,7 @@ export async function deliverPassthroughResponse(
             options.onNativePassthroughTerminal?.(status);
           }
           : undefined;
+        delivery?.finish(client.terminal.status === "completed");
         const effectInspector = createSseInspector({
           onTerminal: reportNativeTerminal,
           logCtx,
@@ -1273,11 +1286,6 @@ export async function deliverPassthroughResponse(
         }));
       }
 
-      // Keep origin status and usage on the inspector. Only prefix settlement needs the
-      // client outcome, including when the finalizer selects a later physical leg.
-      const delivery = needsClientRewrite && logCtx.outboundPrefixTranscript ? new OutboundPrefixDelivery() : undefined;
-      logCtx.outboundPrefixDelivery = delivery;
-      const onDeliveredTerminal = delivery ? (status: ResponsesTerminalStatus) => delivery.finish(status === "completed") : undefined;
       const relayPlatform = relayPlatformForTests ?? process.platform;
       // #864: win32 rewrite traffic must never enter the tee()+JS-pull chain
       // (Bun#32111 JS-sink segfault — text frames pass, the terminal block is
@@ -1333,7 +1341,8 @@ export async function deliverPassthroughResponse(
         });
         const eagerBody = relaySseEagerBounded(passthroughSseBody, turnAc, {
           onDeliveredTerminal,
-          inspectChunk: chunk => inspector.feed(chunk),
+          onDeliveryAbandoned: delivery ? () => delivery.finish(false) : undefined,
+          inspectChunk: chunk => { if (chunk.byteLength) onBodyProgress?.(); inspector.feed(chunk); },
           finishInspection: () => inspector.finish(),
           disposeInspection: () => inspector.dispose(),
           // Stream lifetime follows the protocol terminal even when this request
@@ -1357,7 +1366,6 @@ export async function deliverPassthroughResponse(
             options.onNativePassthroughCancel?.();
           },
           onDone: () => {
-            delivery?.finish(false); // No delivered terminal before eager teardown.
             try {
               // A connected caller never invokes onClientCancel during lifecycle drain.
               // Settle through the existing native owner without writing a synthetic wire tail.
@@ -1403,7 +1411,7 @@ export async function deliverPassthroughResponse(
       const inspectionConsumerOptions = {
         ...(requiredStreamInspector ? { inspectorFactory: requiredStreamInspector.inspectorFactory } : {}),
         // Request abort can reject the fetch body before the response cancel hook runs.
-        clientGoneSignal,
+        clientGoneSignal, onBodyProgress,
         drainBounds: { ms: 15_000, bytes: 32 * 1024 * 1024 },
         upstream,
         pinCompletedResponseIdToFirstSeen: githubCopilotRepairEnabled,

@@ -624,7 +624,7 @@ export function relaySseWithFailedTail(
       else upstream.abort(reason);
       reader.cancel(reason).catch(() => {});
     },
-  });
+  }, opts?.onDeliveredTerminal ? { highWaterMark: 0 } : undefined);
 }
 
 export { nextSseBlock, sseDataPayload } from "./sse-payload-rewrite";
@@ -1530,6 +1530,7 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
 export type InspectionDrainBounds = { ms: number; bytes: number };
 
 export type InspectionConsumerOptions = {
+  onBodyProgress?: () => void;
   clientGoneSignal?: AbortSignal;
   drainBounds?: Partial<InspectionDrainBounds>;
   upstream?: AbortController;
@@ -1640,6 +1641,7 @@ function startBoundedInspectionPump(options: InspectionPumpOptions): void {
           break;
         }
         if (!clientGone) {
+          if (value.byteLength) options.onBodyProgress?.();
           inspector.feed(value);
           continue;
         }

@@ -237,7 +237,6 @@ export function relayResponsesSseWithTerminalRepair(
   const inspectPayload = (payload: string | null): "done" | "ordinary" => {
     if (payload === "[DONE]") return "done";
     if (!payload || realTerminalSeen) return "ordinary";
-    onOriginCompleted?.progress?.();
     let parsed: unknown;
     try {
       parsed = JSON.parse(payload);
@@ -336,6 +335,7 @@ export function relayResponsesSseWithTerminalRepair(
           controller.close();
           return;
         }
+        if (value.byteLength) onOriginCompleted?.progress?.();
         let fragment = decoder.decode(value, { stream: true });
         let continuedDelimiter = false;
         if (pendingLineFeed && fragment.length > 0) {

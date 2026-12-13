@@ -63,6 +63,7 @@ export type EagerRelayHooks = {
    */
   rewriteBlocks?: SseBlockRewrite;
   onDeliveredTerminal?: (status: ResponsesTerminalStatus) => void;
+  onDeliveryAbandoned?: () => void;
   /** Flush inspection at upstream end (createSseInspector.finish). */
   finishInspection: () => void;
   /** Drop inspector-owned frame/item state during producer teardown. */
@@ -157,6 +158,9 @@ export function relaySseEagerBounded(
   const rewriteBudget = opts?.rewriteBudget;
   let outputTerminal: ResponsesTerminalStatus | undefined;
   let delivered = false;
+  // Identity, not a copy or a second parse. Only this chunk can prove the downstream reader
+  // took a successful terminal; closing the producer with bytes still queued proves nothing.
+  let successChunk: Uint8Array | undefined;
   const inspectOutput = (block: string): void => {
     if (delivered || outputTerminal) return;
     // Most output blocks are text deltas. Parse candidates only; an escaped discriminator or
@@ -165,12 +169,14 @@ export function relaySseEagerBounded(
     const payload = sseDataPayload(block);
     if (payload) outputTerminal = terminalStatusFromSsePayload(payload) ?? undefined;
   };
-  const deliveredOutput = (fallback?: ResponsesTerminalStatus): void => {
-    const status = outputTerminal ?? (!activeRewrite ? terminalBoundary.terminalStatus() : undefined) ?? fallback;
-    if (!delivered && status) { delivered = true; hooks.onDeliveredTerminal?.(status); }
+  const queuedOutput = (chunk: Uint8Array): void => {
+    if (!hooks.onDeliveredTerminal || delivered || successChunk) return;
+    const status = outputTerminal ?? (!activeRewrite ? terminalBoundary.terminalStatus() : undefined);
+    if (status === "completed") successChunk = chunk;
+    else if (status) { delivered = true; hooks.onDeliveredTerminal(status); }
   };
   const deliveredFailure = (): void => {
-    if (!delivered) { delivered = true; hooks.onDeliveredTerminal?.("failed"); }
+    if (!delivered && !successChunk) { delivered = true; hooks.onDeliveredTerminal?.("failed"); }
   };
   let frameBuffer = "";
   let frameOffset = 0;
@@ -390,7 +396,7 @@ export function relaySseEagerBounded(
           }
           if (clientTail.byteLength > 0 && !cancelled) {
             queuedBytes += clientTail.byteLength;
-            try { controllerRef?.enqueue(clientTail); deliveredOutput(); } catch { /* client already gone */ }
+            try { controllerRef?.enqueue(clientTail); queuedOutput(clientTail); } catch { /* client already gone */ }
           }
           if (terminalBoundary.terminalSeen()) {
             if (!terminalBoundary.doneSeen() && !cancelled) {
@@ -452,7 +458,7 @@ export function relaySseEagerBounded(
           queuedBytes += outbound.byteLength;
           try {
             controllerRef?.enqueue(outbound);
-            deliveredOutput();
+            queuedOutput(outbound);
           } catch {
             // Controller already torn down (client went away without cancel()).
             markClientGone();
@@ -513,7 +519,7 @@ export function relaySseEagerBounded(
       }
       if (clientTail.byteLength > 0 && canDeliver()) {
         queuedBytes += clientTail.byteLength;
-        try { controllerRef?.enqueue(clientTail); deliveredOutput(); } catch { /* client already torn down */ }
+        try { controllerRef?.enqueue(clientTail); queuedOutput(clientTail); } catch { /* client already torn down */ }
       }
       if (rewriteFailed && canDeliver()) {
         // Never bypass a client rewrite after it fails: boundedTail can contain
@@ -563,7 +569,7 @@ export function relaySseEagerBounded(
         frameBufferBytes = 0;
       }
       terminalBoundary.dispose();
-      if (canDeliver() && !delivered && (syntheticKind || deliveryFallbackSent)) {
+      if (canDeliver() && !delivered && !successChunk && (syntheticKind || deliveryFallbackSent)) {
         outputTerminal = undefined; // No partial output from a failed rewrite was accepted.
         delivered = true; hooks.onDeliveredTerminal?.(syntheticKind ?? "failed");
       }
@@ -588,7 +594,7 @@ export function relaySseEagerBounded(
     }
   };
 
-  return new ReadableStream<Uint8Array>({
+  const eager = new ReadableStream<Uint8Array>({
     start(controller) {
       controllerRef = controller;
       clientGoneSignal?.addEventListener("abort", markClientGone, { once: true });
@@ -606,6 +612,29 @@ export function relaySseEagerBounded(
       markClientGone();
     },
   });
+  if (!hooks.onDeliveredTerminal) return eager;
+  const queue = eager.getReader();
+  const abandon = () => {
+    successChunk = undefined;
+    if (!delivered) { delivered = true; hooks.onDeliveryAbandoned?.(); }
+  };
+  // Preserve the existing bounded eager producer (including discard-drain and origin cleanup).
+  // This zero-capacity view reads its in-memory queue only on demand, never the upstream twice.
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const next = await queue.read();
+        if (next.done) { abandon(); controller.close(); return; }
+        controller.enqueue(next.value);
+        if (!delivered && successChunk === next.value) {
+          successChunk = undefined;
+          if (clientGoneSignal?.aborted || controller.desiredSize !== 0) abandon();
+          else { delivered = true; hooks.onDeliveredTerminal!("completed"); }
+        }
+      } catch (error) { abandon(); controller.error(error); }
+    },
+    cancel(reason) { abandon(); return queue.cancel(reason); },
+  }, { highWaterMark: 0 });
 }
 
 function joinUint8Arrays(first: Uint8Array, second: Uint8Array): Uint8Array {

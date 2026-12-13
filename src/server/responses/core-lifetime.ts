@@ -47,7 +47,7 @@ export const UPSTREAM_JSON_BODY_READ_OPTIONS = {
 
 
 export function finalizeOwnedTranslatorBudget(response: Response, budget: TranslatorBudget, signal?: AbortSignal): Response {
-  const finalizedResponse = carryProxyError(response, finalizeTranslatorBudgetResponse(response, budget, signal));
+  const finalizedResponse = carryProxyError(response, finalizeTranslatorBudgetResponse(response, budget, signal, isNativePassthroughSseResponse(response)));
   if (isNativePassthroughSseResponse(response)) {
     markNativePassthroughSseResponse(finalizedResponse);
   }
@@ -79,7 +79,7 @@ export function finalizeAccountLease(response: Response, release: () => void, on
       } catch (error) { finish(); controller.error(error); }
     },
     async cancel(reason) { onCancel?.(); try { await reader.cancel(reason); } finally { finish(); } },
-  });
+  }, isNativePassthroughSseResponse(response) ? { highWaterMark: 0 } : undefined);
   const wrapped = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
   carryProxyError(response, wrapped);
   if (isNonReplayableResponse(response)) markResponseNonReplayable(wrapped);
