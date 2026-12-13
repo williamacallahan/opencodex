@@ -28,9 +28,7 @@ import { expectSidebandUpgrade, openSidebandClient, redirectSidebandWebSocket, s
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
-const realFetch = globalThis.fetch;
-// Every fallback below goes through the guard: the quota usage URL is answered locally and any other external host fails the case.
-const originalFetch = guardExternalFetch(realFetch);
+const realFetch = globalThis.fetch, originalFetch = guardExternalFetch(realFetch); // fallbacks fail on any external host; quota usage is answered locally
 const TEST_DIR = join(import.meta.dir, ".tmp-server-live-test");
 let isolatedCodexHome: IsolatedCodexHome | null = null;
 // A case that starts a server against TEST_DIR hands its teardown here: the afterEach below must
