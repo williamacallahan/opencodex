@@ -19,7 +19,8 @@ import type { RequestMetricsRecorder } from "./request-metrics";
 import {
   createSettledPassthroughBody,
   logPassthroughUpstreamFailure,
-  sendExactly,
+  PassthroughEgressPolicyError,
+  resolveAndSendExactly,
   type ExactResponse,
 } from "./agy-passthrough-send";
 import { assessUrlDestination, resolvePublicAddresses } from "../lib/destination-policy";
@@ -502,13 +503,14 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
       reusedSocket,
     }, error);
 
+    const allowPrivateNetwork = config.providers[DEVIN_PROVIDER]?.allowPrivateNetwork === true;
     let targetUrl: URL;
-    let pinnedAddresses: readonly { address: string; family: number }[] | undefined;
+    let pinnedAddresses: readonly { address: string; family: number }[] = [];
     try {
       targetUrl = new URL(resolveDevinPassthroughBaseUrl(config, choice.apiBaseUrl) + rpcPath + url.search);
       const resolved = await resolvePublicAddresses(targetUrl.toString(), {
         context: "Devin upstream",
-        allowPrivateNetwork: config.providers[DEVIN_PROVIDER]?.allowPrivateNetwork === true,
+        allowPrivateNetwork,
         cacheTtlMs: 60_000,
       });
       pinnedAddresses = resolved.addresses;
@@ -527,20 +529,29 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
 
     let upstream: ExactResponse;
     try {
-      upstream = await sendExactly(
+      const sent = await resolveAndSendExactly(
         targetUrl,
         headers,
         outgoingBody,
         controller.signal,
-        undefined,
-        undefined,
-        "POST",
-        () => noteAttemptSend(inferenceAttempt.attempt, undefined),
-        pinnedAddresses,
+        {
+          context: "Devin upstream",
+          allowPrivateNetwork,
+          cacheTtlMs: 60_000,
+          initialAddresses: pinnedAddresses,
+          method: "POST",
+          onSend: () => noteAttemptSend(inferenceAttempt.attempt, undefined),
+        },
       );
+      upstream = sent.response;
       notePendingUpstreamResponseHeaders(logCtx, upstream.headers, inferenceAttempt.attempt);
     } catch (error) {
       outgoingBody = null;
+      if (error instanceof PassthroughEgressPolicyError) {
+        failLog("unknown", error);
+        settle(502);
+        return refuse(502, "Devin upstream destination blocked by policy");
+      }
       const cancelled = req.signal.aborted || controller.signal.aborted;
       if (inferenceAttempt.attempt.sendCount > 0) {
         inferenceAttempt.attempt.failureCause = "transport-ambiguous";

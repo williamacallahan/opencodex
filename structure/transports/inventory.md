@@ -213,7 +213,7 @@ an endpoint class, closed category counts, and bounded flags; provider debug con
 and the diagnostic adds no field or byte to the upstream request.
 
 Provider connection tests and live model discovery share the GET-only provider outbound wrapper.
-Direct HTTP(S) resolves once and pins the validated address; HTTPS preserves the original Host/SNI
+Direct HTTP(S) resolves and pins the validated address (capping IPv6-only positive DNS cache TTLs and invalidating + retrying once on GET connect-phase transport errors); HTTPS preserves the original Host/SNI
 and always verifies certificates. HTTP(S)-proxy requests stay on Bun fetch; configured SOCKS5
 requests use the explicit tunnel fetch. Both retain NO_PROXY semantics. The wrapper classifies successful local DNS answers, but
 only a typed DNS-resolution failure degrades to proxy resolution; every literal, metadata, and

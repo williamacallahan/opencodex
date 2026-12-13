@@ -1772,5 +1772,6 @@
   "event-loop-stall.test.ts": "server",
   "security-hardening.test.ts": "server",
   "luna-subagent-and-abort-replay.test.ts": "responses",
-  "server-upload-timeout.test.ts": "server"
+  "server-upload-timeout.test.ts": "server",
+  "server-passthrough-dns-retry.test.ts": "server"
 }

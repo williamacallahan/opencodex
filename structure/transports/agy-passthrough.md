@@ -44,11 +44,11 @@ prefix on the public listener only, through one dynamic-import line in
   included, and the request bytes go to agy's default origin
   (`https://daily-cloudcode-pa.googleapis.com`, from the registry) unchanged. Google's status,
   headers and body return unchanged except for hop-by-hop framing; SSE streams pass through as bytes.
-- **Single bounded 503 resend and refresh fallback.** No translation. If pre-send OAuth token refresh fails on the chosen account (outside `/recheck`), the lane tries an alternate healthy same-project owner (`chooseAlternateAgyOwnerOnRefreshFailure`, tagged as a transient detour) before refusing with HTTP 503. An unstarted headers-only upstream HTTP 503
+- **Single bounded 503 resend, connect-phase DNS invalidation, and refresh fallback.** No translation. If pre-send OAuth token refresh fails on the chosen account (outside `/recheck`), the lane tries an alternate healthy same-project owner (`chooseAlternateAgyOwnerOnRefreshFailure`, tagged as a transient detour) before refusing with HTTP 503. An unstarted headers-only upstream HTTP 503
   (`upstream-declined`, authorized by `authorizeResend("headers-only", …)` and not carrying
   `x-should-retry: false`) gets at most one bounded jittered resend (`RETRY_AFTER_CEILING_MS` cap
   honoring `Retry-After`) rotating across resolved upstream IP addresses (`resolvedAddresses`), while transport throws, non-503 statuses, client aborts, and draining stop
-  without resending. Warm pinned sessions resend to the **same** account because Google scopes Gemini
+  without resending. Positive DNS caches (`resolvePublicAddresses` in `src/lib/destination-policy.ts`) cap IPv6-only answers to 2 s (after prior IPv4) or 5 s (initial) instead of caching a blackholed single family for 60 s, and `resolveAndSendExactly` in `src/server/agy-passthrough-send.ts` (shared across `/agy`, `/devin`, and `/vibe`) invalidates the positive DNS cache and performs a single uncached re-resolution and send when a fresh socket fails during `phase: "connect"`. Warm pinned sessions resend to the **same** account because Google scopes Gemini
   implicit prompt caches per credential; cold or sessionless calls rotate to another healthy
   same-project seat (tagged as a transient detour). A 429 cools the account in the generic OAuth pool
   (`rotateGenericOAuthAccountOn429`) at once, scoped by model family for short (`<= 60 s`) transient

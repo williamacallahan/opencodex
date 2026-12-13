@@ -243,9 +243,18 @@ function matchesEmptyFailure(frame: Record<string, unknown>): FailureTerminal | 
   const safeError = (error: unknown): error is Record<string, unknown> => recordWithOnly(error, errorFields)
     && Object.values(error).every(field => field == null || typeof field === "string");
   if (frame.type === "error") {
-    if (!recordWithOnly(frame, ["type", "error", "status", "status_code", "response_id", "sequence_number"])
-      || ((Object.hasOwn(frame, "status") || Object.hasOwn(frame, "status_code")) && codexWsWrapperStatus(frame) !== 503)
-      || !safeError(frame.error)) return undefined;
+    const flat = !Object.hasOwn(frame, "error");
+    if (!recordWithOnly(frame, flat
+      ? ["type", "code", "message", "param", "status", "status_code", "response_id", "sequence_number"]
+      : ["type", "error", "status", "status_code", "response_id", "sequence_number"])
+      || ((Object.hasOwn(frame, "status") || Object.hasOwn(frame, "status_code")) && codexWsWrapperStatus(frame) !== 503)) {
+      return undefined;
+    }
+    if (flat) {
+      if (![frame.code, frame.message, frame.param].every(field => field == null || typeof field === "string")) return undefined;
+      return frame.code === "server_is_overloaded" || frame.code === "overloaded_error" ? "error" : undefined;
+    }
+    if (!safeError(frame.error)) return undefined;
     const { code, type } = frame.error;
     return code === "server_is_overloaded" || code === "overloaded_error"
       || (code == null && type === "overloaded_error") ? "error" : undefined;
