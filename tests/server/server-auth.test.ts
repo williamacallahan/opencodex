@@ -69,6 +69,7 @@ import { deferredResetSseUpstream } from "../helpers/deferred-reset-sse-upstream
 import { serverAuthConfig as config } from "../helpers/server-auth-config";
 import { POOL_RETRY_TEST_DIR, redirectCanonicalCodexTo } from "../helpers/pool-retry-harness";
 import { takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
+import { QUOTA_TEARDOWN_HOOK_MS } from "../helpers/quota-settlement";
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
 const originalGlobalFetch = globalThis.fetch;
@@ -147,7 +148,7 @@ afterEach(async () => {
     // Whatever the stop or the quota settlement does, the globals are restored; the homes go only once no writer can reach them.
     await teardownServerAuthFixture({
       configDir: TEST_DIR,
-      codexHome: isolatedCodexHome?.path,
+      codexHome: isolatedCodexHome,
       removeDirs: [TEST_DIR, POOL_RETRY_TEST_DIR],
       restore: () => {
         globalThis.fetch = originalGlobalFetch;
@@ -156,13 +157,12 @@ afterEach(async () => {
         else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
         if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
         else process.env.OPENCODEX_HOME = previousOpencodexHome;
-        isolatedCodexHome?.restore();
         isolatedCodexHome = null;
       },
     });
   }
   expect(takeUnexpectedExternalFetches()).toEqual([]);
-});
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 // Every operator log line a test provokes is captured; only these templates may appear.
 const logs = captureConsoleEachTest(["log", "info", "warn", "error"]);

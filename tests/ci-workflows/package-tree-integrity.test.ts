@@ -12,6 +12,7 @@ import { stopServerListener } from "../../src/server/lifecycle";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { QUOTA_TEARDOWN_HOOK_MS } from "../helpers/quota-settlement";
 import { currentServerFixtureConfig, teardownServerAuthFixture } from "../helpers/server-auth-fixture";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
 
@@ -85,16 +86,15 @@ afterEach(async () => {
   ownedServer = null;
   await teardownServerAuthFixture({
     configDir: TEST_DIR,
-    codexHome: isolatedCodexHome?.path,
+    codexHome: isolatedCodexHome,
     removeDirs: [TEST_DIR],
     restore: () => {
       if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
       else process.env.OPENCODEX_HOME = previousOpencodexHome;
-      isolatedCodexHome?.restore();
       isolatedCodexHome = null;
     },
   });
-});
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 describe("package tree integrity", () => {
   test("source checkouts stay live when package.json changes during development", () => {

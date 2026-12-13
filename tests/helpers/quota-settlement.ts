@@ -1,6 +1,8 @@
 import { existsSync } from "node:fs";
 import { settleBackgroundWork } from "../../src/lib/background-work";
 import { clearAccountQuota, flushQuotaPersistence, settleQuotaPersistenceForTests } from "../../src/codex/quota";
+import type { IsolatedCodexHome } from "./isolated-codex-home";
+import { markQuotaFixtureUndrained } from "./quota-fixture-drain";
 import { removeTreeWithRetry } from "./remove-tree";
 
 export interface QuotaSettlement {
@@ -9,22 +11,29 @@ export interface QuotaSettlement {
   readonly failure?: Error;
 }
 
-export const QUOTA_SETTLEMENT_DEADLINE_MS = 15_000;
+export const QUOTA_SETTLEMENT_DEADLINE_MS = 10_000;
+/**
+ * Explicit budget for an `afterEach` that settles: Bun's default hook budget (5 s) is shorter than
+ * the settlement deadline, and a hook that times out lets the next case start while the body runs on.
+ */
+export const QUOTA_TEARDOWN_HOOK_MS = 2 * QUOTA_SETTLEMENT_DEADLINE_MS;
 
 /**
  * Join the quota producers (startup and lazy primes) and then the persistence they scheduled,
- * under one deadline. The persistence chain is awaited only after the bounded shutdown flush, and
- * the whole wait gives up at `deadlineMs`: a stalled write must fail the case with a named reason,
- * not hang its teardown. A caller restores its globals either way and removes its home only when
- * `settled` is true, because a writer that is still running would otherwise land in the next case's home.
+ * under one deadline. The wait gives up at `deadlineMs`: a stalled write fails the case with a named
+ * reason instead of hanging its teardown. Giving up also abandons the remaining steps: the work that
+ * lost the race checks that before each mutation, so it can never clear quota in whichever home the
+ * next case installs.
  */
 export async function settleQuotaProducers(deadlineMs = QUOTA_SETTLEMENT_DEADLINE_MS): Promise<QuotaSettlement> {
+  let abandoned = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const abandonedResult = (): QuotaSettlement => ({
+    settled: false,
+    failure: new Error(`quota persistence did not settle within ${deadlineMs}ms`),
+  });
   const deadline = new Promise<QuotaSettlement>(resolve => {
-    timer = setTimeout(() => resolve({
-      settled: false,
-      failure: new Error(`quota persistence did not settle within ${deadlineMs}ms`),
-    }), deadlineMs);
+    timer = setTimeout(() => { abandoned = true; resolve(abandonedResult()); }, deadlineMs);
   });
   const work = (async (): Promise<QuotaSettlement> => {
     // Half the budget, so a stuck producer is named instead of reported as a bare deadline.
@@ -32,11 +41,15 @@ export async function settleQuotaProducers(deadlineMs = QUOTA_SETTLEMENT_DEADLIN
     if (!background.settled) {
       return { settled: false, failure: new Error(`background work still running: ${background.pending.join(", ")}`) };
     }
+    if (abandoned) return abandonedResult();
     await flushQuotaPersistence();
+    if (abandoned) return abandonedResult();
     await settleQuotaPersistenceForTests();
+    // The only mutation after an await: never past the deadline.
+    if (abandoned) return abandonedResult();
     clearAccountQuota();
     await settleQuotaPersistenceForTests();
-    return { settled: true };
+    return abandoned ? abandonedResult() : { settled: true };
   })().catch((error: unknown): QuotaSettlement => ({
     settled: false,
     failure: error instanceof Error ? error : new Error(String(error)),
@@ -50,12 +63,15 @@ export async function settleQuotaProducers(deadlineMs = QUOTA_SETTLEMENT_DEADLIN
 
 /**
  * A fixture's `afterEach` tail: settle the quota producers, restore the caller's globals in
- * `finally` (whatever the settlement does), remove the home directories only when `settled`, then
- * fail the case with the settlement's reason. A stalled writer keeps its directory, so it cannot
- * land in the next case's home.
+ * `finally` (whatever the settlement does) without deleting anything, remove the home directories
+ * only after a successful settlement, then fail the case with the settlement's reason. A fixture
+ * that did not settle keeps its directories and marks the process undrained, so the next case
+ * refuses to install fresh globals under a writer that may still run.
  */
 export async function teardownQuotaFixture(options: {
   readonly removeDirs: readonly string[];
+  /** Its environment is restored in `finally`; the directory is removed only after a successful settlement. */
+  readonly codexHome?: IsolatedCodexHome | null;
   readonly restore: () => void;
   /** Replaces the default producer settlement when the fixture settles more than quota. */
   readonly settle?: () => Promise<QuotaSettlement>;
@@ -63,9 +79,21 @@ export async function teardownQuotaFixture(options: {
   let settlement: QuotaSettlement | undefined;
   try {
     settlement = await (options.settle ?? settleQuotaProducers)();
+  } catch (error) {
+    markQuotaFixtureUndrained(error instanceof Error ? error.message : String(error));
+    throw error;
   } finally {
-    options.restore();
-    if (settlement?.settled) for (const dir of options.removeDirs) if (existsSync(dir)) removeTreeWithRetry(dir);
+    try {
+      options.restore();
+    } finally {
+      options.codexHome?.restoreEnvironment();
+    }
   }
-  if (settlement?.failure) throw settlement.failure;
+  if (!settlement.settled) {
+    markQuotaFixtureUndrained(settlement.failure?.message ?? "settlement did not complete");
+  } else {
+    for (const dir of options.removeDirs) if (existsSync(dir)) removeTreeWithRetry(dir);
+    options.codexHome?.removeAfterDrain();
+  }
+  if (settlement.failure) throw settlement.failure;
 }

@@ -32,7 +32,7 @@ import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { guardExternalFetch, takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
-import { settleQuotaProducers, teardownQuotaFixture } from "../helpers/quota-settlement";
+import { QUOTA_TEARDOWN_HOOK_MS, settleQuotaProducers, teardownQuotaFixture } from "../helpers/quota-settlement";
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
@@ -61,6 +61,7 @@ beforeEach(() => {
 afterEach(async () => {
   await teardownQuotaFixture({
     removeDirs: [TEST_DIR],
+    codexHome: isolatedCodexHome,
     // Credential writes start a Windows icacls harden of the home; it holds the directory open
     // until it exits, so removing the home first answers EPERM on every later case.
     settle: async () => {
@@ -74,7 +75,6 @@ afterEach(async () => {
       else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
       if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
       else process.env.OPENCODEX_HOME = previousOpencodexHome;
-      isolatedCodexHome?.restore();
       isolatedCodexHome = null;
       clearCodexUpstreamHealth();
       clearThreadAccountMap();
@@ -84,7 +84,7 @@ afterEach(async () => {
     },
   });
   expect(takeUnexpectedExternalFetches()).toEqual([]);
-});
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 interface CapturedRequest {
   path: string;

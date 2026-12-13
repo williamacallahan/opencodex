@@ -22,6 +22,7 @@ import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { guardExternalFetch, takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
+import { QUOTA_TEARDOWN_HOOK_MS, teardownQuotaFixture } from "../helpers/quota-settlement";
 import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
@@ -46,20 +47,18 @@ beforeEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-afterEach(() => {
-  setXaiResultPinnedDownloadForTests(undefined); globalThis.fetch = realFetch;
-  if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
-  else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
-  if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
-  else process.env.OPENCODEX_HOME = previousOpencodexHome;
-  if (previousImagesApiKey === undefined) delete process.env.OPENCODEX_TEST_IMAGES_API_KEY;
-  else process.env.OPENCODEX_TEST_IMAGES_API_KEY = previousImagesApiKey;
-  isolatedCodexHome?.restore(); isolatedCodexHome = null;
-  resetCodexRouting();
-  if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+afterEach(async () => {
+  setXaiResultPinnedDownloadForTests(undefined);
+  // The startup prime of a pool case is joined before the guard, the home and the env go.
+  await teardownQuotaFixture({ removeDirs: [TEST_DIR], codexHome: isolatedCodexHome, restore: () => {
+    resetCodexRouting(); globalThis.fetch = realFetch; isolatedCodexHome = null;
+    if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN; else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
+    if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = previousOpencodexHome;
+    if (previousImagesApiKey === undefined) delete process.env.OPENCODEX_TEST_IMAGES_API_KEY; else process.env.OPENCODEX_TEST_IMAGES_API_KEY = previousImagesApiKey;
+  } });
   expect(takeUnexpectedExternalFetches()).toEqual([]);
   expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], OPERATOR_LOG)).toEqual([]);
-});
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 interface CapturedRequest {
   path: string;

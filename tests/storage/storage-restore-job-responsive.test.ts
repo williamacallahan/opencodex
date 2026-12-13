@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveConfig } from "../../src/config";
 import { startServer } from "../../src/server";
-import { drainAndShutdown } from "../../src/server/lifecycle";
+import { drainAndShutdown, resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { stopStorageCleanupScheduler } from "../../src/storage/policy-scheduler";
@@ -94,6 +94,7 @@ describe("storage trash restore job responsiveness", () => {
     } finally {
       try {
         await drainAndShutdown(server, 5_000);
+        resetLifecycleDrainStateForTests(); // the drain is terminal for that listener; later work in this process starts a new serving life
       } finally {
         setRestoreTrashJobTestHooks(null);
         if (previousHooksEnv === undefined) delete process.env.OPENCODEX_CLEANUP_TEST_HOOKS;
@@ -212,6 +213,7 @@ describe("storage trash restore job responsiveness", () => {
       expect(existsSync(join(isolatedCodexHome!.path, "archived_sessions", "rollout-old.jsonl"))).toBe(true);
     } finally {
       await drainAndShutdown(server, 5_000);
+      resetLifecycleDrainStateForTests(); // the drain is terminal for that listener; later work in this process starts a new serving life
       await resetRestoreTrashJobForTestsAsync();
     }
   }, { timeout: 30_000 });

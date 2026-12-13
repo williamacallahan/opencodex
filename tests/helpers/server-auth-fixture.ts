@@ -18,6 +18,7 @@ import { startServer, waitForFailedStartRollback } from "../../src/server";
 import { stopServerListener } from "../../src/server/lifecycle";
 import type { OcxConfig } from "../../src/types";
 import { ownedServiceHomeInspection } from "./owned-service-home-inspection";
+import type { IsolatedCodexHome } from "./isolated-codex-home";
 import { settleQuotaProducers, teardownQuotaFixture, type QuotaSettlement } from "./quota-settlement";
 import { removeTreeWithRetry } from "./remove-tree";
 
@@ -142,13 +143,14 @@ export async function settleServerAuthFixture(configDir: string, codexHome?: str
 /** The server-auth fixture's `afterEach` tail: see `teardownQuotaFixture`. */
 export function teardownServerAuthFixture(options: {
   configDir: string;
-  codexHome?: string;
+  codexHome?: IsolatedCodexHome | null;
   removeDirs: readonly string[];
   restore: () => void;
 }): Promise<void> {
   return teardownQuotaFixture({
     removeDirs: options.removeDirs,
+    codexHome: options.codexHome,
     restore: options.restore,
-    settle: () => settleFixtureProducers(options.configDir, options.codexHome),
+    settle: () => settleFixtureProducers(options.configDir, options.codexHome?.path),
   });
 }

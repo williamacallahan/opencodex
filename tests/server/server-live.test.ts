@@ -21,7 +21,7 @@ import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/iso
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { guardExternalFetch, takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
-import { teardownQuotaFixture } from "../helpers/quota-settlement";
+import { QUOTA_TEARDOWN_HOOK_MS, teardownQuotaFixture } from "../helpers/quota-settlement";
 import { phaseTimer } from "../helpers/phase-timing";
 import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { expectSidebandUpgrade, openSidebandClient, redirectSidebandWebSocket, sidebandRelayUpstream } from "../helpers/sideband-relay-probe";
@@ -70,13 +70,13 @@ afterEach(async () => {
   try {
     await teardownQuotaFixture({
       removeDirs: [TEST_DIR],
+      codexHome: isolatedCodexHome,
       restore: () => {
         globalThis.fetch = realFetch;
         if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
         else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
         if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
         else process.env.OPENCODEX_HOME = previousOpencodexHome;
-        isolatedCodexHome?.restore();
         isolatedCodexHome = null;
         clearCodexUpstreamHealth();
         clearThreadAccountMap();
@@ -88,7 +88,7 @@ afterEach(async () => {
     // Reported after the rest ran: a failed shutdown must not also cost this file its cleanup.
     if (teardownFailure) throw teardownFailure;
   }
-});
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 interface CapturedRequest {
   path: string;

@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveConfig } from "../../src/config";
 import { startServer } from "../../src/server";
-import { drainAndShutdown } from "../../src/server/lifecycle";
+import { drainAndShutdown, resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
 import type { OcxConfig } from "../../src/types";
 import { endStorageMutation, getActiveStorageMutation, tryBeginStorageMutation } from "../../src/storage/storage-mutation-coordinator";
 import {
@@ -220,6 +220,7 @@ afterEach(async () => {
 async function stopRaceServer(server: ReturnType<typeof startServer>): Promise<void> {
   // Joins storage Workers + clears the scheduler; Bun.serve.stop alone does not.
   await drainAndShutdown(server, 5_000);
+  resetLifecycleDrainStateForTests(); // the drain is terminal for that listener; later work in this process starts a new serving life
 }
 
 describe("storage mutation coordinator", () => {

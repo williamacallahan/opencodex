@@ -40,11 +40,10 @@ import { clearAccountQuota, getAccountQuota } from "../../src/codex/quota";
 import { startServer } from "../../src/server";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { catalogConvergenceFactory } from "../helpers/catalog-convergence";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { chatErrorStream, chatStream, chatSuccess, chatTruncatedZeroOutputStream, responsesSuccess } from "../helpers/combo-failover-upstream";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { guardExternalFetch, takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
-import { settleQuotaProducers, type QuotaSettlement } from "../helpers/quota-settlement";
+import { QUOTA_TEARDOWN_HOOK_MS, teardownQuotaFixture } from "../helpers/quota-settlement";
 import { heldResponse } from "../helpers/held-response";
 import {
   clearResponseStateForTests,
@@ -216,7 +215,7 @@ afterEach(() => {
 afterEach(async () => {
   let responseStatePending = true;
   let cancelFailure: unknown;
-  let quotaSettlement: QuotaSettlement | undefined;
+  let quotaFailure: unknown;
   try {
     // Rows that assert only on a status leave a transformed body unread. Cancelling those first
     // means no reader is still attached when the listeners stop and the lease is given back. A
@@ -232,36 +231,39 @@ afterEach(async () => {
     responseStatePending = responseStatePersistPendingForTests();
   } finally {
     // Quota probes (lazy and startup primes) and their debounced write are joined while this case's
-    // home and fetch are still installed: a write that fires after the restore below lands in another case's home.
-    quotaSettlement = await settleQuotaProducers();
-    // After the listeners are stopped and the response state is flushed, both of which can
-    // still account against the journal, and before the home below is removed.
-    releaseSpendHome?.();
-    releaseSpendHome = undefined;
-    clearResponseStateForTests();
-    clearCursorThreadContinuityForTests();
-    globalThis.fetch = realFetch;
-    Date.now = originalNow;
-    if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
-    else process.env.OPENCODEX_HOME = previousHome;
-    if (previousCursorToken === undefined) delete process.env.OPENCODEX_CURSOR_TEST_TOKEN;
-    else process.env.OPENCODEX_CURSOR_TEST_TOKEN = previousCursorToken;
-    isolatedCodexHome?.restore();
-    isolatedCodexHome = null;
-    // A writer that did not settle keeps its directory: removing it underneath the writer is how a later case's home gets written.
-    if (testDir && quotaSettlement.settled) removeTreeWithRetry(testDir);
-    clearComboSelectionState();
-    clearComboRecallForTests();
-    clearComboTargetCooldowns();
-    clearKeyCooldowns();
-    clearCodexUpstreamHealth();
-    clearRequestLogsForTests();
+    // home and fetch are still installed; the home is removed only once nothing can still write into it.
+    try {
+      await teardownQuotaFixture({
+        removeDirs: testDir ? [testDir] : [],
+        codexHome: isolatedCodexHome,
+        restore: () => {
+          // After the listeners stop and the response state is flushed (both can still touch the journal), before the home goes.
+          releaseSpendHome?.();
+          releaseSpendHome = undefined;
+          clearResponseStateForTests();
+          clearCursorThreadContinuityForTests();
+          globalThis.fetch = realFetch;
+          Date.now = originalNow;
+          if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+          else process.env.OPENCODEX_HOME = previousHome;
+          if (previousCursorToken === undefined) delete process.env.OPENCODEX_CURSOR_TEST_TOKEN;
+          else process.env.OPENCODEX_CURSOR_TEST_TOKEN = previousCursorToken;
+          isolatedCodexHome = null;
+          clearComboSelectionState();
+          clearComboRecallForTests();
+          clearComboTargetCooldowns();
+          clearKeyCooldowns();
+          clearCodexUpstreamHealth();
+          clearRequestLogsForTests();
+        },
+      });
+    } catch (error) { quotaFailure = error; }
   }
   if (cancelFailure !== undefined) throw cancelFailure;
-  if (quotaSettlement.failure) throw quotaSettlement.failure;
+  if (quotaFailure !== undefined) throw quotaFailure;
   expect(responseStatePending).toBe(false);
   expect(takeUnexpectedExternalFetches()).toEqual([]);
-});
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 function serve(handler: (request: Request) => Response | Promise<Response>) {
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler });

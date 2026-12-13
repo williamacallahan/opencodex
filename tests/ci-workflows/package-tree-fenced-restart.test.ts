@@ -23,6 +23,7 @@ import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { QUOTA_TEARDOWN_HOOK_MS } from "../helpers/quota-settlement";
 import { currentServerFixtureConfig, teardownServerAuthFixture } from "../helpers/server-auth-fixture";
 
 const TEST_DIR = join(import.meta.dir, ".tmp-package-tree-fenced-restart");
@@ -103,16 +104,15 @@ afterEach(async () => {
   resetLifecycleDrainStateForTests();
   await teardownServerAuthFixture({
     configDir: TEST_DIR,
-    codexHome: isolatedCodexHome?.path,
+    codexHome: isolatedCodexHome,
     removeDirs: [TEST_DIR],
     restore: () => {
       if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
       else process.env.OPENCODEX_HOME = previousOpencodexHome;
-      isolatedCodexHome?.restore();
       isolatedCodexHome = null;
     },
   });
-});
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 /** Liveness bound to this home's runtime record for the live listener. */
 function ownedLiveness(port: number, recordSecret = secret): LivenessIo {

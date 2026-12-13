@@ -25,7 +25,7 @@ import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { guardExternalFetch, takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
-import { teardownQuotaFixture } from "../helpers/quota-settlement";
+import { QUOTA_TEARDOWN_HOOK_MS, teardownQuotaFixture } from "../helpers/quota-settlement";
 import {
   expectSidebandUpgrade,
   openSidebandClient,
@@ -62,20 +62,20 @@ afterEach(async () => {
   nativeLiveCalls.clear();
   await teardownQuotaFixture({
     removeDirs: [TEST_DIR],
+    codexHome: isolatedCodexHome,
     restore: () => {
       globalThis.fetch = realFetch;
       if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
       else process.env.OPENCODEX_HOME = previousOpencodexHome;
       if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
       else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
-      isolatedCodexHome?.restore();
       isolatedCodexHome = null;
       clearCodexUpstreamHealth();
       clearThreadAccountMap();
     },
   });
   expect(takeUnexpectedExternalFetches()).toEqual([]);
-});
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 function poolConfig(extra: Partial<OcxConfig> = {}): OcxConfig {
   const config = {
