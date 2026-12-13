@@ -1,5 +1,4 @@
 import { clientFacingModelLabel, type ClientFacingModelLabel } from "../../lib/error-destination";
-import { formatClientRetryAfter } from "../../lib/client-retry-after";
 import { conversationStateAccountId, releaseRequestOwnedMainOnOutcome, isKeyedRequestOwnedMain } from "../../codex/request-owned-affinity";
 import { isRequestOwnedAffinityKey } from "../../codex/request-owned-affinity-key";
 import { callerMatchesObservedMain } from "../../codex/request-owned-main-pin";
@@ -198,8 +197,7 @@ import type { WsData } from "../ws-bridge";
 import { codexAccountSelectionForTurn, dispatchReceiptOf, linkTurnCancellation, registerTurn, trackStreamLifetime, unregisterTurn } from "../lifecycle";
 import type { AdmissionLease } from "../../lib/admission";
 import { redactSecretString } from "../../lib/redact";
-import { readBoundedResponseBytes } from "../../lib/bounded-body";
-import { resolveConnectTimeoutMs, resolveStallTimeoutMs } from "../../stall-timeout";
+import { resolveConnectTimeoutMs } from "../../stall-timeout";
 import { isLocalUpstream } from "../../lib/local-upstream";
 import { isRateLimitOrQuotaFailureMessage } from "../../lib/errors";
 import { supportedLadderFor } from "../effort-policy";
@@ -246,7 +244,6 @@ import {
 } from "./core";
 import { fetchWithHeaderTimeout, providerFetch, safeHostLabel, safeOriginLabel, sendWithConnectionPolicy } from "./fetch-helpers";
 import { requestPacingOverloadResponse } from "./pacing-overload";
-import { responseCredentialMask } from "../../lib/outbound-credential-registry";
 import { codexQuotaOutcomeMeta, shouldRetryCodexPoolAccountQuota, shouldRetryCodexPoolAccountTransient } from "./core-codex-account";
 import { mapCodexAuthContextErrorToResponse, nativeMainRefreshFailureResponse } from "./codex-auth-error";
 import { linkRequestSessionLane, reasoningReplayConversationIdFromResponsesRequest, sessionIdHeaderFromRequest } from "../request-log-conversation";
@@ -258,8 +255,9 @@ import { warnEagerCodexToolCatalog } from "./codex-tool-catalog";
 import { compactHandoffRoute, forgetCompactHandoffRoute, rememberCompactHandoffRoute } from "./compact-handoff-route";
 import { stripBracketedModelSuffix } from "../../adapters/openai-chat/wire";
 export { clearCompactHandoffRoutesForTests } from "./compact-handoff-route";
+import { bufferCompactResponse } from "./compact-buffer";
+export { bufferCompactResponse, compactResponseTooLargeError, COMPACT_RESPONSE_MAX_BYTES } from "./compact-buffer";
 
-export const COMPACT_RESPONSE_MAX_BYTES = 32 * 1024 * 1024;
 
 export interface HandleResponsesCompactOptions {
   clientModelLabel?: ClientFacingModelLabel;
@@ -278,15 +276,6 @@ export interface HandleResponsesCompactOptions {
   sendBudget?: RequestExecutionBudget;
 }
 
-export function compactResponseTooLargeError(): Response {
-  return new Response(JSON.stringify({
-    error: {
-      message: "Compact response exceeded 32 MiB",
-      type: "compact_response_too_large",
-      code: "compact_response_too_large",
-    },
-  }), { status: 502, headers: { "Content-Type": "application/json" } });
-}
 
 async function refreshNativeMainCompactContext(args: {
   req: Request;
@@ -532,82 +521,6 @@ async function resolveAlternateCompactContext(args: {
   }
 }
 
-/**
- * Headers a client needs to back off correctly after a pool rejection. The buffered
- * response is rebuilt from scratch, so anything not listed here is dropped — which is
- * what silently discarded `Retry-After` and the reset hints from a 429 before.
- * Deliberately narrow: no hop-by-hop headers, no content-length (the buffered body sets
- * its own), no cookies.
- */
-const COMPACT_PASSTHROUGH_HEADERS = [
-  "retry-after",
-  "x-codex-primary-reset-at",
-  "x-codex-secondary-reset-at",
-  "x-codex-tertiary-reset-at",
-  // A relayed 3xx keeps its Location so the client can follow it (#914).
-  "location",
-];
-
-function compactResponseHeaders(upstream: Response, mask: (text: string) => string = text => text): Headers {
-  const headers = new Headers({ "Content-Type": upstream.headers.get("content-type") ?? "application/json" });
-  for (const name of COMPACT_PASSTHROUGH_HEADERS) {
-    const value = upstream.headers.get(name);
-    if (value === null) continue;
-    if (name === "retry-after") {
-      // Retry advice leaves as an integer this proxy formats, never the upstream bytes.
-      const advice = formatClientRetryAfter(value);
-      if (advice !== undefined) headers.set(name, advice);
-    } else headers.set(name, mask(value));
-  }
-  return headers;
-}
-
-export async function bufferCompactResponse(
-  upstream: Response,
-  signal: AbortSignal,
-  stallTimeoutSec?: number,
-  localUpstream?: boolean,
-): Promise<Response> {
-  // A redirect or error can reflect the physical credential. Valid (2xx) compact entities pass untouched.
-  const mask = upstream.ok ? undefined : responseCredentialMask(upstream);
-  const headers = compactResponseHeaders(upstream, mask);
-  const statusText = mask ? mask(upstream.statusText) : upstream.statusText;
-  try {
-    if (signal.aborted) {
-      // No reader is attached yet. Cancellation must not wait for a broken source's cleanup.
-      void upstream.body?.cancel(signal.reason).catch(() => undefined);
-      return formatErrorResponse(499, "client_cancelled", "Client cancelled compact request");
-    }
-    if (!upstream.body) return new Response(null, { status: upstream.status, statusText, headers });
-    const declaredLength = Number(upstream.headers.get("content-length"));
-    if (Number.isFinite(declaredLength) && declaredLength > COMPACT_RESPONSE_MAX_BYTES) {
-      void upstream.body.cancel("compact_response_too_large").catch(() => undefined);
-      return compactResponseTooLargeError();
-    }
-    // Header admission has finished; only non-empty body chunks re-arm this deadline.
-    // The raw reader preserves bytes and cancels/releases without awaiting source cleanup.
-    const result = await readBoundedResponseBytes(upstream, {
-      signal,
-      maxBytes: COMPACT_RESPONSE_MAX_BYTES,
-      // Compaction buffers the complete body while holding an active-turn lease. Keep its
-      // default bounded even for local destinations so silent bodies cannot exhaust that gate.
-      inactivityTimeoutMs: resolveStallTimeoutMs(stallTimeoutSec),
-    });
-    if (signal.aborted) return formatErrorResponse(499, "client_cancelled", "Client cancelled compact request");
-    if (result.oversized) return compactResponseTooLargeError();
-    return new Response(mask ? mask(new TextDecoder().decode(result.bytes)) : result.bytes, { status: upstream.status, statusText, headers });
-  } catch (error) {
-    if (signal.aborted) return formatErrorResponse(499, "client_cancelled", "Client cancelled compact request");
-    if (error instanceof DOMException && error.name === "TimeoutError") {
-      return Response.json({ error: {
-        message: "Compact response body stalled",
-        type: "upstream_stall_timeout",
-        code: "upstream_stall_timeout",
-      } }, { status: 504 });
-    }
-    return formatErrorResponse(502, "upstream_error", "Failed to read compact response");
-  }
-}
 
 
 
@@ -1128,6 +1041,9 @@ export async function handleResponsesCompact(
     const turnCut = new AbortController();
     linkTurnCancellation(turnCut, turnAdmissionLease);
     const sendSignal = AbortSignal.any([req.signal, turnCut.signal]);
+    // The recorded cut outranks every later outcome of this turn while the caller is still connected.
+    const recordedCut = (): Response | undefined => !req.signal.aborted && turnCut.signal.reason instanceof ServerShutdownError
+      ? turnCutResponse(turnCut.signal.reason, dispatchReceiptOf(turnAdmissionLease)) : undefined;
     // Two recovery modes, mirroring retryCodexPoolOnAlternateAccount() on the regular
     // path (core.ts:396). The first account keeps the full ladder — transient-5xx retry
     // wrapping reset retry — because those retries happen before any alternate is even
@@ -1394,7 +1310,8 @@ export async function handleResponsesCompact(
       upstream = await sendCompactAttempt(compactProvider, headers, "normal", authCtx);
     } catch (err) {
       notePendingUpstreamResponseHeaders(logCtx, undefined);
-      if (!req.signal.aborted && turnCut.signal.reason instanceof ServerShutdownError) return turnCutResponse(turnCut.signal.reason, dispatchReceiptOf(turnAdmissionLease));
+      const cutAnswer = recordedCut();
+      if (cutAnswer) return cutAnswer;
       if (req.signal.aborted) {
         recordCompactPoolOutcome(outcomeCtx, 499);
         return formatErrorResponse(499, "client_cancelled", "Client cancelled compact request");
@@ -1488,6 +1405,8 @@ export async function handleResponsesCompact(
         upstream = await sendCompactAttempt(compactProvider, headers, "single", authCtx);
       } catch (err) {
         notePendingUpstreamResponseHeaders(logCtx, undefined);
+        const cutAnswer = recordedCut();
+        if (cutAnswer) return cutAnswer;
         if (req.signal.aborted) {
           recordCompactPoolOutcome(outcomeCtx, 499);
           return formatErrorResponse(499, "client_cancelled", "Client cancelled compact request");
@@ -1513,6 +1432,8 @@ export async function handleResponsesCompact(
     // time it runs the request already names the alternate (outcomeCtx), so health goes to it.
     const failedAlternateCompactSend = (err: unknown): Response => {
       notePendingUpstreamResponseHeaders(logCtx, undefined);
+      const cutAnswer = recordedCut();
+      if (cutAnswer) return cutAnswer;
       if (req.signal.aborted) {
         recordCompactPoolOutcome(outcomeCtx, 499);
         return formatErrorResponse(499, "client_cancelled", "Client cancelled compact request");
@@ -1619,6 +1540,11 @@ export async function handleResponsesCompact(
       // while we were choosing B. Re-check before spending anything: recording A,
       // cancelling its body, and sending B are all observable side effects, and B's
       // quota is not ours to spend on a request nobody is waiting for.
+      if (alternate && recordedCut()) {
+        releaseCodexAuthContextProbeLease(alternate.authCtx);
+        void upstream.body?.cancel(turnCut.signal.reason).catch(() => undefined);
+        return recordedCut()!;
+      }
       if (alternate && req.signal.aborted) {
         releaseCodexAuthContextProbeLease(alternate.authCtx);
         if (!reserveQuotaRecorded) recordCompactPoolOutcome(outcomeCtx, 499);
@@ -1642,6 +1568,11 @@ export async function handleResponsesCompact(
       // The scope check reads the rejection body asynchronously — the same window the
       // comment above covers. Re-check before the branch below records A, cancels its
       // body, and sends B for a caller that is gone.
+      if (alternate && recordedCut()) {
+        releaseCodexAuthContextProbeLease(alternate.authCtx);
+        void upstream.body?.cancel(turnCut.signal.reason).catch(() => undefined);
+        return recordedCut()!;
+      }
       if (alternate && req.signal.aborted) {
         releaseCodexAuthContextProbeLease(alternate.authCtx);
         if (!reserveQuotaRecorded) recordCompactPoolOutcome(outcomeCtx, 499);
@@ -1719,6 +1650,11 @@ export async function handleResponsesCompact(
         notePendingUpstreamResponseHeaders(logCtx, undefined);
         return alternate.failure;
       }
+      if (alternate && recordedCut()) {
+        releaseCodexAuthContextProbeLease(alternate.authCtx);
+        void upstream.body?.cancel(turnCut.signal.reason).catch(() => undefined);
+        return recordedCut()!;
+      }
       if (alternate && req.signal.aborted) {
         releaseCodexAuthContextProbeLease(alternate.authCtx);
         recordCompactPoolOutcome(outcomeCtx, 499);
@@ -1749,6 +1685,13 @@ export async function handleResponsesCompact(
             recordFirstMove();
             return failedAlternateCompactSend(err);
           }
+          // A cut while B was refused locally stands over A's answer: the restart, not A, ended this turn.
+          const cutAnswer = recordedCut();
+          if (cutAnswer) {
+            releaseCodexAuthContextProbeLease(alternate.authCtx);
+            void upstream.body?.cancel(turnCut.signal.reason).catch(() => undefined);
+            return cutAnswer;
+          }
           // Refused before anything left: A's answer and identity stand, recorded once below.
           logCtx.accountLogLabel = firstLabel;
           notePendingUpstreamResponseHeaders(logCtx, upstream.headers);
@@ -1772,7 +1715,11 @@ export async function handleResponsesCompact(
       upstream.headers.get("x-codex-secondary-reset-at"),
       upstream.headers.get("x-codex-tertiary-reset-at"),
     ].filter(Boolean);
-    const buffered = await bufferCompactResponse(upstream, req.signal, config.stallTimeoutSec, isLocalUpstream(compactUrl));
+    const buffered = await bufferCompactResponse(upstream, sendSignal, config.stallTimeoutSec, isLocalUpstream(compactUrl));
+    if (buffered.status === 499) {
+      const cutAnswer = recordedCut();
+      if (cutAnswer) return cutAnswer;
+    }
     const bufferedErrorText = buffered.ok
       ? ""
       : await buffered.clone().text().catch(() => "");

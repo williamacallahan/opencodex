@@ -18,6 +18,8 @@ import {
 import { clearPoolRecoveryState } from "../../src/routing/probe-lease";
 import type { RequestLogContext } from "../../src/server/request-log";
 import type { OcxConfig } from "../../src/types";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { tryAdmitTurn } from "../../src/server/lifecycle";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -135,6 +137,7 @@ async function compact(options: {
   budget?: ReturnType<typeof createRequestExecutionBudget>;
   logCtx?: RequestLogContext;
   signal?: AbortSignal;
+  lease?: ReturnType<typeof tryAdmitTurn>;
 } = {}) {
   const logCtx = options.logCtx ?? { model: "", provider: "" };
   const request = new Request("http://localhost/v1/responses/compact", {
@@ -143,7 +146,7 @@ async function compact(options: {
     body: JSON.stringify({ model: options.model ?? "gpt-5.5", input: [{ role: "user", content: "compact this" }] }),
     ...(options.signal ? { signal: options.signal } : {}),
   });
-  const response = await handleResponsesCompact(request, options.config ?? poolConfig(), logCtx, undefined, undefined,
+  const response = await handleResponsesCompact(request, options.config ?? poolConfig(), logCtx, options.lease ?? undefined, undefined,
     options.budget ? { sendBudget: options.budget } : undefined);
   return { response, body: await response.text() };
 }
@@ -484,4 +487,67 @@ test("caller-owned compact main 429 releases only its conversation binding", asy
   const next = await authContext.resolveCodexAuthContext(headers, config, "pool", options);
   expect(next.affinityDecision?.move).toBe("rebound");
   expect(next.affinityDecision?.reason).toBe("quota_refusal");
+});
+
+// A forced restart that cuts the turn outranks every later outcome of that turn, whatever the leg.
+describe("native compact answers a recorded restart cut by the turn's receipt", () => {
+  function expectPostSendRefusal(response: Response, body: string): void {
+    expect(response.status).toBe(429);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.has("retry-after")).toBe(false);
+    expect(body).toContain("upstream_reset_replay_refused");
+  }
+  const refreshed = () => Response.json({ access_token: "work-refreshed", refresh_token: "work-rotated", expires_in: 3600 });
+
+  test("a cut during the send rebuilt after a 401 and refresh is not a 502", async () => {
+    const lease = tryAdmitTurn()!;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "https://auth.openai.com/oauth/token") return refreshed();
+      sends.push(new Headers(init?.headers).get("authorization"));
+      if (sends.length === 1) return new Response("unauthorized", { status: 401 });
+      lease.cancel(new ServerShutdownError());
+      throw init?.signal?.reason ?? new Error("cut");
+    }) as typeof fetch;
+    try {
+      const { response, body } = await compact({ lease });
+      expect(sends).toHaveLength(2);
+      expectPostSendRefusal(response, body);
+    } finally { lease.release(); }
+  });
+
+  test("a cut while B is refused locally stands over A's answer", async () => {
+    const lease = tryAdmitTurn()!;
+    upstream(overloaded(), overloaded(), overloaded(), compacted);
+    const original = authContext.createCodexAuthDispatchGuard;
+    const guard = spyOn(authContext, "createCodexAuthDispatchGuard").mockImplementation((ctx, ...rest) => {
+      if (ctx.kind === "pool" && ctx.accountId === OTHER) {
+        return () => { lease.cancel(new ServerShutdownError()); throw new authContext.CodexPoolAccountCreditsOffError(OTHER, Date.now() + 60_000); };
+      }
+      return original(ctx, ...rest);
+    });
+    try {
+      const { response, body } = await compact({ lease });
+      expectPostSendRefusal(response, body);
+      expect(body).not.toContain("server_is_overloaded");
+    } finally { guard.mockRestore(); lease.release(); }
+  });
+
+  test("a cut during the final body read answers the refusal, not a client cancel", async () => {
+    const lease = tryAdmitTurn()!;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      sends.push(new Headers(init?.headers).get("authorization"));
+      const signal = init?.signal as AbortSignal;
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"id":"cmp_1","output":['));
+          setTimeout(() => lease.cancel(new ServerShutdownError()), 20);
+          signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+        },
+      }), { headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    try {
+      const { response, body } = await compact({ lease });
+      expectPostSendRefusal(response, body);
+    } finally { lease.release(); }
+  });
 });

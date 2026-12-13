@@ -964,6 +964,10 @@ export async function runNativeChatAttempt(
     } catch (error) {
       cleanupAbort();
       upstream.abort();
+      if (!req.signal.aborted && upstream.signal.reason instanceof ServerShutdownError) {
+        finishLog(503, "Proxy shutdown interrupted this request");
+        return turnCutResponse(upstream.signal.reason, dispatchReceiptOf(turnLease));
+      }
       if (req.signal.aborted && terminalStatus === undefined) {
         return failLocal(499, "Client cancelled request", "client_cancelled");
       }
@@ -986,6 +990,10 @@ export async function runNativeChatAttempt(
   } catch (error) {
     cleanupAbort();
     upstream.abort();
+    if (!req.signal.aborted && upstream.signal.reason instanceof ServerShutdownError) {
+      finishLog(503, "Proxy shutdown interrupted this request");
+      return turnCutResponse(upstream.signal.reason, dispatchReceiptOf(turnLease));
+    }
     if (req.signal.aborted) return failLocal(499, "Client cancelled request", "client_cancelled");
     return failUpstream(502, error instanceof Error ? error.message : String(error), "upstream_error", undefined, "transport_failed");
   }
