@@ -607,8 +607,9 @@ describe("native compact answers a recorded restart cut by the turn's receipt", 
     let inspecting = false;
     const originalInspect = relayModule.consumeForInspection;
     const inspect = spyOn(relayModule, "consumeForInspection").mockImplementation(((...args: Parameters<typeof relayModule.consumeForInspection>) => {
-      // Compact's outer inspection has started: the combo already selected the child and returned its body.
-      inspecting = true;
+      // Only compact's outer inspection (a completion callback, no logging context) releases the latch: the
+      // child's accounting reader on the tee path supplies a logging context and runs before selection.
+      if (args[4] === undefined && typeof args[3] === "function") inspecting = true;
       return originalInspect(...args);
     }) as typeof relayModule.consumeForInspection);
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {

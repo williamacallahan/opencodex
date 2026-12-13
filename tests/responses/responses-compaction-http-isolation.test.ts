@@ -3,6 +3,8 @@ import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { handleResponses, handleResponsesCompact } from "../../src/server/responses";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { tryAdmitTurn } from "../../src/server/lifecycle";
 import { OPAQUE_COMPACTION_NOTE } from "../../src/responses/compaction";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountQuota, updateAccountQuota } from "../../src/codex/auth-api";
@@ -222,6 +224,62 @@ describe("HTTP compaction replay isolation", () => {
       expect(calls.slice(0, -1).every(call => (
         call.model === "gpt-5.6-sol" && call.nativeCompact
       ))).toBe(true);
+    });
+  }, 20_000);
+
+  // The fallback is the same logical compact on another model. When a forced restart cuts it, its no-retry
+  // refusal is the answer; the parent used to discard it and restore the earlier quota-shaped 502.
+  test("a restart cut while the quota handoff fallback is pending is the no-retry refusal, not the earlier 502", async () => {
+    await withPoolEnv("ocx-compact-routed-handoff-cut-", async (config, signal) => {
+      config.providers.deepseek = {
+        adapter: "openai-chat", baseUrl: "https://api.deepseek.com", authMode: "key", apiKey: "deepseek-test-key", models: ["deepseek-v4-flash"],
+      };
+      config.providers["openai-apikey"] = {
+        adapter: "openai-responses", baseUrl: "https://api.openai.com/v1", authMode: "key", apiKey: "openai-test-key", models: ["gpt-5.6-sol"],
+      };
+      config.apiKeys = [{ id: "compact-client", name: "compact-client", key: "ocx_data_compact_client", createdAt: "2026-01-01T00:00:00.000Z" }];
+      const headers = { "x-codex-parent-thread-id": "compact-routed-handoff-cut-thread" };
+      const admission = { kind: "configured", keyId: "compact-client", source: "dedicated", contextPrincipalId: "compact-client-principal" } as const;
+      let holdFallback = false;
+      let fallbackSends = 0;
+      installHttpMock(config, (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith("/responses/compact")) {
+          return Response.json({ error: { message: "The usage limit has been reached" } }, { status: 502 });
+        }
+        if (!holdFallback) return jsonResponse(completedPayload("DeepSeek handoff summary"));
+        fallbackSends += 1;
+        const abort = init?.signal as AbortSignal;
+        return new Promise<Response>((_, reject) => abort.addEventListener("abort", () => reject(abort.reason), { once: true }));
+      }) as typeof fetch);
+      // The first compact on the handoff model teaches the thread's remembered route.
+      const manual = await handleResponsesCompact(
+        compactionRequest(baseCompactionBody({ model: "deepseek/deepseek-v4-flash" }), signal, headers),
+        config, { model: "", provider: "" }, undefined, admission,
+      );
+      expect(manual.status).toBe(200);
+      holdFallback = true;
+      const lease = tryAdmitTurn()!;
+      const pending = handleResponsesCompact(
+        compactionRequest(baseCompactionBody({ model: "openai-apikey/gpt-5.6-sol" }), signal, headers),
+        config, { model: "", provider: "" }, lease, admission,
+      ).then(async response => ({ response, text: await response.text() }));
+      void pending.catch(() => {});
+      try {
+        const deadline = Date.now() + 5_000;
+        while (fallbackSends === 0) {
+          if (Date.now() > deadline) throw new Error("the handoff fallback never reached its upstream");
+          await Bun.sleep(5);
+        }
+        await Bun.sleep(30);
+        lease.cancel(new ServerShutdownError());
+        const { response, text } = await Promise.race([pending, Bun.sleep(3_000).then(() => { throw new Error("compact outlived the cut"); })]);
+        expect(fallbackSends).toBe(1);
+        expect(response.status).toBe(429);
+        expect(response.headers.get("x-should-retry")).toBe("false");
+        expect(response.headers.has("retry-after")).toBe(false);
+        expect(text).toContain("upstream_reset_replay_refused");
+      } finally { lease.release(); await pending.catch(() => undefined); }
     });
   }, 20_000);
 });

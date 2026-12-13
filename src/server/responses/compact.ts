@@ -1791,6 +1791,9 @@ export async function handleResponsesCompact(
           // The previous-model rejection is the authoritative failure when the
           // remembered handoff route can no longer compact this thread.
         }
+        // A restart that cut the fallback is the answer, not the earlier response it replaced.
+        const fallbackCut = recordedCut();
+        if (fallbackCut) return fallbackCut;
         notePendingUpstreamResponseHeaders(logCtx, buffered.headers);
       }
     }
