@@ -207,11 +207,11 @@ trimDescribe("a build that must not write", () => {
   });
 
   test("totals larger than the reader's cap are refused before any object is created, and nothing is left at the name", async () => {
-    const wide = jsonl(Array.from({ length: 5_000 }, (_, index) => ({
-      requestId: `wide-${index}`, timestamp: AT + index, provider: `provider-${index % 1000}-${"x".repeat(600)}`, clientHost: `host-${index % 97}`, model: "m", status: 200, durationMs: 1,
-      usageStatus: "reported", usage: { inputTokens: 10, outputTokens: 1 },
-    })));
-    const published = publishSegment(fixture, fixture.ownerCatalog(binding), { content: wide, rows: { known: true, firstMs: AT, lastMs: AT + 4_999 } });
+    // Each distinct bucket retains its provider label. The labels alone fill the cap without pricing thousands of rows.
+    const rowCount = 16;
+    const label = "x".repeat(CATALOG_TOTALS_MAX_BYTES / rowCount);
+    const wide = jsonl(archiveRows(rowCount).map((row, index) => ({ ...row, timestamp: AT, provider: `${index}-${label}` })));
+    const published = publishSegment(fixture, fixture.ownerCatalog(binding), { content: wide, rows: { known: true, firstMs: AT, lastMs: AT } });
     fixture.closeCatalogs();
 
     expect(await runCatalogTotals({ home: fixture.home, segmentId: published.segmentId }, { spawn: testWorker })).toEqual({ kind: "failed", failure: { reason: "build-error" } });
@@ -222,14 +222,13 @@ trimDescribe("a build that must not write", () => {
 
     // A build killed between create and record leaves its file under the reservation; the next build is oversized.
     const oversizedOver = async (occupant: string) => {
-      const next = publishSegment(fixture, fixture.ownerCatalog(binding), { content: wide, rows: { known: true, firstMs: AT, lastMs: AT + 4_999 } });
+      const { segmentId } = published;
+      fixture.ownerCatalog(binding).reserveTotals(published);
       fixture.closeCatalogs();
-      fixture.ownerCatalog(binding).reserveTotals(next);
-      fixture.closeCatalogs();
-      const name = join(fixture.storeDir, `totals-${next.segmentId}.json`);
+      const name = join(fixture.storeDir, `totals-${segmentId}.json`);
       writeFileSync(name, occupant);
-      const outcome = await runCatalogTotals({ home: fixture.home, segmentId: next.segmentId }, { spawn: testWorker });
-      return { outcome, name, record: records().find(record => record.segmentId === next.segmentId), segmentId: next.segmentId };
+      const outcome = await runCatalogTotals({ home: fixture.home, segmentId }, { spawn: testWorker });
+      return { outcome, name, record: records().find(record => record.segmentId === segmentId), segmentId };
     };
     // Its own empty file goes with the reservation, so the segment can expire.
     const emptied = await oversizedOver("");
