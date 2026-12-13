@@ -1251,21 +1251,11 @@ function captureUpstreamErrorParsed(
   if (parsed !== undefined && parsed !== null) {
     const json = parsed as UpstreamErrorPayload;
     captureUpstreamTerminalDiagnostics(logCtx, json);
-    const reason = json?.response?.incomplete_details?.reason;
     if (logCtx.upstreamError) return;
-    const message = upstreamErrorMessageFromPayload(parsed);
-    if (typeof message === "string" && message.trim()) {
-      logCtx.upstreamError = redactSecretString(message).slice(0, 500);
-      return;
-    }
-    // No human-readable error message: fall back to the structured incomplete reason emitted by
-    // the bridge on a stall-timeout or adapter EOF (response.incomplete). Maps the raw reason to a
-    // reader-facing label so a generic 502 in /api/logs explains WHY the turn ended, not just the
-    // mapped HTTP code.
-    if (typeof reason === "string" && reason.trim()) {
-      const incomplete = incompleteReasonDetail(reason.trim()); // A known reason also gets a closed row detail.
-      logCtx.upstreamError = redactSecretString(incomplete.text).slice(0, 500);
-      if (incomplete.detail) logCtx.failureDetail = incomplete.detail;
+    const error = upstreamErrorDetailForLog(json);
+    if (error) {
+      logCtx.upstreamError = error.text;
+      if (error.detail) logCtx.failureDetail = error.detail;
     }
     return;
   }
@@ -1274,6 +1264,14 @@ function captureUpstreamErrorParsed(
   if (trimmed) {
     logCtx.upstreamError = redactSecretString(trimmed).slice(0, 500);
   }
+}
+
+/** One event's bounded error message or, without one, its structured incomplete reason. */
+export function upstreamErrorDetailForLog(event: UpstreamErrorPayload): { text: string; detail?: FailureDetail } | undefined {
+  const message = upstreamErrorMessageFromPayload(event), reason = event.response?.incomplete_details?.reason;
+  const error = message !== undefined ? { text: message } : typeof reason === "string" && reason.trim() ? incompleteReasonDetail(reason.trim()) : undefined;
+  if (error) error.text = redactSecretString(error.text).slice(0, 500);
+  return error;
 }
 
 /** Map a terminal Responses error object to the HTTP status we record in /api/logs. */
@@ -1470,7 +1468,7 @@ export function recordKeyWireAttemptUsage(logCtx: RequestLogContext, usage: OcxU
 }
 
 /** An outer projection can describe a different terminal than the physical attempt. */
-export type RequestLogTerminalFacts = Pick<RequestLogContext, "terminalHttpStatus" | "terminalIncompleteReason" | "terminalErrorCode" | "causeHint" | "upstreamErrorCode" | "upstreamErrorType">;
+export type RequestLogTerminalFacts = Pick<RequestLogContext, "terminalHttpStatus" | "terminalIncompleteReason" | "terminalErrorCode" | "causeHint" | "upstreamErrorCode" | "upstreamErrorType" | "errorCode">;
 export type FinalRequestLogMeta = Pick<RequestLogEntry, "terminalStatus" | "closeReason"> & { terminalFacts?: RequestLogTerminalFacts };
 const finalRequestLogInterceptors = new WeakMap<RequestLogContext, (status: number, meta?: FinalRequestLogMeta) => void>();
 
@@ -1524,23 +1522,20 @@ function writeFinalRequestLog(
   // Mid-stream web-search aborts used to emit response.failed and land as 502/upstream_server_error.
   // Prefer the client-close classification whenever the captured reason says so.
   // A coordinated (attemptStatus) write carries an authoritative outer outcome; skip the heuristic.
-  const effectiveStatus = attemptStatus === undefined && !shutdown && status >= 500 && logCtx.upstreamError && isClientClosedMessage(logCtx.upstreamError)
+  const reserved = meta?.terminalFacts, terminalFacts = reserved ?? logCtx;
+  const effectiveStatus = attemptStatus === undefined && !shutdown && status >= 500 && (reserved
+    ? reserved.errorCode === "client_closed_request" : logCtx.upstreamError && isClientClosedMessage(logCtx.upstreamError))
     ? 499
-    : status === 502 && meta?.terminalStatus === "failed" && logCtx.terminalSource === "synthetic" && logCtx.bareContextOverflow
+    : !reserved && status === 502 && meta?.terminalStatus === "failed" && logCtx.terminalSource === "synthetic" && logCtx.bareContextOverflow
       ? 400 : status;
-  const terminalFacts = meta?.terminalFacts ?? logCtx;
   // The reserved event owns its code and cause; a later physical terminal owns only its attempt.
   const { causeHint } = terminalFacts;
-  const diagnostics = meta?.terminalFacts ? { ...meta.terminalFacts,
-    upstreamRequestId: logCtx.upstreamRequestId, oauthLoginProvider: logCtx.oauthLoginProvider } : logCtx;
   // Locally assigned codes name proxy refusals that status and upstream text cannot reconstruct.
-  const errorCode = diagnostics.upstreamErrorCode === REASONING_LOOP_ERROR_CODE && effectiveStatus >= 400
-    ? REASONING_LOOP_ERROR_CODE : logCtx.errorCode ?? requestLogErrorCode(
-    effectiveStatus,
-    logCtx.upstreamError,
-    terminalFacts.terminalErrorCode,
-    causeHint === "transport-ambiguous" && logCtx.terminalSource === "synthetic",
-  );
+  const errorCode = terminalFacts.upstreamErrorCode === REASONING_LOOP_ERROR_CODE && effectiveStatus >= 400
+    ? REASONING_LOOP_ERROR_CODE : logCtx.errorCode ?? (reserved ? reserved.errorCode : requestLogErrorCode(
+      effectiveStatus, logCtx.upstreamError, logCtx.terminalErrorCode,
+      causeHint === "transport-ambiguous" && logCtx.terminalSource === "synthetic",
+    ));
   // A response.failed whose classified status is 499 is still a client cancel, not an upstream
   // terminal failure — keep /api/logs closeReason aligned with that.
   const closeReason = effectiveStatus === 499
@@ -1606,6 +1601,8 @@ function writeFinalRequestLog(
   if (requestFailed || logCtx.attempts?.some(attempt => attempt.status >= 400 && attempt.status !== 499)) {
     resolvePendingUpstreamRequestIds(logCtx, requestFailed);
   }
+  const diagnostics = reserved ? { ...reserved,
+    upstreamRequestId: logCtx.upstreamRequestId, oauthLoginProvider: logCtx.oauthLoginProvider } : logCtx;
   const attempts = logCtx.attempts?.map(attempt => ({
     ...attempt,
     recoveryKinds: [...attempt.recoveryKinds],

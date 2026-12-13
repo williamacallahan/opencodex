@@ -482,13 +482,13 @@ describe("cache diagnostic authenticated caller isolation", () => {
       setRelayPlatformForTests("darwin");
       try {
         for (const close of [false, true]) for (const stream of [false, true]) {
-          const outcomes = [];
+          const outcomes = [], providerRequestId = `provider-${crypto.randomUUID()}`;
           for (const named of [false, true]) {
             const form = named ? `event: ${type}\ndata: ${JSON.stringify({ response })}\n\n` : event({ type, response });
             const cfg = config(() => new Response(new ReadableStream<Uint8Array>({ start(c) {
               c.enqueue(new TextEncoder().encode(event({ type: "response.output_text.delta", delta: "answer" }) + form));
               if (close) c.close();
-            } }), { headers: streamHeaders }));
+            } }), { headers: { ...streamHeaders, "x-request-id": providerRequestId } }));
             cfg.streamMode = "eager-relay";
             const before = failureCount();
             const reply = await publicHttp(cfg)(new Request("http://localhost/v1/chat/completions", { method: "POST",
@@ -497,14 +497,15 @@ describe("cache diagnostic authenticated caller isolation", () => {
             await reply.arrayBuffer();
             const rows = rowsFor(reply); expect(rows).toHaveLength(1);
             const row = rows[0]!;
-            outcomes.push([row.status, row.terminalStatus, row.failureCause ?? null, row.errorCode ?? null, failureCount() - before]);
+            outcomes.push([row.status, row.terminalStatus, row.failureCause ?? null, row.errorCode ?? null, failureCount() - before, row.upstreamRequestId ?? null]);
             if (row.status >= 400) {
               const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${row.requestId} .* final=${row.status}(?: |$)`);
               expectedFailedTurns.push(warning);
               expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
             }
           }
-          expect(outcomes).toEqual([expected[index], expected[index]]);
+          const expectedRow = [...expected[index], expected[index][0] === 200 ? null : providerRequestId];
+          expect(outcomes).toEqual([expectedRow, expectedRow]);
         }
       } finally { setRelayPlatformForTests(undefined); }
     });
@@ -544,6 +545,31 @@ describe("cache diagnostic authenticated caller isolation", () => {
         expect(row.failureCause).toBe(status === 502 ? "upstream-fault" : "rate-limit");
       } else expect(wire).toContain('"finish_reason":"length"');
       expect(failureCount() - before).toBe(originStatus >= 400 ? 1 : 0);
+    } finally { setRelayPlatformForTests(undefined); }
+  });
+
+  test.each([
+    [{ code: "server_error" }, "Client closed request", 502, "upstream_server_error"],
+    [{ code: "rate_limit_exceeded" }, "Client closed request", 429, "rate_limit_exceeded"],
+    [{ type: "permission_error", message: "This model requires a subscription, upgrade for access" }, "Client closed request", 403, "subscription_required"],
+    [{ message: "Client closed request" }, "Try again later", 499, "client_closed_request"],
+  ] as const)("the first named failure owns its status and code before a bare error (%j)", async (error, later, status, errorCode) => {
+    const chunk = event({ type: "response.output_text.delta", delta: "partial" })
+      + `event: response.failed\ndata: ${JSON.stringify({ response: { status: "failed", error } })}\n\n`
+      + event({ type: "error", message: later });
+    const cfg = config(() => new Response(chunk, { headers: streamHeaders }));
+    cfg.streamMode = "eager-relay";
+    setRelayPlatformForTests("darwin");
+    try {
+      const reply = await publicHttp(cfg)(new Request("http://localhost/v1/chat/completions", { method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${CALLER_A}` },
+        body: JSON.stringify({ model: "fixture/model", stream: true, messages: [{ role: "user", content: "hello" }] }) }));
+      const wire = await reply.text(), rows = rowsFor(reply);
+      expect(reply.status).toBe(200); expect(wire).toContain('"error"'); expect(wire).not.toContain("[DONE]");
+      expect(rows).toHaveLength(1);
+      const row = rows[0]!;
+      if (status !== 499) expectedFailedTurns.push(new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${row.requestId} .* final=${status}(?: |$)`));
+      expect(row).toMatchObject({ status, errorCode, terminalStatus: "failed", closeReason: status === 499 ? "client_cancel" : "terminal" });
     } finally { setRelayPlatformForTests(undefined); }
   });
 
