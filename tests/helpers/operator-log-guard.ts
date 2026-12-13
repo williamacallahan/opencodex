@@ -3,6 +3,8 @@ import { type CapturedConsole, type ConsoleLevel, captureConsoleEachTest, unexpe
 
 /** The per-request line `request-log.ts` prints for every finished request. */
 export const PROMPT_CACHE_OUTCOME_LINE = /^\[opencodex\] level=info event=prompt_cache\.outcome /;
+/** The deferred prefix verdict printed for translated turns. */
+export const PROMPT_CACHE_PREFIX_LINE = /^\[opencodex\] level=info event=prompt_cache\.prefix /;
 /** The warning a failed upstream attempt prints once per attempt. */
 export const UPSTREAM_FAILURE_LINE = /^\[opencodex\] level=warn upstream failure request=\S+ /;
 /** Anthropic account-pool placement and cooldown notices (`anthropic-routing.ts`). */

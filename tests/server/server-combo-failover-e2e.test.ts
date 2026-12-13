@@ -1527,6 +1527,13 @@ describe("server combo failover 030 activation matrix", () => {
       chatgptAccountId: "acct-pool-safe",
     });
     customTransientResponse = async () => Response.json(responsesSuccess("pool success", "gpt-5.6-luna"));
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "https://chatgpt.com/backend-api/wham/usage") {
+        return Promise.resolve(Response.json({ rate_limit: { allowed: true, primary_window: { used_percent: 0, limit_window_seconds: 18_000 } } }));
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
 
     const response = await postLogged(config);
     expect(response.status).toBe(200);

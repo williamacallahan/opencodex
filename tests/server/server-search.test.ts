@@ -99,6 +99,9 @@ function fakeSearchUpstream(captured: CapturedRequest[], status = 200, payload?:
     const requestUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const url = new URL(requestUrl);
     const prefix = "/backend-api/codex";
+    if (url.hostname === "chatgpt.com" && url.pathname === "/backend-api/wham/usage") {
+      return Promise.resolve(Response.json({ rate_limit: { allowed: true, primary_window: { used_percent: 0, limit_window_seconds: 18_000 } } }));
+    }
     if (url.hostname === "chatgpt.com" && url.pathname.startsWith(prefix)) {
       const target = new URL(`${url.pathname.slice(prefix.length)}${url.search}`, upstream.url);
       return originalFetch(target, init);

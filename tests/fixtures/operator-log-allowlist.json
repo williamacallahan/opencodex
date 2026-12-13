@@ -83,6 +83,7 @@
   "tests/claude-integration/claude-first-party-agent-sync.test.ts": ["source:src/config/salvage.ts"],
   "tests/claude-integration/claude-first-party-union.test.ts": ["claude-intercept"],
   "tests/claude-integration/claude-gateway-output-cap.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
+  "tests/claude-integration/claude-inbound-workflow-relay.test.ts": ["opencodex/info/prompt_cache.outcome"],
   "tests/claude-integration/claude-installation-helper.test.ts": ["opencodex/info/prompt_cache.outcome"],
   "tests/claude-integration/claude-intercept-acl-barrier.test.ts": ["claude-intercept", "notice:config-location", "opencodex/ACL hardening"],
   "tests/claude-integration/claude-intercept-on-demand.test.ts": ["banner:claude-intercept", "source:src/server/index/claude-intercept-lifecycle.ts"],
