@@ -1,7 +1,7 @@
-import { confirmedResponsesJson, discardOutboundPrefix, settleOutboundPrefix, transferOutboundPrefix } from "../usage/outbound-prefix";
+import { confirmedResponsesJson, discardOutboundPrefix, type OutboundPrefixDelivery, settleOutboundPrefix, transferOutboundPrefix } from "../usage/outbound-prefix";
 import { existsSync, readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { promptCacheOutcomeLine, providerReportsNativeCache } from "./prompt-cache-outcome";
+import { logPromptCacheOutcome, providerReportsNativeCache } from "./prompt-cache-outcome";
 import { requestAttributionLogFields, type RequestAttribution } from "./request-attribution";
 import { normalizeRecordedClient, type UsageClient } from "../usage/client";
 import { anthropicAccountTagField, stampApiKeyAccountLabel, usesApiKeyAccount } from "../providers/label";
@@ -168,6 +168,7 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   cacheDiagnosticDraft?: CacheDiagnosticDraft;
   /** Process-private hash of the admitted caller and actual transcript, never taken from the cache routing key. */
   outboundPrefixTranscript?: string;
+  outboundPrefixDelivery?: OutboundPrefixDelivery;
   outboundPrefixSignal?: AbortSignal;
   /** Live reference to this request's execution budget; not logged. Read at final-log time so the row reports its FINAL state. */
   executionBudget?: RequestExecutionBudget;
@@ -1754,10 +1755,10 @@ function writeFinalRequestLog(
   const prefixOwner = answering ?? (logCtx.activeAttempt && logCtx.activeAttempt.status >= 200 && logCtx.activeAttempt.status < 300 ? logCtx.activeAttempt : undefined);
   const terminalConfirmed = meta?.terminalStatus === "completed" && meta.closeReason !== "client_cancel" && logCtx.terminalSource !== "synthetic";
   const outboundPrefix = succeeded && terminalConfirmed && logCtx.localTerminalReason === undefined && prefixOwner
-    ? settleOutboundPrefix(prefixOwner) : undefined;
+    ? settleOutboundPrefix(prefixOwner, logCtx.outboundPrefixDelivery) : undefined;
   for (const attempt of logCtx.attempts ?? []) discardOutboundPrefix(attempt);
   if (logCtx.activeAttempt) discardOutboundPrefix(logCtx.activeAttempt);
-  if (logCtx.metricsProtocol !== "agy_rpc") console.info(promptCacheOutcomeLine({
+  if (logCtx.metricsProtocol !== "agy_rpc") logPromptCacheOutcome({
     provider: isCombo ? comboAnswer?.provider ?? "combo" : logCtx.provider,
     requestedModel: logCtx.requestedModel ?? logCtx.model,
     // The Antigravity pass-through keeps the RPC method as its ledger model, so the cache line
@@ -1772,12 +1773,11 @@ function writeFinalRequestLog(
     succeeded,
     locallyAnswered: logCtx.localTerminalReason !== undefined,
     comboParent: isCombo && !comboAnswer,
-    outboundPrefix,
     ...(comboAnswer ? { accountLogLabel: comboAnswer.accountLogLabel ?? comboAnswer.provider } : {}),
     startedAt: start,
     finishedAt: start + durationMs,
     ...(logCtx.conversationId ? { conversationId: logCtx.conversationId } : {}),
-  }, logCtx));
+  }, logCtx, outboundPrefix);
   // Formatted from the finalized snapshot, so the ring shows exactly what the ledger holds.
   for (const attempt of attempts ?? []) debugAttemptDeliverySummary(requestId, attempt);
   if (isUsageDebugEnabled()) {

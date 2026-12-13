@@ -1,5 +1,5 @@
 import { responseWithDeferredRequestLog } from "../../src/server/relay";
-import { bindOutboundPrefix, captureOutboundPrefix, settleOutboundPrefix, upstreamPrefixTerminal } from "../../src/usage/outbound-prefix";
+import { bindOutboundPrefix, captureOutboundPrefix, OutboundPrefixDelivery, settleOutboundPrefix, upstreamPrefixTerminal } from "../../src/usage/outbound-prefix";
 import { withGrokSessionIdentity } from "../../src/grok/session-identity";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -10,7 +10,7 @@ import { handleChatCompletions } from "../../src/server/chat-completions";
 import { handleClaudeMessages } from "../../src/server/claude-messages";
 import { handleResponses } from "../../src/server/responses/core";
 import { tryAdmitTurn } from "../../src/server/lifecycle";
-import { beginRequestAttempt, type RequestLogContext } from "../../src/server/request-log";
+import { addFinalRequestLog, beginRequestAttempt, type RequestLogContext } from "../../src/server/request-log";
 import { closeRequestHistoryIndex } from "../../src/routing/history/indexer";
 import { clearResponseStateForTests, flushResponseState } from "../../src/responses/state";
 import { cacheDiagnosticPath, observeInbound, tagCacheDiagnosticValue, type PrefixComparison } from "../../src/usage/cache-diagnostic";
@@ -220,6 +220,26 @@ describe("cache diagnostic authenticated caller isolation", () => {
       await send("responses", cfg, CALLER_A, "authorization", false, headers);
       expect(latestPrefix()).toBe(verdict);
     }
+  });
+  test.each(["completed", "failed", "abandoned"] as const)("origin accounting precedes the %s client verdict; only a delivered success installs history", async ending => {
+    const transcript = crypto.randomUUID(), delivery = new OutboundPrefixDelivery(), abort = new AbortController();
+    const attempt = beginRequestAttempt(1, "fixture", "model", "openai-responses");
+    const body = '{"input":["one"]}';
+    bindOutboundPrefix(attempt, captureOutboundPrefix(transcript, body, "input", abort.signal));
+    upstreamPrefixTerminal(attempt)?.();
+    const log: RequestLogContext = { model: "model", provider: "fixture", activeAttempt: attempt, outboundPrefixDelivery: delivery };
+    const statuses: number[] = [];
+    addFinalRequestLog(crypto.randomUUID(), Date.now(), log, 200, { terminalStatus: "completed", closeReason: "terminal" }, row => statuses.push(row.status));
+    expect(statuses).toEqual([200]); // No client bytes have been accepted yet.
+    if (ending === "abandoned") abort.abort();
+    delivery.finish(ending !== "failed"); // A late success cannot revive an abandoned receipt.
+    await Promise.resolve();
+    expect(latestPrefix()).toBe(ending === "completed" ? "first" : "uncomparable");
+    const next = {};
+    bindOutboundPrefix(next, captureOutboundPrefix(transcript, body, "input"));
+    upstreamPrefixTerminal(next)?.();
+    expect(settleOutboundPrefix(next)?.verdict).toBe(ending === "completed" ? "match" : "first");
+    expect(statuses).toEqual([200]);
   });
   test.each(["reset", "cancel"] as const)("a 200 plain stream does not install a predecessor before body %s", async ending => {
     const transcript = crypto.randomUUID();

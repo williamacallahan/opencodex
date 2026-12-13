@@ -1,4 +1,4 @@
-import { confirmedResponsesEvent, upstreamPrefixTerminal } from "../../usage/outbound-prefix";
+import { confirmedResponsesEvent, OutboundPrefixDelivery, upstreamPrefixTerminal } from "../../usage/outbound-prefix";
 import { clientFacingModelText } from "../../lib/error-destination";
 import { resolveAdmissionModelScope } from "../admission-model-scope";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";
@@ -1273,41 +1273,11 @@ export async function deliverPassthroughResponse(
         }));
       }
 
-      // The tee may inspect the raw terminal before OR after the rewritten client stream. Keep
-      // quota/seat accounting on the origin path, but publish one logical row for the delivered result.
-      const clientVeto = upstreamPrefixTerminal(logCtx.activeAttempt)?.veto;
-      const joined = needsClientRewrite && recordTerminalOutcomes && !!options.onNativePassthroughTerminal;
-      let rawTerminal: ResponsesTerminalStatus | undefined, deliveredTerminal: ResponsesTerminalStatus | "cancel" | undefined;
-      const deliverySignal = options.abortSignal ?? req.signal;
-      const clientAborted = () => reportDelivered("cancel");
-      let published = false;
-      const publish = () => {
-        if (published || !rawTerminal || !deliveredTerminal) return;
-        published = true; deliverySignal.removeEventListener("abort", clientAborted);
-        options.onNativePassthroughTerminal?.(rawTerminal !== "completed" || deliveredTerminal === "cancel" ? rawTerminal : deliveredTerminal);
-      };
-      const reportRaw = (status: ResponsesTerminalStatus) => {
-        if (!joined) { options.onNativePassthroughTerminal?.(status); return; }
-        rawTerminal ??= status; publish();
-      };
-      const reportDelivered = (status: ResponsesTerminalStatus | "cancel") => {
-        if (deliveredTerminal) return;
-        deliveredTerminal = status;
-        if (status !== "completed") clientVeto?.();
-        publish();
-      };
-      const reportOriginCancel = () => {
-        if (joined && deliveredTerminal && deliveredTerminal !== "cancel") {
-          rawTerminal ??= deliveredTerminal; publish();
-        } else if (!published) {
-          published = true; deliverySignal.removeEventListener("abort", clientAborted);
-          options.onNativePassthroughCancel?.();
-        }
-      };
-      if (joined) {
-        if (deliverySignal.aborted) clientAborted(); else deliverySignal.addEventListener("abort", clientAborted, { once: true });
-      }
-      const onDeliveredTerminal = needsClientRewrite && (joined || clientVeto) ? reportDelivered : undefined;
+      // Keep origin status and usage on the inspector. Only prefix settlement needs the
+      // client outcome, including when the finalizer selects a later physical leg.
+      const delivery = needsClientRewrite && logCtx.outboundPrefixTranscript ? new OutboundPrefixDelivery() : undefined;
+      logCtx.outboundPrefixDelivery = delivery;
+      const onDeliveredTerminal = delivery ? (status: ResponsesTerminalStatus) => delivery.finish(status === "completed") : undefined;
       const relayPlatform = relayPlatformForTests ?? process.platform;
       // #864: win32 rewrite traffic must never enter the tee()+JS-pull chain
       // (Bun#32111 JS-sink segfault — text frames pass, the terminal block is
@@ -1350,7 +1320,7 @@ export async function deliverPassthroughResponse(
                 );
               }
             }
-            reportRaw(status);
+            options.onNativePassthroughTerminal?.(status);
           }
           : undefined;
         const inspector = (requiredStreamInspector?.inspectorFactory ?? createSseInspector)({
@@ -1384,10 +1354,10 @@ export async function deliverPassthroughResponse(
           },
           onClientCancel: () => {
             responseEffects.responseCompletionCancelled = true;
-            reportOriginCancel();
+            options.onNativePassthroughCancel?.();
           },
           onDone: () => {
-            if (onDeliveredTerminal && !deliveredTerminal) reportDelivered("cancel");
+            delivery?.finish(false); // No delivered terminal before eager teardown.
             try {
               // A connected caller never invokes onClientCancel during lifecycle drain.
               // Settle through the existing native owner without writing a synthetic wire tail.
@@ -1422,6 +1392,10 @@ export async function deliverPassthroughResponse(
       const clientGoneSignal = options.abortSignal
         ? AbortSignal.any([clientGone.signal, options.abortSignal])
         : clientGone.signal;
+      if (delivery) {
+        if (clientGoneSignal.aborted) delivery.finish(false);
+        else clientGoneSignal.addEventListener("abort", () => delivery.finish(false), { once: true });
+      }
       // Pace against raw bytes before rewrites, without detaching terminal ownership.
       const [nativeBody, inspectBody] = teeWithBoundedInspection(passthroughSseBody, { clientGoneSignal });
       linkAbortSignal(upstream, turnAc.signal);
@@ -1455,7 +1429,7 @@ export async function deliverPassthroughResponse(
               );
             }
           }
-          reportRaw(status);
+          options.onNativePassthroughTerminal?.(status);
         };
         consumeForInspection(
           inspectBody,
@@ -1465,7 +1439,7 @@ export async function deliverPassthroughResponse(
           logCtx,
           () => {
             responseEffects.responseCompletionCancelled = true;
-            reportOriginCancel();
+            options.onNativePassthroughCancel?.();
           },
           rememberPassthroughResponse && !grokUpstreamEchoEnabled && responseEffects.plaintextV2AgentMessageToolNames.size === 0 ? rememberPassthroughResponseChecked : undefined,
           options.onFirstOutput,
@@ -1493,7 +1467,6 @@ export async function deliverPassthroughResponse(
         rewrittenBody,
         upstream,
         reason => {
-          if (onDeliveredTerminal && !deliveredTerminal) reportDelivered("cancel");
           responseEffects.responseCompletionCancelled = true;
           clientGone.abort(reason);
         },

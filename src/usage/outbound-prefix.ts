@@ -9,7 +9,7 @@ export interface OutboundPrefixContext { activeAttempt?: { adapter: string }; ou
 interface Prior { shape: string; items: number; digest: string; truncated: boolean }
 interface Fingerprint extends Prior { checkpoints: ReadonlyMap<number, string> }
 interface Generation { retired?: boolean; live: number; confirmed: number; prior?: Prior; possible: Map<number, number> }
-interface Receipt { transcript?: string; generation?: Generation; sequence: number; fingerprint?: Fingerprint; released?: boolean; truncated?: boolean; inspectedItems?: number; expires?: number; upstreamCompleted?: boolean; detach?: () => void }
+interface Receipt { transcript?: string; generation?: Generation; sequence: number; fingerprint?: Fingerprint; released?: boolean; truncated?: boolean; inspectedItems?: number; expires?: number; onRelease?: () => void; upstreamCompleted?: boolean; detach?: () => void }
 export type OrderedField = "input" | "messages" | "contents" | "request.contents";
 
 /** Use the actual adapter recorded at dispatch, not a field that happens to exist in an envelope. */
@@ -213,6 +213,7 @@ export function releaseOutboundPrefix(receipt: Receipt): void {
   receipt.detach?.();
   receipt.detach = undefined;
   receipt.fingerprint = undefined; receipt.generation = undefined; receipt.transcript = undefined;
+  receipt.onRelease?.(); receipt.onRelease = undefined;
 }
 
 export function discardOutboundPrefix(attempt: object): void {
@@ -252,13 +253,45 @@ export function confirmedResponsesEvent(payload: unknown): boolean {
     && (!("status" in response) || response.status === "completed");
 }
 
-/** Only a comparable, confirmed physical winner installs or refreshes committed history. */
-export function settleOutboundPrefix(attempt: object): OutboundPrefixResult | undefined {
+/** The client relay and the origin inspector may finish in either order. Only the prefix verdict waits. */
+export class OutboundPrefixDelivery {
+  private delivered?: boolean;
+  private waiting?: (completed: boolean) => void;
+
+  finish(completed: boolean): void {
+    if (this.delivered !== undefined) return;
+    this.delivered = completed;
+    this.waiting?.(completed);
+    this.waiting = undefined;
+  }
+
+  settle(sent: Receipt): OutboundPrefixResult | Promise<OutboundPrefixResult> {
+    if (this.delivered !== undefined || !sent.generation || !sent.upstreamCompleted) {
+      return settleReceipt(sent, this.delivered === true);
+    }
+    // The winning receipt still belongs to the bounded lease table. Abort, expiry, or eviction
+    // releases this wait even if nobody ever reads or cancels the client stream.
+    return new Promise(resolve => {
+      this.waiting = completed => { sent.onRelease = undefined; resolve(settleReceipt(sent, completed)); };
+      sent.onRelease = () => this.finish(false);
+    });
+  }
+}
+
+export function settleOutboundPrefix(attempt: object): OutboundPrefixResult | undefined;
+export function settleOutboundPrefix(attempt: object, delivery: OutboundPrefixDelivery | undefined): OutboundPrefixResult | Promise<OutboundPrefixResult> | undefined;
+export function settleOutboundPrefix(attempt: object, delivery?: OutboundPrefixDelivery) {
   const sent = pending.get(attempt);
   if (!sent) return undefined;
+  pending.delete(attempt); // The finalizer can discard every other send without discarding this winner.
+  return delivery ? delivery.settle(sent) : settleReceipt(sent, true);
+}
+
+/** Only a comparable, confirmed physical winner installs or refreshes committed history. */
+function settleReceipt(sent: Receipt, delivered: boolean): OutboundPrefixResult {
   const { transcript, generation, fingerprint } = sent;
-  const valid = sent.upstreamCompleted && !sent.released && !generation?.retired && sent.expires !== undefined && performance.now() < sent.expires;
-  discardOutboundPrefix(attempt);
+  const valid = delivered && sent.upstreamCompleted && !sent.released && !generation?.retired && sent.expires !== undefined && performance.now() < sent.expires;
+  releaseOutboundPrefix(sent);
   if (sent.truncated) return { ...(sent.inspectedItems === undefined ? {} : { items: sent.inspectedItems }), verdict: "truncated" };
   if (!valid || !generation || !transcript || !fingerprint || sent.sequence <= generation.confirmed) {
     return fingerprint ? { items: fingerprint.items, verdict: "uncomparable" } : { verdict: "uncomparable" };

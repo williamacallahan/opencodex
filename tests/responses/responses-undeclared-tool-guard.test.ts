@@ -1090,7 +1090,7 @@ describe("a refused turn does not become continuation state", () => {
     // a `response.completed` carrying an EMPTY output. The client sees `response.failed`, the
     // terminal check sees nothing undeclared, and the refused turn would enter continuation state.
     const responseId = "resp_stream_refused";
-    const client = Promise.withResolvers<string>(), log: RequestLogContext = { model: "", provider: "" };
+    const origin = Promise.withResolvers<string>(), log: RequestLogContext = { model: "", provider: "" };
     const sse = [
       `data: ${JSON.stringify({ type: "response.created", response: { id: responseId, status: "in_progress" } })}\n\n`,
       `data: ${JSON.stringify({
@@ -1118,7 +1118,7 @@ describe("a refused turn does not become continuation state", () => {
           input: [{ role: "user", content: [{ type: "input_text", text: "edit the file" }] }],
           tools: declaredTools,
         }),
-      }), config, log, { replayPrincipal: { clientPrincipalId: "fixture" }, onNativePassthroughTerminal: status => client.resolve(status) });
+      }), config, log, { replayPrincipal: { clientPrincipalId: "fixture" }, onNativePassthroughTerminal: status => origin.resolve(status) });
     } finally {
       globalThis.fetch = savedFetch; setRelayPlatformForTests(undefined);
     }
@@ -1126,8 +1126,8 @@ describe("a refused turn does not become continuation state", () => {
     // Drain so the inspection side observes the whole stream before we assert on its effect.
     const clientStream = await response.text();
     expect(clientStream).toContain("response.failed");
-    expect(await client.promise).toBe("failed");
-    expect(settleOutboundPrefix(log.activeAttempt!)?.verdict).not.toBe("first");
+    expect(await origin.promise).toBe("completed");
+    expect((await settleOutboundPrefix(log.activeAttempt!, log.outboundPrefixDelivery))?.verdict).toBe("uncomparable");
 
     // Nothing to inherit: the follow-up keeps only its own single input item.
     expect(expandedInputLength(responseId)).toBe(1);
