@@ -148,7 +148,7 @@ function releaseSingleProcessBareRunLock(): void {
 // is primary; the process hook retries only an already-drained root. Setup failures
 // leave an ownership-marked root for stale recovery rather than blocking on child handles.
 // Load cleanup dependencies only AFTER home isolation, guard arming, and run-lock admission.
-const { createTestSandboxCleanup } = await import("./helpers/test-sandbox-cleanup");
+const { SANDBOX_CLEANUP_HOOK_MS, SANDBOX_PRODUCER_DRAIN_MS, createTestSandboxCleanup } = await import("./helpers/test-sandbox-cleanup");
 const { flushWindowsSecretAclReapsBeforeRemoval, windowsSecretAclReapPendingAtOrBelow } =
   await import("../src/lib/windows-secret-acl");
 // Resolve cleanup owners during protected setup, not for the first time inside a timed
@@ -160,7 +160,7 @@ const cleanup = createTestSandboxCleanup({
   drainProducers: async () => {
     // Bounded: a task that never settles must not hang the worker. Throwing skips removal,
     // so the root stays for ownership-checked stale recovery and the labels are reported.
-    const { settled, pending } = await settleBackgroundWork({ timeoutMs: 15_000 });
+    const { settled, pending } = await settleBackgroundWork({ timeoutMs: SANDBOX_PRODUCER_DRAIN_MS });
     if (!settled) throw new Error(`[test] background work never settled before final cleanup: ${pending.join(", ")}`);
     await flushNativeMainStartupReleases();
     await flushConfigDirHardeningForTests();
@@ -171,10 +171,11 @@ const cleanup = createTestSandboxCleanup({
   hasPendingReaps: () => windowsSecretAclReapPendingAtOrBelow(isolated.root),
   remove: () => isolated.cleanup(),
 });
+// The sequential waits (producers, quota join, reaps) exceed Bun's default hook budget, so the hook names its own.
 afterAll(async () => {
   await cleanup.afterAll();
   releaseSingleProcessBareRunLock();
-});
+}, SANDBOX_CLEANUP_HOOK_MS);
 process.on("exit", () => {
   cleanup.onExit();
   releaseSingleProcessBareRunLock();

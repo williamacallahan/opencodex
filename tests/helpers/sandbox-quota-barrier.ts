@@ -1,7 +1,7 @@
 import { flushQuotaPersistence, settleQuotaPersistenceForTests } from "../../src/codex/quota";
 import { quotaFixtureUndrainedReason } from "./quota-fixture-drain";
 
-export const SANDBOX_QUOTA_JOIN_MS = 5_000;
+import { SANDBOX_QUOTA_JOIN_MS } from "./test-sandbox-cleanup";
 
 /**
  * Whether no quota write can still land in the sandbox. A fixture that kept its directories because its

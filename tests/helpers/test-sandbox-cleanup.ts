@@ -1,3 +1,10 @@
+/** The waits of the final cleanup, in the order it takes them: producers, quota persistence, then the ACL reaps. */
+export const SANDBOX_PRODUCER_DRAIN_MS = 15_000;
+export const SANDBOX_QUOTA_JOIN_MS = 5_000;
+export const SANDBOX_REAP_WAIT_MS = 10_000;
+/** The final `afterAll` budget: every sequential wait above, plus a margin for removal itself. Bun's default hook budget is shorter. */
+export const SANDBOX_CLEANUP_HOOK_MS = SANDBOX_PRODUCER_DRAIN_MS + SANDBOX_QUOTA_JOIN_MS + SANDBOX_REAP_WAIT_MS + 5_000;
+
 /** Keep removal behind producer settlement and actual handle release, not a caller timeout. */
 export function createTestSandboxCleanup(options: {
   drainProducers(): Promise<void>;

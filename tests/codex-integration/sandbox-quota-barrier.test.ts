@@ -12,7 +12,9 @@ import { setAccountQuotaFromParsed } from "../../src/codex/quota";
 import { markQuotaFixtureUndrained, resetQuotaFixtureDrainForTests } from "../helpers/quota-fixture-drain";
 import { QUOTA_TEARDOWN_HOOK_MS, teardownQuotaFixture } from "../helpers/quota-settlement";
 import { quotaPersistenceSettledForSandbox } from "../helpers/sandbox-quota-barrier";
-import { createTestSandboxCleanup } from "../helpers/test-sandbox-cleanup";
+import {
+  SANDBOX_CLEANUP_HOOK_MS, SANDBOX_PRODUCER_DRAIN_MS, SANDBOX_QUOTA_JOIN_MS, SANDBOX_REAP_WAIT_MS, createTestSandboxCleanup,
+} from "../helpers/test-sandbox-cleanup";
 
 const previousHome = process.env.OPENCODEX_HOME;
 let home: string;
@@ -92,4 +94,12 @@ test("the preload's sandbox cleanup is wired to the barrier", () => {
   const source = readFileSync(join(import.meta.dir, "..", "preload.ts"), "utf8");
   expect(source).toContain("quotaPersistenceSettled");
   expect(source).toContain("quotaPersistenceSettledForSandbox");
+});
+
+test("the preload's final afterAll names a budget that covers its sequential waits", () => {
+  expect(SANDBOX_CLEANUP_HOOK_MS).toBeGreaterThanOrEqual(SANDBOX_PRODUCER_DRAIN_MS + SANDBOX_QUOTA_JOIN_MS + SANDBOX_REAP_WAIT_MS);
+  expect(SANDBOX_QUOTA_JOIN_MS).toBeGreaterThan(0);
+  const source = readFileSync(join(import.meta.dir, "..", "preload.ts"), "utf8");
+  expect(source).toMatch(/afterAll\(async \(\) => \{\s*await cleanup\.afterAll\(\);[\s\S]*?\}, SANDBOX_CLEANUP_HOOK_MS\);/);
+  expect(source).toContain("timeoutMs: SANDBOX_PRODUCER_DRAIN_MS");
 });
