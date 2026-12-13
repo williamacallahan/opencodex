@@ -15,7 +15,9 @@ import { settleBackgroundWork } from "../../src/lib/background-work";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, saveConfig } from "../../src/config";
-import { startServer } from "../../src/server";
+import { createServerTracker } from "../helpers/leftover-servers";
+import { managementHeaders } from "../helpers/management-auth";
+import { currentServerFixtureConfig } from "../helpers/current-server-fixture-config";
 import { handleResponses } from "../../src/server/responses/core";
 import { currentAdvisoryTurnStateKey, resetTurnStateHandlesForTests, TURN_STATE_MISMATCH_NOTICE, withAdvisoryTurnStateKey } from "../../src/server/turn-state-handles";
 import type { OcxConfig } from "../../src/types";
@@ -24,6 +26,7 @@ import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspec
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
+const { startServer, stopLeftoverServers } = createServerTracker();
 const inspectNativeCodexOwnership = ownedServiceHomeInspection("turn-state handle e2e fixture");
 
 /**
@@ -34,7 +37,7 @@ const inspectNativeCodexOwnership = ownedServiceHomeInspection("turn-state handl
  */
 
 type Listener = (event: unknown) => void;
-const sentFrames: Array<Record<string, unknown>> = [];
+const sentTurns: Array<{ frame: Record<string, unknown>; accountId?: string }> = [];
 let nextUpgradeTurnState: string | undefined;
 let suppressMetadataTurnState = false;
 let nextWsMode: "normal" | "error_frame" | "response_failed" = "normal";
@@ -50,7 +53,10 @@ function turnInputText(frame: Record<string, unknown>): string | undefined {
 class FakeCodexSocket {
   readyState = 0;
   private readonly listeners = new Map<string, Listener[]>();
-  constructor(_url: string, _options?: unknown) {
+  private readonly accountId: string | undefined;
+  constructor(options: unknown) {
+    const id = isPlainObject(options) && isPlainObject(options.headers) ? options.headers["chatgpt-account-id"] : undefined;
+    this.accountId = typeof id === "string" ? id : undefined;
     const upgradeTurnState = nextUpgradeTurnState;
     queueMicrotask(() => {
       if (upgradeTurnState !== undefined) {
@@ -71,8 +77,8 @@ class FakeCodexSocket {
   }
   send(data: string) {
     const frame = JSON.parse(data) as Record<string, unknown>;
-    sentFrames.push(frame);
-    const id = `resp_${sentFrames.length}`;
+    sentTurns.push({ frame, accountId: this.accountId });
+    const id = `resp_${sentTurns.length}`;
     const mode = nextWsMode;
     queueMicrotask(() => {
       const text = turnInputText(frame);
@@ -102,6 +108,7 @@ class FakeCodexSocket {
   unref() {}
 }
 
+let originalFetch: typeof globalThis.fetch;
 const RealWebSocket = globalThis.WebSocket;
 const PROXY_ENV_KEYS = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"] as const;
 const savedEnv: Record<string, string | undefined> = {};
@@ -114,11 +121,9 @@ const EXPECTED_LOGS = [
   /^\[opencodex\] level=info event=prompt_cache\.outcome /,
   /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ /,
   /^\[local-control\] socket path is too long; /,
-  /^\[upstream-retry\] transient \d+ \(chatgpt\.com\) — retrying \(\d+\/\d+\)$/,
   /^\[opencodex\] turn_state_binding_mismatch: a turn-state handle was not forwarded$/,
   // The fixture stores no Pool account, so a request can fall back to the caller's own credential and say so.
   /^\[codex\] Pool used caller-owned main credential: no selectable stored account\.$/,
-  /^\[openai-provider-migration\] Preserved rollback snapshot at /,
   /^Codex affinity persistence unavailable; continuing in memory\.$/,
 ];
 afterEach(() => { expect(unexpectedLines([...logs.lines("log"), ...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], EXPECTED_LOGS)).toEqual([]); });
@@ -127,9 +132,10 @@ const bearer = `Bearer ${fakeChatGptJwt({ chatgpt_account_id: "turn-state-fixtur
 beforeEach(() => {
   for (const key of [...PROXY_ENV_KEYS, "OPENCODEX_HOME"]) savedEnv[key] = process.env[key];
   for (const key of PROXY_ENV_KEYS) delete process.env[key];
+  originalFetch = globalThis.fetch;
   home = mkdtempSync(join(tmpdir(), "ocx-turn-state-e2e-"));
   process.env.OPENCODEX_HOME = home;
-  sentFrames.length = 0;
+  sentTurns.length = 0;
   nextUpgradeTurnState = undefined;
   suppressMetadataTurnState = false;
   nextWsMode = "normal";
@@ -140,7 +146,7 @@ beforeEach(() => {
   // Only the ChatGPT Codex upstream socket is faked; the test's own client sockets are real.
   globalThis.WebSocket = new Proxy(RealWebSocket, {
     construct(target, args) {
-      return String(args[0]).startsWith("wss://chatgpt.com/") ? new FakeCodexSocket(String(args[0]), args[1]) : Reflect.construct(target, args);
+      return String(args[0]).startsWith("wss://chatgpt.com/") ? new FakeCodexSocket(args[1]) : Reflect.construct(target, args);
     },
   });
   saveFixtureConfig();
@@ -148,26 +154,32 @@ beforeEach(() => {
 
 /** A loopback proxy admits every local caller as one session; a public bind admits each key as its own caller. */
 function saveFixtureConfig(hostname?: string): void {
-  saveConfig({
+  saveConfig(currentServerFixtureConfig({
     port: 0, defaultProvider: "openai", websockets: true, ...(hostname ? { hostname } : {}),
     apiKeys: [
       { id: "caller-a", name: "caller a", key: KEYS.a, createdAt: "2026-11-03T00:00:00.000Z" },
       { id: "caller-b", name: "caller b", key: KEYS.b, createdAt: "2026-11-03T00:00:00.000Z" },
     ],
     providers: { openai: { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", authMode: "forward" } },
-  } as unknown as OcxConfig);
+  }));
 }
 
 afterEach(async () => {
-  await settleBackgroundWork();
-  clearCodexQuotaPrimeState();
-  resetPoolQuotaAttemptsForTests();
-  clearAccountQuota();
-  globalThis.WebSocket = RealWebSocket;
-  for (const [key, value] of Object.entries(savedEnv)) {
-    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  try {
+    await stopLeftoverServers();
+    await settleBackgroundWork();
+    clearThreadAccountMap();
+    clearCodexQuotaPrimeState();
+    resetPoolQuotaAttemptsForTests();
+    clearAccountQuota();
+    removeTreeWithRetry(home);
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.WebSocket = RealWebSocket;
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
   }
-  removeTreeWithRetry(home);
 });
 
 /** One HTTP turn; returns the turn-state value the client received. */
@@ -214,7 +226,40 @@ async function wsTurns(server: { url: URL }, caller: keyof typeof KEYS, turns: A
   return handles;
 }
 
-const forwardedTurnState = (index: number) => (sentFrames[index]?.client_metadata as Record<string, unknown> | undefined)?.["x-codex-turn-state"];
+const forwardedTurnState = (index: number) => (sentTurns[index]?.frame.client_metadata as Record<string, unknown> | undefined)?.["x-codex-turn-state"];
+
+function configureAdvisoryPool(transport: "websocket" | "http"): OcxConfig {
+  const config = loadConfig();
+  config.activeCodexAccountId = "seat-a";
+  config.activeCodexAccountPinned = "seat-a";
+  const seats = transport === "websocket" ? ["a", "b"] : ["a"];
+  config.codexAccounts = seats.map(seat => ({ id: `seat-${seat}`, email: `${seat}@example.com`, isMain: false }));
+  config.claudeCode = { ...config.claudeCode, modelMap: { "claude-sonnet-4-6": "openai/gpt-5.5" } };
+  config.websockets = transport === "websocket";
+  config.providers.openai = { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex",
+    authMode: "forward", codexAccountMode: "pool", models: ["gpt-5.5"], upstreamWebsocket: config.websockets };
+  saveConfig(config);
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  for (const seat of seats) {
+    const chatgptAccountId = `acct-${seat}`;
+    saveCodexAccountCredential(`seat-${seat}`, { accessToken: fakeChatGptJwt({ chatgpt_account_id: chatgptAccountId, exp }),
+      refreshToken: `r${seat}`, expiresAt: exp * 1000, chatgptAccountId });
+  }
+  return config;
+}
+
+/** Only the upstream is simulated. Quota reads and successful turns are not transient failures. */
+function installPoolUpstream(respondToHttpTurn?: (request: Request) => Response): void {
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.protocol === "http:" && ["127.0.0.1", "localhost", "0.0.0.0", "[::1]"].includes(url.hostname)) return originalFetch(input, init);
+    if (url.href === "https://chatgpt.com/backend-api/wham/usage") {
+      return Response.json({ rate_limit: { allowed: true, primary_window: { used_percent: 0, limit_window_seconds: 18_000 } } });
+    }
+    if (respondToHttpTurn && url.href === "https://chatgpt.com/backend-api/codex/responses") return respondToHttpTurn(new Request(input, init));
+    throw new Error(`Unexpected upstream request: ${url.origin}${url.pathname}`);
+  }, { preconnect() {} });
+}
 
 describe("a turn-state handle obtained from an upstream response is redeemed on the next request", () => {
   test("HTTP: the handle in the response header maps back to the upstream token", async () => {
@@ -222,11 +267,11 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
     try {
       const handle = await httpTurn(server, "a", "first");
       // Non-vacuous: the upstream answered and the client received a handle, not the token.
-      expect(sentFrames).toHaveLength(1);
+      expect(sentTurns).toHaveLength(1);
       expect(handle).toMatch(/^ocx-ts-[0-9a-f]{32}$/);
       expect(handle).not.toContain("upstream-turn");
       await httpTurn(server, "a", "second", handle!);
-      expect(sentFrames).toHaveLength(2);
+      expect(sentTurns).toHaveLength(2);
       expect(forwardedTurnState(1)).toBe("upstream-turn-first");
     } finally { await server.stop(true); }
   });
@@ -316,7 +361,7 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       await wsTurns(server2, "a", [{ input: "ws-second", turnState: wsHandle }]);
       expect(forwardedTurnState(3)).toBe("upstream-turn-ws-first");
       await httpTurn(server2, "b", "cross-caller", httpHandle!, { expectedStatus: 409 });
-      expect(sentFrames).toHaveLength(4);
+      expect(sentTurns).toHaveLength(4);
       expect(forwardedTurnState(4)).toBeUndefined();
     } finally {
       await server2.stop(true);
@@ -358,7 +403,7 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
         turnStateDb.close();
       }
       await httpTurn(server2, "a", "after-crash", handle!, { expectedStatus: 409 });
-      expect(sentFrames).toHaveLength(1);
+      expect(sentTurns).toHaveLength(1);
       expect(forwardedTurnState(1)).toBeUndefined();
     } finally {
       await server2.stop(true);
@@ -399,10 +444,10 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
     const server = startServer(0, { inspectNativeCodexOwnership });
     try {
       const [first] = await wsTurns(server, "a", [{ input: "first" }]);
-      expect(sentFrames).toHaveLength(1);
+      expect(sentTurns).toHaveLength(1);
       expect(first).toMatch(/^ocx-ts-[0-9a-f]{32}$/);
       await wsTurns(server, "a", [{ input: "second", turnState: first }]);
-      expect(sentFrames).toHaveLength(2);
+      expect(sentTurns).toHaveLength(2);
       expect(forwardedTurnState(1)).toBe("upstream-turn-first");
     } finally { await server.stop(true); }
   });
@@ -423,7 +468,7 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
 
     try {
       const [handleA, handleB] = await Promise.all([httpTurn(server, "a", "turn-a"), httpTurn(server, "b", "turn-b")]);
-      expect(sentFrames).toHaveLength(2);
+      expect(sentTurns).toHaveLength(2);
       expect(handleA).toMatch(/^ocx-ts-[0-9a-f]{32}$/);
       expect(handleB).toMatch(/^ocx-ts-[0-9a-f]{32}$/);
       expect(handleA).not.toBe(handleB);
@@ -433,8 +478,8 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
         httpTurn(server, "b", "next-b", handleB!),
         httpTurn(server, "b", "foreign-handle", handleA!, { expectedStatus: direct ? 200 : 409 }),
       ]);
-      expect(sentFrames).toHaveLength(direct ? 5 : 4);
-      const byInput = new Map(sentFrames.map(frame => [turnInputText(frame), (frame.client_metadata as Record<string, unknown> | undefined)?.["x-codex-turn-state"]]));
+      expect(sentTurns).toHaveLength(direct ? 5 : 4);
+      const byInput = new Map(sentTurns.map(({ frame }) => [turnInputText(frame), (frame.client_metadata as Record<string, unknown> | undefined)?.["x-codex-turn-state"]]));
       expect(byInput.get("next-a")).toBe("upstream-turn-turn-a");
       expect(byInput.get("next-b")).toBe("upstream-turn-turn-b");
       expect(byInput.has("foreign-handle")).toBe(direct);
@@ -445,34 +490,9 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
     }
   });
 
-  test("translated Claude /v1/messages retains WS 101 and HTTP x-codex-turn-state per session, misses silently across accounts, and leaves native /v1/responses untouched", async () => {
-    const exp = Math.floor(Date.now() / 1000) + 3600;
-    const poolCfg = loadConfig();
-    poolCfg.codexRoutingStrategy = "manual";
-    poolCfg.activeCodexAccountId = "seat-a";
-    poolCfg.codexAccounts = [
-      { id: "seat-a", email: "a@example.com", logLabel: "pa11111", addedAt: "2026-11-01T00:00:00.000Z" },
-      { id: "seat-b", email: "b@example.com", logLabel: "pb22222", addedAt: "2026-11-01T00:00:00.000Z" },
-    ];
-    poolCfg.claudeCode = { ...(poolCfg.claudeCode ?? {}), modelMap: { "claude-sonnet-4-6": "openai/gpt-5.5" } };
-    poolCfg.providers.openai = { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", authMode: "forward", codexAccountMode: "pool", models: ["gpt-5.5"] };
-    saveConfig(poolCfg);
-    saveCodexAccountCredential("seat-a", {
-      accessToken: fakeChatGptJwt({ chatgpt_account_id: "acct-a", exp }), refreshToken: "ra", expiresAt: exp * 1000, chatgptAccountId: "acct-a",
-    });
-    saveCodexAccountCredential("seat-b", {
-      accessToken: fakeChatGptJwt({ chatgpt_account_id: "acct-b", exp }), refreshToken: "rb", expiresAt: exp * 1000, chatgptAccountId: "acct-b",
-    });
-    clearThreadAccountMap();
-    const prevAdminToken = process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
-    process.env.OPENCODEX_ADMIN_AUTH_TOKEN = "turn-state-test-admin";
-    const originalFetch = globalThis.fetch;
-    // Keep startup pool quota priming from hitting live OpenAI/ChatGPT endpoints or spilling across sub-phases.
-    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const target = String(input instanceof Request ? input.url : input);
-      if (target.startsWith("http://")) return originalFetch(input, init);
-      return new Response("unexpected external fetch in turn-state ws fixture", { status: 503 });
-    }, { preconnect() {} });
+  test("translated Claude WebSocket turns retain the handshake token per session, miss silently across accounts, and leave native turns untouched", async () => {
+    configureAdvisoryPool("websocket");
+    installPoolUpstream();
     const server = startServer(0, { inspectNativeCodexOwnership });
     const claudePost = (text: string, sessionId = "claude-sess-1") => originalFetch(new URL("/v1/messages", server.url), {
       method: "POST",
@@ -492,6 +512,7 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       const first = await claudePost("claude-turn-1");
       expect(first.status).toBe(200);
       await first.text();
+      expect(sentTurns[0]?.accountId).toBe("acct-a");
       expect(forwardedTurnState(0)).toBeUndefined();
 
       // Turn 2 on the same session and account echoes the retained token; per-response metadata refreshes it.
@@ -526,151 +547,30 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       // Switching the outbound account on the same translated session misses silently without turn_state_binding_mismatch.
       const pauseResponse = await fetch(new URL("/api/codex-auth/accounts/pause", server.url), {
         method: "PUT",
-        headers: {
-          "content-type": "application/json",
-          origin: server.url.origin,
-          authorization: "Bearer turn-state-test-admin",
-        },
+        headers: managementHeaders({ "content-type": "application/json", origin: server.url.origin }),
         body: JSON.stringify({ id: "seat-a", paused: true }),
       });
       expect(pauseResponse.status, await pauseResponse.text()).toBe(200);
       const moved = await claudePost("claude-turn-moved");
       expect(moved.status).toBe(200);
       await moved.text();
+      expect(sentTurns[6]?.accountId).toBe("acct-b");
       expect(forwardedTurnState(6)).toBeUndefined();
       expect(logs.lines("warn")).not.toContain(TURN_STATE_MISMATCH_NOTICE);
-
-      // Internal decision calls never inherit a parent translated session's advisory key.
-      let seenInsideDecision: string | undefined = "not-cleared";
-      await withAdvisoryTurnStateKey("parent-advisory", async () => {
-        await handleResponses(new Request(new URL("/v1/responses", server.url), {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ model: "gpt-5.5", input: "check" }),
-        }), poolCfg, { model: "", provider: "" }, {
-          inboundWire: "anthropic",
-          internalDecisionCall: true,
-          preParsedBody: { model: "gpt-5.5", input: "check" },
-          onRequestBodyRead: () => { seenInsideDecision = currentAdvisoryTurnStateKey(); },
-        }).catch(() => undefined);
-      });
-      expect(seenInsideDecision).toBeUndefined();
-    } finally {
-      if (prevAdminToken === undefined) delete process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
-      else process.env.OPENCODEX_ADMIN_AUTH_TOKEN = prevAdminToken;
-      clearThreadAccountMap();
-      await server.stop(true);
-      await settleBackgroundWork();
-      clearCodexQuotaPrimeState();
-      resetPoolQuotaAttemptsForTests();
-      clearAccountQuota();
-      globalThis.fetch = originalFetch;
-    }
-
-    // HTTP SSE transport fallback/response headers also retain and replay x-codex-turn-state.
-    saveFixtureConfig();
-    const httpCfg = loadConfig();
-    httpCfg.websockets = false;
-    httpCfg.codexRoutingStrategy = "manual";
-    httpCfg.activeCodexAccountId = "seat-a";
-    httpCfg.codexAccounts = [
-      { id: "seat-a", email: "a@example.com", logLabel: "pa11111", addedAt: "2026-11-01T00:00:00.000Z" },
-    ];
-    httpCfg.claudeCode = { ...(httpCfg.claudeCode ?? {}), modelMap: { "claude-sonnet-4-6": "openai/gpt-5.5" } };
-    httpCfg.providers.openai = {
-      adapter: "openai-responses",
-      baseUrl: "https://chatgpt.com/backend-api/codex",
-      authMode: "forward",
-      codexAccountMode: "pool",
-      models: ["gpt-5.5"],
-      upstreamWebsocket: false,
-    };
-    saveConfig(httpCfg);
-    globalThis.WebSocket = RealWebSocket;
-    const seenHeaders: Array<{ url: string; turnState: string | null }> = [];
-    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const target = String(input instanceof Request ? input.url : input);
-      if (target.startsWith("http://")) return originalFetch(input, init);
-      if (target !== "https://chatgpt.com/backend-api/codex/responses") {
-        return new Response("unexpected external fetch in turn-state http fixture", { status: 503 });
-      }
-      const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
-      seenHeaders.push({ url: target, turnState: headers.get("x-codex-turn-state") });
-      const sse = [
-        'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_http","object":"response","status":"in_progress","output":[]}}\n\n',
-        'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_http","object":"response","model":"gpt-5.5","status":"completed","output":[]}}\n\n',
-      ].join("");
-      return new Response(sse, { headers: { "content-type": "text/event-stream", "x-codex-turn-state": `http-ts-${seenHeaders.length}` } });
-    }, { preconnect() {} });
-    const httpServer = startServer(0, { inspectNativeCodexOwnership });
-    try {
-      const postHttp = (content: string) => originalFetch(new URL("/v1/messages", httpServer.url), {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-api-key": KEYS.a, "x-opencodex-api-key": KEYS.a, "session-id": "claude-http-1" },
-        body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 64, stream: true, messages: [{ role: "user", content }] }),
-      });
-      const r1 = await postHttp("first");
-      expect(r1.status).toBe(200);
-      await r1.text();
-      const r2 = await postHttp("second");
-      expect(r2.status).toBe(200);
-      await r2.text();
-      expect(seenHeaders).toEqual([
-        { url: "https://chatgpt.com/backend-api/codex/responses", turnState: null },
-        { url: "https://chatgpt.com/backend-api/codex/responses", turnState: "http-ts-1" },
-      ]);
-    } finally {
-      clearThreadAccountMap();
-      await httpServer.stop(true);
-      await settleBackgroundWork();
-      globalThis.fetch = originalFetch;
-    }
+    } finally { await server.stop(true); }
   });
 
-  test("clean restart preserves advisory turn-state tokens encrypted at rest", async () => {
-    saveFixtureConfig();
-    const exp = Math.floor(Date.now() / 1000) + 3600;
-    const httpCfg = loadConfig();
-    httpCfg.websockets = false;
-    httpCfg.codexRoutingStrategy = "manual";
-    httpCfg.activeCodexAccountId = "seat-a";
-    httpCfg.codexAccounts = [
-      { id: "seat-a", email: "a@example.com", logLabel: "pa11111", addedAt: "2026-11-01T00:00:00.000Z" },
-    ];
-    httpCfg.claudeCode = { ...(httpCfg.claudeCode ?? {}), modelMap: { "claude-sonnet-4-6": "openai/gpt-5.5" } };
-    httpCfg.providers.openai = {
-      adapter: "openai-responses",
-      baseUrl: "https://chatgpt.com/backend-api/codex",
-      authMode: "forward",
-      codexAccountMode: "pool",
-      models: ["gpt-5.5"],
-      upstreamWebsocket: false,
-    };
-    saveConfig(httpCfg);
-    saveCodexAccountCredential("seat-a", {
-      accessToken: fakeChatGptJwt({ chatgpt_account_id: "acct-a", exp }),
-      refreshToken: "ra",
-      expiresAt: exp * 1000,
-      chatgptAccountId: "acct-a",
-    });
-    clearThreadAccountMap();
-    globalThis.WebSocket = RealWebSocket;
-    const originalFetch = globalThis.fetch;
+  test("translated Claude HTTP turns retain response headers before and after a clean restart, encrypted at rest", async () => {
+    const config = configureAdvisoryPool("http");
     const seenHeaders: Array<{ url: string; turnState: string | null }> = [];
-    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const target = String(input instanceof Request ? input.url : input);
-      if (target.startsWith("http://")) return originalFetch(input, init);
-      if (target !== "https://chatgpt.com/backend-api/codex/responses") {
-        return new Response("unexpected external fetch in advisory restart fixture", { status: 503 });
-      }
-      const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
-      seenHeaders.push({ url: target, turnState: headers.get("x-codex-turn-state") });
+    installPoolUpstream(request => {
+      seenHeaders.push({ url: request.url, turnState: request.headers.get("x-codex-turn-state") });
       const sse = [
         'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_adv","object":"response","status":"in_progress","output":[]}}\n\n',
         'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_adv","object":"response","model":"gpt-5.5","status":"completed","output":[]}}\n\n',
       ].join("");
       return new Response(sse, { headers: { "content-type": "text/event-stream", "x-codex-turn-state": `advisory-secret-${seenHeaders.length}` } });
-    }, { preconnect() {} });
+    });
     const postHttp = async (server: { url: URL }, content: string) => {
       const res = await originalFetch(new URL("/v1/messages", server.url), {
         method: "POST",
@@ -680,38 +580,49 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       expect(res.status).toBe(200);
       await res.text();
     };
+    const server1 = startServer(0, { inspectNativeCodexOwnership });
     try {
-      const server1 = startServer(0, { inspectNativeCodexOwnership });
-      try {
-        await postHttp(server1, "first");
-      } finally {
-        await server1.stop(true);
-      }
-      const turnStateDbPath = join(home, "codex-turn-state.sqlite");
-      expect(existsSync(turnStateDbPath)).toBe(true);
-      const rawBytes = Buffer.concat([
-        readFileSync(turnStateDbPath),
-        ...(existsSync(`${turnStateDbPath}-wal`) ? [readFileSync(`${turnStateDbPath}-wal`)] : []),
-      ]);
-      expect(rawBytes.includes(Buffer.from("advisory-secret-1"))).toBe(false);
-      resetTurnStateHandlesForTests();
-      const server2 = startServer(0, { inspectNativeCodexOwnership });
-      try {
-        await postHttp(server2, "second");
-      } finally {
-        await server2.stop(true);
-      }
-      expect(seenHeaders).toEqual([
-        { url: "https://chatgpt.com/backend-api/codex/responses", turnState: null },
-        { url: "https://chatgpt.com/backend-api/codex/responses", turnState: "advisory-secret-1" },
-      ]);
+      await postHttp(server1, "first");
+      await postHttp(server1, "second");
     } finally {
-      clearThreadAccountMap();
-      await settleBackgroundWork();
-      clearCodexQuotaPrimeState();
-      resetPoolQuotaAttemptsForTests();
-      clearAccountQuota();
-      globalThis.fetch = originalFetch;
+      await server1.stop(true);
     }
+    const turnStateDbPath = join(home, "codex-turn-state.sqlite");
+    expect(existsSync(turnStateDbPath)).toBe(true);
+    const rawBytes = Buffer.concat([
+      readFileSync(turnStateDbPath),
+      ...(existsSync(`${turnStateDbPath}-wal`) ? [readFileSync(`${turnStateDbPath}-wal`)] : []),
+    ]);
+    expect(rawBytes.includes(Buffer.from("advisory-secret-1"))).toBe(false);
+    expect(rawBytes.includes(Buffer.from("advisory-secret-2"))).toBe(false);
+    resetTurnStateHandlesForTests();
+    const server2 = startServer(0, { inspectNativeCodexOwnership });
+    try {
+      await postHttp(server2, "third");
+      // Internal decision calls never inherit a parent translated session's advisory key.
+      let seenInsideDecision: string | undefined = "not-cleared";
+      await withAdvisoryTurnStateKey("parent-advisory", async () => {
+        const response = await handleResponses(new Request(new URL("/v1/responses", server2.url), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model: "gpt-5.5", input: "check" }),
+        }), config, { model: "", provider: "" }, {
+          inboundWire: "anthropic",
+          internalDecisionCall: true,
+          preParsedBody: { model: "gpt-5.5", input: "check" },
+          onRequestBodyRead: () => { seenInsideDecision = currentAdvisoryTurnStateKey(); },
+        });
+        expect(response.status, await response.text()).toBe(200);
+      });
+      expect(seenInsideDecision).toBeUndefined();
+    } finally {
+      await server2.stop(true);
+    }
+    expect(seenHeaders).toEqual([
+      { url: "https://chatgpt.com/backend-api/codex/responses", turnState: null },
+      { url: "https://chatgpt.com/backend-api/codex/responses", turnState: "advisory-secret-1" },
+      { url: "https://chatgpt.com/backend-api/codex/responses", turnState: "advisory-secret-2" },
+      { url: "https://chatgpt.com/backend-api/codex/responses", turnState: null },
+    ]);
   });
 });

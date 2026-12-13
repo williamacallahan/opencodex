@@ -19,8 +19,7 @@ export function createServerTracker() {
     Object.defineProperty(server, "stop", {
       configurable: true,
       value: (closeActiveConnections?: boolean): Promise<void> => {
-        live.delete(server);
-        return stopping ??= Promise.resolve(stop(closeActiveConnections));
+        return stopping ??= Promise.resolve(stop(closeActiveConnections)).then(() => { live.delete(server); });
       },
     });
     return server;
