@@ -182,6 +182,7 @@ export async function codexWsUpstreamFetch(
   preOutputRefusalHold?: CodexWsPreOutputRefusalHold,
   onContinuationDispatch?: (frame: { body: Record<string, unknown>; text: string }) => void,
   configuredHeaders?: Record<string, string>,
+  onAcceptedFrame?: (text: string, successor: boolean) => (() => void) | undefined,
 ): Promise<Response> {
   const prepared = prepareCodexWsRequest(url, init);
   if (!prepared) return sseFallback(url, prepareCodexHttpInit(url, init));
@@ -290,6 +291,7 @@ export async function codexWsUpstreamFetch(
       onPhysicalDispatch?.(sentText);
     },
     onContinuationDispatch,
+    onAcceptedFrame,
     preOutputRefusalHold,
     bunVersion: typeof runtime === "string" ? runtime : runtime.version,
     metadataContext: {

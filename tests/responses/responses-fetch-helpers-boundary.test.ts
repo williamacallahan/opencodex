@@ -1,8 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
+import { API } from "typescript/unstable/async";
+import { createVirtualFileSystem } from "typescript/unstable/fs";
+import { isCallExpression, isStringLiteral, SyntaxKind, type Node } from "typescript/unstable/ast";
 import { fetchWithHeaderTimeout, physicalSendCommitInit, physicalSendIntegrityInit, providerFetch, sendWithConnectionPolicy, storedPoolReplayDispatchNotifier } from "../../src/server/responses/fetch-helpers";
 import { repoRoot as resolveRepoRoot } from "../helpers/repo-root";
 import { createPhysicalSendReporter, createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
@@ -201,58 +203,51 @@ interface RuntimeImportScan {
 
 const importTranspiler = new Bun.Transpiler({ loader: "ts" });
 
-// Tokens after which a `/` divides; anywhere else it opens a regular expression literal.
-const VALUE_END = new Set<SyntaxKind>([
-  SyntaxKind.Identifier, SyntaxKind.PrivateIdentifier, SyntaxKind.NumericLiteral, SyntaxKind.BigIntLiteral,
-  SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral, SyntaxKind.TemplateTail,
-  SyntaxKind.RegularExpressionLiteral, SyntaxKind.CloseParenToken, SyntaxKind.CloseBracketToken,
-  SyntaxKind.ThisKeyword, SyntaxKind.SuperKeyword, SyntaxKind.TrueKeyword, SyntaxKind.FalseKeyword,
-  SyntaxKind.NullKeyword, SyntaxKind.PlusPlusToken, SyntaxKind.MinusMinusToken,
-]);
+// Parse only the fixture in a no-lib, no-resolve virtual project. Share one async parser across this suite.
+const project = resolve(repoRoot, ".virtual-import-boundary/tsconfig.json").replaceAll("\\", "/");
+const fs = createVirtualFileSystem({ [project]: JSON.stringify({ compilerOptions: { noLib: true, noResolve: true, types: [] }, include: ["*.ts"] }) });
+let parser: API | undefined, sourceId = 0;
+afterAll(async () => { await parser?.close(); });
 
-function nonLiteralDynamicImports(source: string): string[] {
-  const scanner = createScanner(true, LanguageVariant.Standard, source);
-  const imports: string[] = [];
-  let previous = SyntaxKind.Unknown;
-  let lastEnd = -1;
-  const next = (): SyntaxKind => {
-    let token = scanner.scan();
-    // Without a parser the scanner reads `/[?#]/` as a divide, then stalls on `#`; rescan it as one literal.
-    if ((token === SyntaxKind.SlashToken || token === SyntaxKind.SlashEqualsToken) && !VALUE_END.has(previous)) {
-      token = scanner.reScanSlashToken();
-    }
-    const end = scanner.getTokenEnd();
-    if (token !== SyntaxKind.EndOfFile && end <= lastEnd) throw new Error(`import scan stalled at offset ${end}`);
-    lastEnd = end;
-    previous = token;
-    return token;
-  };
-  for (;;) {
-    const token = next();
-    if (token === SyntaxKind.EndOfFile) return imports;
-    if (token !== SyntaxKind.ImportKeyword) continue;
-    if (next() !== SyntaxKind.OpenParenToken) continue;
-    const argument = next();
-    if (argument !== SyntaxKind.StringLiteral) imports.push(scanner.getTokenText());
-  }
+async function nonLiteralDynamicImports(source: string): Promise<string[]> {
+  const file = project.replace(/tsconfig\.json$/, `source-${++sourceId}.ts`);
+  fs.writeFile!(file, source);
+  parser ??= new API({ cwd: repoRoot, fs });
+  const snapshot = await parser.updateSnapshot({ openFiles: [file], fileChanges: { created: [file] } });
+  try {
+    const owner = await snapshot.getDefaultProjectForFile(file);
+    const tree = await owner?.program.getSourceFile(file);
+    if (!owner || !tree) throw new Error("Import-boundary fixture was not parsed");
+    expect(await owner.program.getSyntacticDiagnostics(file)).toEqual([]);
+    const imports: string[] = [];
+    const visit = (node: Node): void => {
+      if (isCallExpression(node) && node.expression.kind === SyntaxKind.ImportKeyword) {
+        const argument = node.arguments[0];
+        if (!argument || !isStringLiteral(argument)) imports.push(argument?.getText(tree) ?? "");
+      }
+      node.forEachChild(visit);
+    };
+    visit(tree);
+    return imports;
+  } finally { await snapshot.dispose(); }
 }
 
-function runtimeImports(source: string): RuntimeImportScan {
+async function runtimeImports(source: string): Promise<RuntimeImportScan> {
   return {
     specifiers: [...new Set(importTranspiler.scanImports(source).map(item => item.path))].sort(),
-    nonLiteralDynamicImports: nonLiteralDynamicImports(source),
+    nonLiteralDynamicImports: await nonLiteralDynamicImports(source),
   };
 }
 
-function expectRuntimeImportBoundary(source: string): string[] {
-  const scan = runtimeImports(source);
+async function expectRuntimeImportBoundary(source: string): Promise<string[]> {
+  const scan = await runtimeImports(source);
   expect(scan.nonLiteralDynamicImports).toEqual([]);
   return scan.specifiers;
 }
 
 describe("Responses fetch-helper import boundary", () => {
-  test("loads only transport-owned runtime dependencies", () => {
-    expect(expectRuntimeImportBoundary(readFileSync(helperPath, "utf8"))).toEqual([
+  test("loads only transport-owned runtime dependencies", async () => {
+    expect(await expectRuntimeImportBoundary(readFileSync(helperPath, "utf8"))).toEqual([
       // Import-free sent-header registry read by the request log (#6911).
       "../../lib/outbound-credential-registry",
       "../../lib/provider-admission-wait",
@@ -278,12 +273,17 @@ describe("Responses fetch-helper import boundary", () => {
     ]);
   });
 
-  test.each(["../../usage/outbound-prefix.ts", "./codex-ws-response-evidence.ts"])("%s has no runtime dependencies", path => {
-    expect(expectRuntimeImportBoundary(readFileSync(resolve(dirname(helperPath), path), "utf8"))).toEqual([]);
+  test.each(["../../usage/outbound-prefix.ts", "./codex-ws-response-evidence.ts"])("%s has no runtime dependencies", async path => {
+    expect(await expectRuntimeImportBoundary(readFileSync(resolve(dirname(helperPath), path), "utf8"))).toEqual([]);
   });
 
-  test("the guard recognizes runtime edges and ignores type-only imports", () => {
-    const scan = runtimeImports([
+  test("regex after a control condition is not code; imports inside template substitutions are", async () => {
+    const text = ['if (ready) /import(fake)/.test(label);',
+      'const display = `${label}: ${import(actual)}`;', 'import("./" + label);'].join("\n");
+    expect(await nonLiteralDynamicImports(text)).toEqual(["actual", '"./" + label']);
+  });
+  test("the guard recognizes runtime edges and ignores type-only imports", async () => {
+    const scan = await runtimeImports([
       'import type { T } from "./types";',
       'import { type T2 } from "./more-types";',
       'export type { U } from "./other-types";',

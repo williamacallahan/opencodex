@@ -1,5 +1,5 @@
 import { openCodeZenGeminiEndpoint } from "../types/opencode-zen";
-import type { AdapterFetchContext, AdapterRequest, IncomingMeta, ProviderAdapter } from "./base";
+import { providerDone, type AdapterFetchContext, type AdapterRequest, type IncomingMeta, type ProviderAdapter } from "./base";
 import { debugDroppedFrame, debugProviderDiagnosticLazy } from "../lib/debug";
 import { createToolCallIdAllocator } from "./tool-call-id";
 import { openCodeGoGeminiEndpoint } from "../types/opencode-go";
@@ -1616,11 +1616,11 @@ export function createGoogleAdapter(provider: OcxProviderConfig): ProviderAdapte
           : ["SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"].includes(lastFinishReason ?? "")
             ? "content_filter"
             : undefined;
-        yield {
+        yield providerDone({
           type: "done",
           usage: pendingUsage,
           ...(stopReason ? { stopReason } : {}),
-        };
+        }, sawTerminalSignal);
       } catch (error) {
         if (!isTranslatorBudgetExceededError(error)) throw error;
         try { await reader.cancel(error); } catch { /* already closed */ }
@@ -1837,11 +1837,11 @@ export function createGoogleAdapter(provider: OcxProviderConfig): ProviderAdapte
         : ["SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"].includes(finishReason ?? "")
           ? "content_filter"
           : undefined;
-      events.push({
+      events.push(providerDone({
         type: "done",
         usage: usageFromGemini(usage),
         ...(stopReason ? { stopReason } : {}),
-      });
+      }, typeof finishReason === "string" && finishReason.length > 0));
       return finish(events);
     },
   };

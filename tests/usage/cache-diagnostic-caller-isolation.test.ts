@@ -1,5 +1,5 @@
 import { responseWithDeferredRequestLog } from "../../src/server/relay";
-import { bindOutboundPrefix, captureOutboundPrefix, settleOutboundPrefix } from "../../src/usage/outbound-prefix";
+import { bindOutboundPrefix, captureOutboundPrefix, settleOutboundPrefix, upstreamPrefixTerminal } from "../../src/usage/outbound-prefix";
 import { withGrokSessionIdentity } from "../../src/grok/session-identity";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -210,6 +210,8 @@ describe("cache diagnostic authenticated caller isolation", () => {
     const cases: [Record<string, string>, string][] = [
       [{ "x-opencodex-grok": "1", "x-grok-conv-id": id }, "first"],
       [{ "x-opencodex-grok": "1", "x-grok-conv-id": id }, "match"],
+      [{ "x-opencodex-grok": "1", "x-grok-conv-id": id, "thread-id": "different-thread" }, "match"],
+      [{ "x-opencodex-grok": "1", "x-grok-conv-id": "invalid id", "thread-id": "different-thread" }, "uncomparable"],
       [{ session_id: id }, "uncomparable"],
       [{ session_id: id, "x-grok-conv-id": id }, "uncomparable"],
       [{ "x-opencodex-grok": "1", "x-grok-conv-id": "not a valid id" }, "uncomparable"],
@@ -231,6 +233,7 @@ describe("cache diagnostic authenticated caller isolation", () => {
     expect(latestPrefix()).toBeUndefined();
     const next = {};
     bindOutboundPrefix(next, captureOutboundPrefix(transcript, '{"input":["confirmed"]}', "input"));
+    upstreamPrefixTerminal(next)?.();
     expect(settleOutboundPrefix(next)?.verdict).toBe("first");
   });
   for (const route of ["fixture/model", "combo/prefix"]) {

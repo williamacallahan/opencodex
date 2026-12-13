@@ -10,7 +10,7 @@ import { isOpenCodeGoResponsesUrl, isXaiResponsesUrl, promoteResponsesAdditional
 import { isXaiResponsesDestination } from "../../providers/xai-transport";
 import { applyGithubCopilotContextTier } from "../../providers/github-copilot-context";
 import { Buffer } from "node:buffer";
-import type { AdapterRequest, IncomingMeta, ProviderAdapter } from "../base";
+import { providerDone, type AdapterRequest, type IncomingMeta, type ProviderAdapter } from "../base";
 import { namespacedToolName, type AdapterEvent, type OcxParsedRequest, type OcxProviderConfig, type OcxUsage, type TierDecision } from "../../types";
 import { applyCodexRoutingHint, CODEX_RESPONSES_LITE_HEADER, CODEX_RESPONSES_LITE_METADATA_KEY, CODEX_ROUTING_HINT_HEADER, isolateCodexPoolClientMetadata } from "../../codex/forward-transport-headers";
 import { COMPACT_PROMPT, compactionItemToText, decodeCompactionSummary, isCompactionItemType, transferCompactionCiphertextLease } from "../../responses/compaction";
@@ -745,7 +745,7 @@ export function createResponsesPassthroughAdapter(
         // Exact event ownership survives buffered collection without charging a second copy.
         transferCompactionCiphertextLease(done, budget, compactionEncryptedContentBytes);
         ciphertextTransferred = true;
-        yield done;
+        yield providerDone(done, completedSeen);
       } finally {
         budget.releaseRetained(
           deltasBytes + doneTextBytes + snapshotBytes + usageRawBytes
@@ -783,11 +783,11 @@ export function createResponsesPassthroughAdapter(
         // replacement-history item. A ciphertext-only native completion is valid, though.
         return [{ type: "error", message: "upstream compaction returned no summary text" }];
       }
-      return [...(text ? [{ type: "text_delta" as const, text }] : []), {
+      return [...(text ? [{ type: "text_delta" as const, text }] : []), providerDone({
         type: "done",
         ...(usage ? { usage } : {}),
         ...(compactionEncryptedContent ? { compactionEncryptedContent } : {}),
-      }];
+      }, payload.status === "completed" && Array.isArray(payload.output))];
     },
   };
 }

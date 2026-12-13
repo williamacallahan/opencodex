@@ -9,7 +9,7 @@ import { protectGlmSummaryBudget, resolveMaxTokens } from "./openai-chat/summary
 import { chatParallelToolCallsWireValue } from "./openai-chat/parallel-tool-calls";
 import { reasoningControlsAreUnsupported } from "./reasoning-controls";
 import { applyExplicitChatReasoningWirePolicy, declaresIndependentChatReasoningEffort } from "./openai-chat/reasoning-wire";
-import type { AdapterRequest, IncomingMeta, ProviderAdapter } from "./base";
+import { providerDone, type AdapterRequest, type IncomingMeta, type ProviderAdapter } from "./base";
 import { modelIdsInList, modelInList, type AdapterEvent, type OcxParsedRequest, type OcxProviderConfig, type OcxUsage } from "../types";
 import { mapReasoningEffort } from "../reasoning-effort";
 import { debugProviderDiagnostic } from "../lib/debug";
@@ -383,7 +383,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
           yield* emitContent(inlineThink.flush());
           if ((yield* flushToolCalls()) === "terminate") return "terminate";
           const stopReason = stopReasonFor(finishReason);
-          yield { type: "done", usage: pendingUsage, ...(stopReason ? { stopReason } : {}) };
+          yield providerDone({ type: "done", usage: pendingUsage, ...(stopReason ? { stopReason } : {}) }, true);
           return "terminate";
         }
 
@@ -660,7 +660,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
         }
         if ((yield* flushToolCalls(sawFinish)) === "terminate") return; // A cut stream never synthesizes a bare call.
         const stopReason = stopReasonFor(finishReason);
-        yield { type: "done", usage: pendingUsage, ...(stopReason ? { stopReason } : {}) };
+        yield providerDone({ type: "done", usage: pendingUsage, ...(stopReason ? { stopReason } : {}) }, sawFinish);
       } catch (error) {
         closeToolCalls();
         yield* heldText();
@@ -807,11 +807,11 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
         structuredCalls.forEach((call, index) => { call.delta.arguments = references[index]!.argumentsText; });
         reconcileStandaloneBareToolCallEvents(events, contentStart, contentEnd, references, budget, lastRequestedModelId, freeformTools, name => toolNames.restore(name));
         const stopReason = stopReasonFor(choice.finish_reason);
-        events.push({
+        events.push(providerDone({
           type: "done",
           usage,
           ...(stopReason ? { stopReason } : {}),
-        });
+        }, typeof choice.finish_reason === "string" && choice.finish_reason.length > 0));
         retainTranslatedEventBatch(events, budget);
         return events;
       } finally {

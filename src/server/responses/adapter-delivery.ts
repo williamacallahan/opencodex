@@ -1,3 +1,5 @@
+import { upstreamPrefixTerminal } from "../../usage/outbound-prefix";
+import { isProviderDone } from "../../adapters/base";
 import { proxyErrorPresentation, isProxyError, rememberProxyErrorMessage } from "../../lib/client-error-body";
 import { bindTerminalMask } from "../../bridge/internal";
 import { responseCredentialMask } from "../../lib/outbound-credential-registry";
@@ -65,7 +67,9 @@ export async function deliverAdapterResponse(
   const { logCtx, options, config } = requestContext;
   // An adapter reports the model that actually answered when the provider substituted one (Anthropic's
   // server-side refusal fallback); the bridge echoes the requested selector, so record it here.
-  const observeAdapterEvent = (event: AdapterEvent) => {
+  const initialProof = upstreamPrefixTerminal(logCtx.activeAttempt);
+  const observeAdapterEvent = (event: AdapterEvent, confirm: (() => void) | undefined) => {
+    if (confirm && isProviderDone(event)) confirm();
     options.onCompactionRecoveryAdapterEvent?.(event);
     if ((event.type === "done" || event.type === "incomplete") && event.servedModel) recordObservedServedModel(logCtx, event.servedModel);
   };
@@ -100,6 +104,7 @@ export async function deliverAdapterResponse(
     thinkingSignatureRecovery.wrap(events, async function* () {
       const result = await refetchThinkingSignature();
       let response = "failed" in result ? result.failed : result;
+      const retryProof = upstreamPrefixTerminal(logCtx.activeAttempt);
       const replacementMask = responseCredentialMask(response);
       // A replacement can be an HTTP/auth/budget refusal; never feed its JSON body to an SSE parser.
       if (!response.ok) {
@@ -126,7 +131,7 @@ export async function deliverAdapterResponse(
                 guarded => transportState.activeAdapter.parseResponse!(guarded, translatorBudget, logCtx.activeTierMetadata));
             })();
         for await (const event of retryEvents) {
-          observeAdapterEvent(event);
+          observeAdapterEvent(event, retryProof);
           yield bindTerminalMask(event, replacementMask);
         }
       } catch (error) {
@@ -161,7 +166,7 @@ export async function deliverAdapterResponse(
           bodyInactivityMs,
           response => transportState.activeAdapter.parseStream(response, translatorBudget, logCtx.activeTierMetadata, { completedToolBlocks: outputItemIds !== undefined }),
         )) {
-          observeAdapterEvent(event);
+          observeAdapterEvent(event, initialProof);
           yield event;
         }
       } catch (error) {
@@ -327,7 +332,7 @@ export async function deliverAdapterResponse(
           response => transportState.activeAdapter.parseResponse!(response, translatorBudget, logCtx.activeTierMetadata),
         ));
       }
-      for (const event of initialEvents) observeAdapterEvent(event);
+      for (const event of initialEvents) observeAdapterEvent(event, initialProof);
       const recoveredEvents: AdapterEvent[] = [];
       for await (const event of recoverThinkingSignature((async function* () { yield* initialEvents; })())) {
         recoveredEvents.push(event);

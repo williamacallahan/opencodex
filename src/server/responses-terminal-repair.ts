@@ -1,3 +1,4 @@
+import { confirmedResponsesEvent } from "../usage/outbound-prefix";
 import { rememberProxyIncomplete, carryProxyIncompleteContext } from "../lib/client-error-body";
 import type { TranslatorBudget } from "../lib/translator-budget";
 import type { ResponsesTerminalRepairPolicy } from "../providers/registry";
@@ -82,6 +83,7 @@ export function relayResponsesSseWithTerminalRepair(
   budget: TranslatorBudget,
   scheduler: ResponsesTerminalRepairScheduler = systemScheduler,
   proxyErrorContext: object = {},
+  onOriginCompleted?: () => void,
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -251,6 +253,7 @@ export function relayResponsesSseWithTerminalRepair(
     }
     const type = parsed.type;
     if (type === "response.completed" || type === "response.failed" || type === "response.incomplete") {
+      if (onOriginCompleted && confirmedResponsesEvent(parsed)) onOriginCompleted();
       realTerminalSeen = true;
       cancelTimer();
       releaseRetainedState();

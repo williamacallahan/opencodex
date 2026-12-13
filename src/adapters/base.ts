@@ -6,6 +6,14 @@ import type { AdapterTierMetadata } from "../providers/fastwire";
 import type { ProviderRequestSlot } from "../providers/request-pacing";
 import type { RequestAttribution } from "../server/request-attribution";
 
+// Out-of-band evidence: a lenient adapter may also emit `done` on bare EOF. Never serialize this marker.
+const originCompletions = new WeakSet<AdapterEvent>();
+export function providerDone<T extends Extract<AdapterEvent, { type: "done" }>>(event: T, confirmed: boolean): T {
+  if (confirmed) originCompletions.add(event);
+  return event;
+}
+export function isProviderDone(event: AdapterEvent): boolean { return event.type === "done" && originCompletions.has(event); }
+
 /** Metadata about the caller's incoming request, for auth-forwarding adapters. */
 export interface IncomingMeta {
   headers: Headers;

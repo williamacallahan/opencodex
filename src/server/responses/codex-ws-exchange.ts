@@ -1,3 +1,4 @@
+import { confirmedResponsesEvent } from "../../usage/outbound-prefix";
 import { codexAuthRejection } from "../../codex/quota-rejection";
 import type { CodexWsAuthRejection } from "./codex-ws-wire";
 import { NativeSteeringError } from "./native-steering";
@@ -36,6 +37,7 @@ interface ExchangeOptions {
   onQuota?: CodexWsQuotaObserver;
   beforeDispatch?: (headers: Headers) => void;
   onPhysicalDispatch?: () => void;
+  onAcceptedFrame?: (text: string, successor: boolean) => (() => void) | undefined;
   onContinuationDispatch?: (frame: { body: Record<string, unknown>; text: string }) => void;
   /** Bun version string the caller gated on; stamped onto the stage record. */
   bunVersion?: string;
@@ -148,6 +150,7 @@ interface ResolvedExchangeParams {
   beforeContinuation?: () => Promise<void>;
   preOutputRefusalHold?: CodexWsPreOutputRefusalHold;
   onPhysicalDispatch?: () => void;
+  onAcceptedFrame?: (text: string, successor: boolean) => (() => void) | undefined;
   onContinuationDispatch?: (frame: { body: Record<string, unknown>; text: string }) => void;
   metadataContext: ResponseMetadataContext;
 }
@@ -177,6 +180,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
     beforeContinuation: options.beforeContinuation,
     preOutputRefusalHold: options.preOutputRefusalHold,
     onPhysicalDispatch: options.onPhysicalDispatch,
+    onAcceptedFrame: options.onAcceptedFrame,
     onContinuationDispatch: options.onContinuationDispatch,
     metadataContext: options.metadataContext ?? {},
   });
@@ -197,6 +201,7 @@ function runCodexWsExchange({
   beforeContinuation,
   preOutputRefusalHold,
   onPhysicalDispatch,
+  onAcceptedFrame,
   onContinuationDispatch,
   metadataContext,
 }: ResolvedExchangeParams): Promise<Response> {
@@ -227,6 +232,7 @@ function runCodexWsExchange({
     let pings = 0;
     let pongs = 0;
     let sentAt: number | null = null;
+    let confirmSent: (() => void) | undefined;
     let firstFrameAt: number | null = null;
     let firstResponseAt: number | null = null;
     // Numeric close code for the durable stage record; the reason string stays
@@ -629,6 +635,7 @@ function runCodexWsExchange({
                 failStream("Native steering send failed; delivery is unknown");
                 throw new Error("Native steering send failed; delivery is unknown");
               }
+              if (frame.type === "response.create") confirmSent = onAcceptedFrame?.(steeringPrepared.text, true);
             };
             if (frame.type === "response.create") {
               // Explicit tool-result continuations are physical request starts;
@@ -690,6 +697,7 @@ function runCodexWsExchange({
         resolve(sseFallback(url, takeFallbackInit()));
         return;
       }
+      confirmSent = onAcceptedFrame?.(outboundFrame, false);
       if (!metadata) commitResponse();
       else if (!responseCommitted && !terminal) {
         armSilence();
@@ -889,6 +897,7 @@ function runCodexWsExchange({
         if (normalized.ambiguousTerminal) responseEvidence.ambiguousTerminal = true;
       }
       if (nativeControl ? steeringEnded : (type === "response.completed" || type === "response.failed" || type === "response.incomplete" || type === "error")) {
+        if (confirmSent && confirmedResponsesEvent(normalized.payload)) confirmSent();
         const completedId = correlation?.completed(normalized.payload) ?? null;
         const flushAdvisoryTurnState = committedResponse !== null && !hardStop && type !== "response.failed" && type !== "error";
         terminal = true;

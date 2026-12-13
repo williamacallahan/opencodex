@@ -1,3 +1,4 @@
+import { confirmedResponsesJson } from "../usage/outbound-prefix";
 import { isolateCodexPoolAccountHeaders } from "../codex/forward-transport-headers";
 import type { NativeResponseControl } from "./responses/native-response-control";
 import type { ServerWebSocket } from "bun";
@@ -392,7 +393,7 @@ export function sendResponsesJsonAsEvents(
   for (const frame of responsesJsonEventSequence(response)) {
     sendObservedFrame(frame);
   }
-  onTerminal?.(finalStatus, "upstream");
+  onTerminal?.(finalStatus, finalStatus === "completed" && !confirmedResponsesJson(response) ? "synthetic" : "upstream");
 }
 
 function errorPayloadFromText(text: string): Record<string, unknown> {

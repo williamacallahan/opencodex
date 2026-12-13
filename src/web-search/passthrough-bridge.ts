@@ -1,3 +1,4 @@
+import { confirmedResponsesEvent } from "../usage/outbound-prefix";
 /**
  * Hosted-web-search bridge for the KEY-auth Responses passthrough (#3761).
  *
@@ -415,6 +416,7 @@ export interface PassthroughWebSearchBridgeStreamOptions {
   plan: PassthroughWebSearchBridgePlan;
   /** The already-open first upstream leg, obtained through the normal core send path. */
   firstLeg: ReadableStream<Uint8Array>;
+  originTerminalForLeg?: (first: boolean) => (() => void) | undefined;
   /** The exact outbound body that produced the first leg; continuation legs extend it. */
   requestBody: string;
   /** Sends one continuation leg and resolves with its response. */
@@ -650,7 +652,7 @@ class BridgeStreamState {
    * call events are withheld. The terminal is held: whether it ends the turn is only decided once
    * the whole leg has been read.
    */
-  consume(block: string, isFirstLeg: boolean): string[] {
+  consume(block: string, isFirstLeg: boolean, onOriginCompleted?: () => void): string[] {
     const data = sseDataPayload(block);
     if (data === null) return [block];
     if (data === "[DONE]") return [];
@@ -669,6 +671,7 @@ class BridgeStreamState {
     if (payload.type === "response.completed"
       || payload.type === "response.incomplete"
       || payload.type === "response.failed") {
+      if (onOriginCompleted && confirmedResponsesEvent(payload)) onOriginCompleted();
       this.terminalPayload = payload;
       return [];
     }
@@ -1078,9 +1081,10 @@ async function* bridgeStreamBlocks(
 
   for (;;) {
     state.beginLeg();
+    const originCompleted = options.originTerminalForLeg?.(isFirstLeg);
     try {
       for await (const { block } of readSseBlocks(leg)) {
-        yield* emit(state.consume(block, isFirstLeg));
+        yield* emit(state.consume(block, isFirstLeg, originCompleted));
         if (aborted()) return;
       }
     } catch (error) {

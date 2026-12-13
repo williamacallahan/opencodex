@@ -441,6 +441,14 @@ describe("WS endpoint re-framer (120/132)", () => {
     expect(JSON.parse(sent[0]).response.id).toBe("mislabelled");
   });
 
+  test.each(["queued", "in_progress"])("buffered %s JSON can finish client framing but is not an upstream completion", async status => {
+    const { ws, sent } = mockWs();
+    const source: string[] = [];
+    await sendResponseToWebSocket(ws, Response.json({ id: "r", object: "response", status, output: [] }), () => true,
+      { onTerminal: (terminal, origin) => { source.push(`${terminal}:${origin}`); } });
+    expect(JSON.parse(sent.at(-1)!).type).toBe("response.completed");
+    expect(source).toEqual(["completed:synthetic"]);
+  });
   test("converts application/json 200 responses into event sequence", async () => {
     const { ws, sent } = mockWs();
     const terminals: string[] = [];

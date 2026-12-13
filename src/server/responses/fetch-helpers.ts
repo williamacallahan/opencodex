@@ -1,4 +1,4 @@
-import { OutboundPrefixExchange, type OutboundPrefixContext } from "../../usage/outbound-prefix";
+import { bindOutboundPrefix, captureOutboundPrefix, upstreamPrefixTerminal, OutboundPrefixExchange, type OutboundPrefixContext } from "../../usage/outbound-prefix";
 import type { NativeResponseControl } from "./native-response-control";
 import { BEFORE_DISPATCH_COMMIT, captureBeforeDispatchCommits, ownsDispatchReceipt, physicalAdmission, PHYSICAL_DISPATCH, PHYSICAL_DISPATCH_OBSERVATION, settlePhysicalDispatch, PROVIDER_HEADER_DEADLINE as HEADER_DEADLINE, type ProviderHeaderDeadline as HeaderDeadline } from "../../lib/provider-admission-wait";
 import { isCodexWsUpstreamResponse } from "./codex-ws-response-evidence";
@@ -567,10 +567,14 @@ export function providerFetch(
             ? { [TURN_STATE_OBSERVER_INIT]: (binding: string, value: string) => rememberAdvisoryTurnState(advisoryKey, binding, value) }
             : {}),
         }, fallback, runtime, options.onCodexWsQuota, wsBeforeDispatch, options.nativeControl,
-        async () => { (await waitForPacing(init?.signal ?? undefined))?.release(); }, body => {
-          notifyOnce(body);
-          exchange?.dispatched(body, String(url), (wsInit ?? init)?.signal, "input");
-        }, options.preOutputRefusalHold, options.onContinuationDispatch, provider.headers);
+        async () => { (await waitForPacing(init?.signal ?? undefined))?.release(); }, notifyOnce,
+        options.preOutputRefusalHold, options.onContinuationDispatch, provider.headers, (text, successor) => {
+          if (!successor) return exchange?.dispatched(text, String(url), (wsInit ?? init)?.signal, "input");
+          const ctx = options.prefixContext;
+          if (!ctx?.activeAttempt) return undefined;
+          bindOutboundPrefix(ctx.activeAttempt, captureOutboundPrefix(ctx.outboundPrefixTranscript, text, "input", ctx.outboundPrefixSignal));
+          return upstreamPrefixTerminal(ctx.activeAttempt);
+        });
         return exchange ? exchange.response(send, isCodexWsUpstreamResponse) : send();
       }, binding);
       // A WS frame is a physical send like any other, so it runs the same override: that is where a

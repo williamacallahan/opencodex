@@ -1,4 +1,4 @@
-import { discardOutboundPrefix, settleOutboundPrefix, transferOutboundPrefix } from "../usage/outbound-prefix";
+import { confirmedResponsesJson, discardOutboundPrefix, settleOutboundPrefix, transferOutboundPrefix } from "../usage/outbound-prefix";
 import { existsSync, readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { promptCacheOutcomeLine, providerReportsNativeCache } from "./prompt-cache-outcome";
@@ -1169,9 +1169,11 @@ export function markLocalRequestLogRefusal(
   logCtx.terminalSource = "synthetic";
 }
 
-export function inspectResponseLogJson(logCtx: RequestLogContext, text: string): void {
+export function inspectResponseLogJson(logCtx: RequestLogContext, text: string, onOriginCompleted?: () => void): void {
   try {
-    applyResponseLogMetadata(logCtx, JSON.parse(text));
+    const payload: unknown = JSON.parse(text);
+    if (onOriginCompleted && confirmedResponsesJson(payload)) onOriginCompleted();
+    applyResponseLogMetadata(logCtx, payload);
   } catch {
     logCtx.activeTierMetadata?.markResponseUnparseable();
     /* body may not be JSON; request log metadata is best-effort only */

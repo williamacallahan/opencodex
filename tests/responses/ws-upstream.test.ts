@@ -1264,25 +1264,21 @@ describe("codexWsUpstreamFetch", () => {
     }
   });
 
-  test("falls back to the HTTP fetch when the frame send throws", async () => {
+  test.each([true, false])("observe only an accepted WS frame; a rejected write falls back once (reject=%s)", async reject => {
+    const events: string[] = [], sentinel = new Response("sse-after-send-failure");
     installFake(ws => {
-      ws.send = () => { throw new Error("socket write failed"); };
+      ws.send = () => { if (reject) throw new Error("socket write failed"); events.push("sent"); };
       ws.emit("open", {});
+      if (!reject) ws.emit("message", { data: JSON.stringify({ type: "response.completed", response: { id: "r", status: "completed", output: [] } }) });
     });
-    const sentinel = new Response("sse-after-send-failure", { status: 200 });
-    let fallbackCalls = 0;
-    const fallback = (async () => {
-      fallbackCalls += 1;
-      return sentinel;
-    }) as unknown as typeof fetch;
-    // The frame never left the client, so no upstream turn started and the SSE
-    // resend is safe; a synthetic 200 with an errored body would bypass the
-    // pre-stream HTTP error/refresh/failover machinery.
-    const response = await codexWsUpstreamFetch(CODEX_URL, streamingInit(), fallback);
-    expect(response).toBe(sentinel);
-    expect(isCodexWsUpstreamResponse(response)).toBe(false);
-    expect(fallbackCalls).toBe(1);
-    expect(FakeWebSocket.instances[0].closed).toBe(true);
+    const fallback = Object.assign(async () => { events.push("http"); return sentinel; }, { preconnect: RealFetch.preconnect });
+    const response = await rawCodexWsUpstreamFetch(CODEX_URL, streamingInit(), fallback, BOUNDED_WS_RUNTIME,
+      undefined, undefined, undefined, undefined, () => events.push("admit"), undefined, undefined, undefined,
+      () => { events.push("hash"); return () => { events.push("confirmed"); }; });
+    await response.text();
+    expect(isCodexWsUpstreamResponse(response)).toBe(!reject);
+    if (reject) { expect(response).toBe(sentinel); expect(FakeWebSocket.instances[0]!.closed).toBe(true); }
+    expect(events).toEqual(reject ? ["admit", "http"] : ["admit", "sent", "hash", "confirmed"]);
   });
 
   test("errors the stream when the socket drops before a Responses terminal event", async () => {

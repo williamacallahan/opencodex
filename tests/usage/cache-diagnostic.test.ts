@@ -1,7 +1,7 @@
 import { beginRequestAttempt, finishRequestAttempt } from "../../src/server/request-log";
 import { providerFetch } from "../../src/server/responses/fetch-helpers";
-import { bindOutboundPrefix, captureOutboundPrefix, outboundTranscript, settleOutboundPrefix } from "../../src/usage/outbound-prefix";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { bindOutboundPrefix, captureOutboundPrefix, outboundTranscript, settleOutboundPrefix, upstreamPrefixTerminal } from "../../src/usage/outbound-prefix";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -795,6 +795,9 @@ test("registered cache diagnostic hook retains its live enabled contract", () =>
 });
 
 describe("outbound wire prefix", () => {
+  // These lifecycle tests supply the two independent events a real request gets: the origin
+  // reports completion, then the logical finalizer selects the answering attempt.
+  const complete = (attempt: object) => { upstreamPrefixTerminal(attempt)?.(); return settleOutboundPrefix(attempt); };
   const scope = (id: string) => outboundTranscript(TEST_PRINCIPAL, id, "responses");
   const stage = (transcript: string | undefined, wire: string, attempt = {}) => {
     bindOutboundPrefix(attempt, captureOutboundPrefix(transcript, wire, "input"));
@@ -803,12 +806,12 @@ describe("outbound wire prefix", () => {
   test("compares finalized item bytes, including property order, without confusing nested fields or quoted delimiters", () => {
     const transcript = scope(crypto.randomUUID());
     const first = { text: 'escaped " ] , [ \\ and 雪', other: 1 };
-    const send = (input: unknown[]) => settleOutboundPrefix(stage(transcript, JSON.stringify({ metadata: { input: ["ignore"] }, input })));
+    const send = (input: unknown[]) => complete(stage(transcript, JSON.stringify({ metadata: { input: ["ignore"] }, input })));
     expect(send([first])).toEqual({ items: 1, verdict: "first" });
     expect(send([first, false])).toEqual({ items: 2, verdict: "match" });
     expect(send([{ other: 1, text: first.text }, false])).toEqual({ items: 2, verdict: "changed" });
     expect(send([first])).toEqual({ items: 1, verdict: "shorter" });
-    expect(settleOutboundPrefix(stage(undefined, JSON.stringify({ input: [first], prompt_cache_key: "shared" })))).toEqual({ verdict: "uncomparable" });
+    expect(complete(stage(undefined, JSON.stringify({ input: [first], prompt_cache_key: "shared" })))).toEqual({ verdict: "uncomparable" });
   });
   test("only the answering send advances history; an older completion cannot rewind it", () => {
     const transcript = scope(crypto.randomUUID());
@@ -816,13 +819,13 @@ describe("outbound wire prefix", () => {
     const losingLeg = send(["discarded"]);
     const first = send(["selected"]);
     const second = send(["selected", "append"]);
-    expect(settleOutboundPrefix(first)?.verdict).toBe("first");
-    expect(settleOutboundPrefix(second)?.verdict).toBe("match");
-    expect(settleOutboundPrefix(second)).toBeUndefined();
-    expect(settleOutboundPrefix(losingLeg)?.verdict).toBe("uncomparable");
+    expect(complete(first)?.verdict).toBe("first");
+    expect(complete(second)?.verdict).toBe("match");
+    expect(complete(second)).toBeUndefined();
+    expect(complete(losingLeg)?.verdict).toBe("uncomparable");
     const retry = send(["rejected"]);
     send(["selected", "append", "retry answered"], retry);
-    expect(settleOutboundPrefix(retry)?.verdict).toBe("match");
+    expect(complete(retry)?.verdict).toBe("match");
   });
   test("the final adapter selects Gemini contents, including the wrapped wire, and ignores decoy fields", async () => {
     const transcript = scope(crypto.randomUUID());
@@ -831,7 +834,7 @@ describe("outbound wire prefix", () => {
       const row = { adapter, baseUrl: "https://prefix.invalid", fetch: Object.assign(async () => new Response(null), { preconnect: fetch.preconnect }) };
       const execute = providerFetch(row, undefined, { httpOnly: true, prefixContext: { activeAttempt: attempt, outboundPrefixTranscript: transcript } });
       await execute(`${row.baseUrl}/${path}`, { method: "POST", body });
-      return settleOutboundPrefix(attempt);
+      return complete(attempt);
     };
     const first = '{"messages":["decoy"],"contents":[{"parts":[{"text":"one"}]}],"input":["unrelated"]}';
     expect(await observe(first)).toEqual({ items: 1, verdict: "first" });
@@ -839,7 +842,7 @@ describe("outbound wire prefix", () => {
     expect((await observe(first.replace("one", "two")))?.verdict).toBe("changed");
     expect((await observe('{"input":["not a Responses send"]}', "cursor"))?.verdict).toBe("uncomparable");
     const wrapped = `{"request":${first}}`;
-    expect(await observe(wrapped, "google", "v1internal:generateContent")).toEqual({ items: 1, verdict: "first" });
+    expect(await observe(wrapped, "google", "v1internal:generateContent")).toEqual({ items: 1, verdict: "changed" });
     expect((await observe(wrapped, "google", "v1internal:generateContent"))?.verdict).toBe("match");
   });
   test("a rejected HTTP response or thrown fetch leaves no pending prefix length", async () => {
@@ -857,15 +860,51 @@ describe("outbound wire prefix", () => {
     }
     const next = captureOutboundPrefix(transcript, '{"input":[0,0,0]}', "input");
     expect(next.fingerprint?.checkpoints.size).toBe(0);
-    const owner = {}; bindOutboundPrefix(owner, next); expect(settleOutboundPrefix(owner)?.verdict).toBe("first");
+    const owner = {}; bindOutboundPrefix(owner, next); expect(complete(owner)?.verdict).toBe("first");
+  });
+  test("client completion without upstream evidence cannot replace the last confirmed wire", () => {
+    const id = scope(crypto.randomUUID());
+    expect(complete(stage(id, '{"input":[1]}'))?.verdict).toBe("first");
+    expect(settleOutboundPrefix(stage(id, '{"input":[2]}'))?.verdict).toBe("uncomparable");
+    expect(complete(stage(id, '{"input":[1,3]}'))?.verdict).toBe("match");
+  });
+  test("a failed or unmeasurable dispatch at the history limit does not evict a completed transcript", () => {
+    const id = scope(crypto.randomUUID()), wire = '{"input":["a"]}';
+    expect(complete(stage(id, wire))?.verdict).toBe("first");
+    for (let i = 0; i < 4095; i++) complete(stage(scope(`fill-${i}`), wire));
+    const failed = beginRequestAttempt(1, "fixture", "model", "openai-responses");
+    stage(scope("not-committed"), wire, failed); finishRequestAttempt(failed, 502, 0);
+    expect(complete(stage(id, wire))?.verdict).toBe("match");
+    expect(complete(stage(id, '{"other":true}'))?.verdict).toBe("uncomparable");
+    expect(complete(stage(id, wire))?.verdict).toBe("match");
+  });
+  test("an unread observation expires without committing or forcing another checkpoint", () => {
+    let now = performance.now();
+    const clock = spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      const id = scope(crypto.randomUUID()), unread = stage(id, '{"input":[0]}');
+      now += 31 * 60_000;
+      const next = captureOutboundPrefix(id, '{"input":[0,1]}', "input");
+      expect(next.fingerprint?.checkpoints.size).toBe(0);
+      expect(complete(unread)?.verdict).toBe("uncomparable");
+      const owner = {}; bindOutboundPrefix(owner, next);
+      expect(complete(owner)?.verdict).toBe("first");
+    } finally { clock.mockRestore(); }
+  });
+  test.each([["a", 4 * 1024 * 1024], ["雪", 1_500_000]] as const)("an oversized UTF-8 item (%s) is not hashed or installed", (character, count) => {
+    const text = character.repeat(count);
+    const id = scope(crypto.randomUUID());
+    expect(complete(stage(id, '{"input":["a"]}'))?.verdict).toBe("first");
+    expect(complete(stage(id, JSON.stringify({ input: [text] })))).toEqual({ verdict: "truncated" });
+    expect(complete(stage(id, '{"input":["a","b"]}'))?.verdict).toBe("match");
   });
   test("a late completion cannot install history after its transcript generation was evicted", () => {
     const transcript = scope(crypto.randomUUID());
     const late = stage(transcript, '{"input":["old"]}');
-    settleOutboundPrefix(stage(transcript, '{"input":["newer"]}'));
-    for (let i = 0; i < 4096; i++) settleOutboundPrefix(stage(scope(`evict-${i}`), '{"input":[0]}'));
-    expect(settleOutboundPrefix(late)?.verdict).toBe("uncomparable");
-    expect(settleOutboundPrefix(stage(transcript, '{"input":["fresh"]}'))?.verdict).toBe("first");
+    complete(stage(transcript, '{"input":["newer"]}'));
+    for (let i = 0; i < 4096; i++) complete(stage(scope(`evict-${i}`), '{"input":[0]}'));
+    expect(complete(late)?.verdict).toBe("uncomparable");
+    expect(complete(stage(transcript, '{"input":["fresh"]}'))?.verdict).toBe("first");
   });
   test("failed, canceled, and superseded sends leave no checkpoint work; a live same-length send keeps its checkpoint", () => {
     const transcript = scope(crypto.randomUUID());
@@ -877,15 +916,15 @@ describe("outbound wire prefix", () => {
     bindOutboundPrefix(retry, capture(3)); bindOutboundPrefix(concurrent, capture(3)); bindOutboundPrefix(retry, capture(4));
     const observation = capture(5);
     expect([...observation.fingerprint!.checkpoints.keys()]).toEqual([3, 4]);
-    settleOutboundPrefix(retry); settleOutboundPrefix(concurrent);
+    complete(retry); complete(concurrent);
     const following = capture(6);
     expect([...following.fingerprint!.checkpoints.keys()]).toEqual([4, 5]);
-    const last = {}; bindOutboundPrefix(last, observation); bindOutboundPrefix(last, following); settleOutboundPrefix(last);
+    const last = {}; bindOutboundPrefix(last, observation); bindOutboundPrefix(last, following); complete(last);
   });
   test("an item outside the inspection limit never earns a match", () => {
     const transcript = scope(crypto.randomUUID());
     const wire = JSON.stringify({ input: Array(4097).fill(0) });
-    expect(settleOutboundPrefix(stage(transcript, wire))?.verdict).toBe("truncated");
-    expect(settleOutboundPrefix(stage(transcript, wire))?.verdict).toBe("truncated");
+    expect(complete(stage(transcript, wire))?.verdict).toBe("truncated");
+    expect(complete(stage(transcript, wire))?.verdict).toBe("truncated");
   });
 });

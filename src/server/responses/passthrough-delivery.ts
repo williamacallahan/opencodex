@@ -1,3 +1,4 @@
+import { confirmedResponsesEvent, upstreamPrefixTerminal } from "../../usage/outbound-prefix";
 import { clientFacingModelText } from "../../lib/error-destination";
 import { resolveAdmissionModelScope } from "../admission-model-scope";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";
@@ -483,6 +484,7 @@ export async function deliverPassthroughResponse(
   const { openAiSidecar } = sidecarState;
   const { requestBindings } = transportState;
 
+  const originCompleted = isCodexWsUpstreamResponse(nativeExchange.upstreamResponse) ? undefined : upstreamPrefixTerminal(logCtx.activeAttempt);
   let upstreamResponse = nativeExchange.upstreamResponse;
   const maskCredential = responseCredentialMask(upstreamResponse, nativeExchange.request?.headers);
   // Judge the restored native payload before display projection can erase hosted-call evidence.
@@ -790,13 +792,14 @@ export async function deliverPassthroughResponse(
           upstream,
           terminalRepairPolicy,
           translatorBudget,
-          options.responsesTerminalRepairScheduler, logCtx,
+          options.responsesTerminalRepairScheduler, logCtx, originCompleted,
         )
         : upstreamResponse.body;
       passthroughSseBody = webSearchBridgePlan
         ? createPassthroughWebSearchBridgeStream({
           plan: webSearchBridgePlan,
           firstLeg: passthroughSseBody,
+          originTerminalForLeg: !terminalRepairPolicy ? first => first ? originCompleted : upstreamPrefixTerminal(logCtx.activeAttempt) : undefined,
           requestBody: nativeExchange.request.body,
           // Continuation legs replay the same built request with the executed search appended.
           // The first leg already passed the recovery ladder, the outbound size ceiling, and the
@@ -833,7 +836,7 @@ export async function deliverPassthroughResponse(
                 upstream,
                 terminalRepairPolicy,
                 translatorBudget,
-                options.responsesTerminalRepairScheduler, logCtx,
+                options.responsesTerminalRepairScheduler, logCtx, upstreamPrefixTerminal(logCtx.activeAttempt),
               ),
               continuation,
             );
@@ -862,6 +865,11 @@ export async function deliverPassthroughResponse(
           signal: upstream.signal,
         })
         : passthroughSseBody;
+      // The repair and web-search bridge inspect their own raw inputs. Their rendered terminal is not evidence.
+      const inspected = originCompleted && !terminalRepairPolicy && !webSearchBridgePlan ? (payload: unknown) => {
+        if (confirmedResponsesEvent(payload)) originCompleted();
+        noteInspectedPayload(payload);
+      } : noteInspectedPayload;
       const repairConfig = route.provider.responsesItemIdRepair;
       // Grok Build renders deltas live but reconstructs its durable assistant
       // turn from the completed response snapshot. Native Responses streams
@@ -1227,7 +1235,7 @@ export async function deliverPassthroughResponse(
         const effectInspector = createSseInspector({
           onTerminal: reportNativeTerminal,
           logCtx,
-          onParsedPayload: noteInspectedPayload,
+          onParsedPayload: inspected,
           onFirstOutput: options.onFirstOutput,
           pinCompletedResponseIdToFirstSeen: githubCopilotRepairEnabled,
         });
@@ -1313,7 +1321,7 @@ export async function deliverPassthroughResponse(
           onTerminal: reportNativeTerminal,
           logCtx,
           onCompletedResponse: rememberPassthroughResponse && !grokUpstreamEchoEnabled && responseEffects.plaintextV2AgentMessageToolNames.size === 0 ? rememberPassthroughResponseChecked : undefined,
-          onParsedPayload: noteInspectedPayload,
+          onParsedPayload: inspected,
           onFirstOutput: options.onFirstOutput,
           pinCompletedResponseIdToFirstSeen: githubCopilotRepairEnabled,
         });
@@ -1387,7 +1395,7 @@ export async function deliverPassthroughResponse(
         drainBounds: { ms: 15_000, bytes: 32 * 1024 * 1024 },
         upstream,
         pinCompletedResponseIdToFirstSeen: githubCopilotRepairEnabled,
-        onParsedPayload: noteInspectedPayload,
+        onParsedPayload: inspected,
       };
       if (recordTerminalOutcomes) {
         // A real terminal was parsed from the (teed) inspection stream — record it as the outcome
@@ -1472,7 +1480,7 @@ export async function deliverPassthroughResponse(
         return formatErrorResponse(502, "upstream_error", "upstream JSON response stalled before completing");
       }
       const text = bounded.text;
-      inspectResponseLogJson(logCtx, text);
+      inspectResponseLogJson(logCtx, text, originCompleted);
       let plaintextV2RestoreFailed = false;
       let clientJson = (() => {
         const restoredNamespace = restoreRoutedNamespaceCallsInJson(

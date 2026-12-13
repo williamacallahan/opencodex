@@ -3,7 +3,7 @@ import { copyForwardedClientHeaders } from "../lib/provider-client-headers";
 import { anthropicDeclaredServerTools, anthropicDeclaredTools } from "./anthropic-tool-catalog";
 import { anthropicReplayContent, createAnthropicReplayCapture } from "./anthropic-replay";
 import { withAnthropicProgressUpdates } from "./anthropic-progress";
-import type { IncomingMeta, ProviderAdapter } from "./base";
+import { providerDone, type IncomingMeta, type ProviderAdapter } from "./base";
 import { createAdapterTierMetadata, type AdapterTierMetadata } from "../providers/fastwire";
 import { ANTHROPIC_FAST_MODE_BETA, mergeAnthropicBetaHeader } from "../providers/anthropic-fast";
 import { createToolCallIdAllocator } from "./tool-call-id";
@@ -1430,7 +1430,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
       /** The open server-side web_search / web_fetch / advisor call, until its result block. */
       let serverSearch: { id: string; name: string; json: string; streaming: boolean } | undefined;
 
-      const emitDone = function* (): Generator<AdapterEvent> {
+      const emitDone = function* (confirmed = false): Generator<AdapterEvent> {
         if (emittedDone) return;
         emittedDone = true;
         // An `error` stop reason is a failed generation, not a stop. Forwarding it as `done`
@@ -1459,7 +1459,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
           ...(servedModel ? { servedModel } : {}),
         };
         replayCapture?.finish(done);
-        yield done;
+        yield providerDone(done, confirmed);
       };
 
       try {
@@ -1653,7 +1653,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
                 break;
               }
               case "message_stop": {
-                yield* emitDone();
+                yield* emitDone(true);
                 return;
               }
               case "ping": {
@@ -1856,12 +1856,12 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
         retainTranslatedEventBatch(events, budget);
         return events;
       }
-      events.push({
+      events.push(providerDone({
         type: "done",
         usage: usageFromAnthropic(usage),
         ...(stopReason ? { stopReason } : {}),
         ...(servedModel ? { servedModel } : {}),
-      });
+      }, typeof stopReason === "string" && stopReason.length > 0));
       retainTranslatedEventBatch(events, budget);
       return events;
       } finally {
