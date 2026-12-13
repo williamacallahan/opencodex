@@ -82,7 +82,7 @@ import { createFinalRequestLog, type FinalRequestLog } from "./inference/final-l
 import { clientWireLogOf, clientWireOf } from "./inference/client-wire";
 import { attachAdvisorReasoning } from "./inference/advisor-diagnostics";
 import { directEncodersApply } from "./inference/client-encoder-delivery";
-import { chatRequestLogTerminal, isNativePassthroughSseResponse, responseWithDeferredRequestLog } from "./relay";
+import { captureNamedChatRow, chatRequestLogTerminal, type ChatRowTerminal, isNativePassthroughSseResponse, responseWithDeferredRequestLog } from "./relay";
 import { handleResponses } from "./responses";
 import { mayApplyMainHardLockFallback } from "./responses/main-hard-lock-routing";
 import { previewXaiOauthWireModel } from "./responses/core-normalize";
@@ -604,9 +604,9 @@ async function handleChatCompletionsWithBudget(
   const finalizeNativeLog = finalLog.finish;
   // A named Chat terminal can precede the payload-type terminal awaited by the native reader.
   const projectionSource = new AbortController();
-  let chatOwnsTerminal = false;
-  const finishNamed = (status: number) => {
-    finalizeNativeLog(status, { terminalStatus: status < 400 ? "completed" : "failed", closeReason: "terminal" });
+  let namedOutcome: ChatRowTerminal | undefined;
+  const finishNamed = ({ terminalStatus, status }: ChatRowTerminal) => {
+    finalizeNativeLog(status, { terminalStatus, closeReason: "terminal" });
     projectionSource.abort();
   };
   const upstream = await handleResponses(internalReq, config, logCtx, {
@@ -660,12 +660,16 @@ async function handleChatCompletionsWithBudget(
     translatorBudget,
     ...(logIds ? { onFirstOutput: () => recordFirstOutput(logCtx, logIds.start) } : {}),
     onNativePassthroughTerminal: origin => {
-      const row = chatRequestLogTerminal(logCtx, origin);
-      if (origin === "completed" && row !== origin) finalLog.noteCompletedOrigin(200);
-      finalizeNativeLog(httpStatusForRequestLogTerminal(row, logCtx), { terminalStatus: row, closeReason: "terminal" });
+      const originStatus = httpStatusForRequestLogTerminal(origin, logCtx);
+      const observedOrigin = origin === "completed" || logCtx.terminalSource === "upstream";
+      const row = chatRequestLogTerminal(logCtx, origin, originStatus);
+      if (observedOrigin && (row.terminalStatus !== origin || row.status !== originStatus)) {
+        finalLog.noteOriginStatus(originStatus);
+      }
+      finalizeNativeLog(row.status, { terminalStatus: row.terminalStatus, closeReason: "terminal" });
     },
     onNativePassthroughCancel: () => {
-      if (!chatOwnsTerminal || req.signal.aborted) finalizeNativeLog(499, { closeReason: "client_cancel" });
+      if (namedOutcome === undefined || req.signal.aborted) finalizeNativeLog(499, { closeReason: "client_cancel" });
     },
     // The direct lane answers through the direct encoder whatever `directEncoders` says: the
     // point of the lane is that neither direction passes through the internal Responses body.
@@ -827,10 +831,10 @@ async function handleChatCompletionsWithBudget(
     const encoding = EncodedPrefixBody.forStream(logCtx, !stream);
     const chatSse = responsesSseToChatCompletionsSse(response.body, requestedModel, {
       translatorBudget, failureVerdictSink, proxyErrorContext: logCtx, encoding,
-      ...(isNativePassthroughSseResponse(upstream) ? { onNamedCompletion: status => {
-        chatOwnsTerminal = true;
+      ...(isNativePassthroughSseResponse(upstream) ? { onNamedTerminal: (terminal, status, event) => {
+        namedOutcome = captureNamedChatRow(logCtx, event, terminal, status);
         // Buffered callers can still fail while folding; live callers already have their terminal batch.
-        if (stream) finishNamed(status);
+        if (stream) finishNamed(namedOutcome);
       } } : {}),
     });
     if (stream) {
@@ -846,7 +850,8 @@ async function handleChatCompletionsWithBudget(
       });
     }
     const finishCollected = (reply: Response) => {
-      if (chatOwnsTerminal) finishNamed(reply.status);
+      if (namedOutcome) finishNamed(reply.ok || namedOutcome.terminalStatus === "failed" ? namedOutcome
+        : { terminalStatus: "failed", status: reply.status });
       return reply;
     };
     try {
@@ -874,7 +879,7 @@ async function handleChatCompletionsWithBudget(
     return finishJson(ownedChatErrorResponse(502, "internal replay returned a non-JSON response", "server_error"));
   }
   const status = (json as Rec)?.status;
-  if (logCtx.observedTerminalStatus === "completed") finalLog.noteCompletedOrigin(upstream.status);
+  if (logCtx.observedTerminalStatus === "completed") finalLog.noteOriginStatus(upstream.status);
   if (status !== "completed") jsonEncoding?.reader.finish(false);
   if (status === "failed") {
     const error = (json as { error?: { message?: string; type?: string; code?: string | null } }).error;

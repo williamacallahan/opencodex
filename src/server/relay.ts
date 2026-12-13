@@ -1,3 +1,5 @@
+import { chatCompletionsIncompleteOutcome, chatCompletionsStreamErrorPayload } from "../chat/outbound";
+import { isOutputLimitOrFilter } from "../responses/truncated-stop-reason";
 import { confirmedResponsesEvent } from "../responses/completion";
 import type { PrefixBodyReader } from "../usage/outbound-prefix";
 import { publicHeaderValue } from "../lib/http-response-semantics";
@@ -43,7 +45,7 @@ import { clientWireLogOf } from "./inference/client-wire";
 import { knownModelIdentity } from "../lib/model-identity";
 import { recordClientWireRequestLog } from "./inference/client-wire-log";
 import { nativeResponseFingerprint } from "./responses/native-response-json";
-import { wrappedServerErrorStatus } from "./request-log-terminal-status";
+import { captureUpstreamTerminalDiagnostics, type UpstreamErrorPayload, wrappedServerErrorStatus } from "./request-log-terminal-status";
 import { nativeResponseOutput } from "./responses/native-response-output";
 
 const nativePassthroughSseResponses = new WeakSet<Response>();
@@ -798,9 +800,44 @@ function createFirstOutputReporter(onFirstOutput?: () => void): {
 
 // A combo child and its parent share the answering attempt, not their log contexts. This
 // projection belongs only to the Chat row; it cannot change native routing, bytes or health.
-const chatRowOverrides = new WeakMap<object, ResponsesTerminalStatus>();
-export function chatRequestLogTerminal(logCtx: RequestLogContext, origin: ResponsesTerminalStatus): ResponsesTerminalStatus {
-  return chatRowOverrides.get(logCtx.activeAttempt ?? logCtx) ?? origin;
+export type ChatRowTerminal = { terminalStatus: ResponsesTerminalStatus; status: number; cutoff?: string; beforeNative?: true };
+const chatRowOverrides = new WeakMap<object, ChatRowTerminal>();
+export function chatRequestLogTerminal(logCtx: RequestLogContext, origin: ResponsesTerminalStatus, originStatus: number): ChatRowTerminal {
+  const first = chatRowOverrides.get(logCtx.activeAttempt ?? logCtx);
+  if (first?.cutoff !== undefined) logCtx.terminalIncompleteReason = first.cutoff;
+  // EOF is synthetic for the native wire, not for a Chat terminal the inspector already saw.
+  if (first?.beforeNative && logCtx.terminalSource === "synthetic") logCtx.terminalSource = "upstream";
+  return first ?? { terminalStatus: origin, status: originStatus };
+}
+
+/** Use the origin's classified status for the row, not the status inferred for the client from its message. */
+export function captureNamedChatRow(facts: Pick<RequestLogContext, "terminalHttpStatus" | "terminalIncompleteReason">,
+  event: UpstreamErrorPayload, terminalStatus: ResponsesTerminalStatus, fallback: number): ChatRowTerminal {
+  captureUpstreamTerminalDiagnostics(facts, event);
+  return { terminalStatus, status: terminalStatus === "failed" ? facts.terminalHttpStatus ?? fallback : fallback,
+    ...(terminalStatus === "incomplete" && isOutputLimitOrFilter(facts.terminalIncompleteReason) ? { cutoff: facts.terminalIncompleteReason } : {}) };
+}
+
+/** Reserve only the row projection, never the native inspector's terminal or account-health evidence. */
+function observeChatRowTerminal(logCtx: RequestLogContext, parsed: JsonRecord, name: string | undefined, raw: ResponsesTerminalStatus | null): void {
+  const type = name || parsed.type;
+  if (raw !== "completed" && (!name || type === parsed.type)) return;
+  const owner = logCtx.activeAttempt ?? logCtx;
+  if (chatRowOverrides.has(owner)) return;
+  let terminal: ResponsesTerminalStatus, failureStatus = 502;
+  if (type === "response.completed") terminal = confirmedResponsesEvent(parsed, type) ? "completed" : "failed";
+  else if (type === "response.failed") terminal = "failed";
+  else if (type === "response.incomplete") {
+    const details = asJsonRecord(asJsonRecord(parsed.response)?.incomplete_details);
+    const outcome = chatCompletionsIncompleteOutcome(details?.reason, details?.message);
+    terminal = "finishReason" in outcome ? "incomplete" : "failed";
+    if ("originalFailMessage" in outcome) failureStatus = chatCompletionsStreamErrorPayload(outcome.originalFailMessage, { contract: "stream_incomplete" }).verdict.status;
+  } else if (raw === "completed") terminal = "failed"; // Native closure without a Chat terminal.
+  else return;
+  if (terminal === raw && type === parsed.type) return;
+  const first = captureNamedChatRow({}, type === parsed.type ? parsed : { ...parsed, type }, terminal, terminal === "failed" ? failureStatus : 200);
+  if (raw === null) first.beforeNative = true;
+  chatRowOverrides.set(owner, first);
 }
 
 export function terminalStatusFromParsed(parsed: unknown, type: unknown = asJsonRecord(parsed)?.type): ResponsesTerminalStatus | null {
@@ -975,11 +1012,12 @@ export function responseWithDeferredRequestLog(
     status => {
       if (logged) return;
       logged = true;
-      const row = logCtx.inboundProtocol === "chat" ? chatRequestLogTerminal(logCtx, status) : status;
-      addFinalRequestLog(requestId, start, logCtx, httpStatusForRequestLogTerminal(row, logCtx), {
-        terminalStatus: row,
-        closeReason: "terminal",
-      }, addLog, row === status ? undefined : httpStatusForRequestLogTerminal(status, logCtx));
+      const originStatus = httpStatusForRequestLogTerminal(status, logCtx);
+      const observedOrigin = logCtx.terminalSource !== "synthetic";
+      const row = logCtx.inboundProtocol === "chat" ? chatRequestLogTerminal(logCtx, status, originStatus) : { terminalStatus: status, status: originStatus };
+      addFinalRequestLog(requestId, start, logCtx, row.status, {
+        terminalStatus: row.terminalStatus, closeReason: "terminal",
+      }, addLog, observedOrigin && (row.terminalStatus !== status || row.status !== originStatus) ? originStatus : undefined);
     },
     () => {
       if (logged) return;
@@ -1354,14 +1392,9 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
     }
     reportFirstOutput.parsed(parsed);
     const status = terminalStatusFromParsed(parsed);
-    if (named && handlers.logCtx && !sawTerminal && parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const type = named.event || (parsed as { type?: unknown }).type;
-      if (type === "response.completed" || status === "completed") {
-        const chat = type === "response.completed" ? (confirmedResponsesEvent(parsed, type) ? "completed" : "failed")
-          : terminalStatusFromParsed(parsed, type) ?? "failed";
-        const owner = handlers.logCtx.activeAttempt ?? handlers.logCtx;
-        if (chat !== status && !chatRowOverrides.has(owner)) chatRowOverrides.set(owner, chat);
-      }
+    if (named && handlers.logCtx && !sawTerminal) {
+      const frame = asJsonRecord(parsed);
+      if (frame) observeChatRowTerminal(handlers.logCtx, frame, named.event, status);
     }
     type ParsedSseEvent = { type?: unknown; output_index?: unknown; item?: unknown; response?: unknown };
     const parsedEvent = parsed && typeof parsed === "object" && !Array.isArray(parsed)
