@@ -101,9 +101,10 @@ test("a settlement that fails leaves outbound fetch closed and the fixture undra
     expect(() => assertQuotaFixtureDrained()).toThrow(/did not settle/);
   } finally {
     release();
+    // The seam stays until the released write has finished, so it cannot complete on the other publisher.
+    await settleQuotaPersistenceForTests();
     atomicWrite.setWindowsHardeningForTests(null);
     spy.mockRestore();
-    await settleQuotaPersistenceForTests();
   }
 }, SERVER_BUDGET_MS);
 

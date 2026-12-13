@@ -8,7 +8,7 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as atomicWrite from "../../src/config/atomic-write";
-import { setAccountQuotaFromParsed } from "../../src/codex/quota";
+import { setAccountQuotaFromParsed, settleQuotaPersistenceForTests } from "../../src/codex/quota";
 import { markQuotaFixtureUndrained, resetQuotaFixtureDrainForTests } from "../helpers/quota-fixture-drain";
 import { QUOTA_TEARDOWN_HOOK_MS, teardownQuotaFixture } from "../helpers/quota-settlement";
 import { quotaPersistenceSettledForSandbox } from "../helpers/sandbox-quota-barrier";
@@ -77,6 +77,7 @@ test("final sandbox cleanup keeps the root while a quota write is still held, an
     expect(settled.removals()).toBe(1);
   } finally {
     release();
+    await settleQuotaPersistenceForTests();
     atomicWrite.setWindowsHardeningForTests(null);
     spy.mockRestore();
   }

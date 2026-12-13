@@ -46,21 +46,21 @@ test.each([{ windows: false }, { windows: true }])("a pending quota write is set
   // The settlement clears quota (and its snapshot) once the write is done, so the landing is observed at the write itself, after it completes.
   const realAsync = atomicWrite.atomicWriteFileAsync;
   const realSync = atomicWrite.atomicWriteFile;
-  const landed: Array<{ path: string; weeklyPercent: unknown; beforeRestore: boolean }> = [];
+  const landed: Array<{ path: string; weeklyPercent: unknown; beforeRestore: boolean; publisher: "async" | "sync" }> = [];
   let restored = false;
-  const record = (path: unknown, content: unknown) => {
+  const record = (publisher: "async" | "sync", path: unknown, content: unknown) => {
     if (String(path).endsWith(QUOTA_CACHE_FILENAME)) {
-      landed.push({ path: String(path), weeklyPercent: JSON.parse(String(content)).quotas?.["fixture-account"]?.weeklyPercent, beforeRestore: !restored });
+      landed.push({ path: String(path), weeklyPercent: JSON.parse(String(content)).quotas?.["fixture-account"]?.weeklyPercent, beforeRestore: !restored, publisher });
     }
   };
   const asyncSpy = spyOn(atomicWrite, "atomicWriteFileAsync").mockImplementation(async (...args: Parameters<typeof realAsync>) => {
     const result = await realAsync(...args);
-    record(args[0], args[1]);
+    record("async", args[0], args[1]);
     return result;
   });
   const syncSpy = spyOn(atomicWrite, "atomicWriteFile").mockImplementation((...args: Parameters<typeof realSync>) => {
     const result = realSync(...args);
-    record(args[0], args[1]);
+    record("sync", args[0], args[1]);
     return result;
   });
   atomicWrite.setWindowsHardeningForTests(windows);
@@ -71,7 +71,8 @@ test.each([{ windows: false }, { windows: true }])("a pending quota write is set
       restore: () => { restored = true; process.env.OPENCODEX_HOME = homeB; },
     });
     expect(landed.filter(write => write.weeklyPercent === 10)).toEqual([
-      { path: join(homeA, QUOTA_CACHE_FILENAME), weeklyPercent: 10, beforeRestore: true },
+      // The publisher is the one the platform branch selects: the synchronous writer under Windows hardening, the async one otherwise.
+      { path: join(homeA, QUOTA_CACHE_FILENAME), weeklyPercent: 10, beforeRestore: true, publisher: windows ? "sync" : "async" },
     ]);
     await Bun.sleep(DEBOUNCE_AND_MARGIN_MS);
     expect(landed.some(write => write.path.startsWith(homeB))).toBe(false);
@@ -119,6 +120,8 @@ test("a settlement that gives up cannot later clear the next case's quota, keeps
     expect(existsSync(join(homeB, QUOTA_CACHE_FILENAME))).toBe(false);
   } finally {
     releaseWrite();
+    // The seam stays until the released write has finished, so it cannot complete on the other publisher.
+    await settleQuotaPersistenceForTests();
     atomicWrite.setWindowsHardeningForTests(null);
     spy.mockRestore();
   }
@@ -223,9 +226,9 @@ test("the teardown owns the fetch it leaves: the real one after a clean settleme
       takeUnexpectedExternalFetches();
     } finally {
       release();
+      await settleQuotaPersistenceForTests();
       atomicWrite.setWindowsHardeningForTests(null);
       spy.mockRestore();
-      await settleQuotaPersistenceForTests();
     }
   } finally { globalThis.fetch = before; }
 });
