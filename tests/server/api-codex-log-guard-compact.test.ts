@@ -41,7 +41,10 @@ function createLogsDb(path: string): void {
     CREATE TABLE reclaim_fixture (id INTEGER PRIMARY KEY, body BLOB NOT NULL);
   `);
   const insert = db.query("INSERT INTO reclaim_fixture (id, body) VALUES (?, zeroblob(8192))");
-  for (let i = 0; i < 120; i += 1) insert.run(i + 1);
+  // One transaction: 120 separately committed WAL inserts took ~4.8 s under host load.
+  db.transaction(() => {
+    for (let i = 0; i < 120; i += 1) insert.run(i + 1);
+  })();
   db.exec("DELETE FROM reclaim_fixture WHERE id <= 100; PRAGMA wal_checkpoint(FULL)");
   db.close();
 }
