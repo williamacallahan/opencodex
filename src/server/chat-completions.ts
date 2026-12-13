@@ -892,6 +892,9 @@ async function handleChatCompletionsWithBudget(
   try {
     json = await response.json();
   } catch {
+    // A live body the lease tracks errors when the restart cuts it: that is the restart, not a bad body.
+    const restartCut = restartCutOf();
+    if (restartCut) return finishJson(restartCut);
     return finishJson(ownedChatErrorResponse(502, "internal replay returned a non-JSON response", "server_error"));
   }
   const status = (json as Rec)?.status;

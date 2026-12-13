@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import * as clientEncoderDelivery from "../../src/server/inference/client-encoder-delivery";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,6 +29,8 @@ interface Row {
   /** What the held upstream answers: its status, content type and the first bytes it sends before stalling. */
   readonly upstream: { readonly status: number; readonly type: string; readonly first: string };
   readonly config: () => OcxConfig;
+  /** The direct client encoder this row must reach (asserted, so a row cannot silently take the native lane). */
+  readonly direct?: "chat" | "messages";
   readonly call: (config: OcxConfig, lease: NonNullable<ReturnType<typeof tryAdmitTurn>>) => Promise<Response>;
 }
 
@@ -89,6 +92,7 @@ const CHAT_SSE = { status: 200, type: "text/event-stream",
   first: 'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n' };
 const ANTHROPIC_SSE = { status: 200, type: "text/event-stream",
   first: 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-x","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}\n\n' };
+const UNRECOGNIZED_BODY = { status: 200, type: "text/plain", first: '{"id":"partial","output":[' };
 const PARTIAL_JSON = { status: 200, type: "application/json", first: '{"id":"partial","choices":[' };
 const CHAT_FINISHED = { status: 200, type: "text/event-stream",
   first: 'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}\n\n' };
@@ -107,8 +111,16 @@ const ROWS: readonly Row[] = [
   { name: "native compact buffer (compact-buffer.ts bufferCompactResponse)", envelope: "openai", upstream: PARTIAL_JSON,
     config: () => config("openai-responses", {}, "https://api.openai.com/v1", "openai-apikey"), call: compact },
   // Mechanism sweep (restart-cut inventory): the direct encoders and the direct Responses error-body reads.
-  { name: "direct-encoder Chat (client-encoder-delivery.ts collectChatCompletionResponse)", envelope: "openai", upstream: CHAT_SSE, config: () => config("openai-chat", {}, undefined, undefined, true), call: chat },
-  { name: "direct-encoder Messages (client-encoder-delivery.ts collectAnthropicMessageResponse)", envelope: "anthropic", upstream: CHAT_SSE, config: () => config("openai-chat", {}, undefined, undefined, true), call: messages("test") },
+  // Native Chat answers before direct-encoder selection, so the Chat row needs a concrete Anthropic provider.
+  { name: "direct-encoder Chat (client-encoder-delivery.ts collectChatCompletionResponse)", envelope: "openai", upstream: ANTHROPIC_SSE, direct: "chat",
+    config: () => config("anthropic", {}, undefined, undefined, true), call: chat },
+  { name: "direct-encoder Messages (client-encoder-delivery.ts collectAnthropicMessageResponse)", envelope: "anthropic", upstream: CHAT_SSE, direct: "messages",
+    config: () => config("openai-chat", {}, undefined, undefined, true), call: messages("test") },
+  // A successful body with no recognized content type is relayed live, tracked by the lease: its json() read.
+  { name: "translated Chat unrecognized body (chat-completions.ts response.json)", envelope: "openai", upstream: UNRECOGNIZED_BODY, config: () => config("openai-responses"), call: chat },
+  { name: "translated Messages unrecognized body (claude-messages.ts response.json)", envelope: "anthropic", upstream: UNRECOGNIZED_BODY, config: () => config("openai-responses"), call: messages("test") },
+  { name: "routed compact unrecognized body (compact.ts response.json)", envelope: "openai", upstream: UNRECOGNIZED_BODY, config: () => config("openai-responses"), call: compact },
+  { name: "routed compact held internal SSE (compact.ts consumeForInspection)", envelope: "openai", upstream: RESPONSES_SSE, config: () => config("openai-responses"), call: compact },
   { name: "Responses native error body (passthrough-delivery.ts readDisplaySafeErrorBody)", envelope: "openai", upstream: PARTIAL_ERROR, config: () => config("openai-responses"), call: responses },
   { name: "Responses translated error body (adapter-dispatch.ts readDisplaySafeErrorBody)", envelope: "openai", upstream: PARTIAL_ERROR, config: () => config("openai-chat"), call: responses },
   { name: "Responses translated fold (adapter-delivery.ts non-streaming buffer)", envelope: "openai", upstream: CHAT_SSE, config: () => config("openai-chat"), call: responses },
@@ -139,6 +151,7 @@ for (const row of ROWS) {
     const restore = quietLogs();
     globalThis.fetch = heldFetch(row.upstream);
     const lease = tryAdmitTurn()!;
+    const delivery = spyOn(clientEncoderDelivery, "deliverClientEncodedResponse");
     const pending = row.call(row.config(), lease).then(async response => ({ response, text: await response.text() }));
     void pending.catch(() => {});
     try {
@@ -156,7 +169,9 @@ for (const row of ROWS) {
       expect(text).toContain(row.envelope === "anthropic" ? "OpenCodex was restarting" : "upstream_reset_replay_refused");
       if (row.envelope === "anthropic") expect(text).toContain('"type":"error"');
       expect(sends).toBe(1);
-    } finally { restore(); lease.release(); await pending.catch(() => undefined); }
+      if (row.direct) expect(delivery.mock.calls.map(call => call[0].encoder.protocol)).toContain(row.direct);
+      else expect(delivery).not.toHaveBeenCalled();
+    } finally { delivery.mockRestore(); restore(); lease.release(); await pending.catch(() => undefined); }
   }, 10_000);
 
   test(`${row.name}: an unsent control is the retryable shutdown answer`, async () => {

@@ -391,6 +391,12 @@ export async function deliverAdapterResponse(
     } finally {
       cleanupUpstreamAbort();
     }
+    // An adapter's parser may report the cut as an error event rather than throw it. A fold the restart
+    // cut before any terminal is answered by the receipt; a done or incomplete event keeps its own answer.
+    if (!events.some(event => event.type === "done" || event.type === "incomplete")) {
+      const restartCut = restartCutAnswer({ cutSignal: upstream.signal, receipt: requireDispatchReceipt(options), envelope: "openai" });
+      if (restartCut) return restartCut;
+    }
     const { toolNsMap, declaredToolNames, toolParameterSchemas, freeformToolNames, bareCustomToolNames, toolSearchToolNames } = deliveryToolBridgeMaps;
     let providerState: OcxProviderContinuationState | undefined;
     events = guardEmptyToolCatalogEvents(events, clientToolCatalog, translatorBudget);

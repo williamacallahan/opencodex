@@ -1838,6 +1838,11 @@ export async function handleResponsesCompact(
     // fallback spend four more.
     // internalReq keeps only FORWARD_HEADERS, so the caller principal is resolved from req.
     const replayPrincipal = { clientPrincipalId: resolveContextPrincipal(req, config, admission) };
+    // The lease cut is not the caller's signal: read it here so a fold or body the restart cut answers by the receipt.
+    const routedCut = new AbortController();
+    linkTurnCancellation(routedCut, turnAdmissionLease);
+    const routedRestartCut = () => restartCutAnswer({ callerSignal: req.signal, cutSignal: routedCut.signal,
+      receipt: dispatchReceiptOf(turnAdmissionLease), envelope: "openai" });
     const response = await handleResponses(internalReq, config, logCtx, { clientModelLabel: options.clientModelLabel, abortSignal: req.signal, turnAdmissionLease, sendBudget, compactionRecoveryKind: "compaction-v1", compactionRoutingOverride: options.compactionRoutingOverride, ...(ownOverride && callerSelection ? { compactionCallerSelection: callerSelection } : {}), advisorAdmissionPolicy: options.advisorAdmissionPolicy, replayPrincipal, ...(admission ? { admission } : {}) });
     if (req.signal.aborted) {
       void response.body?.cancel(req.signal.reason).catch(() => undefined);
@@ -1866,6 +1871,9 @@ export async function handleResponsesCompact(
         return formatErrorResponse(499, "client_cancelled", "Client cancelled compact request");
       }
       if (terminal.status !== "completed" || !completed) {
+        // An accepted terminal keeps its own answer; a stream the restart cut before one is the restart.
+        const restartCut = terminal.status === "incomplete" ? routedRestartCut() : undefined;
+        if (restartCut) return restartCut;
         return formatErrorResponse(502, "upstream_error", `compaction turn did not complete (status: ${terminal.status})`);
       }
       json = completed as { output?: unknown[]; status?: unknown; error?: unknown };
@@ -1873,6 +1881,8 @@ export async function handleResponsesCompact(
       try {
         json = await response.json() as { output?: unknown[]; status?: unknown; error?: unknown };
       } catch {
+        const restartCut = routedRestartCut();
+        if (restartCut) return restartCut;
         return formatErrorResponse(502, "server_error", "compaction turn returned a non-JSON response");
       }
     }

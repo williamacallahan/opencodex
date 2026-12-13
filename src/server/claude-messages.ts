@@ -1458,6 +1458,9 @@ async function handleClaudeMessagesWithBudget(
   try {
     json = await response.json();
   } catch {
+    // A live body the lease tracks errors when the restart cuts it: that is the restart, not a bad body.
+    const restartCut = restartCutOf();
+    if (restartCut) return restartCut;
     return anthropicErrorResponse(502, "internal replay returned a non-JSON response", "api_error");
   }
   const status = (json as Rec)?.status;
