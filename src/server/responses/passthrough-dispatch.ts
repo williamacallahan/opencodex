@@ -1665,7 +1665,7 @@ export async function preparePassthroughExchange(
           requestState.selectedForwardHeaders = retry.selectedForwardHeaders;
           requestState.subagentFallbackAccountId = retry.authCtx.accountId;
         },
-      });
+      }).catch((error: unknown) => { if (!(error instanceof ServerShutdownError) && !(upstream.signal.reason instanceof ServerShutdownError)) throw error; return { kind: "transport" as const, error, authCtx: admissionState.authCtx }; }); // a cut during alternate selection answers by the receipt
       if (settled.kind === "transport") { admissionState.authCtx = settled.authCtx; return transportFailureResponse(settled.error); }
       upstreamResponse = settled.response;
       // The alternate owns this rejection. Re-enter the hard-401 disposition above, not a send.

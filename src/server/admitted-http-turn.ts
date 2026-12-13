@@ -13,6 +13,7 @@ import { tryAdmitTurn, type ActiveTurnLease } from "./lifecycle";
 import { addFinalRequestLog } from "./request-log";
 import { sessionLaneIdFromRequest } from "./request-log-conversation";
 import { admitHttpWorkflowTurn, workflowDecisionRefusalResponse, type WorkflowRefusalLog } from "./workflow-refusal";
+import { thrownRestartCutAnswer } from "./restart-cut-answer";
 
 export interface AdmittedHttpTurnOptions {
   /** Hybrid Messages determines its conversation lane only after reading the model. */
@@ -69,6 +70,17 @@ export function createAdmittedHttpTurn(
       return response;
     } catch (error) {
       lease.release();
+      // The backstop for any route: a forced restart that surfaces as a thrown value is the turn's receipt
+      // answer in the route's envelope, never an unhandled 500. Unrelated errors fall through unchanged.
+      const restartCut = thrownRestartCutAnswer({ error, receipt: lease.dispatchReceipt, callerSignal: req.signal,
+        envelope: new URL(req.url).pathname.startsWith("/v1/messages") ? "anthropic" : "openai" });
+      if (restartCut) {
+        if (refusalLog) {
+          addFinalRequestLog(refusalLog.requestId, refusalLog.start, refusalLog.logCtx, restartCut.status);
+          refusalLog.onLogged?.();
+        }
+        return withCors(map(restartCut), req, policy);
+      }
       const response = providerEgressRefusalResponse(error);
       if (!response) throw error;
       if (refusalLog) {
