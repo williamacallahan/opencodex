@@ -886,6 +886,45 @@ describe("opaque blob recovery through /v1/responses", () => {
     expect(logCtx.activeAttempt?.recoveryKinds).toEqual(["transient-5xx", "opaque-blob-rejection"]);
   });
 
+  test.each([false, true])("stream preflight parses released wire body only when string-only: %s", async (stringOnly) => {
+    const definition = ADAPTER_REGISTRY["openai-responses"];
+    const originalCreate = definition.create;
+    const createSpy = spyOn(definition, "create").mockImplementation((provider, context) => {
+      const adapter = originalCreate(provider, context);
+      const build = adapter.buildRequest.bind(adapter);
+      adapter.buildRequest = async (parsed, incoming) => {
+        const built = await build(parsed, incoming);
+        if (stringOnly) built.wireBodyObject = undefined;
+        return built;
+      };
+      return adapter;
+    });
+    const originalParse = JSON.parse;
+    let preflightParses = 0;
+    const parseSpy = spyOn(JSON, "parse").mockImplementation((text, reviver) => {
+      const stack = new Error().stack ?? "";
+      if (stack.includes("parseOutboundRequestBody") && stack.includes("passthrough-dispatch.ts")) preflightParses++;
+      return originalParse(text, reviver);
+    });
+    let sends = 0;
+    globalThis.fetch = (async () => {
+      sends++;
+      return sends === 1 ? streamedFunctionOutputDecryptFailure() : streamedSuccess("resp-wire-flags");
+    }) as typeof fetch;
+    try {
+      const response = await handleResponses(nativeAgentMessageRequest(true), nativeConfig(), { model: "", provider: "" });
+      const body = await response.text();
+      expect(response.status).toBe(200);
+      expect(body).toContain("response.completed");
+      expect(body).not.toContain(FUNCTION_OUTPUT_DECRYPT_MESSAGE);
+      expect(sends).toBe(2);
+      expect(preflightParses).toBe(stringOnly ? 1 : 0);
+    } finally {
+      parseSpy.mockRestore();
+      createSpy.mockRestore();
+    }
+  });
+
   test("still hides a streamed agent-message decrypt failure from the client on the canonical backend", async () => {
     const outbound: Array<Record<string, unknown>> = [];
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {

@@ -431,21 +431,14 @@ export async function preparePassthroughExchange(
       routedToolSearchNames.add(name);
     }
     refreshRequestToolAliases(request);
-    // #1700: the bridged paths refuse a call to a tool the request never declared
-    // (`declaredToolNames`, src/bridge.ts). The passthrough had no equivalent, so a routed
-    // provider's top-level `apply_patch` — which under Codex code mode exists only as a nested
-    // `tools.apply_patch(...)` helper inside `exec`, never as a wire tool — reached Codex as a
-    // call it cannot execute, and the turn showed a bare `aborted` with the file untouched.
-    // Forward auth is the canonical ChatGPT backend speaking Codex's own protocol rather than a
-    // routed provider, so it keeps passing through unguarded, as it does for the rewrites above.
-    // The guard needs a catalog to compare against, so it stands down when the request omits one.
-    // An explicit empty catalog is still authoritative: it declares that no client tools may be
-    // called. A passthrough request can legitimately omit `tools` entirely and still receive a call
-    // the client understands — `tests/providers/github-copilot/github-copilot-stream-contract.test.ts` sends
-    // `{model, input, stream}` with no tools and Copilot answers with a `custom_tool_call` for
-    // `apply_patch`. Policing an absent catalog truncates that turn. An unreadable body lands there
-    // too because the proxy cannot establish the caller's declared authorization boundary.
+    // #1700: routed passthrough must reject undeclared calls, including code-mode helpers that
+    // exist only inside `exec`, as the bridge does. Forward auth remains unguarded because the
+    // canonical backend speaks Codex's protocol. An explicit empty catalog authorizes no tools;
+    // an absent or unreadable catalog cannot establish authorization and leaves the guard off.
+    // Copilot can legitimately return a client-understood call when `tools` was omitted
+    // (github-copilot-stream-contract.test.ts), so treating absence as empty truncates that turn.
     let inspectedWireText: string | undefined;
+    let inspectedWireFlags: { encryptedFunctionOutput: boolean; opaqueBlob: boolean } | undefined;
     let outboundRequestBody: Record<string, unknown> | undefined;
     const declaredWireToolNames = new Set<string>();
     const declaredBareWireToolNames = new Set<string>();
@@ -481,6 +474,10 @@ export async function preparePassthroughExchange(
     let undeclaredToolGuardActive = false;
     const refreshUndeclaredToolGuard = (builtRequest: AdapterRequest): void => {
       inspectedWireText = builtRequest.body;
+      inspectedWireFlags = builtRequest.wireBodyObject ? {
+        encryptedFunctionOutput: outboundResponsesBodyCarriesEncryptedFunctionOutput(builtRequest.wireBodyObject),
+        opaqueBlob: outboundResponsesBodyCarriesOpaqueBlob(builtRequest.wireBodyObject),
+      } : undefined;
       const needsOutboundBody = hasResponsesSnapshotRepair(route.provider.responsesSnapshotRepair)
         || isXaiResponsesDestination(route.provider) || logCtx.surface === "grok"
         || (replayedInputPrefixLength === 0 && route.provider.authMode !== "forward");
@@ -1712,9 +1709,10 @@ export async function preparePassthroughExchange(
       && !opaqueBlobRecoveryGuard.attempted
       && !configuredTransientSendBudgetExhausted();
     // Parse the physical body once for this attempt; the stream callback below reuses only the two answers.
-    const preflightBody = !streamPreflightEligible || typeof inspectedBody !== "string" ? inspectedBody : parseOutboundRequestBody(inspectedBody);
-    const carriesEncryptedFunctionOutput = streamPreflightEligible && outboundResponsesBodyCarriesEncryptedFunctionOutput(preflightBody);
-    const carriesOpaqueBlob = streamPreflightEligible && outboundResponsesBodyCarriesOpaqueBlob(preflightBody);
+    const wireFlags = request.body === inspectedWireText ? inspectedWireFlags : undefined;
+    const preflightBody = !streamPreflightEligible || wireFlags || typeof inspectedBody !== "string" ? inspectedBody : parseOutboundRequestBody(inspectedBody);
+    const carriesEncryptedFunctionOutput = streamPreflightEligible && (wireFlags?.encryptedFunctionOutput ?? outboundResponsesBodyCarriesEncryptedFunctionOutput(preflightBody));
+    const carriesOpaqueBlob = streamPreflightEligible && (wireFlags?.opaqueBlob ?? outboundResponsesBodyCarriesOpaqueBlob(preflightBody));
     const streamedFunctionOutputCandidate = streamPreflightEligible && (carriesEncryptedFunctionOutput || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamCandidate(parsed, carriesOpaqueBlob)));
     if (streamedFunctionOutputCandidate) {
       const preflightLog: RequestLogContext = { model: logCtx.model, provider: logCtx.provider };

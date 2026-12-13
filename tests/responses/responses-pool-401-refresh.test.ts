@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { ADAPTER_REGISTRY } from "../../src/adapters/registry";
 import { clearAccountNeedsReauth, clearAccountQuota, isAccountNeedsReauth, updateAccountQuota } from "../../src/codex/auth-api";
 import { codexPoolAffinityKey } from "../../src/codex/auth-context";
 import * as authContextModule from "../../src/codex/auth-context";
@@ -700,6 +701,52 @@ describe("ordinary pool 401 refresh and replay (#2887)", () => {
       .toEqual(same ? ["original", "replacement"] : ["original"]);
     expect(isAccountNeedsReauth(ACCOUNT_ID)).toBe(false);
   });
+  test("uses rebuilt encrypted output when preflighting the refreshed replay", async () => {
+    const definition = ADAPTER_REGISTRY["openai-responses"];
+    const create = definition.create;
+    let builds = 0;
+    const createSpy = spyOn(definition, "create").mockImplementation((provider, context) => {
+      const adapter = create(provider, context);
+      const build = adapter.buildRequest.bind(adapter);
+      adapter.buildRequest = async (parsed, incoming) => {
+        const built = await build(parsed, incoming);
+        builds++;
+        if (builds === 2 && built.wireBodyObject) {
+          const blob = Buffer.concat([Buffer.from([0x80]), Buffer.alloc(72)]).toString("base64url") + "==";
+          built.wireBodyObject = { ...built.wireBodyObject, input: [
+            { type: "function_call", call_id: "call-wire-flip", name: "example", arguments: "{}" },
+            { type: "function_call_output", call_id: "call-wire-flip", output: [{ type: "encrypted_content", encrypted_content: blob }] },
+          ] };
+          built.body = JSON.stringify(built.wireBodyObject);
+        }
+        return built;
+      };
+      return adapter;
+    });
+    const harness = installHarness({
+      responseForSend(authorization, sendNumber) {
+        if (authorization === "Bearer rejected-access") return undefined;
+        if (sendNumber === 2) return new Response(`event: response.failed\ndata: ${JSON.stringify({
+          type: "response.failed", response: { status: "failed", error: {
+            type: "server_error", message: "Encrypted function output content could not be decrypted or decoded.",
+          } },
+        })}\n\n`, { headers: { "content-type": "text/event-stream" } });
+        return new Response('event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp-flip","status":"completed","output":[]}}\n\n',
+          { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    try {
+      const response = await handleResponses(request("/v1/responses", { stream: true }), config(), { model: "", provider: "" });
+      const body = await response.text();
+      expect(builds).toBeGreaterThanOrEqual(2);
+      expect(harness.sends).toEqual(["Bearer rejected-access", "Bearer refreshed-access", "Bearer refreshed-access"]);
+      expect(response.status).toBe(200);
+      expect(body).toContain("resp-flip");
+    } finally {
+      createSpy.mockRestore();
+    }
+  });
+
   test("Responses refreshes a time-valid stored credential once and replays the same account", async () => {
     const harness = installHarness();
     const response = await handleResponses(
