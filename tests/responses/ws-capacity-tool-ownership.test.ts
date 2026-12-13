@@ -168,7 +168,8 @@ test.each([false, true])("WebSocket preserves a contradictory snapshot and does 
       // Buffered JSON has always synthesized a completed status; native SSE does not rewrite it.
       expect(terminal[0]).toMatchObject({ type: "response.completed", response: { ...response, status: json ? "completed" : response.status } });
       expect(getRequestLogEntries()).toHaveLength(i + 1);
-      expect(getRequestLogEntries().at(-1)).toMatchObject({ status: 200, terminalStatus: "completed", usage: { inputTokens: 11, outputTokens: 7 } });
+      expect(getRequestLogEntries().at(-1)).toMatchObject({ status: 200, terminalStatus: "completed",
+        terminalSource: json && i === 0 ? "synthetic" : "upstream", usage: { inputTokens: 11, outputTokens: 7 } });
       expect(log.lines("info").slice(before).filter(line => line.includes("outbound_prefix="))).toEqual([expect.stringContaining(`outbound_prefix=${verdict}`)]);
     }
   } finally { log.restore(); }

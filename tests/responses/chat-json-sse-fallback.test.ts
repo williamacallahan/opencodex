@@ -192,6 +192,36 @@ test.each([undefined, "max_messages", "steered", "adapter_eof"])("JSON projectio
   }
 });
 
+test("the buffered Chat collector returns on its named terminal and cancels a held-open source", async () => {
+  const encoder = new TextEncoder(), budget = createTranslatorBudget();
+  const cancelled = Promise.withResolvers<void>();
+  let source!: ReadableStreamDefaultController<Uint8Array>;
+  const provider = new ReadableStream<Uint8Array>({ start(c) {
+    source = c; c.enqueue(encoder.encode('data: {"type":"response.output_text.delta","delta":"answer"}\n\n'
+      + 'event: response.completed\ndata: {"type":"response.output_text.delta","response":{"status":"completed","usage":{"input_tokens":11,"output_tokens":7}}}\n\n'));
+  }, cancel() { cancelled.resolve(); } });
+  const reader = responsesSseToChatCompletionsSse(provider, "model", { translatorBudget: budget }).getReader();
+  let deliveredDone = false;
+  const extraRead = Promise.withResolvers<void>();
+  const chat = new ReadableStream<Uint8Array>({ async pull(c) {
+    if (deliveredDone) extraRead.resolve();
+    const part = await reader.read();
+    if (part.done) c.close();
+    else { deliveredDone = new TextDecoder().decode(part.value).includes("data: [DONE]"); c.enqueue(part.value); }
+  }, cancel(reason) { return reader.cancel(reason); } }, { highWaterMark: 0 });
+  const collected = collectChatCompletion(chat, "model", budget);
+  try {
+    const first = await Promise.race([collected.then(() => "completion"), extraRead.promise.then(() => "read past DONE")]);
+    expect(first).toBe("completion");
+    expect(await collected).toMatchObject({ choices: [{ finish_reason: "stop", message: { content: "answer" } }],
+      usage: { prompt_tokens: 11, completion_tokens: 7 } });
+    await cancelled.promise;
+  } finally {
+    try { source.close(); } catch { /* already cancelled */ }
+    await collected.catch(() => {}); reader.releaseLock(); budget.dispose();
+  }
+});
+
 test("shared JSON-to-SSE serializer assigns tool indices and charges positive retained output", () => {
   const budget = createTranslatorBudget({ maxTurnBytes: 8192 });
   try {

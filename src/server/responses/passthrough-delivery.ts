@@ -1318,6 +1318,7 @@ export async function deliverPassthroughResponse(
         }
         const turnAc = new AbortController();
         linkAbortSignal(upstream, turnAc.signal);
+        const unlinkChatDone = linkAbortSignal(turnAc, options.bufferedChatDone);
         registerTurn(turnAc, options.turnAdmissionLease);
         const reportNativeTerminal = recordTerminalOutcomes
           ? (status: ResponsesTerminalStatus, httpStatusOverride?: number) => {
@@ -1382,7 +1383,7 @@ export async function deliverPassthroughResponse(
                 responseEffects.responseCompletionCancelled = true;
                 options.onNativePassthroughCancel?.();
               }
-            } finally { unregisterTurn(turnAc); }
+            } finally { unlinkChatDone(); unregisterTurn(turnAc); }
           },
         }, {
           clientGoneSignal: options.abortSignal,
@@ -1415,6 +1416,7 @@ export async function deliverPassthroughResponse(
       // Pace against raw bytes before rewrites, without detaching terminal ownership.
       const [nativeBody, inspectBody] = teeWithBoundedInspection(passthroughSseBody, { clientGoneSignal });
       linkAbortSignal(upstream, turnAc.signal);
+      const unlinkChatDone = linkAbortSignal(turnAc, options.bufferedChatDone);
       registerTurn(turnAc, options.turnAdmissionLease);
       const inspectionConsumerOptions = {
         chatCompletion: options.inboundWire === "chat",
@@ -1452,7 +1454,7 @@ export async function deliverPassthroughResponse(
           inspectBody,
           reportNativeTerminal,
           turnAc.signal,
-          () => unregisterTurn(turnAc),
+          () => { unlinkChatDone(); unregisterTurn(turnAc); },
           logCtx,
           () => {
             responseEffects.responseCompletionCancelled = true;
@@ -1467,7 +1469,7 @@ export async function deliverPassthroughResponse(
           inspectBody,
           logCtx,
           turnAc.signal,
-          () => unregisterTurn(turnAc),
+          () => { unlinkChatDone(); unregisterTurn(turnAc); },
           rememberPassthroughResponse && !grokUpstreamEchoEnabled && responseEffects.plaintextV2AgentMessageToolNames.size === 0 ? rememberPassthroughResponseChecked : undefined,
           options.onFirstOutput,
           inspectionConsumerOptions,

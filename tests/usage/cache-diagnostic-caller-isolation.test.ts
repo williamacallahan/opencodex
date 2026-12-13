@@ -393,6 +393,7 @@ describe("cache diagnostic authenticated caller isolation", () => {
       const before = captured.lines("info").length;
       const rejected = await request(), wire = await rejected.text();
       expect(rejected.status).toBe(200); // Streaming headers have already been sent.
+      expect(rejected.headers.get("x-should-retry")).toBeNull();
       expect(wire).toContain('"error"');
       expect(wire).not.toContain('"finish_reason":"stop"');
       expect(wire).not.toContain("data: [DONE]");
@@ -432,6 +433,37 @@ describe("cache diagnostic authenticated caller isolation", () => {
         expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
       }
     }
+  });
+
+  test.each([true, false])("buffered Chat finishes a named completion while the provider still holds SSE open (valid=%s)", async valid => {
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const cancelled = Promise.withResolvers<void>();
+    const request = translatedCombo("chat", () => new Response(new ReadableStream<Uint8Array>({ start(c) {
+      source = c;
+      c.enqueue(new TextEncoder().encode(event({ type: "response.output_text.delta", delta: "answer" })
+        + `event: response.completed\ndata: ${JSON.stringify({ type: "response.output_text.delta", response: valid ? completed.response : null })}\n\n`));
+    }, cancel() { cancelled.resolve(); } }), { headers: streamHeaders }));
+    const pending = request(false);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const stalled = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("buffered Chat did not finish and cancel the open provider after [DONE]")), 3000);
+      });
+      const reply = await Promise.race([pending, stalled]);
+      await Promise.race([cancelled.promise, stalled]);
+      const status = valid ? 200 : 502;
+      expect(reply.status).toBe(status);
+      expect(await reply.json()).toMatchObject(valid ? { choices: [{ finish_reason: "stop", message: { content: "answer" } }] } : { error: expect.any(Object) });
+      expect(rowsFor(reply)).toHaveLength(1);
+      const row = rowsFor(reply)[0]!;
+      expect(row).toMatchObject({ status, terminalStatus: valid ? "completed" : "failed" });
+      if (!valid) {
+        expect(reply.headers.get("x-should-retry")).toBe("false");
+        const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${row.requestId} .* final=502(?: |$)`);
+        expectedFailedTurns.push(warning);
+        expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
+      }
+    } finally { clearTimeout(timer); try { source?.close(); } catch { /* already cancelled */ } await pending; }
   });
 
   test("upstream keepalives preserve a combo while preflight holds its head for 32 minutes", async () => {

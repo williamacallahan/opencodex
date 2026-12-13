@@ -446,7 +446,7 @@ export function createWebsocketHandler(
                 // the WS reader from receiving. Control chains retain their last-terminal owner.
                 const observed = nativeControl?.relayActive !== true && logCtx.terminalSource === "upstream"
                   ? logCtx.observedTerminalStatus : undefined;
-                if (source === "synthetic" && observed) { status = observed; source = "upstream"; }
+                if (source === "synthetic" && flushed !== false && observed) { status = observed; source = "upstream"; }
                 // EOF/error fallbacks are not origin terminals. Preserve any earlier
                 // synthetic provenance on a generated SSE tail as well.
                 if (source === "synthetic" || logCtx.terminalSource === undefined) logCtx.terminalSource = source;

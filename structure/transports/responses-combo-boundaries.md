@@ -235,7 +235,7 @@ The final upstream warning can name the first guarded semantic commit on a selec
 WebSocket child: an empty `response.output_item.added` reasoning shell or a `response.in_progress`
 snapshot declaring `web_search`. The exchange must observe the full prefix through its own bare
 503 overload, empty failed terminal, or empty incomplete terminal. An ambiguous, unknown, dropped,
-or body-bearing frame, or reported output/reasoning usage, suppresses the observation. A bare upstream
+or body-bearing frame, or reported output/reasoning usage, suppresses the observation. A normal output limit after a proven empty opener keeps this diagnostic without incrementing the upstream-failure counter. A bare upstream
 overload remains distinct from the synthetic terminal the client may receive. The warning adds only
 fixed event, item, reason, and terminal labels. It does not change the bytes, route decision, or request
 history schema; caps, timers, held reasoning, and retryable bare refusals are not semantic commits.

@@ -417,12 +417,13 @@ export function sendResponsesJsonAsEvents(
   const finalStatus = response.status === "failed" || response.status === "incomplete"
     ? response.status
     : "completed";
+  const source = finalStatus === "completed" && !confirmedResponsesJson(response) ? "synthetic" : "upstream";
   let flushed: Promise<boolean> | false | undefined;
   for (const frame of responsesJsonEventSequence(response)) {
     const sent = sendObservedFrame(frame);
-    if (frame.type === "response.completed") flushed = confirmedResponsesJson(response) && terminalDrain(ws, sent, terminalDrainMs);
+    if (frame.type === "response.completed") flushed = source === "upstream" && terminalDrain(ws, sent, terminalDrainMs);
   }
-  onTerminal?.(finalStatus, "upstream", flushed);
+  onTerminal?.(finalStatus, source, flushed);
 }
 
 function errorPayloadFromText(text: string): Record<string, unknown> {

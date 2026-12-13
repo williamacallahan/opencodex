@@ -369,6 +369,8 @@ export class OutboundPrefixDelivery {
     this.waiting = undefined;
   }
 
+  get rejected(): boolean { return this.delivered === false; }
+
   settle(sent: Receipt): OutboundPrefixResult | Promise<OutboundPrefixResult> {
     if (this.delivered !== undefined || !sent.generation || !sent.upstreamCompleted) {
       return settleReceipt(sent, this.delivered === true);

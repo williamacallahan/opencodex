@@ -1618,7 +1618,7 @@ function writeFinalRequestLog(
     requestId, finalStatus: effectiveStatus, provider: logCtx.provider, model: logCtx.model,
     caller,
     route: logCtx.route ?? logCtx.metricsProtocol ?? logCtx.inboundProtocol,
-    terminalFailed,
+    terminal: terminalFailed ? "failure" : meta?.terminalStatus === "incomplete" ? "cutoff" : undefined,
     attempts: logCtx.attempts, diagnostics: logCtx, localRefusals: logCtx.attempts?.map(attemptLocalRefusalOf),
     attemptErrorType: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptProviderErrorTypeOf(attempt); },
     attemptUpstreamRequestId: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptUpstreamRequestIdOf(attempt); },
@@ -1752,8 +1752,10 @@ function writeFinalRequestLog(
   const comboAnswer = isCombo ? answering : undefined;
   const succeeded = effectiveStatus < 400 && meta?.terminalStatus !== "failed" && meta?.terminalStatus !== "incomplete";
   const prefixOwner = answering ?? (logCtx.activeAttempt && logCtx.activeAttempt.status >= 200 && logCtx.activeAttempt.status < 300 ? logCtx.activeAttempt : undefined);
-  const terminalConfirmed = meta?.terminalStatus === "completed" && meta.closeReason !== "client_cancel" && logCtx.terminalSource !== "synthetic";
-  const outboundPrefix = succeeded && terminalConfirmed && logCtx.localTerminalReason === undefined && prefixOwner
+  // A synthetic terminal can report an explicit delivery veto, never a positive comparison.
+  const terminalForPrefix = meta?.terminalStatus === "completed" && meta.closeReason !== "client_cancel"
+    && (logCtx.terminalSource !== "synthetic" || logCtx.outboundPrefixDelivery?.rejected === true);
+  const outboundPrefix = succeeded && terminalForPrefix && logCtx.localTerminalReason === undefined && prefixOwner
     ? settleOutboundPrefix(prefixOwner, logCtx.outboundPrefixDelivery) : undefined;
   for (const attempt of logCtx.attempts ?? []) discardOutboundPrefix(attempt);
   if (logCtx.activeAttempt) discardOutboundPrefix(logCtx.activeAttempt);

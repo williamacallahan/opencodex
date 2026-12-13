@@ -452,13 +452,13 @@ describe("WS endpoint re-framer (120/132)", () => {
     expect(JSON.parse(sent[0]).response.id).toBe("mislabelled");
   });
 
-  test.each(["queued", "in_progress"])("buffered %s JSON keeps the completed row but cannot confirm delivery for prefix history", async status => {
+  test.each(["queued", "in_progress"])("buffered %s JSON synthesizes the terminal without confirming prefix delivery", async status => {
     const { ws, sent } = mockWs();
     const source: string[] = [];
     await sendResponseToWebSocket(ws, Response.json({ id: "r", object: "response", status, output: [] }), () => true,
       { onTerminal: (terminal, origin, delivery) => { source.push(`${terminal}:${origin}:${delivery !== false}`); } });
     expect(JSON.parse(sent.at(-1)!).type).toBe("response.completed");
-    expect(source).toEqual(["completed:upstream:false"]);
+    expect(source).toEqual(["completed:synthetic:false"]);
   });
   test("converts application/json 200 responses into event sequence", async () => {
     const { ws, sent } = mockWs();

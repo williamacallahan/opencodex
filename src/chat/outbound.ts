@@ -29,7 +29,7 @@ import {
   UNDECLARED_TOOL_CALL_ERROR_CODE,
 } from "../lib/errors";
 import { redactSecretString } from "../lib/redact";
-import { REASONING_LOOP_ERROR_CODE, REPLAY_REFUSAL_CLIENT_HEADERS } from "../lib/upstream-retry";
+import { applyReplayRefusalClientHeaders, REASONING_LOOP_ERROR_CODE, REPLAY_REFUSAL_CLIENT_HEADERS } from "../lib/upstream-retry";
 import { truncationReasonFor } from "../responses/truncated-stop-reason";
 import { createSseBlockBuffer, sseDataPayload } from "../server/sse-payload-rewrite";
 import { reasoningDetailEntriesForItem } from "./reasoning-details";
@@ -119,13 +119,29 @@ export class ChatCompletionsStreamError extends Error {
   readonly status: number;
   readonly type: string;
   readonly code: string | null;
+  readonly retryable?: false;
+  readonly contract?: ClientErrorContract;
 
-  constructor(message: string, options: { status?: number; type?: string; code?: string | null } = {}) {
+  constructor(message: string, options: ChatCompletionsStreamFailure = {}) {
     super(message);
     this.name = "ChatCompletionsStreamError";
     this.status = options.status ?? 502;
     this.type = options.type ?? "server_error";
     this.code = options.code ?? null;
+    this.retryable = options.retryable;
+    this.contract = options.contract;
+  }
+
+  static invalidCompletion(): ChatCompletionsStreamError {
+    return new ChatCompletionsStreamError("upstream completion event has an invalid response", {
+      status: 502, type: "upstream_error", contract: "stream_incomplete", retryable: false,
+    });
+  }
+
+  toResponse(sink?: FailureVerdictSink): Response {
+    const response = ownedChatErrorResponse(this.status, this.message, this.type, this.code, this.contract ?? sink?.contract, sink?.proxyAuthored);
+    if (this.retryable === false) applyReplayRefusalClientHeaders(response.headers);
+    return response;
   }
 }
 
@@ -166,6 +182,7 @@ export function appendedUtf8Bytes(previous: string, previousBytes: number, fragm
 
 /** Details a streamed Chat failure carries into its error frame. */
 export interface ChatCompletionsStreamFailure {
+  retryable?: false;
   contract?: ClientErrorContract;
   proxyAuthored?: boolean;
   code?: string | null;
@@ -300,7 +317,9 @@ function refusalTranslationError(): ChatCompletionsStreamError {
 export function responsesSseToChatCompletionsSse(
   upstream: ReadableStream<Uint8Array>,
   model: string,
-  opts: { translatorBudget: TranslatorBudget; failureVerdictSink?: FailureVerdictSink; proxyErrorContext?: object; encoding?: EncodedPrefixBody },
+  opts: { translatorBudget: TranslatorBudget; failureVerdictSink?: FailureVerdictSink; proxyErrorContext?: object; encoding?: EncodedPrefixBody;
+    /** A buffered Chat caller can finish its own response and release a native relay still waiting for a typed terminal. */
+    onNamedCompletion?: () => void },
 ): ReadableStream<Uint8Array> {
   const translatorBudget = opts.translatorBudget;
   const encoder = new TextEncoder();
@@ -653,7 +672,13 @@ export function responsesSseToChatCompletionsSse(
           // still fills the budget. They contain no provider text or IDs.
           if (bounded) controller.enqueue(frame);
           else enqueueLiveFrame(frame);
-          if (opts.failureVerdictSink) { opts.failureVerdictSink.verdict = verdict; opts.failureVerdictSink.contract = details?.contract; opts.failureVerdictSink.proxyAuthored = details?.proxyAuthored; }
+          if (opts.failureVerdictSink) {
+            // The buffered HTTP decision is private to the collector, not a field on the 200 SSE wire.
+            opts.failureVerdictSink.verdict = details?.retryable === false
+              ? { ...verdict, status: details.status ?? verdict.status, retryable: false } : verdict;
+            opts.failureVerdictSink.contract = details?.contract;
+            opts.failureVerdictSink.proxyAuthored = details?.proxyAuthored;
+          }
           emittedFrames++;
         } catch {
           /* controller may already be closed */
@@ -796,8 +821,10 @@ export function responsesSseToChatCompletionsSse(
             break;
           }
           case "response.completed": {
+            if (data.type !== eventName) opts.onNamedCompletion?.();
             if (!confirmedResponsesEvent(data, eventName)) {
-              fail("upstream completion event has an invalid response", { status: 502, contract: "stream_incomplete" });
+              const invalid = ChatCompletionsStreamError.invalidCompletion();
+              fail(invalid.message, invalid);
               break;
             }
             const response = isRec(data.response) ? data.response : {};
@@ -1169,14 +1196,19 @@ export async function collectChatCompletion(
     // Share native relay framing, while retaining the collector's existing admission
     // order: release each consumed input frame before accumulating its output fields.
     // CRLF and multiline data obey the same contract as the streaming response.
-    for (;;) {
+    collect: for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
       if (!value) continue;
       buffer.append(decoder.decode(value, { stream: true }));
       for (let frame = buffer.next(); frame; frame = buffer.next()) {
         const data = sseDataPayload(frame.block)?.trim();
-        if (!data || data === "[DONE]") continue;
+        if (data === "[DONE]") {
+          // The collector has the terminal bytes. A held-open provider or its teardown cannot delay the answer.
+          void reader.cancel().catch(() => {});
+          break collect;
+        }
+        if (!data) continue;
         let decoded: unknown;
         try { decoded = JSON.parse(data); } catch { continue; }
         if (!isRec(decoded)) continue;
