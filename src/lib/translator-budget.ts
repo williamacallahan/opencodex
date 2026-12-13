@@ -394,7 +394,7 @@ export function resetTranslatorAggregateForTests(): void {
   aggregateOverflows = 0;
 }
 
-export function finalizeTranslatorBudgetResponse(response: Response, budget: TranslatorBudget, signal?: AbortSignal): Response {
+export function finalizeTranslatorBudgetResponse(response: Response, budget: TranslatorBudget, signal?: AbortSignal, demandDriven = false): Response {
   if (!response.body) {
     budget.dispose();
     return response;
@@ -426,7 +426,7 @@ export function finalizeTranslatorBudgetResponse(response: Response, budget: Tra
       finalize();
       await reader.cancel(reason);
     },
-  });
+  }, demandDriven ? { highWaterMark: 0 } : undefined);
   if (signal?.aborted) finalize();
   else signal?.addEventListener("abort", finalize, { once: true });
   const finalizedResponse = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });

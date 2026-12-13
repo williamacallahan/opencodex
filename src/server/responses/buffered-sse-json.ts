@@ -271,6 +271,7 @@ export async function collectBufferedResponsesSse(
     terminalBoundary?: CodexSafetyBufferingFilterOptions;
     read?: BufferedReadOptions;
     retainTranscript?: boolean;
+    onBodyProgress?: () => void;
   } = {},
 ): Promise<BufferedResponsesSseResult> {
   const maxBytes = options.read?.maxBytes ?? MAX_UPSTREAM_JSON_BODY_BYTES;
@@ -336,6 +337,7 @@ export async function collectBufferedResponsesSse(
         break;
       }
       if (value.byteLength === 0) continue;
+      options.onBodyProgress?.();
       // Slice the reader's chunk before framing. This keeps one oversized network read from
       // producing a transcript-sized array of frames/output buffers and gives the total deadline
       // and aggregate frame cap a checkpoint between bounded pieces of synchronous work.

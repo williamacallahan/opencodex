@@ -1,7 +1,10 @@
+import { createServeOptions } from "../../src/server/index/serve-options";
+import { setRelayPlatformForTests } from "../../src/server/responses/passthrough-delivery";
+import { GROK_FORBIDDEN_TOOL_CALL_REASON } from "../../src/server/grok-responses-snapshot-repair";
 import { responseWithDeferredRequestLog } from "../../src/server/relay";
-import { bindOutboundPrefix, captureOutboundPrefix, OutboundPrefixDelivery, settleOutboundPrefix, upstreamPrefixTerminal } from "../../src/usage/outbound-prefix";
+import { bindOutboundPrefix, captureOutboundPrefix, settleOutboundPrefix, upstreamPrefixTerminal } from "../../src/usage/outbound-prefix";
 import { withGrokSessionIdentity } from "../../src/grok/session-identity";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,11 +13,11 @@ import { handleChatCompletions } from "../../src/server/chat-completions";
 import { handleClaudeMessages } from "../../src/server/claude-messages";
 import { handleResponses } from "../../src/server/responses/core";
 import { tryAdmitTurn } from "../../src/server/lifecycle";
-import { addFinalRequestLog, beginRequestAttempt, type RequestLogContext } from "../../src/server/request-log";
+import { getRequestLogEntries, beginRequestAttempt, type RequestLogContext } from "../../src/server/request-log";
 import { closeRequestHistoryIndex } from "../../src/routing/history/indexer";
 import { clearResponseStateForTests, flushResponseState } from "../../src/responses/state";
 import { cacheDiagnosticPath, observeInbound, tagCacheDiagnosticValue, type PrefixComparison } from "../../src/usage/cache-diagnostic";
-import type { OcxConfig } from "../../src/types";
+import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { responsesSuccess } from "../helpers/combo-failover-upstream";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
@@ -25,6 +28,7 @@ import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-con
 const captured = captureConsoleEachTest(["debug", "log", "info", "warn", "error"]);
 const OPERATOR_LINES = [
   /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  /^\[opencodex\] level=info event=prompt_cache\.prefix request_id=ocx-[a-f0-9]+ (?:outbound_items=\d+ )?outbound_prefix=(?:first|match|changed|shorter|truncated|uncomparable)$/,
 ];
 afterEach(() => {
   const printed = (["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level));
@@ -102,22 +106,22 @@ afterEach(async () => {
   removeTreeWithRetry(home);
 });
 
-function config(): OcxConfig {
+function config(provide: () => Response = () => Response.json(responsesSuccess("synthetic cache answer", "model"))): OcxConfig {
+  const fixture: OcxProviderConfig & { fetch: typeof fetch } = {
+    adapter: "openai-responses", baseUrl: "https://cache-fixture.invalid/v1", authMode: "key",
+    apiKey: PROVIDER_KEY, models: ["model"], liveModels: false,
+    fetch: Object.assign(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      wireHeaders.push(new Headers(init?.headers));
+      wireBodies.push(JSON.parse(String(init?.body)));
+      return provide();
+    }, { preconnect: fetch.preconnect }),
+  };
   return {
     port: 0, hostname: "0.0.0.0", defaultProvider: "fixture",
     apiKeys: [CALLER_A, CALLER_B].map((key, index) => ({
       id: `fixture-caller-${index}`, name: `Fixture caller ${index}`, key, createdAt: "2026-01-01",
     })),
-    providers: { fixture: {
-      adapter: "openai-responses", baseUrl: "https://cache-fixture.invalid/v1", authMode: "key",
-      apiKey: PROVIDER_KEY, models: ["model"], liveModels: false,
-      fetch: (async (_url: RequestInfo | URL, init?: RequestInit) => {
-        const body = JSON.parse(String(init?.body));
-        wireHeaders.push(new Headers(init?.headers));
-        wireBodies.push(body);
-        return Response.json(responsesSuccess("synthetic cache answer", "model"));
-      }) as typeof fetch,
-    } },
+    providers: { fixture },
     claudeCode: { enabled: true },
   };
 }
@@ -221,25 +225,98 @@ describe("cache diagnostic authenticated caller isolation", () => {
       expect(latestPrefix()).toBe(verdict);
     }
   });
-  test.each(["completed", "failed", "abandoned"] as const)("origin accounting precedes the %s client verdict; only a delivered success installs history", async ending => {
-    const transcript = crypto.randomUUID(), delivery = new OutboundPrefixDelivery(), abort = new AbortController();
-    const attempt = beginRequestAttempt(1, "fixture", "model", "openai-responses");
-    const body = '{"input":["one"]}';
-    bindOutboundPrefix(attempt, captureOutboundPrefix(transcript, body, "input", abort.signal));
-    upstreamPrefixTerminal(attempt)?.();
-    const log: RequestLogContext = { model: "model", provider: "fixture", activeAttempt: attempt, outboundPrefixDelivery: delivery };
-    const statuses: number[] = [];
-    addFinalRequestLog(crypto.randomUUID(), Date.now(), log, 200, { terminalStatus: "completed", closeReason: "terminal" }, row => statuses.push(row.status));
-    expect(statuses).toEqual([200]); // No client bytes have been accepted yet.
-    if (ending === "abandoned") abort.abort();
-    delivery.finish(ending !== "failed"); // A late success cannot revive an abandoned receipt.
-    await Promise.resolve();
-    expect(latestPrefix()).toBe(ending === "completed" ? "first" : "uncomparable");
-    const next = {};
-    bindOutboundPrefix(next, captureOutboundPrefix(transcript, body, "input"));
-    upstreamPrefixTerminal(next)?.();
-    expect(settleOutboundPrefix(next)?.verdict).toBe(ending === "completed" ? "match" : "first");
-    expect(statuses).toEqual([200]);
+  // Only the listener and the provider are fixtures. Authentication, serialization, rewrite,
+  // HTTP finalization, attempt selection, usage persistence and prefix logging run normally.
+  function nativeHttp(provide: () => Response) {
+    const cfg = config(provide);
+    cfg.providers.fixture!.responsesStreamOnly = true;
+    const options = createServeOptions({ config: cfg, deps: {}, managementApiDeps: {}, ingressForServer: () => "public",
+      packageTreeIntegrity: { status: () => ({ ok: true }) },
+      runAdmittedHttpTurn: (_request: Request, _policy: unknown, run: () => Promise<Response>) => run(),
+    } as unknown as Parameters<typeof createServeOptions>[0]);
+    const listener = { timeout() {}, requestIP: () => null } as unknown as Parameters<typeof options.fetch>[1];
+    const conversation = crypto.randomUUID();
+    return (stream: boolean, tool_choice = "auto") => options.fetch(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { authorization: `Bearer ${CALLER_A}`, "content-type": "application/json",
+        "x-opencodex-grok": "1", "x-grok-conv-id": conversation },
+      body: JSON.stringify({ model: "fixture/model", stream, input: [{ role: "user", content: "one" }],
+        tools: [{ type: "function", name: "lookup", parameters: { type: "object", properties: {} } }], tool_choice }),
+    }), listener);
+  }
+  const event = (payload: unknown) => `data: ${JSON.stringify(payload)}\n\n`;
+  const completed = { type: "response.completed", response: { ...responsesSuccess("ok", "model"),
+    usage: { input_tokens: 89, output_tokens: 13, total_tokens: 102 } } };
+  const streamHeaders = { "content-type": "text/event-stream" };
+  const rowsFor = (response: Response) => getRequestLogEntries().filter(row => row.requestId === response.headers.get("x-opencodex-request-id"));
+
+  test("a buffered Grok tool-choice refusal keeps one origin success with provider usage but no predecessor", async () => {
+    const item = { id: "fc_lookup", call_id: "call_lookup", type: "function_call", name: "lookup", arguments: "{}", status: "completed" };
+    const sparse = { ...completed, response: { ...completed.response, output: [] } };
+    const request = nativeHttp(() => new Response(event({ type: "response.output_item.done", output_index: 0, item }) + event(sparse), { headers: streamHeaders }));
+    for (const [choice, status, verdict] of [["none", "incomplete", "uncomparable"], ["auto", "completed", "first"], ["auto", "completed", "match"]] as const) {
+      const response = await request(false, choice), client = await response.json();
+      expect(response.status).toBe(200);
+      expect(wireBodies.at(-1)).toMatchObject({ stream: true, tools: [expect.objectContaining({ name: "lookup" })] });
+      if (choice === "none") expect(wireBodies.at(-1)).toMatchObject({ tool_choice: "none" });
+      expect(client.status).toBe(status);
+      if (choice === "none") expect(client.incomplete_details.reason).toBe(GROK_FORBIDDEN_TOOL_CALL_REASON);
+      expect(rowsFor(response)).toHaveLength(1);
+      expect(rowsFor(response)[0]).toMatchObject({ status: 200, terminalStatus: "completed", usage: { inputTokens: 89, outputTokens: 13 } });
+      expect(latestPrefix()).toBe(verdict);
+    }
+  });
+
+  test("an unread eager terminal logs origin usage immediately; cancel cannot seed the next request", async () => {
+    setRelayPlatformForTests("win32");
+    const request = nativeHttp(() => new Response(event(completed), { headers: streamHeaders }));
+    try {
+      const unread = await request(true), id = unread.headers.get("x-opencodex-request-id");
+      for (let i = 0; i < 100 && rowsFor(unread).length === 0; i++) await Bun.sleep(1);
+      expect(rowsFor(unread)).toHaveLength(1);
+      expect(rowsFor(unread)[0]).toMatchObject({ status: 200, usage: { inputTokens: 89, outputTokens: 13 } });
+      const correlated = () => captured.lines("info").filter(line => line.includes(`request_id=${id}`));
+      expect(correlated()).toHaveLength(1);
+      expect(correlated()[0]).toContain("event=prompt_cache.outcome ");
+      expect(correlated()[0]).toContain("prompt_tokens=89 ");
+      expect(correlated()[0]).not.toContain("outbound_prefix=");
+      await unread.body!.cancel();
+      expect(correlated()).toHaveLength(2);
+      expect(correlated()[1]).toContain("event=prompt_cache.prefix ");
+      expect(correlated()[1]).toContain("outbound_prefix=uncomparable");
+      const next = await request(false);
+      expect((await next.json()).status).toBe("completed");
+      expect(latestPrefix()).toBe("first");
+    } finally { setRelayPlatformForTests(undefined); }
+  });
+
+  test.each(["win32", "darwin"] as const)("%s: comment-only physical progress keeps a 32-minute Responses stream comparable", async platform => {
+    setRelayPlatformForTests(platform);
+    let now = performance.now();
+    const clock = spyOn(performance, "now").mockImplementation(() => now);
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const encoder = new TextEncoder();
+    let first = true;
+    const request = nativeHttp(() => {
+      if (!first) return new Response(event(completed), { headers: streamHeaders });
+      first = false;
+      return new Response(new ReadableStream<Uint8Array>({ start(controller) { source = controller; } }), { headers: streamHeaders });
+    });
+    try {
+      const streamed = await request(true), reader = streamed.body!.getReader();
+      for (const stamp of [1, 2]) {
+        now += 16 * 60_000;
+        source.enqueue(encoder.encode(`: keepalive ${stamp}\n\n`));
+        const chunk = await reader.read();
+        expect(new TextDecoder().decode(chunk.value)).toContain(`: keepalive ${stamp}`);
+        await Bun.sleep(0); // Let the other tee branch consume this same read before advancing the fixture clock.
+      }
+      source.enqueue(encoder.encode(event(completed))); source.close();
+      while (!(await reader.read()).done) { /* Consume the actual terminal and sentinel. */ }
+      await Bun.sleep(0);
+      const follow = await request(false);
+      expect((await follow.json()).status).toBe("completed");
+      expect(latestPrefix()).toBe("match");
+    } finally { clock.mockRestore(); setRelayPlatformForTests(undefined); }
   });
   test.each(["reset", "cancel"] as const)("a 200 plain stream does not install a predecessor before body %s", async ending => {
     const transcript = crypto.randomUUID();

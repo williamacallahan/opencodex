@@ -100,6 +100,17 @@ describe("Anthropic message_stop termination (#6766)", () => {
       } finally { budget.dispose(); }
     },
   );
+  test.each([["cut JSON", 'event: message_stop\ndata: {"type":'], ["missing data", "event: message_stop"], ["non-object", "data: null\n\n"]])(
+    "%s after a valid end_turn preserves client EOF but cannot confirm the origin", async (_shape, tail) => {
+      const budget = createTranslatorBudget();
+      try {
+        const wire = turn().replace(frame("message_stop"), tail);
+        const events = await collect(stream(new Response(wire), budget, false));
+        expect(events.at(-1)).toEqual({ type: "done", stopReason: "end_turn", usage });
+        expect(events.some(isProviderDone)).toBe(false);
+      } finally { budget.dispose(); }
+    },
+  );
   test("the lenient visible-content EOF is still not an origin completion", async () => {
     const budget = createTranslatorBudget();
     try {

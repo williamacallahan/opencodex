@@ -474,7 +474,7 @@ function isClientExecutedItem(item: unknown): boolean {
 
 /** Yield complete SSE event blocks. */
 async function* readSseBlocks(
-  body: ReadableStream<Uint8Array>,
+  body: ReadableStream<Uint8Array>, onBodyProgress?: () => void,
 ): AsyncGenerator<{ block: string }> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -497,6 +497,7 @@ async function* readSseBlocks(
         }
         return;
       }
+      if (value.byteLength) onBodyProgress?.();
       buffer += decoder.decode(value, { stream: true });
       if (buffer.length > MAX_SSE_BUFFER_CHARS) {
         throw new Error("upstream SSE event exceeded the web-search bridge buffer bound");
@@ -653,7 +654,6 @@ class BridgeStreamState {
    * the whole leg has been read.
    */
   consume(block: string, isFirstLeg: boolean, onOriginCompleted?: PrefixObservation): string[] {
-    onOriginCompleted?.progress?.();
     const data = sseDataPayload(block);
     if (data === null) return [block];
     if (data === "[DONE]") return [];
@@ -1084,7 +1084,7 @@ async function* bridgeStreamBlocks(
     state.beginLeg();
     const originCompleted = options.originTerminalForLeg?.(isFirstLeg);
     try {
-      for await (const { block } of readSseBlocks(leg)) {
+      for await (const { block } of readSseBlocks(leg, originCompleted?.progress)) {
         yield* emit(state.consume(block, isFirstLeg, originCompleted));
         if (aborted()) return;
       }

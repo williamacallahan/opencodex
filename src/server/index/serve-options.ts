@@ -287,7 +287,6 @@ export interface ServeOptionsContext {
   readinessGate: ReadinessGate;
 
   deps: StartServerDeps;
-  port: number | undefined;
 }
 
 export function createServeOptions(ctx: ServeOptionsContext) {
@@ -314,9 +313,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
     packageTreeIntegrity,
     readinessGate,
     deps,
-    port,
   } = ctx;
-  void port;
   const requestMetrics = metricsExportEnabled(config)
     ? createRequestMetricsOwner(Date.now() / 1000, createRuntimeMetricsCollector(() => config)) : undefined;
   const requestMetricsLogContext = requestMetrics ? { requestMetricsRecorder: requestMetrics } : {};
@@ -1526,8 +1523,10 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             );
             throw error;
           }
+          // The buffered fold can finish origin accounting before handleResponses returns. Its JSON
+          // EOF is not a second request; only attach the fallback logger if no terminal finalized it.
           return withRequestLogId(
-            withCors(responseWithDeferredRequestLog(response, requestId, start, logCtx), req, policy),
+            withCors(logged ? response : responseWithDeferredRequestLog(response, requestId, start, logCtx), req, policy),
             requestId,
           );
         }, { requestId, start, logCtx });

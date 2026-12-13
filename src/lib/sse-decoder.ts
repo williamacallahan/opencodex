@@ -64,7 +64,7 @@ export function sseFieldOffset(text: string, lineStart: number, lineEnd: number,
  */
 export function decodeServerSentEvents(
   source: ReadableStream<Uint8Array>,
-  options: { includeComments: true; signal?: AbortSignal; translatorBudget: TranslatorBudget },
+  options: { includeComments: true; signal?: AbortSignal; translatorBudget: TranslatorBudget; onEventWithoutData?: (event: string) => void },
 ): AsyncGenerator<SseRecord>;
 export function decodeServerSentEvents(
   source: ReadableStream<Uint8Array>,
@@ -72,7 +72,7 @@ export function decodeServerSentEvents(
 ): AsyncGenerator<ServerSentEvent>;
 export async function* decodeServerSentEvents(
   source: ReadableStream<Uint8Array>,
-  options: { includeComments?: boolean; signal?: AbortSignal; translatorBudget: TranslatorBudget },
+  options: { includeComments?: boolean; signal?: AbortSignal; translatorBudget: TranslatorBudget; onEventWithoutData?: (event: string) => void },
 ): AsyncGenerator<ServerSentEvent | SseRecord> {
   const translatorBudget = options.translatorBudget;
   const reader = source.getReader();
@@ -153,6 +153,7 @@ export async function* decodeServerSentEvents(
 
   const dispatch = (): { record: ServerSentEvent | SseRecord; bytes: number } | undefined => {
     if (dataLines.length === 0) {
+      if (event) options.onEventWithoutData?.(event);
       translatorBudget.releaseRetained(eventBytes, scope);
       event = undefined;
       eventBytes = 0;
