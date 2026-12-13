@@ -10,6 +10,7 @@ import {
 } from "../../lib/spend-reservation-ledger";
 import { warnIfSyncedStateDirectory } from "../../lib/synced-state-location";
 import { startUsageLedgerRetention, stopUsageLedgerRetention } from "../usage-ledger-retention";
+import { createUsageFilterIndexIfMissing } from "../../usage/filter-index";
 
 const failedStartRollbacks = new WeakMap<object, Promise<void>>();
 
@@ -81,6 +82,7 @@ export function acquireSpendLedgerServerLifecycle(configDir: string): SpendLedge
     startRetention(home, maxBytes): void {
       startUsageLedgerRetention(home, maxBytes);
       retentionHeld = true;
+      createUsageFilterIndexIfMissing(home);
     },
     stopRetention,
     releaseAfterFailedStart(): Promise<void> {

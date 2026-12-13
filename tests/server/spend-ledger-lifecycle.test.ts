@@ -3,16 +3,20 @@
  * state directory back. Doing the second before the first has finished is what single-writer
  * ownership exists to prevent, and it cannot be observed from a passing startup.
  */
-import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync } from "node:fs";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { acquireSpendLedgerServerLifecycle } from "../../src/server/index/spend-ledger-lifecycle";
 import { spendLedgerOwnerSnapshot } from "../../src/lib/spend-ledger-owner";
 import { resetSharedSpendLedgerForTest, sharedSpendLedger } from "../../src/lib/spend-reservation-ledger";
 import { getDefaultConfig, reconcileLiveConfigFromDisk, saveConfig } from "../../src/config";
 import { reconcileLiveStateStores, setLiveStateStoreConfig } from "../../src/lib/state-store-registrations";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { createUsageFilterIndexIfMissing, usageFilterIndexPath } from "../../src/usage/filter-index";
+import { schemaIsCurrent } from "../../src/usage/filter-index-schema";
+import { getFilteredUsageAggregate } from "../../src/server/management/usage-aggregate-cache";
 
 let root = "";
 let home = "";
@@ -57,6 +61,78 @@ function controlledListener(name: string, mode: "resolve" | "reject" = "resolve"
 async function drainContinuations(): Promise<void> {
   for (let turn = 0; turn < 8; turn += 1) await Promise.resolve();
 }
+
+test("starting retention creates the current usage filter index before listeners", async () => {
+  const lifecycle = acquireSpendLedgerServerLifecycle(home);
+  try {
+    lifecycle.startRetention(home, undefined);
+    const db = new Database(usageFilterIndexPath(home), { readonly: true });
+    try { expect(schemaIsCurrent(db)).toBe(true); } finally { db.close(); }
+    const exec = spyOn(Database.prototype, "exec");
+    try {
+      createUsageFilterIndexIfMissing(home);
+      expect(exec).not.toHaveBeenCalled();
+    } finally { exec.mockRestore(); }
+  } finally {
+    await lifecycle.stopRetention(5_000);
+    lifecycle.release();
+  }
+});
+
+test("starting retention leaves an existing foreign index and its sidecars untouched", async () => {
+  const lifecycle = acquireSpendLedgerServerLifecycle(home);
+  const path = usageFilterIndexPath(home);
+  mkdirSync(dirname(path), { recursive: true });
+  const foreign = Buffer.from("foreign index");
+  writeFileSync(path, foreign);
+  writeFileSync(join(home, "usage.jsonl"), `${JSON.stringify({ requestId: "foreign-index", timestamp: Date.now(), provider: "openai", model: "test", status: 200, durationMs: 1, usageStatus: "reported", usage: { inputTokens: 1, outputTokens: 1 }, totalTokens: 2 })}\n`);
+  try {
+    lifecycle.startRetention(home, undefined);
+    expect(readFileSync(path)).toEqual(foreign);
+    expect(existsSync(`${path}-wal`)).toBe(false);
+    expect(existsSync(`${path}-shm`)).toBe(false);
+    const result = await getFilteredUsageAggregate({ provider: "openai" });
+    expect(result.filterIndex).toBeUndefined();
+    expect(result.accumulator.summarize("all", Date.now()).summary.requests).toBe(1);
+  } finally {
+    await lifecycle.stopRetention(5_000);
+    lifecycle.release();
+  }
+});
+
+test.skipIf(process.platform === "win32")("startup leaves a dangling index symlink untouched", async () => {
+  const lifecycle = acquireSpendLedgerServerLifecycle(home);
+  const path = usageFilterIndexPath(home);
+  mkdirSync(dirname(path), { recursive: true });
+  symlinkSync("missing-index", path);
+  const warning = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    lifecycle.startRetention(home, undefined);
+    expect(readlinkSync(path)).toBe("missing-index");
+    expect(existsSync(`${path}-wal`)).toBe(false);
+    expect(existsSync(`${path}-shm`)).toBe(false);
+    expect(warning).not.toHaveBeenCalled();
+  } finally {
+    warning.mockRestore();
+    await lifecycle.stopRetention(5_000);
+    lifecycle.release();
+  }
+});
+
+test("an index creation failure is logged without stopping retention startup", async () => {
+  const lifecycle = acquireSpendLedgerServerLifecycle(home);
+  writeFileSync(dirname(usageFilterIndexPath(home)), "not a directory");
+  const warning = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    lifecycle.startRetention(home, undefined);
+    expect(warning).toHaveBeenCalledTimes(1);
+    expect(String(warning.mock.calls[0]?.[0])).toContain("usage filter index");
+  } finally {
+    warning.mockRestore();
+    await lifecycle.stopRetention(5_000);
+    lifecycle.release();
+  }
+});
 
 test("a failed start keeps the lease until every listener has actually stopped", async () => {
   const lifecycle = acquireSpendLedgerServerLifecycle(home);

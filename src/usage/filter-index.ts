@@ -44,7 +44,7 @@
  */
 import { constants as sqliteConstants, Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getConfigDir } from "../config";
 import { HISTORY_DIR_NAME } from "../routing/history/schema";
@@ -493,6 +493,17 @@ function openIndexForWrite(dir: string, path: string, busyTimeoutMs = SQLITE_BUS
   } catch (error) {
     try { db.close(); } catch { /* already closed */ }
     throw error;
+  }
+}
+
+export function createUsageFilterIndexIfMissing(dir: string): void {
+  try {
+    if (isPassiveRead() || didRunOptionalShutdownHooks()) return;
+    const path = usageFilterIndexPath(dir);
+    if (lstatSync(path, { throwIfNoEntry: false })) return;
+    openIndexForWrite(dir, path, 0).close();
+  } catch (error) {
+    console.warn(`[usage] the usage filter index could not be created at startup: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 

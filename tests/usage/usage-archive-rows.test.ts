@@ -9,7 +9,7 @@ import { knownSpan, loadTotals, loadWindowSegments, readArchiveListing, segmentM
 import { noteArchiveChanged } from "../../src/usage/archive-segments";
 import { inArchiveRowsReadQueue, readArchivedRows } from "../../src/usage/archive-rows";
 import { archiveTotalsBuildFailure } from "../../src/usage/archive-totals";
-import { usageFilterIndexPath } from "../../src/usage/filter-index";
+import { createUsageFilterIndexIfMissing, usageFilterIndexPath } from "../../src/usage/filter-index";
 import * as ledgerScannerModule from "../../src/usage/ledger-scanner";
 import { resetUsageReadCacheForTests, usageLogPath } from "../../src/usage/log";
 import type { OcxConfig } from "../../src/types";
@@ -162,6 +162,7 @@ describe("GET /api/usage/archive/rows", () => {
     mkdirSync(dirname(usageLogPath()), { recursive: true });
     writeFileSync(usageLogPath(), jsonl(live));
     const query = window(ARCHIVE_FIRST_ROW_AT, ARCHIVE_FIRST_ROW_AT + HOUR);
+    createUsageFilterIndexIfMissing(home);
     let last = performance.now();
     let longestGap = 0;
     const ticker = setInterval(() => {
