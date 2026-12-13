@@ -448,3 +448,35 @@ test("a restart cut after Messages headers and partial JSON arrive answers the A
     expect(result.text).toContain("OpenCodex was restarting");
   } finally { lease.release(); await pending.catch(() => undefined); }
 });
+
+test("a restart cut while a Messages 503 body is still pending answers the Anthropic post-send refusal, not a retryable 529", async () => {
+  const config = fixture(1);
+  const provider = config.providers[NAME]!;
+  delete provider.apiKeyPool; delete provider.requestPacing;
+  await upstream?.stop(true);
+  let reached = false;
+  upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() {
+    reached = true;
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new TextEncoder().encode('{"type":"error","error":')); },
+    }), { status: 503, headers: { "content-type": "application/json" } });
+  } });
+  provider.baseUrl = `http://127.0.0.1:${upstream.port}`;
+  saveConfig(config);
+  const lease = tryAdmitTurn()!;
+  const req = new Request("http://localhost/v1/messages", { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: `${NAME}/claude-x`, max_tokens: 16, messages: [{ role: "user", content: "fixture question" }] }) });
+  const pending = handleClaudeMessages(req, config, { model: "", provider: "" }, { requestId: "fixture-messages-503-cut", start: Date.now(), turnAdmissionLease: lease })
+    .then(async response => ({ response, text: await response.text() }));
+  void pending.catch(() => {});
+  try {
+    while (!reached) await Bun.sleep(5);
+    await Bun.sleep(100);
+    lease.cancel(new ServerShutdownError());
+    const result = await Promise.race([pending, Bun.sleep(2_000).then(() => { throw new Error("the 503 body read outlived the cut"); })]);
+    expect(result.response.status).toBe(429);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(result.response.headers.has("retry-after")).toBe(false);
+    expect(result.text).toContain("OpenCodex was restarting");
+  } finally { lease.release(); await pending.catch(() => undefined); }
+});

@@ -1319,11 +1319,19 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   }
   if (!response.ok) {
     let bodyText = "";
+    let readCut = false;
     try {
       const read = await readBoundedResponseBody(response, { signal: upstream.signal, maxBytes: MAX_NATIVE_MESSAGES_ERROR_BYTES });
       if (read.displaySafe) bodyText = read.text;
-    } catch { /* status-only fallback */ }
+    } catch { readCut = true; /* status-only fallback, unless the restart cut the read */ }
     cleanupAbort();
+    // A restart that cut the body read is not the upstream's status: answer by the receipt. An error
+    // body read in full before the cut keeps its own answer.
+    if (readCut && !req.signal.aborted && upstream.signal.reason instanceof ServerShutdownError) {
+      upstream.abort();
+      finishLog(503, "Proxy shutdown interrupted this request");
+      return shutdownCutResponse(dispatchReceiptOf(turnAdmissionLease));
+    }
     if (req.signal.aborted) {
       upstream.abort();
       return fail(499, "Client cancelled request", "api_error");
