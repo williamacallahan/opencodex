@@ -14,6 +14,7 @@ import { addFinalRequestLog, hasFinalRequestLog } from "./request-log";
 import { sessionLaneIdFromRequest } from "./request-log-conversation";
 import { admitHttpWorkflowTurn, workflowDecisionRefusalResponse, type WorkflowRefusalLog } from "./workflow-refusal";
 import { thrownRestartCutAnswer, type RestartCutEnvelope } from "./restart-cut-answer";
+import { ServerShutdownError } from "../lib/abort";
 
 export interface AdmittedHttpTurnOptions {
   /** Hybrid Messages determines its conversation lane only after reading the model. */
@@ -78,11 +79,17 @@ export function createAdmittedHttpTurn(
         envelope: options?.envelope ?? "openai" });
       if (restartCut) {
         // This wrapper owns the row for a restart that escaped; a route that already wrote one keeps it.
-        if (refusalLog && !hasFinalRequestLog(refusalLog.logCtx)) {
+        if (refusalLog && !hasFinalRequestLog(refusalLog.logCtx, refusalLog.requestId)) {
           addFinalRequestLog(refusalLog.requestId, refusalLog.start, refusalLog.logCtx, restartCut.status);
           refusalLog.onLogged?.();
         }
         return withCors(map(restartCut), req, policy);
+      }
+      // A shutdown the caller's own disconnect outran has no answer to give, but its row is still owed.
+      if (error instanceof ServerShutdownError && refusalLog && !hasFinalRequestLog(refusalLog.logCtx, refusalLog.requestId)) {
+        addFinalRequestLog(refusalLog.requestId, refusalLog.start, refusalLog.logCtx, req.signal.aborted ? 499 : 502,
+          { closeReason: req.signal.aborted ? "client_cancel" : "non_stream" });
+        refusalLog.onLogged?.();
       }
       const response = providerEgressRefusalResponse(error);
       if (!response) throw error;

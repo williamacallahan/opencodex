@@ -1514,7 +1514,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             if (archiveError) return withRequestLogId(
               withCors(responseWithDeferredRequestLog(archiveError, requestId, start, logCtx), req, policy), requestId,
             );
-            if (error instanceof ServerShutdownError) throw error; // the admitted-turn wrapper answers it and writes its one row
+            if (error instanceof ServerShutdownError && !req.signal.aborted) throw error; // the admitted-turn wrapper answers it and writes its one row
             // A bounded upstream body can fail before handleResponses returns a client response.
             // Finalize before rethrow so accounting observes the physical send while the caller
             // retains the existing reset/rejection instead of receiving a synthesized response.

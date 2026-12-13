@@ -1,7 +1,8 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { ServerShutdownError } from "../../src/lib/abort";
 import { createAdmittedHttpTurn } from "../../src/server/admitted-http-turn";
 import { resetLifecycleDrainStateForTests, type ActiveTurnLease } from "../../src/server/lifecycle";
+import { addFinalRequestLog, clearRequestLogsForTests, getRequestLogEntries, hasFinalRequestLog, interceptFinalRequestLog } from "../../src/server/request-log";
 
 /**
  * The edge backstop: any route run through the admitted-turn wrapper that throws the forced-restart
@@ -60,4 +61,25 @@ test("an unrelated exception thrown after a real cut is still rethrown for the s
     lease.cancel(new ServerShutdownError());
     throw failure;
   })).rejects.toBe(failure);
+});
+
+test("the final-row marker is keyed by request ID, and an intercepted row is not a written one", () => {
+  const info = spyOn(console, "info").mockImplementation(() => {});
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  clearRequestLogsForTests();
+  const shared = { model: "m", provider: "p" };
+  addFinalRequestLog("req-a", Date.now(), shared, 200);
+  expect(hasFinalRequestLog(shared, "req-a")).toBe(true);
+  // Another request that shares the context is not suppressed by the first one's row.
+  expect(hasFinalRequestLog(shared, "req-b")).toBe(false);
+  addFinalRequestLog("req-b", Date.now(), shared, 200);
+  expect(getRequestLogEntries()).toHaveLength(2);
+  // A context whose rows an outer owner intercepts (Ollama's single outer row) writes nothing of its own.
+  const outer = { model: "m", provider: "p" };
+  const intercepted: number[] = [];
+  interceptFinalRequestLog(outer, status => { intercepted.push(status); });
+  addFinalRequestLog("req-c", Date.now(), outer, 200);
+  expect(intercepted).toEqual([200]);
+  expect(hasFinalRequestLog(outer, "req-c")).toBe(false);
+  info.mockRestore(); warn.mockRestore();
 });

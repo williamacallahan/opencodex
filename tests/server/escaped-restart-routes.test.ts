@@ -88,3 +88,34 @@ test("an unsent restart on the strict Messages alias and its token count is the 
     }
   } finally { messages.mockRestore(); counting.mockRestore(); for (const spy of quiet) spy.mockRestore(); }
 });
+
+// The cut escapes the handler, but the caller disconnected first: the wrapper has no answer to give, yet the
+// request still owes exactly one row.
+test("a restart escaping after the caller disconnected still writes exactly one request-log row", async () => {
+  const quiet = [spyOn(console, "warn"), spyOn(console, "info"), spyOn(console, "error")];
+  for (const spy of quiet) spy.mockImplementation(() => {});
+  const started = Promise.withResolvers<void>();
+  const handler = spyOn(responsesModule, "handleResponses").mockImplementation((async (req: Request, _config: OcxConfig, _log: unknown, options: { turnAdmissionLease?: { dispatchReceipt: { commit(): void } } }) => {
+    options.turnAdmissionLease!.dispatchReceipt.commit();
+    started.resolve();
+    await new Promise<void>(resolve => req.signal.addEventListener("abort", () => resolve(), { once: true }));
+    throw new ServerShutdownError();
+  }) as unknown as typeof responsesModule.handleResponses);
+  const client = new AbortController();
+  try {
+    const pending = fetch(`http://127.0.0.1:${proxy!.port}/v1/responses`, {
+      method: "POST", signal: client.signal,
+      headers: { "content-type": "application/json", authorization: `Bearer ${hubKey}`, "x-forwarded-for": "203.0.113.10" },
+      body: JSON.stringify({ model: "m", input: "hi", stream: false }),
+    }).catch(() => undefined);
+    await started.promise;
+    client.abort();
+    await pending;
+    const deadline = Date.now() + 3_000;
+    while (getRequestLogEntries().length === 0 && Date.now() < deadline) await Bun.sleep(10);
+    await Bun.sleep(100);
+    const rows = getRequestLogEntries();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.status).toBe(499);
+  } finally { handler.mockRestore(); for (const spy of quiet) spy.mockRestore(); }
+});
