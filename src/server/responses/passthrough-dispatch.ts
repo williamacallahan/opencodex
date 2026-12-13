@@ -831,7 +831,7 @@ export async function preparePassthroughExchange(
         method: request.method,
         headers: request.headers,
         body: request.body,
-      }, request.body, request.wireBodyObject), recovery);
+      }, request.body, request.wireBodyObject, request.wireBodyLayout), recovery);
     const sendAmbiguousReplacement = (
       signal: AbortSignal = upstream.signal,
     ): Promise<Response> => {

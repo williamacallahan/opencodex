@@ -1,7 +1,8 @@
+import { ResponsesWireBody } from "../../src/codex/responses-wire-body";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { codexWsExchange } from "../../src/server/responses/codex-ws-exchange";
 import { CodexWsSession } from "../../src/server/responses/codex-ws-session";
-import { CODEX_RESPONSES_HTTP_URL, prepareCodexWsRequest } from "../../src/server/responses/codex-ws-request";
+import { CODEX_RESPONSES_HTTP_URL, prepareCodexWsRequest, withPreParsedCodexBody } from "../../src/server/responses/codex-ws-request";
 
 const usage = { input_tokens: 3, output_tokens: 4, total_tokens: 7 };
 const proxyKeys = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"];
@@ -201,4 +202,29 @@ test("an invalid 101 handshake cannot contaminate the HTTP fallback", async () =
     session.dispose();
     listener.stop(true);
   }
+});
+
+
+test("wire spans preserve key order, JSON escapes and omitted transport slots", () => {
+  const text = 'nested {"stream":true} ["type"] \n 雪 \ud800';
+  const input = [{ type: "message", content: text, stream: false }];
+  for (const wire of [
+    { type: "old", stream: true, input, client_metadata: { "x-codex-turn-state": "body wins" } },
+    { client_metadata: undefined, input, type: undefined, stream: true, tail: [null] },
+    { input, stream: true, other: { client_metadata: "ignore" } },
+    { stream: true, "numeric": -0, "2": null, ['__proto__']: text, input },
+  ]) {
+    const source = new ResponsesWireBody(wire);
+    expect(source.text).toBe(JSON.stringify(wire));
+    const init = { body: source.text, headers: { "x-codex-turn-state": "header", "x-openai-internal-codex-responses-lite": "true" } };
+    const built = prepareCodexWsRequest(CODEX_RESPONSES_HTTP_URL, withPreParsedCodexBody(init, source.text, wire, source))!;
+    expect(built.frameText).toBe(JSON.stringify(built.parsedFrame));
+    expect(built.frameTextBytes).toBe(Buffer.byteLength(built.frameText));
+    expect(built.httpInit.body).toBe(JSON.stringify(wire));
+  }
+  const invalid = { stream: true, client_metadata: { bad: false }, input };
+  const layout = new ResponsesWireBody(invalid);
+  const http = withPreParsedCodexBody({ body: layout.text }, layout.text, invalid, layout);
+  expect(prepareCodexWsRequest(CODEX_RESPONSES_HTTP_URL, http)).toBeNull();
+  expect(http.body).toBe(JSON.stringify(invalid));
 });

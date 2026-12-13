@@ -1,3 +1,4 @@
+import { ResponsesWireBody } from "../../src/codex/responses-wire-body";
 import {
   PLAINTEXT_V2_AGENT_MESSAGE_RESTORE_OVERFLOW_MESSAGE,
   PLAINTEXT_V2_COLLABORATION_NAMESPACE,
@@ -1731,9 +1732,11 @@ describe("oversized Codex create frames", () => {
     function initForFrameBytes(target: number): RequestInit {
       const probe = frameTextFor(0);
       const padding = "x".repeat(target - Buffer.byteLength(probe, "utf8"));
-      const init = streamingInit({ padding });
+      const record = { model: "gpt-5.5", stream: true, input: [], padding };
+      const layout = new ResponsesWireBody(record);
+      const init = withPreParsedCodexBody(streamingInit({ padding }), layout.text, record, layout);
       const actual = Buffer.byteLength(frameTextFor(padding.length), "utf8");
-      if (actual !== target) throw new Error(`frame sizing is wrong: wanted ${target}, built ${actual}`);
+      if (actual !== target || init.body !== layout.text) throw new Error(`frame sizing is wrong: wanted ${target}, built ${actual}`);
       return init;
     }
 

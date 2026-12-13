@@ -1,3 +1,4 @@
+import { withPreParsedCodexBody } from "./codex-ws-request";
 import { TURN_STATE_HEADER } from "../turn-state-handles";
 import { isPlainObject } from "../../lib/plain-data";
 import { getThreadAffinity, noteThreadTransientDetour, peekConversationStateIssuer } from "../../codex/routing/thread-affinity";
@@ -1145,7 +1146,8 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
               }
               const response = await fetchWithHeaderTimeout(
                 request.url,
-                { method: request.method, headers: request.headers, body: request.body },
+                withPreParsedCodexBody({ method: request.method, headers: request.headers, body: request.body },
+                  request.body, request.wireBodyObject, request.wireBodyLayout),
                 signal,
                 connectMs,
                 stream,

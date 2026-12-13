@@ -1,3 +1,4 @@
+import { withPreParsedCodexBody } from "./codex-ws-request";
 import { publicOAuthErrorPresentation } from "../../oauth";
 import { observeProviderFailureEvent, projectLocalModelRefusalLog } from "../request-log-failure-detail";
 import { markProxyError } from "../../lib/client-error-body";
@@ -1196,6 +1197,7 @@ export async function prepareResponsesTransport(
         const releaseRebuilt = rebuilt.releaseBodyObservation;
         wireRequest.releaseBodyObservation = rebuilt.wireBodyObject && releaseRebuilt ? () => {
           wireRequest.wireBodyObject = undefined;
+          wireRequest.wireBodyLayout = undefined;
           releaseRebuilt();
         } : releaseRebuilt;
         copyVertexRequestAuthority(rebuilt, wireRequest);
@@ -1206,7 +1208,8 @@ export async function prepareResponsesTransport(
         sameTargetParsed = requestParsed;
         sameTargetToken = transportToken;
         destination = rebuilt.url;
-        dispatchInit = { ...dispatchInit, method: rebuilt.method, headers, body: refreshedBody };
+        dispatchInit = withPreParsedCodexBody({ ...dispatchInit, method: rebuilt.method, headers, body: refreshedBody },
+          rebuilt.body, refreshedBody === rebuilt.body ? rebuilt.wireBodyObject : undefined, rebuilt.wireBodyLayout);
         pacingChanged = route.provider.requestPacing?.enabled === true
           && (!!route.provider.requestPacing.keys || route.provider.requestPacing.keySelection === "round-robin");
         // A refreshed key must reacquire admission before the next synchronous send guard.

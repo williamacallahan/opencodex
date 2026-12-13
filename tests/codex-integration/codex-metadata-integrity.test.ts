@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { FORWARD_HEADERS, createResponsesPassthroughAdapter as createResponsesPassthroughAdapterProduction } from "../../src/adapters/openai-responses";
 import { headersForCodexAuthContext } from "../../src/codex/auth-context";
 import {
@@ -8,7 +8,7 @@ import {
   rewriteTurnMetadataInstallationId,
 } from "../../src/codex/forward-transport-headers";
 import { CodexInstallationIdUnavailableError } from "../../src/codex/installation-id";
-import { CODEX_PRE_PARSED_BODY } from "../../src/server/responses/codex-ws-request";
+import { CODEX_PRE_PARSED_BODY, CODEX_RESPONSES_HTTP_URL, prepareCodexWsRequest, withPreParsedCodexBody } from "../../src/server/responses/codex-ws-request";
 import type { OcxParsedRequest, OcxProviderConfig } from "../../src/types";
 import { withTestTranslatorBudget } from "../helpers/translator-budget";
 
@@ -621,4 +621,41 @@ describe("Lite follows the serialized wire model", () => {
       expect(new Headers(built.headers).get(liteHeader)).toBe("operator-owned");
     }
   });
+});
+
+
+test("create frames reuse only the matching adapter build, including after metadata and request changes", async () => {
+  const adapter = createResponsesPassthroughAdapter({ adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", authMode: "forward" });
+  async function build(text: string) {
+    const parsed = minimalParsed();
+    parsed._rawBody = { model: parsed.modelId, stream: true, input: [{ role: "user", content: text }] };
+    parsed.stream = true;
+    return await adapter.buildRequest(parsed, { headers: new Headers({ authorization: "Bearer fixture" }) });
+  }
+  const first = await build('old {"stream":true}'), rebuilt = await build('new "type" \\n 雪𐐀');
+  for (const request of [first, rebuilt]) {
+    const wire = request.wireBodyObject!;
+    expect(request.body).toBe(JSON.stringify(wire));
+    for (const headers of [new Headers(), new Headers({ "x-codex-turn-state": "fresh-turn" })]) {
+      const plain = { method: "POST", headers, body: request.body };
+      const golden = prepareCodexWsRequest(CODEX_RESPONSES_HTTP_URL, plain)!; // unattached reference path
+      const init = withPreParsedCodexBody(plain, request.body, wire, request.wireBodyLayout);
+      const spy = spyOn(JSON, "stringify");
+      let encodedTranscript: boolean;
+      let prepared: ReturnType<typeof prepareCodexWsRequest>;
+      try {
+        prepared = prepareCodexWsRequest(CODEX_RESPONSES_HTTP_URL, init);
+        encodedTranscript = spy.mock.calls.some(([value]) => value === wire.input || (value && typeof value === "object" && "input" in value && value.input === wire.input));
+      } finally { spy.mockRestore(); }
+      expect(prepared?.frameText).toBe(golden.frameText);
+      expect(prepared?.frameTextBytes).toBe(Buffer.byteLength(golden.frameText));
+      expect(prepared?.httpInit.body).toBe(request.body);
+      expect(encodedTranscript).toBe(false);
+    }
+  }
+  const oldInit = withPreParsedCodexBody({ body: first.body }, first.body, first.wireBodyObject, first.wireBodyLayout);
+  const replaced = prepareCodexWsRequest(CODEX_RESPONSES_HTTP_URL, { ...oldInit, body: rebuilt.body });
+  expect(replaced?.frameText).toBe(prepareCodexWsRequest(CODEX_RESPONSES_HTTP_URL, { body: rebuilt.body })?.frameText);
+  expect(replaced?.httpInit.body).toBe(rebuilt.body);
+  first.releaseBodyObservation?.(); rebuilt.releaseBodyObservation?.();
 });

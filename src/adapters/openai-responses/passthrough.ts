@@ -1,3 +1,4 @@
+import { ResponsesWireBody } from "../../codex/responses-wire-body";
 import { isLegacyResponseExpansion, previousResponseRestoredPrefixLength } from "../../responses/state/body-policy";
 import { projectLunaReasoning } from "./luna-reasoning";
 import { truncationReasonFor } from "../../responses/truncated-stop-reason";
@@ -583,7 +584,10 @@ export function createResponsesPassthroughAdapter(
         const hint = routingHeaders.get(CODEX_ROUTING_HINT_HEADER);
         if (hint !== null) headers[CODEX_ROUTING_HINT_HEADER] = hint;
       }
-      const body = JSON.stringify(wireBody);
+      const layout = isPlainObject(wireBody) && wireBody.stream === true && typeof wireBody.toJSON !== "function"
+        && (provider.upstreamWebsocket ?? isCanonicalOpenAiForwardProvider(provider))
+        ? new ResponsesWireBody(wireBody) : undefined;
+      const body = layout?.text ?? JSON.stringify(wireBody);
       const releaseBodyObservation = translatorBudget.observeExternallyCapped(
         "passthrough_serialization",
         Buffer.byteLength(body, "utf8"),
@@ -594,6 +598,7 @@ export function createResponsesPassthroughAdapter(
         headers,
         body,
         ...(isPlainObject(wireBody) ? { wireBodyObject: wireBody } : {}),
+        ...(layout ? { wireBodyLayout: layout } : {}),
         responsesEffortOmitted: !(isPlainObject(wireBody) && isPlainObject(wireBody.reasoning) && typeof wireBody.reasoning.effort === "string"),
         responsesCappedRung: effortMapping.cappedRung,
         reasoningLog: responsesReasoningLog(wireBody),
@@ -601,6 +606,7 @@ export function createResponsesPassthroughAdapter(
         ...(isPlainObject(wireBody) && typeof wireBody.model === "string" ? { outboundModelId: wireBody.model } : {}),
         releaseBodyObservation: () => {
           builtRequest.wireBodyObject = undefined;
+          builtRequest.wireBodyLayout = undefined;
           releaseBodyObservation();
         },
         ...(convertedRoutedCustomToolNames ? { convertedRoutedCustomToolNames } : {}),

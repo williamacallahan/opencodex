@@ -1,3 +1,4 @@
+import type { ResponsesWireBody } from "../codex/responses-wire-body";
 import type { AdapterEvent, OcxParsedRequest } from "../types";
 import type { TranslatorBudget } from "../lib/translator-budget";
 import type { RequestExecutionBudget } from "../lib/request-execution-budget";
@@ -154,6 +155,8 @@ export interface AdapterRequest {
     outboundModelId?: string;
     /** Already-built wire body object corresponding to {@link body}, cleared once final fetch settles. */
     wireBodyObject?: Record<string, unknown>;
+    /** Unchanged HTTP member spans for the WebSocket create envelope; scoped to this build. */
+    wireBodyLayout?: ResponsesWireBody;
     /** Final upstream wire names of custom tools lowered to functions while building this request. */
     convertedRoutedCustomToolNames?: ReadonlySet<string>;
     /** Native custom-tool wire names authorized for representation-only response repair. */
