@@ -1728,15 +1728,15 @@ describe("oversized Codex create frames", () => {
   // sending, so padding sized against the body would sit at a different offset than
   // the bytes actually transmitted. An off-by-one lives exactly here and nowhere else.
   describe("the adjacent-byte transport boundary", () => {
-    // Build padding such that the serialized frame is EXACTLY `target` bytes.
     function initForFrameBytes(target: number): RequestInit {
-      const probe = frameTextFor(0);
-      const padding = "x".repeat(target - Buffer.byteLength(probe, "utf8"));
-      const record = { model: "gpt-5.5", stream: true, input: [], padding };
-      const layout = new ResponsesWireBody(record);
-      const init = withPreParsedCodexBody(streamingInit({ padding }), layout.text, record, layout);
-      const actual = Buffer.byteLength(frameTextFor(padding.length), "utf8");
-      if (actual !== target || init.body !== layout.text) throw new Error(`frame sizing is wrong: wanted ${target}, built ${actual}`);
+      const padding = "x".repeat(target - Buffer.byteLength(frameTextFor(0), "utf8"));
+      const init = streamingInit({ padding });
+      const record = JSON.parse(init.body as string), layout = new ResponsesWireBody(record);
+      expect(layout.text === init.body).toBe(true);
+      withPreParsedCodexBody(init, layout.text, record, layout);
+      const prepared = prepareCodexWsRequest(CODEX_URL, init)!;
+      expect(prepared.frameText === frameTextFor(padding.length)).toBe(true);
+      expect(prepared.frameTextBytes).toBe(target);
       return init;
     }
 
