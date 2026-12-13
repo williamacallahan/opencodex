@@ -3,7 +3,7 @@
  * most recently started listener. These tests exercise real listeners because
  * bind rollback and out-of-order stop are the ownership boundaries that failed.
  */
-import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import {
   mkdirSync,
@@ -16,7 +16,8 @@ import { join } from "node:path";
 import { loadConfig, saveConfig } from "../../src/config";
 import { observeCodexLowQuota } from "../../src/codex/low-quota-observer";
 import { MAIN_CODEX_ACCOUNT_ID } from "../../src/codex/account-id";
-import { startServer, type StartServerDeps } from "../../src/server";
+import { startServer, waitForFailedStartRollback, type StartServerDeps } from "../../src/server";
+import { spendLedgerOwnerSnapshot } from "../../src/lib/spend-ledger-owner";
 import { registerStateSweepAfterTick } from "../../src/lib/state-store-sweeper";
 import { getActiveMemoryWatchdog } from "../../src/server/memory-watchdog";
 import { acquireServerBackgroundLifecycle } from "../../src/server/background-lifecycle";
@@ -280,6 +281,7 @@ afterEach(async () => {
   else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
   if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = previousHome;
+  expect(spendLedgerOwnerSnapshot().ownership).toBe("unheld");
 });
 
 afterAll(() => removeTreeWithRetry(testDir));
@@ -466,9 +468,14 @@ describe("server background lifecycle", () => {
     });
     try {
       const older = trackedStart(0, { registerCodexQuotaAutoRefreshWorker: worker("older") });
-      expect(() => startServer(older.port, {
-        registerCodexQuotaAutoRefreshWorker: worker("failed"),
-      })).toThrow();
+      let bindError: unknown;
+      try {
+        trackedStart(older.port, { registerCodexQuotaAutoRefreshWorker: worker("failed") });
+      } catch (error) {
+        bindError = error;
+      }
+      expect(bindError).toMatchObject({ code: "EADDRINUSE" });
+      await waitForFailedStartRollback(bindError);
 
       probe.tick("state-store-sweeper");
       expect(callbacks).toEqual(["older"]);
@@ -509,7 +516,10 @@ describe("server background lifecycle", () => {
       await Atomics.waitAsync(loaded, 0, 0, INTERNAL_DEADLINE_MS).value;
       expect(Atomics.load(loaded, 0)).toBe(1);
       expect(liveStorageWorkerCount()).toBe(1);
+      using warnings = spyOn(console, "warn");
       await stopTracked(server);
+      expect(warnings).not.toHaveBeenCalled();
+      expect(Atomics.load(loaded, 0)).toBe(1);
     } finally {
       Atomics.store(loaded, 0, 2);
       Atomics.notify(loaded, 0);
