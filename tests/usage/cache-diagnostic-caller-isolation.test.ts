@@ -450,47 +450,63 @@ describe("cache diagnostic authenticated caller isolation", () => {
     }
   });
 
-  test.each([["buffered", true], ["buffered", false], ["stream-eof", true], ["stream-cancel", true], ["stream-eof", false]] as const)(
-    "%s Chat finishes a named completion while the provider still holds SSE open (valid=%s)", async (mode, valid) => {
+  const namedTerminals = {
+    completed: { name: "response.completed", data: { type: "response.output_text.delta", response: completed.response }, row: "completed", status: 200, finish: "stop" },
+    malformed: { name: "response.completed", data: { type: "response.output_text.delta", response: null }, row: "failed", status: 502, finish: null },
+    limit: { name: "response.incomplete", data: { response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, usage: completed.response.usage } }, row: "incomplete", status: 200, finish: "length" },
+    failed: { name: "response.failed", data: { response: { status: "failed", error: { type: "rate_limit_error", code: "rate_limit_exceeded", message: "rate limit" }, usage: completed.response.usage } }, row: "failed", status: 429, finish: null },
+    truncated: { name: "response.incomplete", data: { response: { status: "incomplete", incomplete_details: { reason: "adapter_eof" } } }, row: "failed", status: 502, finish: null },
+  } as const;
+  test.each([["buffered", "completed"], ["buffered", "malformed"], ["stream-eof", "completed"], ["stream-cancel", "completed"], ["stream-eof", "malformed"],
+    ["buffered", "limit"], ["stream-eof", "limit"], ["stream-cancel", "limit"], ["buffered", "failed"], ["stream-eof", "failed"], ["stream-eof", "truncated"]] as const)(
+    "%s Chat finishes a named terminal while the provider still holds SSE open (%s)", async (mode, kind) => {
+      const terminal = namedTerminals[kind];
+      const terminalBytes = new TextEncoder().encode(`event: ${terminal.name}\ndata: ${JSON.stringify(terminal.data)}\n\n`);
       let source!: ReadableStreamDefaultController<Uint8Array>;
-      const cancelled = Promise.withResolvers<void>();
+      const cancelled = Promise.withResolvers<string | undefined>();
       const request = translatedCombo("chat", () => new Response(new ReadableStream<Uint8Array>({ start(c) {
         source = c;
-        c.enqueue(new TextEncoder().encode(event({ type: "response.output_text.delta", delta: "answer" })
-          + `event: response.completed\ndata: ${JSON.stringify({ type: "response.output_text.delta", response: valid ? completed.response : null })}\n\n`));
-      }, cancel() { cancelled.resolve(); } }), { headers: streamHeaders }));
+        c.enqueue(new TextEncoder().encode(event({ type: "response.output_text.delta", delta: "answer" })));
+        if (mode === "buffered") c.enqueue(terminalBytes);
+      }, cancel() { cancelled.resolve(getRequestLogEntries().at(-1)?.requestId); } }), { headers: streamHeaders }));
       const stream = mode !== "buffered", pending = request(stream);
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         const stalled = new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error("Chat waited for provider EOF after its terminal")), 3000);
         });
-        const reply = await Promise.race([pending, stalled]), status = valid ? 200 : 502;
+        const reply = await Promise.race([pending, stalled]), { finish, status } = terminal;
         expect(reply.status).toBe(stream ? 200 : status);
         if (stream) {
           const reader = reply.body!.getReader(), decoder = new TextDecoder(); let wire = "";
-          while (!wire.includes(valid ? "data: [DONE]" : '"error"')) {
-            const next = await Promise.race([reader.read(), stalled]); expect(next.done).toBe(false);
-            wire += decoder.decode(next.value, { stream: true });
-          }
-          expect(wire).toContain('"content":"answer"');
-          expect(wire.includes('"finish_reason":"stop"')).toBe(valid);
+          const readUntil = async (marker: string) => {
+            while (!wire.includes(marker)) {
+              const next = await Promise.race([reader.read(), stalled]); expect(next.done).toBe(false);
+              wire += decoder.decode(next.value, { stream: true });
+            }
+          };
+          await readUntil('"content":"answer"'); expect(rowsFor(reply)).toHaveLength(0);
+          source.enqueue(terminalBytes);
+          await readUntil(finish ? "data: [DONE]" : '"error"');
+          if (finish) expect(wire).toContain(`"finish_reason":"${finish}"`);
+          else expect(wire).not.toContain("[DONE]");
           if (mode === "stream-cancel") await Promise.race([reader.cancel(), stalled]);
           else expect((await Promise.race([reader.read(), stalled])).done).toBe(true);
           reader.releaseLock();
-        } else expect(await reply.json()).toMatchObject(valid ? { choices: [{ finish_reason: "stop", message: { content: "answer" } }] } : { error: expect.any(Object) });
-        await Promise.race([cancelled.promise, stalled]);
+        } else expect(await reply.json()).toMatchObject(finish ? { choices: [{ finish_reason: finish, message: { content: "answer" } }] } : { error: expect.any(Object) });
         expect(rowsFor(reply)).toHaveLength(1);
         const row = rowsFor(reply)[0]!;
-        expect(row).toMatchObject({ status, terminalStatus: valid ? "completed" : "failed" });
-        if (!valid) {
-          expect(reply.headers.get("x-should-retry")).toBe(stream ? null : "false");
-          const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${row.requestId} .* final=502(?: |$)`);
+        expect(row).toMatchObject({ status, terminalStatus: terminal.row, closeReason: "terminal" });
+        if (kind === "limit" || kind === "failed") expect(row.usage).toMatchObject({ inputTokens: 89, outputTokens: 13 });
+        expect(await Promise.race([cancelled.promise, stalled])).toBe(row.requestId);
+        if (!finish) {
+          expect(reply.headers.get("x-should-retry")).toBe(!stream && kind === "malformed" ? "false" : null);
+          const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${row.requestId} .* final=${status}(?: |$)`);
           expectedFailedTurns.push(warning);
           expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
         }
       } finally { clearTimeout(timer); try { source?.close(); } catch { /* already cancelled */ } await pending; }
-  });
+    });
 
   test("upstream keepalives preserve a combo while preflight holds its head for 32 minutes", async () => {
     let now = performance.now();
