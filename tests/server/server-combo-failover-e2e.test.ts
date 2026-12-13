@@ -43,6 +43,8 @@ import { catalogConvergenceFactory } from "../helpers/catalog-convergence";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { chatErrorStream, chatStream, chatSuccess, chatTruncatedZeroOutputStream, responsesSuccess } from "../helpers/combo-failover-upstream";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { guardExternalFetch, takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
+import { settleQuotaProducers, type QuotaSettlement } from "../helpers/quota-settlement";
 import { heldResponse } from "../helpers/held-response";
 import {
   clearResponseStateForTests,
@@ -150,7 +152,9 @@ let testDir = "";
 let previousHome: string | undefined;
 let previousCursorToken: string | undefined;
 let isolatedCodexHome: IsolatedCodexHome | null = null;
-let originalFetch: typeof fetch;
+let realFetch: typeof globalThis.fetch;
+// Installed for every case: the quota usage URL is answered locally (a 503 with no reading), and any other external host fails the case.
+let originalFetch: typeof globalThis.fetch;
 let originalNow: () => number;
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
 
@@ -179,7 +183,9 @@ const OPERATOR_LINES = [
 ];
 
 beforeEach(() => {
-  originalFetch = globalThis.fetch;
+  realFetch = globalThis.fetch;
+  originalFetch = guardExternalFetch(realFetch);
+  globalThis.fetch = originalFetch;
   originalNow = Date.now;
   previousHome = process.env.OPENCODEX_HOME;
   previousCursorToken = process.env.OPENCODEX_CURSOR_TEST_TOKEN;
@@ -210,6 +216,7 @@ afterEach(() => {
 afterEach(async () => {
   let responseStatePending = true;
   let cancelFailure: unknown;
+  let quotaSettlement: QuotaSettlement | undefined;
   try {
     // Rows that assert only on a status leave a transformed body unread. Cancelling those first
     // means no reader is still attached when the listeners stop and the lease is given back. A
@@ -224,13 +231,16 @@ afterEach(async () => {
     await flushResponseState();
     responseStatePending = responseStatePersistPendingForTests();
   } finally {
+    // Quota probes (lazy and startup primes) and their debounced write are joined while this case's
+    // home and fetch are still installed: a write that fires after the restore below lands in another case's home.
+    quotaSettlement = await settleQuotaProducers();
     // After the listeners are stopped and the response state is flushed, both of which can
     // still account against the journal, and before the home below is removed.
     releaseSpendHome?.();
     releaseSpendHome = undefined;
     clearResponseStateForTests();
     clearCursorThreadContinuityForTests();
-    globalThis.fetch = originalFetch;
+    globalThis.fetch = realFetch;
     Date.now = originalNow;
     if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
     else process.env.OPENCODEX_HOME = previousHome;
@@ -238,7 +248,8 @@ afterEach(async () => {
     else process.env.OPENCODEX_CURSOR_TEST_TOKEN = previousCursorToken;
     isolatedCodexHome?.restore();
     isolatedCodexHome = null;
-    if (testDir) removeTreeWithRetry(testDir);
+    // A writer that did not settle keeps its directory: removing it underneath the writer is how a later case's home gets written.
+    if (testDir && quotaSettlement.settled) removeTreeWithRetry(testDir);
     clearComboSelectionState();
     clearComboRecallForTests();
     clearComboTargetCooldowns();
@@ -247,7 +258,9 @@ afterEach(async () => {
     clearRequestLogsForTests();
   }
   if (cancelFailure !== undefined) throw cancelFailure;
+  if (quotaSettlement.failure) throw quotaSettlement.failure;
   expect(responseStatePending).toBe(false);
+  expect(takeUnexpectedExternalFetches()).toEqual([]);
 });
 
 function serve(handler: (request: Request) => Response | Promise<Response>) {
@@ -1527,13 +1540,6 @@ describe("server combo failover 030 activation matrix", () => {
       chatgptAccountId: "acct-pool-safe",
     });
     customTransientResponse = async () => Response.json(responsesSuccess("pool success", "gpt-5.6-luna"));
-    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      if (url === "https://chatgpt.com/backend-api/wham/usage") {
-        return Promise.resolve(Response.json({ rate_limit: { allowed: true, primary_window: { used_percent: 0, limit_window_seconds: 18_000 } } }));
-      }
-      return originalFetch(input, init);
-    }) as typeof fetch;
 
     const response = await postLogged(config);
     expect(response.status).toBe(200);

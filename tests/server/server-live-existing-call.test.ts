@@ -24,6 +24,8 @@ import type { OcxConfig } from "../../src/types";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { guardExternalFetch, takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
+import { teardownQuotaFixture } from "../helpers/quota-settlement";
 import {
   expectSidebandUpgrade,
   openSidebandClient,
@@ -36,7 +38,9 @@ const CALLER_TOKEN = fakeChatGptJwt({ chatgpt_account_id: "acct-123" });
 const POOL_ACCOUNTS = ["acct-pool-a", "acct-pool-b"];
 const SCOPED_KEY = "ocx_data_" + "s".repeat(40);
 const SCOPED: DataPlaneAdmission = { kind: "configured", keyId: "scoped", source: "dedicated" };
-const originalFetch = globalThis.fetch;
+const realFetch = globalThis.fetch;
+// Both stored pool credentials make startup priming ask `wham/usage`, which redirecting the WebSockets does not cover.
+const originalFetch = guardExternalFetch(realFetch);
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 let isolatedCodexHome: IsolatedCodexHome | null = null;
@@ -54,19 +58,23 @@ beforeEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-afterEach(() => {
-  globalThis.fetch = originalFetch;
+afterEach(async () => {
   nativeLiveCalls.clear();
-  if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
-  else process.env.OPENCODEX_HOME = previousOpencodexHome;
-  if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
-  else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
-  isolatedCodexHome?.restore();
-  isolatedCodexHome = null;
-  clearCodexUpstreamHealth();
-  clearThreadAccountMap();
-  clearAccountQuota();
-  if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+  await teardownQuotaFixture({
+    removeDirs: [TEST_DIR],
+    restore: () => {
+      globalThis.fetch = realFetch;
+      if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = previousOpencodexHome;
+      if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
+      else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
+      isolatedCodexHome?.restore();
+      isolatedCodexHome = null;
+      clearCodexUpstreamHealth();
+      clearThreadAccountMap();
+    },
+  });
+  expect(takeUnexpectedExternalFetches()).toEqual([]);
 });
 
 function poolConfig(extra: Partial<OcxConfig> = {}): OcxConfig {

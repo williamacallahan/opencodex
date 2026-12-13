@@ -29,7 +29,7 @@ import {
 } from "../../src/codex/routing";
 import { loadConfig, saveConfig } from "../../src/config";
 import { spendLedgerOwnerSnapshot } from "../../src/lib/spend-ledger-owner";
-import { currentServerFixtureConfig, settleServerAuthFixture, managementHeaders, startManagementServerFixture, type ManagementServerFixture } from "../helpers/server-auth-fixture";
+import { currentServerFixtureConfig, teardownServerAuthFixture, managementHeaders, startManagementServerFixture, type ManagementServerFixture } from "../helpers/server-auth-fixture";
 import { clearUpstreamHostHealth, getUpstreamHostHealth, recordUpstreamHostFailure, upstreamHostHealthKey } from "../../src/codex/upstream-host-health";
 import { deriveProviderPresets } from "../../src/providers/derive";
 import { MAIN_CODEX_ACCOUNT_ID } from "../../src/codex/main-account";
@@ -68,6 +68,7 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { deferredResetSseUpstream } from "../helpers/deferred-reset-sse-upstream";
 import { serverAuthConfig as config } from "../helpers/server-auth-config";
 import { POOL_RETRY_TEST_DIR, redirectCanonicalCodexTo } from "../helpers/pool-retry-harness";
+import { takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
 const originalGlobalFetch = globalThis.fetch;
@@ -137,21 +138,30 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  if (managementFixture) {
-    await managementFixture.close();
-    managementFixture = null;
+  try {
+    if (managementFixture) {
+      await managementFixture.close();
+      managementFixture = null;
+    }
+  } finally {
+    // Whatever the stop or the quota settlement does, the globals are restored; the homes go only once no writer can reach them.
+    await teardownServerAuthFixture({
+      configDir: TEST_DIR,
+      codexHome: isolatedCodexHome?.path,
+      removeDirs: [TEST_DIR, POOL_RETRY_TEST_DIR],
+      restore: () => {
+        globalThis.fetch = originalGlobalFetch;
+        globalThis.WebSocket = originalGlobalWebSocket;
+        if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
+        else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
+        if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
+        else process.env.OPENCODEX_HOME = previousOpencodexHome;
+        isolatedCodexHome?.restore();
+        isolatedCodexHome = null;
+      },
+    });
   }
-  globalThis.fetch = originalGlobalFetch;
-  globalThis.WebSocket = originalGlobalWebSocket;
-  if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
-  else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
-  await settleServerAuthFixture(TEST_DIR, isolatedCodexHome?.path);
-  if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
-  else process.env.OPENCODEX_HOME = previousOpencodexHome;
-  isolatedCodexHome?.restore();
-  isolatedCodexHome = null;
-  if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-  if (existsSync(POOL_RETRY_TEST_DIR)) removeTreeWithRetry(POOL_RETRY_TEST_DIR);
+  expect(takeUnexpectedExternalFetches()).toEqual([]);
 });
 
 // Every operator log line a test provokes is captured; only these templates may appear.

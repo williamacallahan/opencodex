@@ -20,13 +20,17 @@ import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { guardExternalFetch, takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
+import { teardownQuotaFixture } from "../helpers/quota-settlement";
 import { phaseTimer } from "../helpers/phase-timing";
 import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { expectSidebandUpgrade, openSidebandClient, redirectSidebandWebSocket, sidebandRelayUpstream } from "../helpers/sideband-relay-probe";
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
-const originalFetch = globalThis.fetch;
+const realFetch = globalThis.fetch;
+// Every fallback below goes through the guard: the quota usage URL is answered locally and any other external host fails the case.
+const originalFetch = guardExternalFetch(realFetch);
 const TEST_DIR = join(import.meta.dir, ".tmp-server-live-test");
 let isolatedCodexHome: IsolatedCodexHome | null = null;
 // A case that starts a server against TEST_DIR hands its teardown here: the afterEach below must
@@ -66,18 +70,22 @@ afterEach(async () => {
     teardownFailure = err;
   }
   try {
-    globalThis.fetch = originalFetch;
-    if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
-    else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
-    if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
-    else process.env.OPENCODEX_HOME = previousOpencodexHome;
-    isolatedCodexHome?.restore();
-    isolatedCodexHome = null;
-    clearCodexUpstreamHealth();
-    clearThreadAccountMap();
-    clearAccountNeedsReauth("pool-a");
-    clearAccountQuota();
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+    await teardownQuotaFixture({
+      removeDirs: [TEST_DIR],
+      restore: () => {
+        globalThis.fetch = realFetch;
+        if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
+        else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
+        if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
+        else process.env.OPENCODEX_HOME = previousOpencodexHome;
+        isolatedCodexHome?.restore();
+        isolatedCodexHome = null;
+        clearCodexUpstreamHealth();
+        clearThreadAccountMap();
+        clearAccountNeedsReauth("pool-a");
+      },
+    });
+    expect(takeUnexpectedExternalFetches()).toEqual([]);
   } finally {
     // Reported after the rest ran: a failed shutdown must not also cost this file its cleanup.
     if (teardownFailure) throw teardownFailure;
@@ -115,9 +123,6 @@ function fakeLiveUpstream(captured: CapturedRequest[], status = 201, location = 
     const requestUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const url = new URL(requestUrl);
     const prefix = "/backend-api/codex";
-    if (url.hostname === "chatgpt.com" && url.pathname === "/backend-api/wham/usage") {
-      return Promise.resolve(Response.json({ rate_limit: { allowed: true, primary_window: { used_percent: 0, limit_window_seconds: 18_000 } } }));
-    }
     if (url.hostname === "chatgpt.com" && url.pathname.startsWith(prefix)) {
       const target = new URL(`${url.pathname.slice(prefix.length)}${url.search}`, upstream.url);
       return originalFetch(target, init);

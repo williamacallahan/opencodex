@@ -1,7 +1,10 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { guardExternalFetch } from "./codex-usage-fetch-guard";
 const originalGlobalFetch = globalThis.fetch;
+// Quota probes ask `wham/usage`, which the codex redirect below does not cover; the guard answers it locally.
+const guardedGlobalFetch = guardExternalFetch(originalGlobalFetch);
 
 // A per-run directory, not a fixed path, for the same reason server-auth.test.ts gives:
 // `bun test --isolate` gives each file its own module registry but all files share one
@@ -38,6 +41,6 @@ export function redirectCanonicalCodexTo(baseUrl: string): void {
       const target = new URL(`${url.pathname.slice(prefix.length)}${url.search}`, baseUrl);
       return originalGlobalFetch(target, init);
     }
-    return originalGlobalFetch(input, init);
+    return guardedGlobalFetch(input, init);
   }) as typeof fetch;
 }

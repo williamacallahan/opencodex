@@ -31,10 +31,14 @@ import type { OcxConfig } from "../../src/types";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { guardExternalFetch, takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
+import { settleQuotaProducers, teardownQuotaFixture } from "../helpers/quota-settlement";
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
-const originalFetch = globalThis.fetch;
+const realFetch = globalThis.fetch;
+// Every fallback below goes through the guard: the quota usage URL is answered locally and any other external host fails the case.
+const originalFetch = guardExternalFetch(realFetch);
 const TEST_DIR = join(tmpdir(), "ocx-server-search-test");
 let isolatedCodexHome: IsolatedCodexHome | null = null;
 const DIRECT_CHATGPT_TOKEN = fakeChatGptJwt({ chatgpt_account_id: "acct-123" });
@@ -55,23 +59,31 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  globalThis.fetch = originalFetch;
-  if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
-  else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
-  if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
-  else process.env.OPENCODEX_HOME = previousOpencodexHome;
-  isolatedCodexHome?.restore();
-  isolatedCodexHome = null;
-  clearCodexUpstreamHealth();
-  clearThreadAccountMap();
-  clearAccountNeedsReauth("pool-a");
-  clearAccountNeedsReauth("pool-b");
-  clearAccountQuota();
-  clearRequestLogsForTests();
-  // Credential writes start a Windows icacls harden of the home; it holds the directory open
-  // until it exits, so removing the home first answers EPERM on every later case.
-  await flushConfigDirHardeningForTests();
-  if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+  await teardownQuotaFixture({
+    removeDirs: [TEST_DIR],
+    // Credential writes start a Windows icacls harden of the home; it holds the directory open
+    // until it exits, so removing the home first answers EPERM on every later case.
+    settle: async () => {
+      const settlement = await settleQuotaProducers();
+      await flushConfigDirHardeningForTests();
+      return settlement;
+    },
+    restore: () => {
+      globalThis.fetch = realFetch;
+      if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
+      else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
+      if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = previousOpencodexHome;
+      isolatedCodexHome?.restore();
+      isolatedCodexHome = null;
+      clearCodexUpstreamHealth();
+      clearThreadAccountMap();
+      clearAccountNeedsReauth("pool-a");
+      clearAccountNeedsReauth("pool-b");
+      clearRequestLogsForTests();
+    },
+  });
+  expect(takeUnexpectedExternalFetches()).toEqual([]);
 });
 
 interface CapturedRequest {
@@ -99,9 +111,6 @@ function fakeSearchUpstream(captured: CapturedRequest[], status = 200, payload?:
     const requestUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const url = new URL(requestUrl);
     const prefix = "/backend-api/codex";
-    if (url.hostname === "chatgpt.com" && url.pathname === "/backend-api/wham/usage") {
-      return Promise.resolve(Response.json({ rate_limit: { allowed: true, primary_window: { used_percent: 0, limit_window_seconds: 18_000 } } }));
-    }
     if (url.hostname === "chatgpt.com" && url.pathname.startsWith(prefix)) {
       const target = new URL(`${url.pathname.slice(prefix.length)}${url.search}`, upstream.url);
       return originalFetch(target, init);

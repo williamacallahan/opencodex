@@ -21,12 +21,13 @@ import { ANTIGRAVITY_REQUEST_UA } from "../../src/adapters/google-antigravity-wi
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { guardExternalFetch, takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
 import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
 const previousImagesApiKey = process.env.OPENCODEX_TEST_IMAGES_API_KEY;
-const originalFetch = globalThis.fetch;
+const realFetch = globalThis.fetch, originalFetch = guardExternalFetch(realFetch); // quota probes reach `wham/usage`, which the codex redirects below do not cover
 const TEST_DIR = join(import.meta.dir, ".tmp-server-images-test");
 let isolatedCodexHome: IsolatedCodexHome | null = null;
 const DIRECT_CHATGPT_TOKEN = fakeChatGptJwt({ chatgpt_account_id: "acct-123" });
@@ -46,18 +47,17 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  setXaiResultPinnedDownloadForTests(undefined);
-  globalThis.fetch = originalFetch;
+  setXaiResultPinnedDownloadForTests(undefined); globalThis.fetch = realFetch;
   if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
   else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
   if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = previousOpencodexHome;
   if (previousImagesApiKey === undefined) delete process.env.OPENCODEX_TEST_IMAGES_API_KEY;
   else process.env.OPENCODEX_TEST_IMAGES_API_KEY = previousImagesApiKey;
-  isolatedCodexHome?.restore();
-  isolatedCodexHome = null;
+  isolatedCodexHome?.restore(); isolatedCodexHome = null;
   resetCodexRouting();
   if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+  expect(takeUnexpectedExternalFetches()).toEqual([]);
   expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], OPERATOR_LOG)).toEqual([]);
 });
 
