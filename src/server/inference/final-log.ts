@@ -1,4 +1,4 @@
-import { addFinalRequestLog, type RequestLogContext, type RequestLogEntry } from "../request-log";
+import { addFinalRequestLog, type FinalRequestLogMeta, type RequestLogContext } from "../request-log";
 
 /** The request-row identity an ingress hands down; absent when nothing records the request. */
 export interface FinalRequestLogIds {
@@ -6,7 +6,7 @@ export interface FinalRequestLogIds {
   start: number;
 }
 
-export type FinalRequestLogMeta = Pick<RequestLogEntry, "terminalStatus" | "closeReason">;
+export type { FinalRequestLogMeta } from "../request-log";
 
 export interface FinalRequestLog {
   /** Keep the observed physical status when the client projection produces a different request row. */

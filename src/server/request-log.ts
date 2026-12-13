@@ -1251,21 +1251,11 @@ function captureUpstreamErrorParsed(
   if (parsed !== undefined && parsed !== null) {
     const json = parsed as UpstreamErrorPayload;
     captureUpstreamTerminalDiagnostics(logCtx, json);
-    const reason = json?.response?.incomplete_details?.reason;
     if (logCtx.upstreamError) return;
-    const message = upstreamErrorMessageFromPayload(parsed);
-    if (typeof message === "string" && message.trim()) {
-      logCtx.upstreamError = redactSecretString(message).slice(0, 500);
-      return;
-    }
-    // No human-readable error message: fall back to the structured incomplete reason emitted by
-    // the bridge on a stall-timeout or adapter EOF (response.incomplete). Maps the raw reason to a
-    // reader-facing label so a generic 502 in /api/logs explains WHY the turn ended, not just the
-    // mapped HTTP code.
-    if (typeof reason === "string" && reason.trim()) {
-      const incomplete = incompleteReasonDetail(reason.trim()); // A known reason also gets a closed row detail.
-      logCtx.upstreamError = redactSecretString(incomplete.text).slice(0, 500);
-      if (incomplete.detail) logCtx.failureDetail = incomplete.detail;
+    const error = upstreamErrorDetailForLog(json);
+    if (error) {
+      logCtx.upstreamError = error.text;
+      if (error.detail) logCtx.failureDetail = error.detail;
     }
     return;
   }
@@ -1274,6 +1264,14 @@ function captureUpstreamErrorParsed(
   if (trimmed) {
     logCtx.upstreamError = redactSecretString(trimmed).slice(0, 500);
   }
+}
+
+/** One event's bounded error message or, without one, its structured incomplete reason. */
+export function upstreamErrorDetailForLog(event: UpstreamErrorPayload): { text: string; detail?: FailureDetail } | undefined {
+  const message = upstreamErrorMessageFromPayload(event), reason = event.response?.incomplete_details?.reason;
+  const error = message !== undefined ? { text: message } : typeof reason === "string" && reason.trim() ? incompleteReasonDetail(reason.trim()) : undefined;
+  if (error) error.text = redactSecretString(error.text).slice(0, 500);
+  return error;
 }
 
 /** Map a terminal Responses error object to the HTTP status we record in /api/logs. */
@@ -1469,17 +1467,19 @@ export function recordKeyWireAttemptUsage(logCtx: RequestLogContext, usage: OcxU
   return true;
 }
 
-type FinalRequestLogMetaArg = Pick<RequestLogEntry, "terminalStatus" | "closeReason">;
-const finalRequestLogInterceptors = new WeakMap<RequestLogContext, (status: number, meta?: FinalRequestLogMetaArg) => void>();
+/** An outer projection can describe a different terminal than the physical attempt. */
+export type RequestLogTerminalFacts = Pick<RequestLogContext, "terminalHttpStatus" | "terminalIncompleteReason" | "terminalErrorCode" | "causeHint" | "upstreamErrorCode" | "upstreamErrorType" | "errorCode">;
+export type FinalRequestLogMeta = Pick<RequestLogEntry, "terminalStatus" | "closeReason"> & { terminalFacts?: RequestLogTerminalFacts };
+const finalRequestLogInterceptors = new WeakMap<RequestLogContext, (status: number, meta?: FinalRequestLogMeta) => void>();
 
 /** Route inner final-log requests to an outer owner (native ingress) instead of writing them. */
-export function interceptFinalRequestLog(logCtx: RequestLogContext, onRequest: (status: number, meta?: FinalRequestLogMetaArg) => void): void {
+export function interceptFinalRequestLog(logCtx: RequestLogContext, onRequest: (status: number, meta?: FinalRequestLogMeta) => void): void {
   finalRequestLogInterceptors.set(logCtx, onRequest);
 }
 
 /** The outer owner's write: request-level status from the outer outcome, the physical attempt's from the inner one. */
 export function commitInterceptedFinalRequestLog(
-  requestId: string, start: number, logCtx: RequestLogContext, status: number, meta: FinalRequestLogMetaArg | undefined,
+  requestId: string, start: number, logCtx: RequestLogContext, status: number, meta: FinalRequestLogMeta | undefined,
   attemptStatus: number, addLog: (entry: RequestLogEntry) => void = addRequestLog,
 ): void {
   writeFinalRequestLog(requestId, start, logCtx, status, meta, addLog, attemptStatus);
@@ -1490,7 +1490,7 @@ export function addFinalRequestLog(
   start: number,
   logCtx: RequestLogContext,
   status: number,
-  meta?: Pick<RequestLogEntry, "terminalStatus" | "closeReason">,
+  meta?: FinalRequestLogMeta,
   addLog: (entry: RequestLogEntry) => void = addRequestLog,
   attemptStatus?: number,
 ): void {
@@ -1504,7 +1504,7 @@ function writeFinalRequestLog(
   start: number,
   logCtx: RequestLogContext,
   status: number,
-  meta?: Pick<RequestLogEntry, "terminalStatus" | "closeReason">,
+  meta?: FinalRequestLogMeta,
   addLog: (entry: RequestLogEntry) => void = addRequestLog,
   attemptStatus?: number,
 ): void {
@@ -1522,18 +1522,20 @@ function writeFinalRequestLog(
   // Mid-stream web-search aborts used to emit response.failed and land as 502/upstream_server_error.
   // Prefer the client-close classification whenever the captured reason says so.
   // A coordinated (attemptStatus) write carries an authoritative outer outcome; skip the heuristic.
-  const effectiveStatus = attemptStatus === undefined && !shutdown && status >= 500 && logCtx.upstreamError && isClientClosedMessage(logCtx.upstreamError)
+  const reserved = meta?.terminalFacts, terminalFacts = reserved ?? logCtx;
+  const effectiveStatus = attemptStatus === undefined && !shutdown && status >= 500 && (reserved
+    ? reserved.errorCode === "client_closed_request" : logCtx.upstreamError && isClientClosedMessage(logCtx.upstreamError))
     ? 499
-    : status === 502 && meta?.terminalStatus === "failed" && logCtx.terminalSource === "synthetic" && logCtx.bareContextOverflow
+    : !reserved && status === 502 && meta?.terminalStatus === "failed" && logCtx.terminalSource === "synthetic" && logCtx.bareContextOverflow
       ? 400 : status;
+  // The reserved event owns its code and cause; a later physical terminal owns only its attempt.
+  const { causeHint } = terminalFacts;
   // Locally assigned codes name proxy refusals that status and upstream text cannot reconstruct.
-  const errorCode = logCtx.upstreamErrorCode === REASONING_LOOP_ERROR_CODE && effectiveStatus >= 400
-    ? REASONING_LOOP_ERROR_CODE : logCtx.errorCode ?? requestLogErrorCode(
-    effectiveStatus,
-    logCtx.upstreamError,
-    logCtx.terminalErrorCode,
-    logCtx.causeHint === "transport-ambiguous" && logCtx.terminalSource === "synthetic",
-  );
+  const errorCode = terminalFacts.upstreamErrorCode === REASONING_LOOP_ERROR_CODE && effectiveStatus >= 400
+    ? REASONING_LOOP_ERROR_CODE : logCtx.errorCode ?? (reserved ? reserved.errorCode : requestLogErrorCode(
+      effectiveStatus, logCtx.upstreamError, logCtx.terminalErrorCode,
+      causeHint === "transport-ambiguous" && logCtx.terminalSource === "synthetic",
+    ));
   // A response.failed whose classified status is 499 is still a client cancel, not an upstream
   // terminal failure — keep /api/logs closeReason aligned with that.
   const closeReason = effectiveStatus === 499
@@ -1568,7 +1570,7 @@ function writeFinalRequestLog(
     ...(logCtx.transportPhase ? { transportPhase: logCtx.transportPhase } : {}),
     ...(logCtx.terminalSource ? { terminalSource: logCtx.terminalSource } : {}),
     outputObserved: logCtx.firstOutputMs !== undefined,
-    ...(logCtx.causeHint ? { causeHint: logCtx.causeHint } : {}),
+    ...(causeHint ? { causeHint } : {}),
     locallyAnswered: logCtx.localTerminalReason !== undefined,
     // A coordinated write derives the request pair from a copy and re-derives the attempt's own.
     ...(logCtx.activeAttempt ? { attempt: attemptStatus === undefined ? logCtx.activeAttempt : { ...logCtx.activeAttempt } } : {}),
@@ -1592,13 +1594,15 @@ function writeFinalRequestLog(
     contextWindowForModel(logCtx.providerAdapter ?? logCtx.provider, logCtx.model),
     logCtx.localTerminalReason !== undefined,
   );
-  const ordinaryCutoff = effectiveStatus >= 200 && effectiveStatus < 300 && logCtx.terminalHttpStatus === undefined
-    && logCtx.terminalSource !== "synthetic" && !isPausedTurn(logCtx) && isOutputLimitOrFilter(logCtx.terminalIncompleteReason);
+  const ordinaryCutoff = effectiveStatus >= 200 && effectiveStatus < 300 && terminalFacts.terminalHttpStatus === undefined
+    && logCtx.terminalSource !== "synthetic" && !isPausedTurn(logCtx) && isOutputLimitOrFilter(terminalFacts.terminalIncompleteReason);
   const terminalFailed = meta?.terminalStatus === "failed" || (meta?.terminalStatus === "incomplete" && !ordinaryCutoff);
   const requestFailed = effectiveStatus !== 499 && (effectiveStatus >= 400 || terminalFailed);
   if (requestFailed || logCtx.attempts?.some(attempt => attempt.status >= 400 && attempt.status !== 499)) {
     resolvePendingUpstreamRequestIds(logCtx, requestFailed);
   }
+  const diagnostics = reserved ? { ...reserved,
+    upstreamRequestId: logCtx.upstreamRequestId, oauthLoginProvider: logCtx.oauthLoginProvider } : logCtx;
   const attempts = logCtx.attempts?.map(attempt => ({
     ...attempt,
     recoveryKinds: [...attempt.recoveryKinds],
@@ -1620,7 +1624,7 @@ function writeFinalRequestLog(
     route: logCtx.route ?? logCtx.metricsProtocol ?? logCtx.inboundProtocol,
     terminal: terminalFailed ? "failure" : meta?.terminalStatus === "incomplete" ? "cutoff" : undefined,
     preservedSuccessfulAttempt: attemptStatus !== undefined && attemptStatus >= 200 && attemptStatus < 300 ? logCtx.activeAttempt : undefined,
-    attempts: logCtx.attempts, diagnostics: logCtx, localRefusals: logCtx.attempts?.map(attemptLocalRefusalOf),
+    attempts: logCtx.attempts, diagnostics, localRefusals: logCtx.attempts?.map(attemptLocalRefusalOf),
     attemptErrorType: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptProviderErrorTypeOf(attempt); },
     attemptUpstreamRequestId: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptUpstreamRequestIdOf(attempt); },
     ...(attribution.failureCause ? { failureCause: attribution.failureCause } : {}),
@@ -1719,7 +1723,7 @@ function writeFinalRequestLog(
     ...(closeReason ? { closeReason } : {}),
     ...(logCtx.upstreamError && !upstreamErrorIsLocal(logCtx) ? { upstreamError: logCtx.upstreamError } : {}), ...(logCtx.failureDetail ? { failureDetail: logCtx.failureDetail } : {}),
     ...(logCtx.upstreamCondition ? { upstreamCondition: logCtx.upstreamCondition } : {}),
-    ...upstreamDiagnosticLogFields(logCtx),
+    ...upstreamDiagnosticLogFields(diagnostics),
     usageStatus,
     ...(loggedUsage ? { usage: loggedUsage } : {}),
     ...(totalTokens !== undefined ? { totalTokens } : {}),
