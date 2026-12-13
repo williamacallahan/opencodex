@@ -27,6 +27,9 @@ export function operatorLogFamilyOf(firstLine: string): string | undefined {
   if (CONFIG_WARNING.test(firstLine)) return "config.json";
   for (const { family, pattern } of PLAIN_NOTICES) if (pattern.test(firstLine)) return family;
   const leveled = PROXY_LEVELED.exec(firstLine);
+  // `prompt_cache.prefix` is the deferred half of one request's `prompt_cache.outcome` record (same request_id),
+  // so a file listed for the outcome may print its verdict too.
+  if (leveled && (leveled[2] ?? leveled[3]) === "prompt_cache.prefix") return `opencodex/${leveled[1]}/prompt_cache.outcome`;
   if (leveled) return `opencodex/${leveled[1]}/${leveled[2] ?? leveled[3]}`;
   const plain = PROXY_PLAIN.exec(firstLine);
   if (plain) return `opencodex/${plain[1]}`;
