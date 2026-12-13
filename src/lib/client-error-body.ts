@@ -34,6 +34,7 @@ export const CLIENT_ERROR_CONTRACTS = {
   bio_policy: "The provider refused this request under its policy.",
   model_not_in_plan: "The selected model is not included in your provider plan (MODEL_NOT_IN_PLAN). Choose a model the plan includes or change the plan; retrying this request will not succeed.",
   replay_refused: "The provider connection closed after the request was sent. This proxy refused to replay the request automatically.",
+  shutdown_interrupted: "OpenCodex was restarting and stopped this request after it was sent. It may already have run, so this proxy did not retry it automatically.",
   translation_buffer_limit: "upstream translation buffer exceeded the safe limit",
   invalid_refusal: "upstream refusal representations are inconsistent",
   undeclared_tool_call: "Upstream emitted a client tool call outside this request's declared tool catalog.",

@@ -1504,7 +1504,15 @@ export async function deliverPassthroughResponse(
       // without limit. This path is no longer rare — WebSocket turns for models whose
       // streaming terminal event is unreliable are deliberately answered with bounded JSON.
       // Oversize and stall deadlines both fail closed; a partial body is never parsed.
-      const bounded = await readBoundedResponseBody(upstreamResponse, UPSTREAM_JSON_BODY_READ_OPTIONS);
+      let bounded: Awaited<ReturnType<typeof readBoundedResponseBody>>;
+      try { bounded = await readBoundedResponseBody(upstreamResponse, UPSTREAM_JSON_BODY_READ_OPTIONS); }
+      catch (error) {
+        // A lease cut aborts the upstream body mid-read: the turn was sent, so answer the post-send refusal.
+        if (!(upstream.signal.reason instanceof ServerShutdownError) || logCtx.terminalSource === "upstream") throw error;
+        responseEffects.responseCompletionCancelled = true;
+        options.onNativePassthroughCancel?.();
+        return turnCutResponse(upstream.signal.reason, true);
+      }
       if (bounded.oversized) {
         return formatErrorResponse(502, "upstream_error", "upstream JSON response exceeded the safe body limit");
       }

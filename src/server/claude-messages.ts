@@ -69,6 +69,7 @@ import {
   applyReplayRefusalClientHeaders,
   carryReplayRefusal,
   isReplayRefusalResponse,
+  isShutdownInterrupted,
   isTransientUpstreamStatus,
   REPLAY_REFUSED_STATUS,
   REPLAY_REFUSAL_NO_RETRY_HEADER,
@@ -1678,7 +1679,7 @@ async function handleClaudeMessagesWithBudget(
       code: decidedCode,
       overflow: messagesOverflowPresentation((legacy.error as Rec).message),
       ...(contextError && isThroughputLimitText(message) ? { condition: "rate_limited" as const } : {}),
-      ...(replayRefusal ? { contract: "replay_refused" as const } : {}),
+      ...(replayRefusal ? { contract: isShutdownInterrupted(response) ? "shutdown_interrupted" as const : "replay_refused" as const } : {}),
       ...(isProxyError(response) ? { localError: carryProxyError(response, { message }) } : {}),
     })), {
       status: outStatus,

@@ -10,7 +10,8 @@ import { isCyberPolicyCode, standalonePolicyRefusal, terminalPolicyError } from 
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { formatErrorResponse, formatUsageLimitReachedResponse } from "../../bridge";
 import type { PreviousResponseReplayFailure } from "../../responses/state";
-import { markResponseNonReplayable, replayRefusalResponse } from "../../lib/upstream-retry";
+import { markResponseNonReplayable, markShutdownInterrupted, replayRefusalResponse } from "../../lib/upstream-retry";
+import type { OutboundPrefixContext } from "../../usage/outbound-prefix";
 import { markLocalRequestLogRefusal, type RequestLogContext } from "../request-log";
 import {
   UnsupportedContentEncodingError,
@@ -159,9 +160,12 @@ export function clientCancelledResponse(): Response {
   return markProxyError(formatErrorResponse(499, "client_cancelled", "Client cancelled request"));
 }
 
-/** True once any attempt of this request recorded a physical send, so the turn may have run upstream. */
-export function physicalSendRecorded(log: RequestLogContext): boolean {
-  return [...(log.attempts ?? []), ...(log.activeAttempt ? [log.activeAttempt] : [])].some(attempt => attempt.sendCount > 0);
+/**
+ * True once a physical dispatch committed its receipt, so bytes may have reached the origin. The
+ * attempt counter cannot say this: OAuth and local routes count a send before it waits for pacing.
+ */
+export function physicalSendRecorded(log: OutboundPrefixContext): boolean {
+  return log.physicalDispatchCommitted === true;
 }
 
 /**
@@ -178,7 +182,7 @@ export function physicalSendRecorded(log: RequestLogContext): boolean {
  */
 export function turnCutResponse(reason: unknown, sendOccurred = false): Response {
   if (!(reason instanceof ServerShutdownError)) return clientCancelledResponse();
-  if (sendOccurred) return replayRefusalResponse();
+  if (sendOccurred) return markShutdownInterrupted(replayRefusalResponse());
   const response = markProxyError(new Response(JSON.stringify({
     error: { type: "server_error", code: "server_shutdown", message: "Proxy shutdown interrupted this request" },
   }), {

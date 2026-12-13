@@ -304,7 +304,11 @@ async function leasedRequest(config: OcxConfig, holdSlots: boolean, wire: "respo
   const cleanup = async () => { client.abort(); lease.release(); for (const slot of held) slot.release(); await pending?.catch(() => undefined); };
   const settled = (work: Promise<Response>) => work.then(async response => ({ response, text: await response.text() }));
   try {
-    if (holdSlots) held.push(await waitForProviderRequestSlot(NAME, provider), await waitForProviderRequestSlot(NAME, { ...provider, apiKey: KEYS[1] }));
+    if (holdSlots) {
+      held.push(await waitForProviderRequestSlot(NAME, provider));
+      // A key pool paces per key: hold the second key too so the request has nowhere to go.
+      if (provider.apiKeyPool) held.push(await waitForProviderRequestSlot(NAME, { ...provider, apiKey: KEYS[1] }));
+    }
     pending = settled(wire === "messages"
       ? handleClaudeMessages(req, config, logCtx, { requestId: "fixture-messages", start: Date.now(), turnAdmissionLease: lease })
       : handleResponses(req, config, logCtx, { turnAdmissionLease: lease }));
@@ -359,6 +363,50 @@ test("a cut landing in the same turn a slot is granted sends nothing", async () 
     expect((await pending).response.status).toBe(503);
     expect(seen).toEqual([]);
     expect(getActiveTurnCount()).toBe(0);
+  } finally { await cleanup(); }
+}, 10_000);
+// OAuth and local routes count the attempt's send before it waits for pacing; the retry advice
+// must follow the physical dispatch receipt instead.
+test("a cut while a non-key send waits for its pacing slot is still an unsent, retryable shutdown", async () => {
+  const config = fixture();
+  const provider = config.providers[NAME]!;
+  provider.authMode = "local";
+  delete provider.apiKey; delete provider.apiKeyPool; delete provider.apiKeySelectionRevision;
+  provider.requestPacing = { enabled: true, maxConcurrentRequests: 1 };
+  saveConfig(config);
+  intercept(completed);
+  const { lease, held, pending, cleanup } = await leasedRequest(config, true);
+  try {
+    lease.cancel(new ServerShutdownError());
+    const result = await Promise.race([pending, Bun.sleep(1_000).then(() => { throw new Error("cut was not noticed while the slot was held"); })]);
+    expect(result.response.status).toBe(503);
+    expect(result.response.headers.get("retry-after")).toBe("5");
+    expect(shutdownBody(result.text).code).toBe("server_shutdown");
+    expect(seen).toEqual([]);
+    for (const slot of held) slot.release();
+  } finally { await cleanup(); }
+}, 10_000);
+test("a lease cut while a native JSON body is read answers the post-send refusal", async () => {
+  const config = fixture();
+  delete config.providers[NAME]!.requestPacing;
+  const encoder = new TextEncoder();
+  globalThis.fetch = (async (_input, init) => {
+    seen.push("json");
+    const signal = init?.signal as AbortSignal;
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"id":"resp_fixture","object":"resp'));
+        signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+      },
+    }), { headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  const { lease, pending, cleanup } = await leasedRequest(config, false);
+  try {
+    while (seen.length === 0) await Bun.sleep(5);
+    await Bun.sleep(50);
+    lease.cancel(new ServerShutdownError());
+    const result = await Promise.race([pending, Bun.sleep(2_000).then(() => { throw new Error("body read outlived the cut"); })]);
+    expectNotResendable(result.response, result.text);
   } finally { await cleanup(); }
 }, 10_000);
 test("a client abort while a send waits for its pacing slot keeps its 499", async () => {
@@ -488,5 +536,8 @@ test("translated Messages keeps a cut before any send retryable and a cut after 
     expect(result.response.headers.get("x-should-retry")).toBe("false");
     expect(result.response.headers.has("retry-after")).toBe(false);
     expect(result.text).toContain("upstream_reset_replay_refused");
+    // The restart, not a closed provider connection, is why the turn stopped.
+    expect(result.text).toContain("OpenCodex was restarting");
+    expect(result.text).not.toContain("connection closed");
   } finally { await sent.cleanup(); }
 }, 10_000);

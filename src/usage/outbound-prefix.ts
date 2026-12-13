@@ -5,7 +5,11 @@ const MAX_PENDING = 4096;
 const MAX_WIRE_BYTES = 4 * 1024 * 1024;
 const RESERVATION_MS = 30 * 60_000;
 export type OutboundPrefixResult = { items?: number; verdict: "first" | "match" | "changed" | "shorter" | "truncated" | "uncomparable" };
-export interface OutboundPrefixContext { activeAttempt?: { adapter: string }; outboundPrefixTranscript?: string; outboundPrefixSignal?: AbortSignal }
+export interface OutboundPrefixContext {
+  activeAttempt?: { adapter: string }; outboundPrefixTranscript?: string; outboundPrefixSignal?: AbortSignal;
+  /** Set at the physical dispatch boundary, the point a send receipt commits: bytes may have reached the origin. */
+  physicalDispatchCommitted?: boolean;
+}
 interface Prior { shape: string; items: number; digest: string; truncated: boolean }
 interface Fingerprint extends Prior { checkpoints: ReadonlyMap<number, string> }
 interface Generation { retired?: boolean; live: number; confirmed: number; prior?: Prior; possible: Map<number, number> }

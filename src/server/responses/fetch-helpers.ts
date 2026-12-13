@@ -309,15 +309,17 @@ export function sendWithConnectionPolicy(
       // or reacquired a slot, in any await between there and here, must still stop the send.
       if ((init as Record<symbol, unknown> | undefined)?.[PHYSICAL_DISPATCH]) physicalInit.signal?.throwIfAborted();
       settlePhysicalDispatch(init);
+      if (prefix) prefix.physicalDispatchCommitted = true;
     }
     (init as Record<symbol, ((destination: string, headers: Headers) => void) | undefined> | undefined)?.[PHYSICAL_SEND_OBSERVER]?.(target, headers);
     const mask = outboundCredentials().remember(headers, egress?.provider.headers);
     let wireInit = physicalInit;
+    if (queued && prefix) wireInit = observeDispatch(physicalInit, () => { prefix.physicalDispatchCommitted = true; });
     if (exchange) {
       // A rebuilt request may commit a different adapter or credential. Read it after that commit,
       // using the JSON before HTTP content coding; never charge a wait in the transport's queue.
       const observe = () => exchange.dispatched(body, target, init?.signal);
-      if (queued) wireInit = observeDispatch(physicalInit, observe);
+      if (queued) wireInit = observeDispatch(wireInit, observe);
       else observe();
     }
     return physicalFetch(input, wireInit).then(response => {
@@ -555,6 +557,7 @@ export function providerFetch(
       const notifyOnce = (body: BodyInit | null | undefined): void => {
         check?.();
         if (notified) return;
+        if (options.prefixContext) options.prefixContext.physicalDispatchCommitted = true;
         options.onPhysicalDispatch?.(body);
         commitWsBeforeDispatch?.();
         commitWsBeforeDispatch = undefined;

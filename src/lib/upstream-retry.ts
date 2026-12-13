@@ -178,8 +178,19 @@ export function retainReplayRefusal<T extends Response>(response: T): T {
   return response;
 }
 
+const shutdownInterruptions = new WeakSet<Response>();
+/** A replay refusal that exists because a forced restart stopped a turn that was already sent. */
+export function markShutdownInterrupted<T extends Response>(response: T): T {
+  shutdownInterruptions.add(response);
+  return response;
+}
+export function isShutdownInterrupted(response: Response): boolean {
+  return shutdownInterruptions.has(response);
+}
+
 /** Carry the verdict from a response onto the one that replaces it. */
 export function carryReplayRefusal<T extends Response>(source: Response, rewrapped: T): T {
+  if (shutdownInterruptions.has(source)) shutdownInterruptions.add(rewrapped);
   if (sameTargetRetryHolds.has(source)) sameTargetRetryHolds.add(rewrapped);
   return isReplayRefusalResponse(source) ? retainReplayRefusal(rewrapped) : rewrapped;
 }
