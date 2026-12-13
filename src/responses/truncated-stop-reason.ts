@@ -19,15 +19,25 @@
  */
 type TruncationKind = "max_output_tokens" | "content_filter";
 
-const TRUNCATED_STOP_REASONS = new Map<string, TruncationKind>([
+const OUTPUT_LIMIT_OR_FILTER = new Map<string, TruncationKind>([
   // canonical (openai-chat, google)
   ["max_tokens", "max_output_tokens"],
   ["content_filter", "content_filter"],
   // raw OpenAI / Command Code (AI SDK) finish reasons
   ["length", "max_output_tokens"],
   ["content-filter", "content_filter"],
-  // raw Anthropic stop reasons
   ["max_output_tokens", "max_output_tokens"],
+]);
+
+/** Only the ordinary output cap and filter (including provider spellings) waive failure reporting.
+ * Adapter EOF, malformed output, a paused turn and unknown reasons must not use this exemption. */
+export function isOutputLimitOrFilter(reason: string | undefined): boolean {
+  return reason !== undefined && OUTPUT_LIMIT_OR_FILTER.has(reason.trim().toLowerCase());
+}
+
+const TRUNCATED_STOP_REASONS = new Map<string, TruncationKind>([
+  ...OUTPUT_LIMIT_OR_FILTER,
+  // raw Anthropic stop reasons
   ["model_context_window_exceeded", "max_output_tokens"],
   ["refusal", "content_filter"],
   // Anthropic documents `pause_turn` as a long-running turn that the client is expected to

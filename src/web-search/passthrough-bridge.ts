@@ -1,4 +1,5 @@
-import { confirmedResponsesEvent, type PrefixObservation } from "../usage/outbound-prefix";
+import { confirmedResponsesEvent } from "../responses/completion";
+import type { PrefixObservation } from "../usage/outbound-prefix";
 /**
  * Hosted-web-search bridge for the KEY-auth Responses passthrough (#3761).
  *

@@ -30,9 +30,10 @@ const OPERATOR_LINES = [
   /^\[opencodex\] level=info event=prompt_cache\.outcome /,
   /^\[opencodex\] level=info event=prompt_cache\.prefix request_id=ocx-[a-f0-9]+ (?:outbound_items=\d+ )?outbound_prefix=(?:first|match|changed|shorter|truncated|uncomparable)$/,
 ];
+const expectedFailedTurns: RegExp[] = [];
 afterEach(() => {
   const printed = (["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level));
-  expect(unexpectedLines(printed, OPERATOR_LINES)).toEqual([]);
+  expect(unexpectedLines(printed, [...OPERATOR_LINES, ...expectedFailedTurns.splice(0)])).toEqual([]);
 });
 
 type Protocol = "responses" | "chat" | "messages";
@@ -319,7 +320,9 @@ describe("cache diagnostic authenticated caller isolation", () => {
     const provide = () => {
       const snapshot = !broken ? completed.response : protocol === "messages" ? { ...completed.response, end_turn: false }
         : { ...completed.response, output: [{ type: "message", content: [{ type: "refusal", refusal: 7 }] }] };
-      return new Response(event({ ...completed, response: snapshot }), { headers: streamHeaders });
+      return new Response(event({ ...completed, response: snapshot }), {
+        headers: protocol === "chat" ? { "content-type": "Text/Event-Stream; charset=utf-8" } : streamHeaders,
+      });
     };
     const request = translatedCombo(protocol, provide);
     for (const mode of ["unread", "partial", "invalid", "first", "match"]) {
@@ -356,18 +359,36 @@ describe("cache diagnostic authenticated caller isolation", () => {
     }
   });
 
-  test("Chat rejects a data-only completion whose response is still in progress", async () => {
-    let status = "in_progress";
-    const request = translatedCombo("chat", () => new Response(event({ ...completed, response: { ...completed.response, status } }), { headers: streamHeaders }));
-    const rejected = await request(), wire = await rejected.text();
-    expect(rejected.status).toBe(200); // The response was already streaming.
-    expect(wire).toContain('"error"');
-    expect(wire).not.toContain('"finish_reason":"stop"');
-    expect(wire).not.toContain("data: [DONE]");
-    status = "completed";
-    const accepted = await request();
-    expect(await accepted.text()).toContain("data: [DONE]");
-    expect(latestPrefix()).toBe("first");
+  test("Chat and the origin row reject invalid completion snapshots and accept sparse completions", async () => {
+    let payload: { type: string; response?: unknown } = completed;
+    const request = translatedCombo("chat", () => new Response(event(payload), { headers: streamHeaders }));
+    for (const response of [null, [], 42, { ...completed.response, status: "in_progress" },
+      { ...completed.response, error: { type: "server_error" } }, { ...completed.response, last_error: { code: "server_error" } }]) {
+      payload = { type: "response.completed", response };
+      const before = captured.lines("info").length;
+      const rejected = await request(), wire = await rejected.text();
+      expect(rejected.status).toBe(200); // Streaming headers have already been sent.
+      expect(wire).toContain('"error"');
+      expect(wire).not.toContain('"finish_reason":"stop"');
+      expect(wire).not.toContain("data: [DONE]");
+      const rows = rowsFor(rejected);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ status: 502, terminalStatus: "failed" });
+      const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${rows[0]!.requestId} .* final=502(?: |$)`);
+      expectedFailedTurns.push(warning);
+      expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
+      expect(captured.lines("info").slice(before).filter(line => line.includes("event=prompt_cache.outcome ")))
+        .toEqual([expect.stringContaining(" succeeded=false ")]);
+    }
+    for (const valid of [{ type: "response.completed" }, { type: "response.completed", response: {} },
+      { type: "response.completed", response: { output: [], error: null } }, completed]) {
+      payload = valid;
+      const accepted = await request();
+      expect(await accepted.text()).toContain("data: [DONE]");
+      expect(rowsFor(accepted)).toHaveLength(1);
+      expect(rowsFor(accepted)[0]).toMatchObject({ status: 200, terminalStatus: "completed" });
+      expect(latestPrefix()).toBe("response" in valid ? "match" : "first");
+    }
   });
 
   test("upstream keepalives preserve a combo while preflight holds its head for 32 minutes", async () => {

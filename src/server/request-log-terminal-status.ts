@@ -16,6 +16,7 @@ import { REQUEST_FAILURE_CAUSES, type RequestFailureCause } from "../usage/telem
 import type { CodexLocalRefusalNote } from "../codex/local-refusal";
 import { comboAttemptWarningSuffix, comboWsWarningSuffix } from "./responses/combo-stream-evidence";
 import type { PersistedUsageAttempt } from "../usage/log";
+import { isOutputLimitOrFilter } from "../responses/truncated-stop-reason";
 import { recordUpstreamFailure } from "../lib/runtime-telemetry-store";
 
 /** First bounded upstream diagnostics shared by request contexts and final rows. */
@@ -28,6 +29,7 @@ export interface UpstreamErrorDiagnostics {
 }
 
 interface TerminalStatusContext extends UpstreamErrorDiagnostics {
+  terminalIncompleteReason?: string;
   terminalHttpStatus?: number;
   bareContextOverflow?: true;
   terminalErrorCode?: typeof CYBER_POLICY_ERROR_CODE;
@@ -62,10 +64,8 @@ export interface UpstreamErrorPayload {
   status_code?: unknown;
   error?: { type?: unknown; code?: unknown; message?: unknown };
   last_error?: { type?: unknown; code?: unknown; message?: unknown };
-  response?: {
-    error?: { type?: unknown; code?: unknown; message?: unknown };
-    incomplete_details?: { code?: unknown; message?: unknown; reason?: unknown };
-  };
+  incomplete_details?: { type?: unknown; code?: unknown; message?: unknown; reason?: unknown };
+  response?: Pick<UpstreamErrorPayload, "status" | "error" | "last_error" | "incomplete_details">;
 }
 
 // Bare error evidence is provisional: only a genuine terminal owns account-health status.
@@ -300,7 +300,7 @@ const FAILURE_CAUSES: ReadonlySet<string> = new Set(REQUEST_FAILURE_CAUSES);
 export function warnUpstreamFailures(input: {
   requestId: string;
   finalStatus: number;
-  terminalStatus?: string;
+  terminalFailed?: boolean;
   caller?: string | undefined;
   route?: string | undefined;
   provider: string;
@@ -318,7 +318,6 @@ export function warnUpstreamFailures(input: {
   /** The row's final error code: a held quota refusal captures no upstream diagnostics, so only this names it. */
   errorCode?: string | undefined;
 }): void {
-  const terminalFailed = input.terminalStatus === "failed" || input.terminalStatus === "incomplete";
   const snapshot: DiagnosticSources = { registry: outboundCredentials(), configured: configuredCredentials() };
   const caller = attributionLabel(input.caller, snapshot);
   const route = attributionLabel(input.route, snapshot);
@@ -332,7 +331,7 @@ export function warnUpstreamFailures(input: {
     : [{ ordinal: 0, provider: input.provider, model: input.model, status: input.finalStatus, failureCause: input.failureCause }];
   const lastIndex = attempts.length - 1;
   attempts.forEach((attempt, index) => {
-    const failed = attempt.status >= 400 || (index === lastIndex && terminalFailed);
+    const failed = attempt.status >= 400 || (index === lastIndex && input.terminalFailed);
     if (!failed || attempt.status === 499) return;
     // Captured diagnostics describe the terminal, which belongs to the last attempt.
     const {
@@ -357,6 +356,15 @@ export function warnUpstreamFailures(input: {
 }
 
 export function captureUpstreamTerminalDiagnostics(logCtx: TerminalStatusContext, json: UpstreamErrorPayload): void {
+  const incomplete = json.type === "response.incomplete" ? json.response
+    : json.type === undefined && json.status === "incomplete" ? json : undefined;
+  const details = incomplete?.incomplete_details;
+  if (logCtx.terminalIncompleteReason === undefined && typeof details?.reason === "string" && details.reason.trim()) {
+    // A reason label cannot turn a contradictory snapshot or a structured error into a normal cutoff.
+    if (!isOutputLimitOrFilter(details.reason) || (json.error == null && json.last_error == null && incomplete?.error == null
+      && incomplete?.last_error == null && details.type == null && details.code == null
+      && (incomplete?.status === undefined || incomplete.status === "incomplete"))) logCtx.terminalIncompleteReason = details.reason.trim();
+  }
   captureTerminalHttpStatus(logCtx, json);
   noteStructuredQuotaTerminal(logCtx, json);
   captureUpstreamErrorClass(logCtx, json);

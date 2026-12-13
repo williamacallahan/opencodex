@@ -277,18 +277,6 @@ export function upstreamPrefixTerminal(attempt: object | undefined): PrefixObser
   return receipt?.generation ? observation(receipt) : undefined;
 }
 
-export function confirmedResponsesJson(payload: unknown): boolean {
-  return !!payload && typeof payload === "object" && "status" in payload && payload.status === "completed"
-    && "output" in payload && Array.isArray(payload.output) && !("error" in payload && payload.error);
-}
-export function confirmedResponsesEvent(payload: unknown): boolean {
-  if (!payload || typeof payload !== "object" || !("type" in payload) || payload.type !== "response.completed") return false;
-  if (!("response" in payload)) return true;
-  const response = payload.response;
-  return !!response && typeof response === "object" && !("error" in response && response.error)
-    && (!("status" in response) || response.status === "completed");
-}
-
 /** One consumer of rendered bytes. Only the current outer reader can acknowledge client success. */
 export interface PrefixBodyReader {
   pending: boolean;

@@ -1,3 +1,4 @@
+import { confirmedResponsesEvent } from "../responses/completion";
 import type { PrefixBodyReader } from "../usage/outbound-prefix";
 import { publicHeaderValue } from "../lib/http-response-semantics";
 import { carryProxyError } from "../lib/client-error-body";
@@ -791,7 +792,7 @@ export function terminalStatusFromParsed(parsed: unknown): ResponsesTerminalStat
   const type = asJsonRecord(parsed)?.type;
   switch (type) {
     case "response.completed":
-      return "completed";
+      return confirmedResponsesEvent(parsed) ? "completed" : "failed";
     case "response.failed":
       return "failed";
     case "response.incomplete":
@@ -819,8 +820,7 @@ export function completedResponseFromSsePayload(payload: string): { id?: unknown
 export function completedResponseFromParsedEvent(
   json: unknown,
 ): { id?: unknown; output?: unknown; status?: unknown } | null {
-  if (!json || typeof json !== "object" || Array.isArray(json)
-    || (json as { type?: unknown }).type !== "response.completed") return null;
+  if (!confirmedResponsesEvent(json)) return null;
   const response = (json as { response?: unknown }).response;
   if (!response || typeof response !== "object" || Array.isArray(response)) return null;
   return response as { id?: unknown; output?: unknown; status?: unknown };

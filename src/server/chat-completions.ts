@@ -1,3 +1,4 @@
+import { hasResponseMediaType } from "../lib/http-response-semantics";
 import { EncodedPrefixBody } from "../usage/outbound-prefix";
 import { projectLocalModelRefusalLog } from "./request-log-failure-detail";
 import { carryWorkflowRefusal } from "./workflow-refusal";
@@ -800,13 +801,13 @@ async function handleChatCompletionsWithBudget(
       : rewritten;
   }
 
-  const contentType = upstream.headers.get("content-type") ?? "";
+  const isEventStream = hasResponseMediaType(upstream.headers, "text/event-stream");
   // JSON below has a bounded parser and a finish-once origin logger; do not tap its body twice.
-  const response = logIds && contentType.includes("text/event-stream")
+  const response = logIds && isEventStream
     ? responseWithDeferredRequestLog(upstream, logIds.requestId, logIds.start, logCtx)
     : upstream;
 
-  if (contentType.includes("text/event-stream") && response.body) {
+  if (isEventStream && response.body) {
     const failureVerdictSink: FailureVerdictSink = {};
     const encoding = EncodedPrefixBody.forStream(logCtx, !stream);
     const chatSse = responsesSseToChatCompletionsSse(response.body, requestedModel, { translatorBudget, failureVerdictSink, proxyErrorContext: logCtx, encoding });

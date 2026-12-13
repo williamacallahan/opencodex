@@ -1,4 +1,4 @@
-import { confirmedResponsesJson } from "../usage/outbound-prefix";
+import { confirmedResponsesJson } from "../responses/completion";
 import { isolateCodexPoolAccountHeaders } from "../codex/forward-transport-headers";
 import type { NativeResponseControl } from "./responses/native-response-control";
 import type { ServerWebSocket } from "bun";

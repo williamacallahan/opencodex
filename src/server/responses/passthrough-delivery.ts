@@ -1,4 +1,5 @@
-import { confirmedResponsesEvent, OutboundPrefixDelivery, outboundPrefixResponses, type PrefixObservation, upstreamPrefixTerminal } from "../../usage/outbound-prefix";
+import { confirmedResponsesEvent } from "../../responses/completion";
+import { OutboundPrefixDelivery, outboundPrefixResponses, type PrefixObservation, upstreamPrefixTerminal } from "../../usage/outbound-prefix";
 import { clientFacingModelText } from "../../lib/error-destination";
 import { resolveAdmissionModelScope } from "../admission-model-scope";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";

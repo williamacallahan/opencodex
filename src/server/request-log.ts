@@ -1,4 +1,6 @@
-import { confirmedResponsesJson, discardOutboundPrefix, type OutboundPrefixDelivery, settleOutboundPrefix, transferOutboundPrefix } from "../usage/outbound-prefix";
+import { confirmedResponsesEvent, confirmedResponsesJson } from "../responses/completion";
+import { isOutputLimitOrFilter } from "../responses/truncated-stop-reason";
+import { discardOutboundPrefix, type OutboundPrefixDelivery, settleOutboundPrefix, transferOutboundPrefix } from "../usage/outbound-prefix";
 import { existsSync, readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { logPromptCacheOutcome, providerReportsNativeCache } from "./prompt-cache-outcome";
@@ -1047,7 +1049,7 @@ export function applyResponseLogMetadata(logCtx: RequestLogContext, payload: unk
       ? (response as { status?: unknown }).status
       : (payload as { status?: unknown }).status;
     if (eventType === "response.completed") {
-      logCtx.observedTerminalStatus = "completed";
+      logCtx.observedTerminalStatus = confirmedResponsesEvent(payload) ? "completed" : "failed";
     } else if (eventType === "response.failed") {
       logCtx.observedTerminalStatus = "failed";
     } else if (eventType === "response.incomplete") {
@@ -1249,12 +1251,6 @@ function captureUpstreamErrorParsed(
     const json = parsed as UpstreamErrorPayload;
     captureUpstreamTerminalDiagnostics(logCtx, json);
     const reason = json?.response?.incomplete_details?.reason;
-    if (json.type === "response.incomplete"
-      && logCtx.terminalIncompleteReason === undefined
-      && typeof reason === "string"
-      && reason.trim()) {
-      logCtx.terminalIncompleteReason = reason.trim();
-    }
     if (logCtx.upstreamError) return;
     const message = upstreamErrorMessageFromPayload(parsed);
     if (typeof message === "string" && message.trim()) {
@@ -1299,9 +1295,8 @@ export function httpStatusForRequestLogTerminal(
   if (status === "incomplete" && (logCtx?.terminalHttpStatus === 429 || logCtx?.terminalHttpStatus === 402)) {
     return logCtx.terminalHttpStatus;
   }
-  // Only structured max_output_tokens incompletes map to 200; stall, EOF, and unknown incompletes
-  // stay visible failures, and display text is not a stable classification contract.
-  if (status === "incomplete" && logCtx?.terminalIncompleteReason === "max_output_tokens") {
+  // Structured output limits and filters are valid early finishes; stall, EOF and unknown reasons are not.
+  if (status === "incomplete" && logCtx?.terminalHttpStatus === undefined && isOutputLimitOrFilter(logCtx?.terminalIncompleteReason)) {
     return 200;
   }
   if (status === "failed" && logCtx?.terminalHttpStatus !== undefined) {
@@ -1596,8 +1591,10 @@ function writeFinalRequestLog(
     contextWindowForModel(logCtx.providerAdapter ?? logCtx.provider, logCtx.model),
     logCtx.localTerminalReason !== undefined,
   );
-  const requestFailed = effectiveStatus !== 499
-    && (effectiveStatus >= 400 || meta?.terminalStatus === "failed" || meta?.terminalStatus === "incomplete");
+  const ordinaryCutoff = effectiveStatus >= 200 && effectiveStatus < 300 && logCtx.terminalHttpStatus === undefined
+    && logCtx.terminalSource !== "synthetic" && isOutputLimitOrFilter(logCtx.terminalIncompleteReason);
+  const terminalFailed = meta?.terminalStatus === "failed" || (meta?.terminalStatus === "incomplete" && !ordinaryCutoff);
+  const requestFailed = effectiveStatus !== 499 && (effectiveStatus >= 400 || terminalFailed);
   if (requestFailed || logCtx.attempts?.some(attempt => attempt.status >= 400 && attempt.status !== 499)) {
     resolvePendingUpstreamRequestIds(logCtx, requestFailed);
   }
@@ -1620,7 +1617,7 @@ function writeFinalRequestLog(
     requestId, finalStatus: effectiveStatus, provider: logCtx.provider, model: logCtx.model,
     caller,
     route: logCtx.route ?? logCtx.metricsProtocol ?? logCtx.inboundProtocol,
-    ...(meta?.terminalStatus ? { terminalStatus: meta.terminalStatus } : {}),
+    terminalFailed,
     attempts: logCtx.attempts, diagnostics: logCtx, localRefusals: logCtx.attempts?.map(attemptLocalRefusalOf),
     attemptErrorType: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptProviderErrorTypeOf(attempt); },
     attemptUpstreamRequestId: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptUpstreamRequestIdOf(attempt); },

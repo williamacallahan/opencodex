@@ -1,3 +1,4 @@
+import { confirmedResponsesEvent } from "../responses/completion";
 import type { EncodedPrefixBody } from "../usage/outbound-prefix";
 import { boundedServiceTier } from "../lib/response-service-tier";
 import { isLikelyRealAnthropicThinkingSignature } from "../responses/reasoning-envelope";
@@ -795,11 +796,11 @@ export function responsesSseToChatCompletionsSse(
             break;
           }
           case "response.completed": {
-            const response = isRec(data.response) ? data.response : {};
-            if (Object.hasOwn(response, "status") && response.status !== "completed") {
-              fail("upstream completion event contradicts the response status", { status: 502, contract: "stream_incomplete" });
+            if (!confirmedResponsesEvent(data, eventName)) {
+              fail("upstream completion event has an invalid response", { status: 502, contract: "stream_incomplete" });
               break;
             }
+            const response = isRec(data.response) ? data.response : {};
             snapshotRefusals(response);
             finish(sawToolUse ? "tool_calls" : "stop", response.usage, true);
             break;

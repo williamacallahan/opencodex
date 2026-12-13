@@ -6,6 +6,7 @@ import { responsesJsonToChatCompletion, collectChatCompletion, responsesSseToCha
 import { jsonCompletionSse } from "../../src/server/chat-native-sse";
 import { getRequestLogEntries } from "../../src/server/request-log";
 import { readUsageEntries } from "../../src/usage/log";
+import { snapshotRuntimeTelemetryCounters } from "../../src/lib/runtime-telemetry-store";
 import { captureConsole } from "../helpers/captured-console";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 
@@ -48,7 +49,9 @@ async function streamFixture(output: unknown[], status = "completed", cancel = f
     authMode: "key", apiKey: "fixture-key", allowPrivateNetwork: true, models: ["model"],
   } } };
   takeSpendHome();
-  const incompleteLog = status === "incomplete" && !delivery.error ? captureConsole(["info"]) : undefined;
+  const upstreamFailures = () => snapshotRuntimeTelemetryCounters().upstreamFailures.reduce((sum, row) => sum + row.count, 0);
+  const incompleteLog = status === "incomplete" ? captureConsole(["info", "warn"]) : undefined;
+  const beforeFailures = incompleteLog ? upstreamFailures() : undefined;
   const response = await handleChatCompletions(new Request("http://localhost/v1/chat/completions", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ model: "fixture/model", stream: !delivery.jsonFinish, messages: [{ role: "user", content: "fixture" }],
@@ -64,8 +67,16 @@ async function streamFixture(output: unknown[], status = "completed", cancel = f
     expect(persisted[0]?.status).toBe(delivery.error ? 502 : 200);
     if (incompleteLog) {
       expect(incompleteLog.lines("info")).toEqual([expect.stringMatching(/^\[opencodex\] level=info event=prompt_cache\.outcome .* succeeded=false /)]);
-      expect(rows[0]).toMatchObject({ terminalStatus: "incomplete", usage: { inputTokens: 11, outputTokens: 7 } });
-      expect(persisted[0]?.terminalStatus).toBe("incomplete");
+      expect(rows[0]?.usage).toMatchObject({ inputTokens: 11, outputTokens: 7 });
+      if (delivery.error) {
+        expect(incompleteLog.lines("warn")).toEqual([expect.stringContaining("level=warn upstream failure ")]);
+        expect(upstreamFailures()).toBe(beforeFailures! + 1);
+      } else {
+        expect(rows[0]?.terminalStatus).toBe("incomplete");
+        expect(persisted[0]?.terminalStatus).toBe("incomplete");
+        expect(incompleteLog.lines("warn")).toEqual([]);
+        expect(upstreamFailures()).toBe(beforeFailures);
+      }
     }
   };
   if (delivery.error) {
