@@ -667,29 +667,17 @@ function applyProviderPatchFields(
     if (displayError) return displayError;
     touched = true;
   }
-  if (Object.hasOwn(rawBody, "noStructuredOutputModels")) {
-    const value = rawBody.noStructuredOutputModels;
+  for (const field of ["noStructuredOutputModels", "noJsonSchemaModels"] as const) {
+    if (!Object.hasOwn(rawBody, field)) continue;
+    const value = rawBody[field];
     if (value === null) {
-      delete next.noStructuredOutputModels;
+      delete next[field];
     } else {
-      const error = nonBlankStringArrayConfigError(value, "noStructuredOutputModels");
+      const error = nonBlankStringArrayConfigError(value, field);
       if (error) return { error };
       const models = normalizeNonBlankStringArray(value as string[]);
-      if (models.length > 0) next.noStructuredOutputModels = models;
-      else delete next.noStructuredOutputModels;
-    }
-    touched = true;
-  }
-  if (Object.hasOwn(rawBody, "noJsonSchemaModels")) {
-    const value = rawBody.noJsonSchemaModels;
-    if (value === null) {
-      delete next.noJsonSchemaModels;
-    } else {
-      const error = nonBlankStringArrayConfigError(value, "noJsonSchemaModels");
-      if (error) return { error };
-      const models = normalizeNonBlankStringArray(value as string[]);
-      if (models.length > 0) next.noJsonSchemaModels = models;
-      else delete next.noJsonSchemaModels;
+      if (models.length > 0) next[field] = models;
+      else delete next[field];
     }
     touched = true;
   }
