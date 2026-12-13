@@ -23,6 +23,11 @@ import { outboundCredentials } from "../lib/outbound-credential-registry";
 import { createFinalRequestLog } from "./inference/final-log";
 import { isProxyAdmissionSecret } from "./auth-cors";
 import { anthropicUsageToOcx, resolvePassthroughBodyGuard, sanitizePassthroughToolCallIds, tapAnthropicSseForLog, type PassthroughBodyGuard, type PassthroughCloseReason } from "./messages-shared";
+import { ServerShutdownError } from "../lib/abort";
+import { dispatchReceiptOf, linkTurnCancellation } from "./lifecycle";
+import type { AdmissionLease } from "../lib/admission";
+import type { TurnDispatchReceipt } from "../lib/provider-admission-wait";
+import { applyReplayRefusalClientHeaders, markResponseNonReplayable, markShutdownInterrupted, REPLAY_REFUSED_STATUS, retainReplayRefusal, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../lib/upstream-retry";
 
 // ── Native Anthropic passthrough (subscription OAuth pierce) ──────────────────────
 // When Claude Code runs with ONLY ANTHROPIC_BASE_URL set (subscription mode — the
@@ -69,11 +74,36 @@ const PASSTHROUGH_ERROR_TYPES = [
 ] as const;
 const PASSTHROUGH_ERROR_DETAIL_MAX_CHARS = 64 * 1024;
 
+/**
+ * The Anthropic-envelope answer to a turn a forced restart cut. Same decision as `turnCutResponse`:
+ * once the receipt committed the turn may have run, so the answer is the replay refusal (429,
+ * `x-should-retry: false`, no `Retry-After`, restart wording); before that it is the retryable 529
+ * with `Retry-After: 5`.
+ */
+function shutdownCutResponse(receipt: TurnDispatchReceipt): Response {
+  const headers = new Headers({ "Content-Type": "application/json" });
+  if (receipt.mayHaveSent) {
+    applyReplayRefusalClientHeaders(headers);
+    const refusal = new Response(JSON.stringify(ownedAnthropicErrorPayload({
+      status: REPLAY_REFUSED_STATUS, code: UPSTREAM_RESET_REPLAY_REFUSED_CODE, evidence: { status: REPLAY_REFUSED_STATUS },
+      contract: "shutdown_interrupted",
+    })), { status: REPLAY_REFUSED_STATUS, headers });
+    return markShutdownInterrupted(retainReplayRefusal(refusal));
+  }
+  headers.set("Retry-After", "5");
+  const retryable = new Response(JSON.stringify(ownedAnthropicErrorPayload({
+    status: 529, evidence: { status: 503, code: "server_shutdown" },
+    localError: markProxyError({ message: "Proxy shutdown interrupted this request" }),
+  })), { status: 529, headers });
+  markResponseNonReplayable(retryable);
+  return markProxyError(retryable);
+}
+
 export async function anthropicNativePassthrough(
   req: Request,
   config: OcxConfig,
   logCtx: RequestLogContext,
-  logIds: { requestId: string; start: number } | undefined,
+  logIds: { requestId: string; start: number; turnAdmissionLease?: AdmissionLease } | undefined,
   body: Rec,
   pathname: string,
 ): Promise<Response> {
@@ -114,14 +144,27 @@ export async function anthropicNativePassthrough(
   clearUpstreamRequestState(logCtx);
   outboundCredentials().remember(headers);
 
+  // A forced restart cuts the admitted turn's lease, not the caller's request signal: link it so the
+  // forward and its body read stop, and answer by the turn's receipt (see shutdownCutResponse).
+  const turnCut = new AbortController();
+  linkTurnCancellation(turnCut, logIds?.turnAdmissionLease);
+  const signal = AbortSignal.any([req.signal, turnCut.signal]);
+  const receipt = dispatchReceiptOf(logIds?.turnAdmissionLease);
+  const cutAnswer = () => {
+    finalize(503, { closeReason: "non_stream" });
+    return shutdownCutResponse(receipt);
+  };
+  // After every local check above, the last handoff of this turn: refuses once the turn was cut.
+  try { receipt.commit(); } catch { return cutAnswer(); }
   const result = await fetchWithHeaderDeadline(
     `${base}${pathname}${search}`,
     { method: "POST", headers, body: JSON.stringify(body) },
     // Local Anthropic-compatible endpoints disable the header deadline when unset; remote native Messages allows 180s for long Opus prefills.
     isLocalUpstream(base) ? resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream: true })
       : Math.max(resolveConnectTimeoutMs(config.connectTimeoutMs, { localUpstream: false }), 180_000),
-    req.signal,
+    signal,
   );
+  if (turnCut.signal.reason instanceof ServerShutdownError && result.kind !== "response") return cutAnswer();
   if (result.kind === "timeout") {
     return fail(504, "non_stream", "anthropic passthrough timed out waiting for response headers", "timeout_error", { code: "header_timeout" });
   }
@@ -137,7 +180,7 @@ export async function anthropicNativePassthrough(
     ...anthropicRateLimitHeaders(upstream.headers),
     ...(pathname === "/v1/messages" ? upstreamMessagesRequestIdHeaders(upstream.headers) : {}),
   };
-  const bodyGuard = resolvePassthroughBodyGuard(config, req.signal);
+  const bodyGuard = resolvePassthroughBodyGuard(config, signal);
   if (upstream.ok && contentType.includes("text/event-stream") && upstream.body) {
     const frames = new MessagesSseFrameContext();
     const firstOutput = logIds ? () => recordFirstOutput(logCtx, logIds.start) : undefined;
@@ -156,6 +199,7 @@ export async function anthropicNativePassthrough(
   // idle/size bounds — headers are NOT yet sent here, so real statuses are available.
   const bodyResult = await readBoundedPassthroughBody(upstream, bodyGuard);
   if (bodyResult.kind === "client_cancel") {
+    if (turnCut.signal.reason instanceof ServerShutdownError) return cutAnswer();
     return fail(499, "client_cancel", "client closed request during anthropic passthrough", "api_error", { code: "client_closed" });
   }
   if (bodyResult.kind === "stall") {

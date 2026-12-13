@@ -531,6 +531,39 @@ describe("runWithImageBridge", () => {
     } finally { lease.release(); }
   });
 
+  test("the turn receipt commits before a paid video job is submitted, so a cut after it is not resendable", async () => {
+    const lease = tryAdmitTurn()!;
+    const realFetch = globalThis.fetch;
+    let committedAtSubmit: boolean | undefined;
+    globalThis.fetch = (async () => {
+      committedAtSubmit = lease.dispatchReceipt.mayHaveSent;
+      lease.cancel(new ServerShutdownError());
+      return new Response("{}", { status: 500 });
+    }) as unknown as typeof fetch;
+    streamQueue = [
+      [
+        { type: "tool_call_start", id: "call_v", name: "video_gen" },
+        { type: "tool_call_delta", arguments: '{"prompt":"a cat"}' },
+        { type: "tool_call_end" },
+        { type: "done" },
+      ],
+      [{ type: "text_delta", text: "done" }, { type: "done" }],
+    ];
+    try {
+      const response = await runWithImageBridge({
+        parsed: makeParsed(), adapter: mockAdapter, plan,
+        videoPlan: { provider: {} as never, auth: { baseUrl: "https://api.x.ai", token: "test-token" }, model: "grok-video", toolNames: new Set(["video_gen"]), timeoutMs: 2_000 },
+        incomingMeta: { headers: new Headers(), translatorBudget: createTestTranslatorBudget(), dispatchReceipt: lease.dispatchReceipt },
+      });
+      await response.text();
+      expect(committedAtSubmit).toBe(true);
+      const refusal = turnCutResponse(new ServerShutdownError(), lease.dispatchReceipt);
+      expect(refusal.status).toBe(429);
+      expect(refusal.headers.get("x-should-retry")).toBe("false");
+      expect(refusal.headers.has("retry-after")).toBe(false);
+    } finally { globalThis.fetch = realFetch; lease.release(); }
+  });
+
   test("image_gen tool call is intercepted — not visible in client SSE", async () => {
     const sse = await runAndGetSSE(
       [imageCallEvents, [{ type: "text_delta", text: "done" }, { type: "done" }]],
