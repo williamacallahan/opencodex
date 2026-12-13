@@ -31,7 +31,8 @@ import {
   createSettledPassthroughBody,
   createPassthroughPayloadObserver,
   logPassthroughUpstreamFailure,
-  sendExactly,
+  PassthroughEgressPolicyError,
+  resolveAndSendExactly,
   type ExactResponse,
 } from "./agy-passthrough-send";
 import { decodeBoundedPayload, extractUniqueTopLevelJsonStringField } from "./agy-passthrough";
@@ -437,11 +438,12 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
     }, error);
 
     const responseFor = (response: Response) => route.isInference ? withRequestLogId(response, requestId) : response;
-    let pinnedAddresses: readonly { address: string; family: number }[] | undefined;
+    const allowPrivateNetwork = providerRow?.allowPrivateNetwork === true;
+    let pinnedAddresses: readonly { address: string; family: number }[] = [];
     try {
       const resolved = await resolvePublicAddresses(route.targetUrl.toString(), {
         context: "Mistral Vibe upstream",
-        allowPrivateNetwork: providerRow?.allowPrivateNetwork === true,
+        allowPrivateNetwork,
         cacheTtlMs: 60_000,
       });
       pinnedAddresses = resolved.addresses;
@@ -498,18 +500,29 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
           ? refuse(502, "Mistral upstream response failed") : refuse(503, "could not reach Mistral upstream"));
     };
     try {
-      upstream = await sendExactly(
+      const sent = await resolveAndSendExactly(
         route.targetUrl,
         outgoingHeaders,
         requestBytes,
         controller.signal,
-        undefined,
-        undefined,
-        route.method,
-        () => noteAttemptSend(inferenceAttempt?.attempt, undefined),
-        pinnedAddresses,
+        {
+          context: "Mistral Vibe upstream",
+          allowPrivateNetwork,
+          cacheTtlMs: 60_000,
+          initialAddresses: pinnedAddresses,
+          method: route.method,
+          onSend: () => noteAttemptSend(inferenceAttempt?.attempt, undefined),
+          onAddressesRefreshed: next => { pinnedAddresses = next; },
+        },
       );
+      upstream = sent.response;
+      pinnedAddresses = sent.addresses;
     } catch (error) {
+      if (error instanceof PassthroughEgressPolicyError) {
+        failLog("unknown", error);
+        settle(502);
+        return responseFor(refuse(502, "Mistral upstream destination blocked by policy"));
+      }
       const response = retryAfterFailure(error, "unknown");
       if (response) return response;
       continue;

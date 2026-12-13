@@ -1717,6 +1717,7 @@
     "server-pool-refused-seat-reselect.test.ts": "server",
     "provider-auto-rollover.test.ts": "server",
     "event-loop-stall.test.ts": "server",
-    "security-hardening.test.ts": "server"
+    "security-hardening.test.ts": "server",
+    "server-passthrough-dns-retry.test.ts": "server"
   }
 }

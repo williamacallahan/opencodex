@@ -445,46 +445,103 @@ export function assessUrlDestination(url: string): UrlDestinationAssessment | nu
  * (image and Lab fetch) keep rejecting benchmark space.
  */
 const MAX_POSITIVE_DNS_CACHE_ENTRIES = 256;
+const IPV6_ONLY_FALLBACK_TTL_MS = 2_000;
+const IPV6_ONLY_INITIAL_TTL_MS = 5_000;
 const positiveDnsCache = new Map<string, { expiresAt: number; addresses: readonly { address: string; family: number }[] }>();
 const inFlightDnsLookups = new Map<string, Promise<{ address: string; family: number }[]>>();
+const recentIpv4Hosts = new Set<string>();
+const hostLookupGeneration = new Map<string, number>();
+
+function bumpHostLookupGeneration(hostname: string): number {
+  const next = (hostLookupGeneration.get(hostname) ?? 0) + 1;
+  if (!hostLookupGeneration.has(hostname) && hostLookupGeneration.size >= MAX_POSITIVE_DNS_CACHE_ENTRIES * 4) {
+    const oldest = hostLookupGeneration.keys().next().value;
+    if (oldest !== undefined) hostLookupGeneration.delete(oldest);
+  } else {
+    hostLookupGeneration.delete(hostname);
+  }
+  hostLookupGeneration.set(hostname, next);
+  return next;
+}
+
+/** Clear cached positive DNS lookups and in-flight coalescing state for a hostname. */
+export function invalidatePositiveDnsCache(hostname: string): void {
+  const normalized = normalizeHostname(hostname);
+  if (!normalized) return;
+  bumpHostLookupGeneration(normalized);
+  positiveDnsCache.delete(normalized);
+  inFlightDnsLookups.delete(normalized);
+}
 
 /** Test-only: clear cached positive DNS lookups. */
 export function resetDestinationDnsCacheForTests(): void {
   positiveDnsCache.clear();
   inFlightDnsLookups.clear();
+  recentIpv4Hosts.clear();
+  hostLookupGeneration.clear();
+}
+
+function recordRecentIpv4Host(hostname: string): void {
+  if (!recentIpv4Hosts.has(hostname) && recentIpv4Hosts.size >= MAX_POSITIVE_DNS_CACHE_ENTRIES) {
+    const oldest = recentIpv4Hosts.keys().next().value;
+    if (oldest !== undefined) recentIpv4Hosts.delete(oldest);
+  }
+  recentIpv4Hosts.add(hostname);
+}
+
+function effectivePositiveCacheTtlMs(
+  hostname: string,
+  cacheTtlMs: number,
+  addresses: readonly { address: string; family: number }[],
+): number {
+  if (addresses.some(entry => entry.family === 4)) {
+    recordRecentIpv4Host(hostname);
+    return cacheTtlMs;
+  }
+  const ipv6Cap = recentIpv4Hosts.has(hostname) ? IPV6_ONLY_FALLBACK_TTL_MS : IPV6_ONLY_INITIAL_TTL_MS;
+  return Math.min(cacheTtlMs, ipv6Cap);
 }
 
 async function lookupHostnameAddresses(
   hostname: string,
   cacheTtlMs: number,
+  bypassCache = false,
 ): Promise<{ address: string; family: number }[]> {
   const now = Date.now();
-  if (cacheTtlMs > 0) {
+  if (!bypassCache && cacheTtlMs > 0) {
     const cached = positiveDnsCache.get(hostname);
     if (cached && cached.expiresAt > now) {
       return cached.addresses.map(entry => ({ address: entry.address, family: entry.family }));
     }
     if (cached) positiveDnsCache.delete(hostname);
   }
-  const existing = inFlightDnsLookups.get(hostname);
-  if (existing) {
-    const shared = await existing;
-    return shared.map(entry => ({ address: entry.address, family: entry.family }));
+  if (!bypassCache) {
+    const existing = inFlightDnsLookups.get(hostname);
+    if (existing) {
+      const shared = await existing;
+      return shared.map(entry => ({ address: entry.address, family: entry.family }));
+    }
   }
-  const pending = lookup(hostname, { all: true, verbatim: true }).then(results => {
+  const expectedGen = bypassCache ? bumpHostLookupGeneration(hostname) : (hostLookupGeneration.get(hostname) ?? 0);
+  const runLookup = lookup(hostname, { all: true, verbatim: true }).then(results => {
     const normalized = results.map(entry => ({ address: entry.address, family: entry.family }));
-    if (cacheTtlMs > 0 && normalized.length > 0) {
-      if (positiveDnsCache.size >= MAX_POSITIVE_DNS_CACHE_ENTRIES) {
+    if (cacheTtlMs > 0 && normalized.length > 0 && (hostLookupGeneration.get(hostname) ?? 0) === expectedGen) {
+      if (!positiveDnsCache.has(hostname) && positiveDnsCache.size >= MAX_POSITIVE_DNS_CACHE_ENTRIES) {
         const oldest = positiveDnsCache.keys().next().value;
         if (oldest !== undefined) positiveDnsCache.delete(oldest);
       }
-      positiveDnsCache.set(hostname, { expiresAt: Date.now() + cacheTtlMs, addresses: normalized });
+      const ttlMs = effectivePositiveCacheTtlMs(hostname, cacheTtlMs, normalized);
+      positiveDnsCache.set(hostname, { expiresAt: Date.now() + ttlMs, addresses: normalized });
     }
     return normalized;
-  }).finally(() => {
-    inFlightDnsLookups.delete(hostname);
   });
-  inFlightDnsLookups.set(hostname, pending);
+  let pending: Promise<{ address: string; family: number }[]>;
+  pending = bypassCache
+    ? runLookup
+    : runLookup.finally(() => {
+        if (inFlightDnsLookups.get(hostname) === pending) inFlightDnsLookups.delete(hostname);
+      });
+  if (!bypassCache) inFlightDnsLookups.set(hostname, pending);
   const resolved = await pending;
   return resolved.map(entry => ({ address: entry.address, family: entry.family }));
 }
@@ -499,6 +556,8 @@ export async function resolvePublicAddresses(
     allowMihomoIpv6FakeIp?: boolean;
     /** Positive DNS answer cache TTL in ms for high-QPS passthrough lanes; negative lookups are never cached. */
     cacheTtlMs?: number;
+    /** Skip positive cache read and in-flight coalescing after a connect-phase dial failure. */
+    bypassCache?: boolean;
   },
 ): Promise<{
   hostname: string;
@@ -514,6 +573,7 @@ export async function resolvePublicAddresses(
   const cacheTtlMs = typeof options === "object" && typeof options?.cacheTtlMs === "number" && options.cacheTtlMs > 0
     ? Math.min(options.cacheTtlMs, 300_000)
     : 0;
+  const bypassCache = typeof options === "object" && options?.bypassCache === true;
   let hostname: string;
   try {
     hostname = normalizeHostname(new URL(url.trim()).hostname);
@@ -538,7 +598,7 @@ export async function resolvePublicAddresses(
   }
   let addresses: { address: string; family: number }[];
   try {
-    addresses = await lookupHostnameAddresses(hostname, cacheTtlMs);
+    addresses = await lookupHostnameAddresses(hostname, cacheTtlMs, bypassCache);
   } catch {
     // If DNS fails, we can't verify — fail-closed (unlike provider config-time validation,
     // this is a runtime fetch to an untrusted URL, so be conservative).

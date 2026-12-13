@@ -44,7 +44,8 @@ import {
   createSettledPassthroughBody,
   DEFAULT_AGY_RPC_HEADER_TIMEOUT_MS,
   logPassthroughUpstreamFailure,
-  sendExactly,
+  PassthroughEgressPolicyError,
+  resolveAndSendExactly,
   type ExactResponse,
 } from "./agy-passthrough-send";
 import { forceRefreshOAuthAccessSnapshot, getValidAccessSnapshotForAccount } from "../oauth";
@@ -1344,12 +1345,13 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       settle(502);
       return refuseLocal(502, "upstream destination blocked by network policy", "egress-blocked", {}, true);
     }
+    const allowPrivateNetwork = config.providers[ANTIGRAVITY_OAUTH_STORE_KEY]?.allowPrivateNetwork === true;
     const targetUrl = new URL(origin + parts.method + url.search);
     let resolvedAddresses: readonly { address: string; family: number }[] = [];
     try {
       const resolved = await resolvePublicAddresses(targetUrl.toString(), {
         context: "Antigravity upstream",
-        allowPrivateNetwork: config.providers[ANTIGRAVITY_OAUTH_STORE_KEY]?.allowPrivateNetwork === true,
+        allowPrivateNetwork,
         cacheTtlMs: 60_000,
       });
       resolvedAddresses = resolved.addresses;
@@ -1369,25 +1371,32 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
         adapter: "google",
       });
       inferenceAttempt.seal(logCtx.accountLogLabel);
-      // Every validated address is offered to the dial, so a refused family falls back to the next
-      // one; a 503 resend starts from the next address in the list.
-      const pinnedAddresses = resolvedAddresses.length > 0
-        ? [...resolvedAddresses.slice(attempt % resolvedAddresses.length), ...resolvedAddresses.slice(0, attempt % resolvedAddresses.length)]
-        : undefined;
       try {
-        upstream = await sendExactly(
+        const sent = await resolveAndSendExactly(
           targetUrl,
           headers,
           sendBytes!,
           controller.signal,
-          GENERATE_METHOD.test(parts.method) ? undefined : DEFAULT_AGY_RPC_HEADER_TIMEOUT_MS,
-          undefined,
-          upstreamMethod,
-          () => noteAttemptSend(inferenceAttempt.attempt, undefined, attempt > 0 ? "transient-5xx" : undefined),
-          pinnedAddresses,
+          {
+            context: "Antigravity upstream",
+            allowPrivateNetwork,
+            cacheTtlMs: 60_000,
+            initialAddresses: resolvedAddresses,
+            rotateIndex: attempt,
+            headerTimeoutMs: GENERATE_METHOD.test(parts.method) ? undefined : DEFAULT_AGY_RPC_HEADER_TIMEOUT_MS,
+            method: upstreamMethod,
+            onSend: () => noteAttemptSend(inferenceAttempt.attempt, undefined, attempt > 0 ? "transient-5xx" : undefined),
+            onAddressesRefreshed: next => { resolvedAddresses = next; },
+          },
         );
+        upstream = sent.response;
+        resolvedAddresses = sent.addresses;
       } catch (error) {
         failLog("unknown", error);
+        if (error instanceof PassthroughEgressPolicyError) {
+          settle(502);
+          return refuseLocal(502, "upstream destination blocked by network policy", "egress-blocked", {}, true);
+        }
         return refuseAbortedOrUnreachable();
       }
       upstreamStatus = upstream.status;

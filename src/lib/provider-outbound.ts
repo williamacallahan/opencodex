@@ -3,11 +3,12 @@ import type { OcxProviderConfig } from "../types";
 import {
   assessUrlDestination,
   DestinationDnsResolutionError,
+  invalidatePositiveDnsCache,
   providerAllowsPrivateNetwork,
   providerDestinationConfigError,
   resolvePublicAddresses,
 } from "./destination-policy";
-import { pinnedHttpGet, pinnedHttpPost } from "./pinned-http";
+import { PinnedHttpError, pinnedHttpGet, pinnedHttpPost } from "./pinned-http";
 import { configuredOutboundFetch, effectiveProxyFor, noProxyMatches, normalizeProxyHostname, schemeMatchedProxyFor } from "./proxy-env";
 import { InvalidProviderEgressError, resolveProviderEgress } from "./provider-egress";
 import { publicProviderBaseUrl } from "./provider-url";
@@ -106,6 +107,38 @@ export class ProviderOutboundPolicyError extends Error {
 
 export class ProviderOutboundSendCancelledError extends Error {
   override readonly name = "ProviderOutboundSendCancelledError";
+}
+
+const CONNECT_RETRY_CODES = new Set([
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ETIMEDOUT",
+  "ENETDOWN",
+  "EADDRNOTAVAIL",
+]);
+
+function isConnectPhaseTransportError(error: unknown): boolean {
+  if (error instanceof ProviderOutboundPolicyError || error instanceof ProviderOutboundSendCancelledError) {
+    return false;
+  }
+  if (error instanceof PinnedHttpError) {
+    return error.code === "connect_timeout";
+  }
+  const seen = new Set<unknown>();
+  const stack: unknown[] = [error];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current || typeof current !== "object" || seen.has(current)) continue;
+    seen.add(current);
+    const record = current as { code?: unknown; cause?: unknown; errors?: unknown };
+    if (typeof record.code === "string" && CONNECT_RETRY_CODES.has(record.code)) return true;
+    if (record.cause !== undefined) stack.push(record.cause);
+    if (Array.isArray(record.errors)) {
+      for (const inner of record.errors) stack.push(inner);
+    }
+  }
+  return false;
 }
 
 function pickPinnedAddress(addresses: Array<{ address: string; family: number }>): { address: string; family: number } {
@@ -328,32 +361,33 @@ async function providerOutboundRequest(
   const pinnedGet = dependencies.pinnedGet ?? pinnedHttpGet;
   const pinnedPost = dependencies.pinnedPost ?? pinnedHttpPost;
   const allowPrivate = providerAllowsPrivateNetwork(name, provider);
+  const resolveOpts = {
+    context: "provider URL",
+    cacheTtlMs: 30_000,
+    allowPrivateNetwork: allowPrivate,
+    // Clash/Surge/Mihomo fake-IP DNS (198.18.0.0/15) answers are admitted only
+    // when this exact host will use the configured outbound proxy: the hostname
+    // then rides the proxy as an ordinary CONNECT instead of failing as a private
+    // destination or being pin-connected to the fake-IP (credit #1748). A NO_PROXY
+    // match is a direct route, so it keeps the benchmark answer rejected. Image/Lab
+    // fetch never passes this flag.
+    //
+    // TUN-mode transparency: with no proxy env, Clash/Surge/Mihomo TUN still
+    // intercepts the fake-IP destination itself, so the REGISTRY's own fixed
+    // discovery URL stays reachable by pin-connecting through the TUN. The
+    // proof is on the final request URL — not the provider name — because an
+    // OAuth/forward name matches any baseUrl by design while the bearer is
+    // pinned to the registry destination independently.
+    allowBenchmarkAddresses: proxyApplies
+      || transparentFakeIpException(url, parsed, isCanonicalUrl, name),
+    // Mihomo IPv6 fake-IP (fdfe:dcba:9876::/48) answers are admitted either when bound
+    // to a scheme-matched proxy (#3462) or under the TUN transparency exception for a
+    // canonical registry/accounting destination.
+    allowMihomoIpv6FakeIp,
+  };
   let resolved: Awaited<ReturnType<typeof resolvePublicAddresses>>;
   try {
-    resolved = await resolveAddresses(url, {
-      context: "provider URL",
-      cacheTtlMs: 30_000,
-      allowPrivateNetwork: allowPrivate,
-      // Clash/Surge/Mihomo fake-IP DNS (198.18.0.0/15) answers are admitted only
-      // when this exact host will use the configured outbound proxy: the hostname
-      // then rides the proxy as an ordinary CONNECT instead of failing as a private
-      // destination or being pin-connected to the fake-IP (credit #1748). A NO_PROXY
-      // match is a direct route, so it keeps the benchmark answer rejected. Image/Lab
-      // fetch never passes this flag.
-      //
-      // TUN-mode transparency: with no proxy env, Clash/Surge/Mihomo TUN still
-      // intercepts the fake-IP destination itself, so the REGISTRY's own fixed
-      // discovery URL stays reachable by pin-connecting through the TUN. The
-      // proof is on the final request URL — not the provider name — because an
-      // OAuth/forward name matches any baseUrl by design while the bearer is
-      // pinned to the registry destination independently.
-      allowBenchmarkAddresses: proxyApplies
-        || transparentFakeIpException(url, parsed, isCanonicalUrl, name),
-      // Mihomo IPv6 fake-IP (fdfe:dcba:9876::/48) answers are admitted either when bound
-      // to a scheme-matched proxy (#3462) or under the TUN transparency exception for a
-      // canonical registry/accounting destination.
-      allowMihomoIpv6FakeIp,
-    });
+    resolved = await resolveAddresses(url, resolveOpts);
   } catch (error) {
     const dnsResolutionFailed = error instanceof DestinationDnsResolutionError
       || (error instanceof Error && error.name === "DestinationDnsResolutionError");
@@ -398,12 +432,42 @@ async function providerOutboundRequest(
     rejectUnauthorized: true,
     context: "provider response",
   };
-  const pinned = pickPinnedAddress(resolved.addresses);
-  assertSendAllowed();
-  if (method === "POST") {
-    return pinnedPost(url, pinned, (init as ProviderPostInit).body, init.signal ?? undefined, requestOptions);
+  const sendOnce = async (addresses: { address: string; family: number }[]) => {
+    if (localCleartextPost && !addresses.every(answer => localCleartextAddressAllowed(answer.address))) {
+      throw new ProviderOutboundPolicyError("a cleartext provider POST resolved outside the local address allowlist");
+    }
+    const pinned = pickPinnedAddress(addresses);
+    assertSendAllowed();
+    if (method === "POST") {
+      return pinnedPost(url, pinned, (init as ProviderPostInit).body, init.signal ?? undefined, requestOptions);
+    }
+    return pinnedGet(url, pinned, init.signal ?? undefined, requestOptions);
+  };
+  try {
+    return await sendOnce(resolved.addresses);
+  } catch (error) {
+    if (!init.signal?.aborted && isConnectPhaseTransportError(error)) {
+      invalidatePositiveDnsCache(resolved.hostname);
+      if (method === "GET" && isIP(resolved.hostname) === 0) {
+        let refreshed: Awaited<ReturnType<typeof resolvePublicAddresses>> | undefined;
+        try {
+          refreshed = await resolveAddresses(url, { ...resolveOpts, bypassCache: true });
+        } catch (dnsError) {
+          const isDnsFail = dnsError instanceof DestinationDnsResolutionError
+            || (dnsError instanceof Error && dnsError.name === "DestinationDnsResolutionError");
+          if (!isDnsFail) {
+            throw new ProviderOutboundPolicyError(
+              dnsError instanceof Error ? dnsError.message : "provider destination was blocked",
+            );
+          }
+        }
+        if (!init.signal?.aborted && refreshed && refreshed.addresses.length > 0) {
+          return await sendOnce(refreshed.addresses);
+        }
+      }
+    }
+    throw error;
   }
-  return pinnedGet(url, pinned, init.signal ?? undefined, requestOptions);
 }
 
 export async function providerOutboundGet(

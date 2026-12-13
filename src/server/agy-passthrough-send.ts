@@ -8,7 +8,8 @@
  */
 import { Agent as HttpAgent, request as httpRequest, type IncomingMessage } from "node:http";
 import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
-import type { Socket } from "node:net";
+import { isIP, type Socket } from "node:net";
+import { DestinationDnsResolutionError, invalidatePositiveDnsCache, resolvePublicAddresses } from "../lib/destination-policy";
 import { pinnedDialOptions, type PinnedAddress } from "../lib/pinned-dial";
 import { redactSecretString, sanitizeLogMetadataString } from "../lib/redact";
 import { sseFieldValue } from "../lib/sse-decoder";
@@ -625,5 +626,117 @@ export async function sendExactly(
       return await sendExactlyOnce(url, headers, body, signal, headerTimeoutMs, connectTimeoutMs, method, onceSend, pinnedAddresses, true);
     }
     throw error;
+  }
+}
+
+export class PassthroughEgressPolicyError extends Error {
+  override readonly name = "PassthroughEgressPolicyError";
+}
+
+export interface ResolveAndSendOptions {
+  readonly context: string;
+  readonly allowPrivateNetwork?: boolean;
+  readonly cacheTtlMs?: number;
+  readonly initialAddresses: readonly PinnedAddress[];
+  readonly rotateIndex?: number;
+  readonly headerTimeoutMs?: number;
+  readonly connectTimeoutMs?: number;
+  readonly method?: "POST" | "GET";
+  readonly onSend?: () => void;
+  readonly onAddressesRefreshed?: (addresses: readonly PinnedAddress[]) => void;
+  readonly resolve?: typeof resolvePublicAddresses;
+  readonly send?: typeof sendExactly;
+  readonly invalidate?: typeof invalidatePositiveDnsCache;
+}
+
+function unbracketedHostname(hostname: string): string {
+  return hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
+}
+
+function rotatedAddresses(addresses: readonly PinnedAddress[], rotateIndex = 0): readonly PinnedAddress[] | undefined {
+  if (addresses.length === 0) return undefined;
+  const offset = ((rotateIndex % addresses.length) + addresses.length) % addresses.length;
+  return offset === 0 ? addresses : [...addresses.slice(offset), ...addresses.slice(0, offset)];
+}
+
+/**
+ * Send via `sendExactly` with a single connect-phase DNS cache invalidation and uncached retry so a
+ * stale IPv6-only positive DNS cache entry cannot blackhole passthrough sends for its TTL.
+ */
+export async function resolveAndSendExactly(
+  url: URL,
+  headers: Headers,
+  body: Uint8Array,
+  signal: AbortSignal,
+  options: ResolveAndSendOptions,
+): Promise<{ response: ExactResponse; addresses: readonly PinnedAddress[] }> {
+  const resolve = options.resolve ?? resolvePublicAddresses;
+  const send = options.send ?? sendExactly;
+  const invalidate = options.invalidate ?? invalidatePositiveDnsCache;
+  let sent = false;
+  const onceSend = options.onSend ? () => {
+    if (sent) return;
+    sent = true;
+    options.onSend?.();
+  } : undefined;
+  let addresses = options.initialAddresses;
+  try {
+    const response = await send(
+      url,
+      headers,
+      body,
+      signal,
+      options.headerTimeoutMs,
+      options.connectTimeoutMs,
+      options.method ?? "POST",
+      onceSend,
+      rotatedAddresses(addresses, options.rotateIndex),
+    );
+    return { response, addresses };
+  } catch (error) {
+    if (
+      signal.aborted
+      || !(error instanceof AgyUpstreamSendError)
+      || error.phase !== "connect"
+      || error.reusedSocket === true
+      || isIP(unbracketedHostname(url.hostname)) !== 0
+    ) {
+      throw error;
+    }
+    invalidate(url.hostname);
+    let refreshed: { addresses: PinnedAddress[] };
+    try {
+      refreshed = await resolve(url.toString(), {
+        context: options.context,
+        allowPrivateNetwork: options.allowPrivateNetwork,
+        cacheTtlMs: options.cacheTtlMs,
+        bypassCache: true,
+      });
+    } catch (dnsError) {
+      if (dnsError instanceof DestinationDnsResolutionError || (dnsError instanceof Error && dnsError.name === "DestinationDnsResolutionError")) {
+        throw error;
+      }
+      throw new PassthroughEgressPolicyError(
+        dnsError instanceof Error ? dnsError.message : "upstream destination blocked by network policy",
+        { cause: dnsError },
+      );
+    }
+    if (!Array.isArray(refreshed.addresses) || refreshed.addresses.length === 0) {
+      throw error;
+    }
+    addresses = refreshed.addresses;
+    options.onAddressesRefreshed?.(addresses);
+    const response = await send(
+      url,
+      headers,
+      body,
+      signal,
+      options.headerTimeoutMs,
+      options.connectTimeoutMs,
+      options.method ?? "POST",
+      onceSend,
+      rotatedAddresses(addresses, options.rotateIndex),
+    );
+    return { response, addresses };
   }
 }
