@@ -99,11 +99,12 @@ test("a Mistral queue commits only at its handoff: the queued turn stays unsent 
   const priming = tryAdmitTurn()!, sent = tryAdmitTurn()!, queued = tryAdmitTurn()!;
   try {
     expect((await send(priming)).status).toBe(429);
-    // Both turns wait out the server's delay; the first then holds the single recovery probe.
+    // Wait out the server's delay first, so the turn that arrives first takes the single recovery probe
+    // and the next one queues behind it in a fixed order.
+    await Bun.sleep(1_100);
     const first = send(sent).catch((error: unknown) => error);
-    await Bun.sleep(10);
-    const second = send(queued).catch((error: unknown) => error);
     await reached.promise;
+    const second = send(queued).catch((error: unknown) => error);
     await Bun.sleep(30);
     expect(sentBodies).toHaveLength(2);
     queued.cancel(new ServerShutdownError());
