@@ -25,7 +25,10 @@ describe("tests/ layout", () => {
     const walk = (dir: string) => {
       for (const entry of readdirSync(dir)) {
         const full = join(dir, entry);
-        if (statSync(full).isDirectory()) {
+        // A scratch directory another parallel worker creates and removes can vanish between the listing and the stat.
+        let isDirectory: boolean;
+        try { isDirectory = statSync(full).isDirectory(); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
+        if (isDirectory) {
           walk(full);
           continue;
         }
