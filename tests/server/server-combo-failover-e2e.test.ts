@@ -234,13 +234,13 @@ afterEach(async () => {
       await teardownQuotaFixture({
         removeDirs: testDir ? [testDir] : [],
         codexHome: isolatedCodexHome,
+        realFetch,
         restore: () => {
           // After the listeners stop and the response state is flushed (both can still touch the journal), before the home goes.
           releaseSpendHome?.();
           releaseSpendHome = undefined;
           clearResponseStateForTests();
           clearCursorThreadContinuityForTests();
-          globalThis.fetch = realFetch;
           Date.now = originalNow;
           if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
           else process.env.OPENCODEX_HOME = previousHome;

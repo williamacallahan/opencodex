@@ -140,12 +140,15 @@ export function teardownServerAuthFixture(options: {
   codexHome?: IsolatedCodexHome | null;
   /** A Codex home the caller owns as a plain path (no `IsolatedCodexHome`): its ACL work is joined, nothing else. */
   codexHomePath?: string;
+  /** The real fetch to leave installed: see `teardownQuotaFixture`. */
+  realFetch?: typeof fetch;
   removeDirs: readonly string[];
   restore: () => void;
 }): Promise<void> {
   return teardownQuotaFixture({
     removeDirs: options.removeDirs,
     codexHome: options.codexHome,
+    ...(options.realFetch ? { realFetch: options.realFetch } : {}),
     restore: options.restore,
     settle: () => settleFixtureProducers(options.configDir, options.codexHome?.path ?? options.codexHomePath),
   });

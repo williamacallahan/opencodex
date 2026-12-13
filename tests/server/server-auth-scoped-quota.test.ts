@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
-import { clearAccountNeedsReauth, clearAccountQuota } from "../../src/codex/auth-api";
+import { clearAccountNeedsReauth } from "../../src/codex/auth-api";
 import { resetCodexModelEntitlementCacheForTests } from "../../src/codex/model-entitlements";
 import { clearCodexUpstreamHealth, clearThreadAccountMap, getCodexUpstreamHealth } from "../../src/codex/routing";
 import { resetDebugLogBufferForTests } from "../../src/lib/debug-log-buffer";
@@ -14,7 +14,7 @@ import {
   redirectCanonicalCodexTo,
 } from "../helpers/pool-retry-harness";
 import { takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
-import { QUOTA_TEARDOWN_HOOK_MS, fixtureFetchAfterTeardown, teardownQuotaFixture } from "../helpers/quota-settlement";
+import { QUOTA_TEARDOWN_HOOK_MS, teardownQuotaFixture } from "../helpers/quota-settlement";
 import { SERVER_BUDGET_MS } from "../helpers/test-budget";
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
@@ -37,8 +37,8 @@ afterEach(async () => {
     await teardownQuotaFixture({
       removeDirs: [POOL_RETRY_TEST_DIR],
       codexHome: isolatedCodexHome,
+      realFetch: originalGlobalFetch,
       restore: () => {
-        globalThis.fetch = fixtureFetchAfterTeardown(originalGlobalFetch);
         globalThis.WebSocket = originalGlobalWebSocket;
         if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
         else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
@@ -52,7 +52,6 @@ afterEach(async () => {
     clearThreadAccountMap();
     clearAccountNeedsReauth("pool-a");
     clearAccountNeedsReauth("pool-b");
-    clearAccountQuota();
     resetCodexModelEntitlementCacheForTests();
     resetDebugSettingsForTests();
     resetDebugLogBufferForTests();

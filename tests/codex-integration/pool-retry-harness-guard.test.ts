@@ -41,8 +41,8 @@ afterEach(async () => {
   await teardownQuotaFixture({
     removeDirs: [POOL_RETRY_TEST_DIR],
     codexHome: isolatedCodexHome,
+    realFetch,
     restore: () => {
-      globalThis.fetch = realFetch;
       if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
       else process.env.OPENCODEX_HOME = previousHome;
       isolatedCodexHome = null;

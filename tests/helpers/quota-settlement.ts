@@ -73,6 +73,11 @@ export async function teardownQuotaFixture(options: {
   readonly removeDirs: readonly string[];
   /** Its environment is restored in `finally`; the directory is removed only after a successful settlement. */
   readonly codexHome?: IsolatedCodexHome | null;
+  /**
+   * The real fetch to leave installed. The teardown owns the restoration so every guarded fixture takes the
+   * same path: the real fetch after a clean settlement, the guarded one while a producer may still run.
+   */
+  readonly realFetch?: typeof fetch;
   readonly restore: () => void;
   /** Replaces the default producer settlement when the fixture settles more than quota. */
   readonly settle?: () => Promise<QuotaSettlement>;
@@ -86,6 +91,7 @@ export async function teardownQuotaFixture(options: {
     markQuotaFixtureUndrained(error instanceof Error ? error.message : String(error));
     throw error;
   } finally {
+    if (options.realFetch) globalThis.fetch = fixtureFetchAfterTeardown(options.realFetch);
     try {
       options.restore();
     } finally {

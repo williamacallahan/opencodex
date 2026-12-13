@@ -56,6 +56,7 @@ afterEach(async () => {
   await teardownQuotaFixture({
     removeDirs: [TEST_DIR],
     codexHome: isolatedCodexHome,
+    realFetch,
     // Credential writes start a Windows icacls harden of the home; it holds the directory open
     // until it exits, so removing the home first answers EPERM on every later case.
     settle: async () => {
@@ -64,7 +65,6 @@ afterEach(async () => {
       return settlement;
     },
     restore: () => {
-      globalThis.fetch = realFetch;
       if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
       else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
       if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;

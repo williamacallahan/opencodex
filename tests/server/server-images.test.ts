@@ -44,8 +44,8 @@ beforeEach(() => {
 afterEach(async () => {
   setXaiResultPinnedDownloadForTests(undefined);
   // The startup prime of a pool case is joined before the guard, the home and the env go.
-  await teardownQuotaFixture({ removeDirs: [TEST_DIR], codexHome: isolatedCodexHome, restore: () => {
-    clearCodexUpstreamHealth(); clearThreadAccountMap(); clearAccountNeedsReauth("pool-a"); globalThis.fetch = realFetch; isolatedCodexHome = null;
+  await teardownQuotaFixture({ removeDirs: [TEST_DIR], codexHome: isolatedCodexHome, realFetch, restore: () => {
+    clearCodexUpstreamHealth(); clearThreadAccountMap(); clearAccountNeedsReauth("pool-a"); isolatedCodexHome = null;
     if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN; else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
     if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = previousOpencodexHome;
     if (previousImagesApiKey === undefined) delete process.env.OPENCODEX_TEST_IMAGES_API_KEY; else process.env.OPENCODEX_TEST_IMAGES_API_KEY = previousImagesApiKey;

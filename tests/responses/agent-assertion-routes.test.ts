@@ -98,8 +98,8 @@ describe("Codex runtime agent assertion routes", () => {
     await teardownQuotaFixture({
       removeDirs: testDir ? [testDir] : [],
       codexHome: isolatedCodexHome,
+      realFetch,
       restore: () => {
-        globalThis.fetch = realFetch;
         if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
         else process.env.OPENCODEX_HOME = previousHome;
         isolatedCodexHome = null;

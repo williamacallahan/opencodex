@@ -69,7 +69,7 @@ import { deferredResetSseUpstream } from "../helpers/deferred-reset-sse-upstream
 import { serverAuthConfig as config } from "../helpers/server-auth-config";
 import { POOL_RETRY_TEST_DIR, redirectCanonicalCodexTo } from "../helpers/pool-retry-harness";
 import { takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
-import { QUOTA_TEARDOWN_HOOK_MS, fixtureFetchAfterTeardown } from "../helpers/quota-settlement";
+import { QUOTA_TEARDOWN_HOOK_MS } from "../helpers/quota-settlement";
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
 const originalGlobalFetch = globalThis.fetch;
@@ -149,9 +149,9 @@ afterEach(async () => {
     await teardownServerAuthFixture({
       configDir: TEST_DIR,
       codexHome: isolatedCodexHome,
+      realFetch: originalGlobalFetch,
       removeDirs: [TEST_DIR, POOL_RETRY_TEST_DIR],
       restore: () => {
-        globalThis.fetch = fixtureFetchAfterTeardown(originalGlobalFetch);
         globalThis.WebSocket = originalGlobalWebSocket;
         if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
         else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;

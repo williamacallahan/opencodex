@@ -57,8 +57,8 @@ afterEach(async () => {
   await teardownQuotaFixture({
     removeDirs: [TEST_DIR],
     codexHome: isolatedCodexHome,
+    realFetch,
     restore: () => {
-      globalThis.fetch = realFetch;
       if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
       else process.env.OPENCODEX_HOME = previousOpencodexHome;
       if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;

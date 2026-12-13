@@ -14,6 +14,7 @@ import { QUOTA_CACHE_FILENAME } from "../../src/codex/quota-handoff";
 import { assertQuotaFixtureDrained, markQuotaFixtureUndrained, resetQuotaFixtureDrainForTests } from "../helpers/quota-fixture-drain";
 import { installIsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
 import { QUOTA_TEARDOWN_HOOK_MS, installFixtureHome, settleQuotaProducers, teardownQuotaFixture } from "../helpers/quota-settlement";
 
 const DEBOUNCE_AND_MARGIN_MS = 2_600;
@@ -191,6 +192,44 @@ test.each(["server-live", "server-live-existing-call", "server-search", "server-
   expect(hook).not.toMatch(/removeTreeWithRetry|mkdirSync|process\.env\.OPENCODEX_HOME =|globalThis\.fetch =/);
 });
 
+test("the teardown owns the fetch it leaves: the real one after a clean settlement, a fail-closed one after a producer timeout", async () => {
+  const sentinel = Object.assign(async () => new Response("real"), { preconnect() {} }) as unknown as typeof fetch;
+  const before = globalThis.fetch;
+  try {
+    await teardownQuotaFixture({ removeDirs: [], realFetch: sentinel, restore: () => {} });
+    expect(globalThis.fetch).toBe(sentinel);
+
+    const realWrite = atomicWrite.atomicWriteFileAsync;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let started!: () => void;
+    const writing = new Promise<void>(resolve => { started = resolve; });
+    const spy = spyOn(atomicWrite, "atomicWriteFileAsync").mockImplementation(async (...args: Parameters<typeof realWrite>) => {
+      started();
+      await held;
+      return realWrite(...args);
+    });
+    atomicWrite.setWindowsHardeningForTests(false);
+    try {
+      setAccountQuotaFromParsed("held-write", { weeklyPercent: 10 });
+      const failed = teardownQuotaFixture({ removeDirs: [homeA], realFetch: sentinel, restore: () => {}, settle: () => settleQuotaProducers(300) })
+        .then(() => "settled", (error: Error) => error.message);
+      await writing;
+      expect(await failed).toMatch(/did not settle within 300ms/);
+      expect(globalThis.fetch).not.toBe(sentinel);
+      let refused = "";
+      try { await globalThis.fetch("https://elsewhere.example.test/probe"); } catch (error) { refused = String(error); }
+      expect(refused).toMatch(/unexpected external fetch/);
+      takeUnexpectedExternalFetches();
+    } finally {
+      release();
+      atomicWrite.setWindowsHardeningForTests(null);
+      spy.mockRestore();
+      await settleQuotaPersistenceForTests();
+    }
+  } finally { globalThis.fetch = before; }
+});
+
 test("every caller of the shared auth teardown gives its hook the settlement budget, and none settles without restoring", () => {
   const root = join(import.meta.dir, "..");
   const offenders: string[] = [];
@@ -203,10 +242,21 @@ test("every caller of the shared auth teardown gives its hook the settlement bud
       callers.push(entry);
       if (!/QUOTA_TEARDOWN_HOOK_MS|HOOK_BUDGET_MS/.test(source)) offenders.push(`${entry}: no explicit hook budget`);
     }
+    // The teardown owns fetch restoration; a caller that assigns it inside its own restore callback bypasses the failure path.
+    for (const call of source.matchAll(/teardown(?:Quota|ServerAuth)Fixture\(/g)) {
+      const window = source.slice(call.index, call.index + 2_000).split("\n").slice(0, 45).join("\n");
+      if (/globalThis\.fetch\s*=\s*(?:realFetch|originalGlobalFetch|originalFetch|fixtureFetchAfterTeardown)\b/.test(window)) offenders.push(`${entry}: restores fetch itself`);
+    }
   }
   expect(offenders).toEqual([]);
   expect(callers).toEqual(expect.arrayContaining([
     "codex-integration/active-registry-admission.test.ts", "server/local-aside-sync-capability.test.ts",
     "server/server-auth-localhost-bind.test.ts", "service/connected-stop-capability-auth.test.ts",
   ]));
+});
+
+test("the scoped-quota fixture does not clear quota again after its home was restored", () => {
+  const source = readFileSync(join(import.meta.dir, "..", "server", "server-auth-scoped-quota.test.ts"), "utf8");
+  // The settlement clears while the fixture home owns the globals; a second clear would hit the restored home.
+  expect(source.slice(source.indexOf("teardownQuotaFixture("))).not.toContain("clearAccountQuota()");
 });
