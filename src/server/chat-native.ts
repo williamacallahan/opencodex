@@ -94,8 +94,7 @@ import { chatResponseHasUndeclaredToolCalls, UNDECLARED_CHAT_TOOL_MESSAGE, jsonC
 import { beginInferenceAttempt, type InferenceAttempt } from "./inference/attempt";
 import { createFinalRequestLog } from "./inference/final-log";
 import { linkTurnCancellation, registerTurn, unregisterTurn } from "./lifecycle";
-import { ServerShutdownError } from "../lib/abort";
-import { turnCutResponse } from "./responses/core-errors";
+import { restartCutAnswer } from "./restart-cut-answer";
 import { attachRequestSpendTracker } from "./responses/request-spend";
 import { workflowRefusalResponse, workflowSendCeilingRefusalResponse } from "./workflow-refusal";
 import type { ComboProtocolSource } from "./responses/core-combo-native";
@@ -348,6 +347,8 @@ export async function runNativeChatAttempt(
   // backoff, a pacing queue) stops, and the failure below answers by the turn's receipt.
   const turnLease = execution.turnAdmissionLease ?? logIds?.turnAdmissionLease;
   const unlinkLeaseCut = linkTurnCancellation(upstream, turnLease);
+  // The one decision a collector or body read makes when a forced restart cut this turn (restart-cut-answer.ts).
+  const restartCutOf = () => restartCutAnswer({ callerSignal: req.signal, cutSignal: upstream.signal, receipt: dispatchReceiptOf(turnLease), envelope: "openai" });
   const cleanupAbort = () => { unlinkClientAbort(); unlinkLeaseCut(); };
   // nativeChatSse already owns the translated stream's async pull/cancel path.
   // Bind the lease to that same controller and its terminal callbacks instead
@@ -732,9 +733,10 @@ export async function runNativeChatAttempt(
     releaseRetainedRequest();
     cleanupAbort();
     upstream.abort();
-    if (!req.signal.aborted && upstream.signal.reason instanceof ServerShutdownError) {
+    const restartCut = restartCutOf();
+    if (restartCut) {
       finishLog(503, "Proxy shutdown interrupted this request");
-      return turnCutResponse(upstream.signal.reason, dispatchReceiptOf(turnLease));
+      return restartCut;
     }
     if (req.signal.aborted) return failLocal(499, "Client cancelled request", "client_cancelled");
     const sendError = error instanceof UpstreamRetryEvidenceError ? error.cause : error;
@@ -770,14 +772,23 @@ export async function runNativeChatAttempt(
   dispatchMask = responseCredentialMask(response, activeRequest.headers);
   if (!response.ok) {
     let bodyText = "";
+    let readCut = false;
     try {
       const body = await readBoundedResponseBody(response, {
         signal: upstream.signal,
         maxBytes: MAX_NATIVE_CHAT_ERROR_BYTES,
       });
       if (body.displaySafe) bodyText = body.text;
-    } catch { /* status-only fallback */ }
+    } catch { readCut = true; /* status-only fallback, unless the restart cut the read */ }
     cleanupAbort();
+    // A restart that cut the body read is not the upstream's status: answer by the receipt. An error
+    // body read in full before the cut keeps its own answer.
+    const restartCut = readCut ? restartCutOf() : undefined;
+    if (restartCut) {
+      upstream.abort();
+      finishLog(503, "Proxy shutdown interrupted this request");
+      return restartCut;
+    }
     if (req.signal.aborted) {
       upstream.abort();
       return failLocal(499, "Client cancelled request", "client_cancelled");
@@ -955,7 +966,13 @@ export async function runNativeChatAttempt(
       cleanupAbort();
       // A cancelled native relay closes its downstream body. EOF alone must not
       // promote the buffered prefix to a successful Chat completion. A terminal
-      // already accepted by the relay retains precedence over a later abort.
+      // already accepted by the relay retains precedence over a later abort. A restart cut before any
+      // terminal is answered by the receipt, never as the truncated completion the closed body holds.
+      const foldedCut = terminalStatus === undefined ? restartCutOf() : undefined;
+      if (foldedCut) {
+        finishLog(503, "Proxy shutdown interrupted this request");
+        return foldedCut;
+      }
       if (req.signal.aborted && terminalStatus === undefined) {
         return failLocal(499, "Client cancelled request", "client_cancelled");
       }
@@ -964,6 +981,11 @@ export async function runNativeChatAttempt(
     } catch (error) {
       cleanupAbort();
       upstream.abort();
+      const restartCut = restartCutOf();
+      if (restartCut) {
+        finishLog(503, "Proxy shutdown interrupted this request");
+        return restartCut;
+      }
       if (req.signal.aborted && terminalStatus === undefined) {
         return failLocal(499, "Client cancelled request", "client_cancelled");
       }
@@ -986,6 +1008,11 @@ export async function runNativeChatAttempt(
   } catch (error) {
     cleanupAbort();
     upstream.abort();
+    const restartCut = restartCutOf();
+    if (restartCut) {
+      finishLog(503, "Proxy shutdown interrupted this request");
+      return restartCut;
+    }
     if (req.signal.aborted) return failLocal(499, "Client cancelled request", "client_cancelled");
     return failUpstream(502, error instanceof Error ? error.message : String(error), "upstream_error", undefined, "transport_failed");
   }

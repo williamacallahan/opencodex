@@ -282,7 +282,8 @@ async function executeDescription(
     plan.settings,
     abortSignal,
     recordSidecarOutcome,
-    () => { commit(); forwardBeforeDispatch?.(); },
+    // The credit guard refuses a spent or disabled account before anything leaves: it runs first.
+    () => { forwardBeforeDispatch?.(); commit(); },
   );
 }
 

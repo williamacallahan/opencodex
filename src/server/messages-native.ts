@@ -124,8 +124,7 @@ import type { ProtocolEnvelope } from "../protocols/envelope";
 import { observeNativeMessagesReplayBoundary, preflightNativeMessagesResponse } from "./messages-native-preflight";
 import { createFinalRequestLog, type FinalRequestLogMeta } from "./inference/final-log";
 import { linkTurnCancellation, registerTurn, unregisterTurn } from "./lifecycle";
-import { ServerShutdownError } from "../lib/abort";
-import { shutdownCutResponse } from "./anthropic-native-passthrough";
+import { restartCutAnswer } from "./restart-cut-answer";
 import { nativeMessagesDeclineReason, type NativeMessagesSelector } from "./messages-native-eligibility";
 import { messagesSecondaryInstanceUnavailable } from "./messages-native-selector";
 import { guardNativeMessagesEmptyToolCatalog, nativeMessagesClientToolName, nativeMessagesInlineToolNames } from "./messages-native-tool-guard";
@@ -622,6 +621,8 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   // A forced restart cuts the lease, not the caller's signal: link it so a pre-response wait stops,
   // and the failure below answers by the turn's receipt in the Anthropic envelope.
   const unlinkLeaseCut = linkTurnCancellation(upstream, turnAdmissionLease);
+  // The one decision a collector or body read makes when a forced restart cut this turn (restart-cut-answer.ts).
+  const restartCutOf = () => restartCutAnswer({ callerSignal: req.signal, cutSignal: upstream.signal, receipt: dispatchReceiptOf(turnAdmissionLease), envelope: "anthropic" });
   const cleanupAbort = () => { unlinkClientAbort(); unlinkLeaseCut(); };
   let streamTurnRegistered = false;
   const transferTurnToStream = () => {
@@ -1212,9 +1213,10 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
     releaseRetainedRequest();
     cleanupAbort();
     upstream.abort();
-    if (!req.signal.aborted && upstream.signal.reason instanceof ServerShutdownError) {
+    const restartCut = restartCutOf();
+    if (restartCut) {
       finishLog(503, "Proxy shutdown interrupted this request");
-      return shutdownCutResponse(dispatchReceiptOf(turnAdmissionLease));
+      return restartCut;
     }
     if (req.signal.aborted) return fail(499, "Client cancelled request", "api_error");
     settleDistributedFailure();
@@ -1319,11 +1321,20 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   }
   if (!response.ok) {
     let bodyText = "";
+    let readCut = false;
     try {
       const read = await readBoundedResponseBody(response, { signal: upstream.signal, maxBytes: MAX_NATIVE_MESSAGES_ERROR_BYTES });
       if (read.displaySafe) bodyText = read.text;
-    } catch { /* status-only fallback */ }
+    } catch { readCut = true; /* status-only fallback, unless the restart cut the read */ }
     cleanupAbort();
+    // A restart that cut the body read is not the upstream's status: answer by the receipt. An error
+    // body read in full before the cut keeps its own answer.
+    const restartCut = readCut ? restartCutOf() : undefined;
+    if (restartCut) {
+      upstream.abort();
+      finishLog(503, "Proxy shutdown interrupted this request");
+      return restartCut;
+    }
     if (req.signal.aborted) {
       upstream.abort();
       return fail(499, "Client cancelled request", "api_error");
@@ -1415,6 +1426,13 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
       const message = await collectAnthropicMessage(tapped, echoModel ?? requestedModel, translatorBudget, collectorVerdictSink);
       cleanupAbort();
       bindUsage(logCtx.usage);
+      // The collector remembers an error frame and keeps reading to EOF, so neither the frame nor the
+      // tap's close reason proves which came first. The recorded cut and the receipt decide.
+      const foldedCut = tapState.closeReason === "client_cancel" || message.type === "error" ? restartCutOf() : undefined;
+      if (foldedCut) {
+        finishLog(503, "Proxy shutdown interrupted this request");
+        return foldedCut;
+      }
       if (tapState.closeReason === "client_cancel" || req.signal.aborted) {
         return fail(499, "Client cancelled request", "api_error");
       }
@@ -1468,6 +1486,11 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
       cleanupAbort();
       upstream.abort();
       bindUsage(logCtx.usage);
+      const restartCut = restartCutOf();
+      if (restartCut) {
+        finishLog(503, "Proxy shutdown interrupted this request");
+        return restartCut;
+      }
       if (req.signal.aborted) return fail(499, "Client cancelled request", "api_error");
       if (isTranslatorBudgetExceededError(error)) {
         return fail(413, "upstream translation buffer exceeded the safe limit", "request_too_large", "translation_buffer_limit");
@@ -1488,6 +1511,11 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   } catch (error) {
     cleanupAbort();
     upstream.abort();
+    const restartCut = restartCutOf();
+    if (restartCut) {
+      finishLog(503, "Proxy shutdown interrupted this request");
+      return restartCut;
+    }
     if (req.signal.aborted) return fail(499, "Client cancelled request", "api_error");
     return failEvidence(502, error instanceof Error ? error.message : String(error), "api_error", "transport_failed");
   }

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as authContext from "../../src/codex/auth-context";
+import { CodexInstallationIdUnavailableError } from "../../src/codex/installation-id";
 import { createHash } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,6 +11,7 @@ import { clearAccountQuota, setAccountQuotaFromParsed } from "../../src/codex/qu
 import { clearCodexUpstreamHealth, clearThreadAccountMap, getCodexUpstreamHealth } from "../../src/codex/routing";
 import { clearUpstreamHostHealth } from "../../src/codex/upstream-host-health";
 import { handleResponsesCompact } from "../../src/server/responses/compact";
+import * as relayModule from "../../src/server/relay";
 import {
   createRequestExecutionBudget,
   CODEX_TEXT_GUARDED_BUDGET_POLICY,
@@ -18,6 +20,8 @@ import {
 import { clearPoolRecoveryState } from "../../src/routing/probe-lease";
 import type { RequestLogContext } from "../../src/server/request-log";
 import type { OcxConfig } from "../../src/types";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { tryAdmitTurn } from "../../src/server/lifecycle";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -135,6 +139,7 @@ async function compact(options: {
   budget?: ReturnType<typeof createRequestExecutionBudget>;
   logCtx?: RequestLogContext;
   signal?: AbortSignal;
+  lease?: ReturnType<typeof tryAdmitTurn>;
 } = {}) {
   const logCtx = options.logCtx ?? { model: "", provider: "" };
   const request = new Request("http://localhost/v1/responses/compact", {
@@ -143,7 +148,7 @@ async function compact(options: {
     body: JSON.stringify({ model: options.model ?? "gpt-5.5", input: [{ role: "user", content: "compact this" }] }),
     ...(options.signal ? { signal: options.signal } : {}),
   });
-  const response = await handleResponsesCompact(request, options.config ?? poolConfig(), logCtx, undefined, undefined,
+  const response = await handleResponsesCompact(request, options.config ?? poolConfig(), logCtx, options.lease ?? undefined, undefined,
     options.budget ? { sendBudget: options.budget } : undefined);
   return { response, body: await response.text() };
 }
@@ -484,4 +489,157 @@ test("caller-owned compact main 429 releases only its conversation binding", asy
   const next = await authContext.resolveCodexAuthContext(headers, config, "pool", options);
   expect(next.affinityDecision?.move).toBe("rebound");
   expect(next.affinityDecision?.reason).toBe("quota_refusal");
+});
+
+// A forced restart that cuts the turn outranks every later outcome of that turn, whatever the leg.
+describe("native compact answers a recorded restart cut by the turn's receipt", () => {
+  function expectPostSendRefusal(response: Response, body: string): void {
+    expect(response.status).toBe(429);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.has("retry-after")).toBe(false);
+    expect(body).toContain("upstream_reset_replay_refused");
+  }
+  const refreshed = () => Response.json({ access_token: "work-refreshed", refresh_token: "work-rotated", expires_in: 3600 });
+
+  test("a cut during the send rebuilt after a 401 and refresh is not a 502", async () => {
+    const lease = tryAdmitTurn()!;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "https://auth.openai.com/oauth/token") return refreshed();
+      sends.push(new Headers(init?.headers).get("authorization"));
+      if (sends.length === 1) return new Response("unauthorized", { status: 401 });
+      lease.cancel(new ServerShutdownError());
+      throw init?.signal?.reason ?? new Error("cut");
+    }) as typeof fetch;
+    try {
+      const { response, body } = await compact({ lease });
+      expect(sends).toHaveLength(2);
+      expectPostSendRefusal(response, body);
+    } finally { lease.release(); }
+  });
+
+  test("a cut while B is refused locally stands over A's answer", async () => {
+    const lease = tryAdmitTurn()!;
+    upstream(overloaded(), overloaded(), overloaded(), compacted);
+    const original = authContext.createCodexAuthDispatchGuard;
+    const guard = spyOn(authContext, "createCodexAuthDispatchGuard").mockImplementation((ctx, ...rest) => {
+      if (ctx.kind === "pool" && ctx.accountId === OTHER) {
+        return () => { lease.cancel(new ServerShutdownError()); throw new authContext.CodexPoolAccountCreditsOffError(OTHER, Date.now() + 60_000); };
+      }
+      return original(ctx, ...rest);
+    });
+    try {
+      const { response, body } = await compact({ lease });
+      expectPostSendRefusal(response, body);
+      expect(body).not.toContain("server_is_overloaded");
+    } finally { guard.mockRestore(); lease.release(); }
+  });
+
+  test("a cut during the final body read answers the refusal, not a client cancel", async () => {
+    const lease = tryAdmitTurn()!;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      sends.push(new Headers(init?.headers).get("authorization"));
+      const signal = init?.signal as AbortSignal;
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"id":"cmp_1","output":['));
+          setTimeout(() => lease.cancel(new ServerShutdownError()), 20);
+          signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+        },
+      }), { headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    try {
+      const { response, body } = await compact({ lease });
+      expectPostSendRefusal(response, body);
+    } finally { lease.release(); }
+  });
+
+  test("a cut while the forced refresh fails transiently is the restart, not a retryable 503", async () => {
+    const lease = tryAdmitTurn()!;
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const error = spyOn(console, "error").mockImplementation(() => {});
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "https://auth.openai.com/oauth/token") {
+        lease.cancel(new ServerShutdownError());
+        return new Response("temporarily unavailable", { status: 503 });
+      }
+      sends.push(new Headers(init?.headers).get("authorization"));
+      return new Response("unauthorized", { status: 401 });
+    }) as typeof fetch;
+    try {
+      const { response, body } = await compact({ lease });
+      expect(sends).toHaveLength(1);
+      expectPostSendRefusal(response, body);
+      expect(response.headers.has("retry-after")).toBe(false);
+    } finally { warn.mockRestore(); error.mockRestore(); lease.release(); }
+  });
+
+  test.each([
+    ["quota", [() => Response.json({ error: { type: "usage_limit_reached", message: "limit" } }, { status: 429 })]],
+    ["transient", [overloaded(), overloaded(), overloaded()]],
+  ] as const)("a cut while the %s alternate selection fails is the restart, not the selection failure", async (_name, answers) => {
+    const lease = tryAdmitTurn()!;
+    upstream(...answers);
+    const original = authContext.resolveCodexAuthContext;
+    let calls = 0;
+    const select = spyOn(authContext, "resolveCodexAuthContext").mockImplementation(async (...args) => {
+      calls += 1;
+      if (calls === 1) return original(...args);
+      lease.cancel(new ServerShutdownError());
+      throw new CodexInstallationIdUnavailableError();
+    });
+    try {
+      const { response, body } = await compact({ lease });
+      expect(calls).toBeGreaterThan(1);
+      expectPostSendRefusal(response, body);
+      expect(body).not.toContain("server_busy");
+    } finally { select.mockRestore(); lease.release(); }
+  });
+
+  // A one-target combo over the canonical Codex Responses provider takes the routed SSE path: the child
+  // is a passthrough whose relay writes its own response.incomplete when the cut closes the body. The
+  // combo returns the still-live body on selection, so the relay's mark lands on the child's context
+  // after the hand-off and compact (which holds the parent's) must still see it.
+  test("a cut that closes a selected combo child's SSE body is the restart, not the relay's own incomplete", async () => {
+    const lease = tryAdmitTurn()!;
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const error = spyOn(console, "error").mockImplementation(() => {});
+    const info = spyOn(console, "info").mockImplementation(() => {});
+    let inspecting = false;
+    const originalInspect = relayModule.consumeForInspection;
+    const inspect = spyOn(relayModule, "consumeForInspection").mockImplementation(((...args: Parameters<typeof relayModule.consumeForInspection>) => {
+      // Only compact's outer inspection (a completion callback, no logging context) releases the latch: the
+      // child's accounting reader on the tee path supplies a logging context and runs before selection.
+      if (args[4] === undefined && typeof args[3] === "function") inspecting = true;
+      return originalInspect(...args);
+    }) as typeof relayModule.consumeForInspection);
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      sends.push(new Headers(init?.headers).get("authorization"));
+      const signal = init?.signal as AbortSignal | undefined;
+      const encoder = new TextEncoder();
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1","status":"in_progress","output":[]}}\n\n'));
+          controller.enqueue(encoder.encode('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"partial summary"}\n\n'));
+          signal?.addEventListener("abort", () => { try { controller.close(); } catch { /* already closed */ } }, { once: true });
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    }) as unknown as typeof fetch;
+    const config = poolConfig({ combos: { "compact-chain": { alias: "chain/compact", strategy: "failover", targets: [{ provider: "openai", model: "gpt-5.5" }] } } } as Partial<OcxConfig>);
+    const pending = compact({ config, model: "chain/compact", lease });
+    void pending.catch(() => {});
+    try {
+      const deadline = Date.now() + 5_000;
+      while (!inspecting) {
+        if (Date.now() > deadline) throw new Error("compact never started its inspection of the combo's stream");
+        await Bun.sleep(5);
+      }
+      lease.cancel(new ServerShutdownError());
+      const { response, body } = await Promise.race([pending, Bun.sleep(3_000).then(() => { throw new Error("compact outlived the cut"); })]);
+      expect(sends).toHaveLength(1);
+      expect(response.status).toBe(429);
+      expect(response.headers.get("x-should-retry")).toBe("false");
+      expect(response.headers.has("retry-after")).toBe(false);
+      expect(body).toContain("upstream_reset_replay_refused");
+    } finally { inspect.mockRestore(); warn.mockRestore(); error.mockRestore(); info.mockRestore(); lease.release(); await pending.catch(() => undefined); }
+  }, 10_000);
 });

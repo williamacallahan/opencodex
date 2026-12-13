@@ -36,7 +36,7 @@ import {
   sealRequestAttemptIdentity,
   recordAttemptCredentialSource, notePendingUpstreamResponseHeaders,
 } from "../request-log";
-import { anthropicPoolCooldownResponse, clientCancelledResponse, readDisplaySafeErrorText, turnCutResponse } from "./core-errors";
+import { anthropicPoolCooldownResponse, clientCancelledResponse, readDisplaySafeErrorText, readDisplaySafeErrorBody, turnCutResponse } from "./core-errors";
 import { ServerShutdownError } from "../../lib/abort";
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { redactSecretString } from "../../lib/redact";
@@ -127,6 +127,7 @@ import { createAntigravityModelDenialRecovery, recoverAntigravityAccount } from 
 import { unboundPoolSpendRefusalResponse, workflowSendCeilingRefusalResponse } from "../workflow-refusal";
 import { AdmissionModelDeniedError, admissionModelDeniedResponse, projectAdmissionModelDeniedLog } from "../admission-model-scope";
 import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
+import { restartCutAnswer } from "../restart-cut-answer";
 /** One responsibility of the Responses request pipeline; state owners are explicit. */
 export async function prepareAdapterExchange(
   requestContext: Pick<ResponsesRequestContext, "options" | "config" | "logCtx" | "req">,
@@ -1847,11 +1848,12 @@ export async function prepareAdapterExchange(
       }
       let errorText: string;
       try {
-        errorText = await readDisplaySafeErrorText(
-          upstreamResponse,
-          upstream.signal,
-          "unknown error",
-        );
+        const errorRead = await readDisplaySafeErrorBody(upstreamResponse, upstream.signal, "unknown error");
+        errorText = errorRead.text;
+        // A held error body cut by a forced restart is the restart, not the upstream's status.
+        const restartCut = errorRead.interrupted
+          ? restartCutAnswer({ cutSignal: upstream.signal, receipt: requireDispatchReceipt(options), envelope: "openai" }) : undefined;
+        if (restartCut) return restartCut;
       } finally {
         cleanupUpstreamAbort();
       }

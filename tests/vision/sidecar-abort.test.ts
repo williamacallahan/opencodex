@@ -662,3 +662,22 @@ test("an image the backend refuses locally leaves the turn receipt unset", async
     expect(lease.dispatchReceipt.mayHaveSent).toBe(false);
   } finally { lease.release(); }
 });
+
+test("a forward description refused by the credit guard leaves the turn receipt unset", async () => {
+  const lease = tryAdmitTurn()!;
+  let fetched = false;
+  globalThis.fetch = (async () => { fetched = true; return new Response("{}"); }) as unknown as typeof fetch;
+  const parsed = { modelId: "fixture", stream: false, options: {}, context: { messages: [
+    { role: "user" as const, content: [{ type: "image" as const, imageUrl: "data:image/png;base64,iVBORw0KGgo=" }] },
+  ] } };
+  try {
+    await describeImagesInPlace(parsed as never, {
+      backend: "forward",
+      forwardSidecar: { provider: { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", authMode: "forward" },
+        headers: new Headers(), beforeDispatch: () => { throw new Error("credits are disabled for this account"); } },
+      settings: { model: "fixture", reasoning: "low", timeoutMs: 1_000 }, maxDescriptionsPerTurn: 1,
+    } as never, new Headers(), undefined, undefined, undefined, lease.dispatchReceipt);
+    expect(fetched).toBe(false);
+    expect(lease.dispatchReceipt.mayHaveSent).toBe(false);
+  } finally { lease.release(); }
+});

@@ -277,6 +277,8 @@ function wantsNativePassthrough(
  * home and callers still resolve it from this module.
  */
 import { anthropicNativePassthrough, singleCredentialToken } from "./anthropic-native-passthrough";
+import { restartCutAnswer } from "./restart-cut-answer";
+import { dispatchReceiptOf, linkTurnCancellation } from "./lifecycle";
 import {
   anthropicUsageToOcx,
   estimateClaudeRequestTokens,
@@ -1190,6 +1192,12 @@ async function handleClaudeMessagesWithBudget(
     for (const name of EXTERNAL_SESSION_HEADERS) nativeHeaders.delete(name);
     admittedDirectSessionId = callerSessionAlias(nativeHeaders) ?? undefined;
   }
+  // The lease cut is not the caller's signal: a restart that cuts the internal stream is read from here,
+  // so the buffered answer follows the turn's receipt instead of a transport 502.
+  const turnCut = new AbortController();
+  linkTurnCancellation(turnCut, logIds?.turnAdmissionLease);
+  const restartCutOf = () => restartCutAnswer({ callerSignal: req.signal, cutSignal: turnCut.signal,
+    receipt: dispatchReceiptOf(logIds?.turnAdmissionLease), envelope: "anthropic" });
   const upstream = await handleResponses(internalReq, {
     ...buildClaudeReplayConfig(config),
     // Operator config wins; otherwise the caller's explicit TTLs (all 1h, or a pinned 5m) carry
@@ -1407,6 +1415,8 @@ async function handleClaudeMessagesWithBudget(
         return ownedAnthropicErrorResponse({ status: 413, type: "request_too_large", code: "translation_buffer_limit",
           evidence: { status: 413, message: error.message }, overflow: messagesRelayedOverflowPresentation("", legacy) }, legacy);
       }
+      const restartCut = restartCutOf();
+      if (restartCut) return restartCut;
       const message = error instanceof Error ? error.message : String(error);
       const legacy = anthropicErrorBody(502, message, "api_error");
       return ownedAnthropicErrorResponse({ status: 502, type: "api_error", evidence: { status: 502, message },
@@ -1414,6 +1424,11 @@ async function handleClaudeMessagesWithBudget(
     }
     const legacy = failureVerdictSink.collected ?? message;
     const isError = legacy.type === "error";
+    // The collector remembers an error frame and keeps reading to EOF, so what it saw does not prove
+    // whether the error or the cut came first. The recorded cut and the receipt decide: a turn that
+    // may have run is never answered retryably (restart-cut-answer.ts).
+    const foldedRestartCut = isError ? restartCutOf() : undefined;
+    if (foldedRestartCut) return foldedRestartCut;
     const translatedError = isError && typeof legacy.error === "object"
       ? (legacy as { error: { code?: unknown; message?: unknown } }).error
       : undefined;
@@ -1443,6 +1458,9 @@ async function handleClaudeMessagesWithBudget(
   try {
     json = await response.json();
   } catch {
+    // A live body the lease tracks errors when the restart cuts it: that is the restart, not a bad body.
+    const restartCut = restartCutOf();
+    if (restartCut) return restartCut;
     return anthropicErrorResponse(502, "internal replay returned a non-JSON response", "api_error");
   }
   const status = (json as Rec)?.status;

@@ -34,15 +34,28 @@ export async function readDisplaySafeErrorText(
   signal: AbortSignal,
   fallback: string,
 ): Promise<string> {
+  return (await readDisplaySafeErrorBody(response, signal, fallback)).text;
+}
+
+/**
+ * The same read, reporting whether an abort interrupted it. Request-abort classification stays with
+ * the surrounding pipeline, but a caller that formats the upstream status as its answer needs to know
+ * the status-only fallback stands in for a body the abort cut off, so a forced restart is answered by
+ * the turn's receipt (`restartCutAnswer`) instead of the original status.
+ */
+export async function readDisplaySafeErrorBody(
+  response: Response,
+  signal: AbortSignal,
+  fallback: string,
+): Promise<{ text: string; interrupted: boolean }> {
   try {
     const inspected = inspectedReserveRefusal(response, "final");
     if (inspected) { cancelResponseBodyBestEffort(response); signal.throwIfAborted(); }
     const body = inspected ?? await readBoundedResponseBody(response, { signal });
-    return body.displaySafe ? body.text : fallback;
+    return { text: body.displaySafe ? body.text : fallback, interrupted: false };
   } catch {
-    // Preserve the former Response.text().catch(fallback) contract. Request-abort
-    // classification remains owned by the surrounding response pipeline.
-    return fallback;
+    // Preserve the former Response.text().catch(fallback) contract.
+    return { text: fallback, interrupted: signal.aborted };
   }
 }
 

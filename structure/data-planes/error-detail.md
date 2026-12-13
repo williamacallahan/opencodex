@@ -47,7 +47,8 @@ through the disk reader. A row keeps:
   context; `incompleteReasonDetail` maps the known `incomplete_details.reason` values (`max_output_tokens`,
   `upstream_stall_timeout`, `adapter_eof`), and an unknown reason stays on the context only. A relayed error
   that exactly matches one of the proxy's own timeout or client-close sentences (`PROXY_SENTENCES`) becomes
-  its code with the parsed number, bounded to seven digits. `boundedFailureDetail` validates every append,
+  its code with the parsed number, bounded to seven digits. A Chat row takes this detail from the first terminal it honors.
+  If that terminal has no detail, neither a later incomplete reason nor later timeout text fills it in. `boundedFailureDetail` validates every append,
   read and hydration; free text (a row from an earlier build or an edited one) is dropped. The dashboard
   renders the code through `failureDetailLabel` in `gui/src/pages/logs-failure-summary.ts` and the
   `logs.failureDetail.*` catalog keys in every locale.
@@ -403,6 +404,12 @@ translated replies, the Responses converter and the direct encoder use fixed con
 The writers are `src/server/claude-messages.ts`, `src/server/anthropic-native-passthrough.ts` (the raw
 Anthropic passthrough's local failures), `src/server/messages-native.ts`,
 `src/claude/outbound.ts` and `src/protocols/encoders/messages.ts`.
+Every collector or body read that waits on an upstream stream or body for a caller (translated and native
+Chat, translated and native Messages, the direct client encoders, native compact, the web-search and image
+loops, the Responses folds and the direct and translated Responses error-body reads) answers a forced restart through `restartCutAnswer` in `src/server/restart-cut-answer.ts`: the
+recorded lease cut first, then the turn's receipt, then the route's own envelope (the no-retry 429 refusal
+once a send may have happened, the retryable shutdown answer before one). A collector that remembered an
+error frame and kept reading to EOF does not prove which came first; the receipt makes that safe.
 Special-code and catch returns build the baseline envelope before choosing a fixed sentence.
 Buffer-limit records keep 413 and their code while retaining baseline recovery recognition.
 Fixed proxy budget, guard, usage and unfinished-turn sentences retain their wording; upstream

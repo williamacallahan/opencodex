@@ -5,6 +5,7 @@ import { executeComboResponses } from "../../src/server/responses/core-combo";
 import { handleComboResponses } from "../../src/server/responses/core";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { createTurnDispatchReceipt } from "../../src/lib/provider-admission-wait";
 
 // 2026-11-22 00:37:19-00:39:31Z: codex-lb refused one thread's resends with 503
 // upstream_operation_status_unknown plus Retry-After, because that exact parent and body might
@@ -52,7 +53,7 @@ async function send(thread: string) {
   const req = new Request("http://localhost/v1/responses", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   const budget = createTranslatorBudget();
   try {
-    const response = await executeComboResponses(req, body, "sol", config, { model: "", provider: "" }, { translatorBudget: budget },
+    const response = await executeComboResponses(req, body, "sol", config, { model: "", provider: "" }, { dispatchReceipt: createTurnDispatchReceipt(), translatorBudget: budget },
       { handleComboResponses, handleResponses: upstream });
     return { status: response.status, text: await response.text() };
   } finally { budget.dispose(); }

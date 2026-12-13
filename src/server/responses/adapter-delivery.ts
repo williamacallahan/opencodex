@@ -30,6 +30,8 @@ import { clientEncoderForDelivery, deliverClientEncodedResponse } from "../infer
 import { noteKiroServedSuccess } from "../../providers/kiro-usage";
 import { persistKiroAccountState } from "../../providers/kiro-account-state-disk";
 import { readDisplaySafeErrorText, normalizeUpstreamErrorText } from "./core-errors";
+import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
+import { restartCutAnswer } from "../restart-cut-answer";
 import { sanitizeNonReplayableUpstreamError } from "./non-replayable-error";
 import { isNonReplayableResponse, isNonReplayableUpstreamCode } from "../../lib/upstream-retry";
 import { requiresStreamingResponses } from "../../providers/openai-tiers";
@@ -382,9 +384,18 @@ export async function deliverAdapterResponse(
       if (error instanceof ResponseBodyInactivityError) {
         return formatErrorResponse(504, "upstream_error", error.message);
       }
+      // A restart that cut the buffered fold is answered by the receipt, not rethrown to the caller.
+      const restartCut = restartCutAnswer({ cutSignal: upstream.signal, receipt: requireDispatchReceipt(options), envelope: "openai" });
+      if (restartCut) return restartCut;
       throw error;
     } finally {
       cleanupUpstreamAbort();
+    }
+    // An adapter's parser may report the cut as an error event rather than throw it. A fold the restart
+    // cut before any terminal is answered by the receipt; a done or incomplete event keeps its own answer.
+    if (!events.some(event => event.type === "done" || event.type === "incomplete")) {
+      const restartCut = restartCutAnswer({ cutSignal: upstream.signal, receipt: requireDispatchReceipt(options), envelope: "openai" });
+      if (restartCut) return restartCut;
     }
     const { toolNsMap, declaredToolNames, toolParameterSchemas, freeformToolNames, bareCustomToolNames, toolSearchToolNames } = deliveryToolBridgeMaps;
     let providerState: OcxProviderContinuationState | undefined;

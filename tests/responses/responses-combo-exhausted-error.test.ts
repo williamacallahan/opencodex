@@ -16,6 +16,7 @@ import { markProxyError } from "../../src/lib/client-error-body";
 import { normalizeMessagesProxyRefusal } from "../../src/lib/messages-error-body";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { createTurnDispatchReceipt } from "../../src/lib/provider-admission-wait";
 
 /**
  * A spent primary followed by a fallback that refuses its own credential or plan must surface
@@ -73,7 +74,7 @@ const request = (): Request => new Request("http://localhost/v1/responses", {
 async function loggedCombo(cfg: OcxConfig, logCtx: RequestLogContext, sendBudget?: ReturnType<typeof createRequestExecutionBudget>): Promise<Response> {
   const req = request();
   return executeComboResponses(req, await req.clone().json(), "fan", cfg, logCtx, {
-    translatorBudget: createTranslatorBudget(), sendBudget,
+    dispatchReceipt: createTurnDispatchReceipt(), translatorBudget: createTranslatorBudget(), sendBudget,
   }, {
     handleComboResponses,
     handleResponses: async (...args) => {
@@ -112,7 +113,7 @@ async function nativeCombo(cfg = config, status = 200) {
   try {
     const response = await executeComboResponses(req, await req.clone().json(), "fan", nativeConfig,
       { model: "", provider: "" }, {
-        translatorBudget: budget,
+        dispatchReceipt: createTurnDispatchReceipt(), translatorBudget: budget,
         sendBudget: createRequestExecutionBudget(),
         protocolSource: {
           inbound: "chat",
@@ -201,7 +202,7 @@ describe("combo exhaustion reports the primary's quota refusal", () => {
     const logCtx: RequestLogContext = { model: "", provider: "" };
     const req = request();
     const response = await executeComboResponses(req, await req.clone().json(), "fan", cfg, logCtx, {
-      translatorBudget: createTranslatorBudget(), sendBudget: createRequestExecutionBudget(),
+      dispatchReceipt: createTurnDispatchReceipt(), translatorBudget: createTranslatorBudget(), sendBudget: createRequestExecutionBudget(),
     }, {
       handleComboResponses,
       handleResponses: async (...args) => {

@@ -6,6 +6,12 @@ function withoutError(value: Record<string, unknown>): boolean {
   return value.error == null && value.last_error == null;
 }
 
+/** Chat gives an explicit terminal event name precedence. Normalize its private view only. */
+export function namedResponsesTerminal(payload: Record<string, unknown>, name: unknown) {
+  if (name === payload.type || (name !== "response.completed" && name !== "response.incomplete" && name !== "response.failed")) return undefined;
+  return { ...payload, type: name };
+}
+
 /** A sparse streaming terminal may omit the snapshot or its status. An explicitly invalid
  * snapshot, a conflicting status or a non-null error is not evidence of successful completion. */
 export function confirmedResponsesEvent(payload: unknown, eventName?: string): boolean {

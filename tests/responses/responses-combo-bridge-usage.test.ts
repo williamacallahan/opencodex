@@ -9,6 +9,7 @@ import type { RequestLogContext } from "../../src/server/request-log";
 import type { OcxConfig, OcxUsage } from "../../src/types";
 import { providerReportsNativeCache } from "../../src/server/prompt-cache-outcome";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { createTurnDispatchReceipt } from "../../src/lib/provider-admission-wait";
 
 /**
  * A combo child logs into its own context and the combo copies it into the request context when
@@ -87,7 +88,7 @@ async function runCombo(
     body: JSON.stringify({ model: "combo/fan", stream: false, input: "hello" }),
   });
   const response = executeComboResponses(req, await req.clone().json(), "fan", config, logCtx, {
-    translatorBudget: createTranslatorBudget(),
+    dispatchReceipt: createTurnDispatchReceipt(), translatorBudget: createTranslatorBudget(),
     ...options,
   }, {
     handleComboResponses,

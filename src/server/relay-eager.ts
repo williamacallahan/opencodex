@@ -1,4 +1,5 @@
 import type { PrefixBodyReader } from "../usage/outbound-prefix";
+import { rememberProxySynthesizedTerminal } from "../lib/client-error-body";
 import type { ResponsesTerminalStatus } from "../bridge/sse";
 /**
  * Eager bounded single-reader SSE relay (#314 mitigation, WP2).
@@ -81,6 +82,8 @@ export type EagerRelayHooks = {
 };
 
 export type EagerRelayOptions = {
+  /** Where a synthesized terminal is recorded, so a consumer can tell it from one the provider sent. */
+  proxyErrorContext?: object;
   /** Caller cancellation, independent of the turn/shutdown controller. */
   clientGoneSignal?: AbortSignal;
   /** Bounded client queue in bytes; producer pauses above it. Default 8 MiB. */
@@ -133,6 +136,7 @@ export function relaySseEagerBounded(
     ?? (hooks.rewritePayload ? payloadRewriteAsBlockRewrite(hooks.rewritePayload) : undefined);
   const encodeFailedTail = (error: unknown): Uint8Array | null => {
     try {
+      rememberProxySynthesizedTerminal(opts?.proxyErrorContext);
       return failedTailFrame(terminalEncoder, error, opts?.maskCredential);
     } catch {
       return null;
@@ -421,6 +425,8 @@ export function relaySseEagerBounded(
               );
             const serverStatus = terminalBoundary.upstreamServerStatus();
             if (serverStatus !== undefined && upstreamError !== undefined) opts?.onSyntheticServerStatus?.(serverStatus);
+            // The frame is the proxy's, not the provider's: record that beside the stream, never in it.
+            rememberProxySynthesizedTerminal(opts?.proxyErrorContext);
             queuedBytes += upstreamErrorFrame.byteLength + terminalSentinel.byteLength;
             try {
               controllerRef?.enqueue(upstreamErrorFrame);

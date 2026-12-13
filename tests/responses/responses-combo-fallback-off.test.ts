@@ -16,6 +16,7 @@ import type { OcxConfig } from "../../src/types";
 import type { OcxFallbackConfig } from "../../src/types/fallback";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { chatSuccess } from "../helpers/combo-failover-upstream";
+import { createTurnDispatchReceipt } from "../../src/lib/provider-admission-wait";
 
 const originalFetch = globalThis.fetch;
 let releaseSpendHome: (() => void) | undefined;
@@ -83,7 +84,7 @@ async function run(
     body: JSON.stringify({ model: "combo/fan", stream: false, input: "hello" }),
   });
   return executeComboResponses(req, await req.clone().json(), "fan", cfg, { model: "", provider: "" }, {
-    translatorBudget: createTranslatorBudget(),
+    dispatchReceipt: createTurnDispatchReceipt(), translatorBudget: createTranslatorBudget(),
     ...(admission ? { admission: admission as never } : {}),
     ...(sendBudget ? { sendBudget } : {}),
   }, { handleComboResponses, handleResponses });

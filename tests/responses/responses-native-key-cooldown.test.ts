@@ -550,6 +550,43 @@ test("translated Messages keeps a cut before any send retryable and a cut after 
   } finally { await sent.cleanup(); }
 }, 10_000);
 
+test("a non-streaming Messages turn cut while its internal SSE is held answers by the receipt, not a 502", async () => {
+  const config = fixture();
+  delete config.providers[NAME]!.requestPacing;
+  const encoder = new TextEncoder();
+  globalThis.fetch = (async (_input, init) => {
+    seen.push("sse");
+    const signal = init?.signal as AbortSignal;
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('event: response.created\ndata: {"type":"response.created","response":{"id":"resp_fixture","status":"in_progress","output":[]}}\n\n'));
+        signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  }) as typeof fetch;
+  const sent = await leasedRequest(config, false, "messages");
+  try {
+    while (seen.length === 0) await Bun.sleep(5);
+    await Bun.sleep(50);
+    sent.lease.cancel(new ServerShutdownError());
+    const result = await Promise.race([sent.pending, Bun.sleep(2_000).then(() => { throw new Error("the internal stream outlived the cut"); })]);
+    expect(result.response.status).toBe(429);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(result.response.headers.has("retry-after")).toBe(false);
+    expect(result.text).toContain("OpenCodex was restarting");
+  } finally { await sent.cleanup(); }
+  // Cut before anything is sent: the retryable shutdown answer.
+  seen.length = 0;
+  const unsent = await leasedRequest(fixture(), true, "messages");
+  try {
+    unsent.lease.cancel(new ServerShutdownError());
+    const result = await unsent.pending;
+    expect(result.response.status).toBe(529);
+    expect(result.response.headers.get("x-should-retry")).toBeNull();
+    expect(seen).toEqual([]);
+  } finally { await unsent.cleanup(); }
+}, 10_000);
+
 // A combo is one turn: what its first target sent counts when a later target is cut.
 function comboConfig(sent: string[], queuedTarget: string[], firstTargetSends: boolean): OcxConfig {
   const failure = () => Response.json({ error: { message: "fixture upstream failure", type: "server_error" } }, { status: 502 });

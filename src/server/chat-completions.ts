@@ -84,7 +84,7 @@ import { createFinalRequestLog, type FinalRequestLog } from "./inference/final-l
 import { clientWireLogOf, clientWireOf } from "./inference/client-wire";
 import { attachAdvisorReasoning } from "./inference/advisor-diagnostics";
 import { directEncodersApply } from "./inference/client-encoder-delivery";
-import { captureNamedChatRow, chatRequestLogTerminal, type ChatRowTerminal, isNativePassthroughSseResponse, responseWithDeferredRequestLog } from "./relay";
+import { chatTerminalRow, chatRequestLogTerminal, type ChatRowTerminal, isNativePassthroughSseResponse, responseWithDeferredRequestLog } from "./relay";
 import { handleResponses } from "./responses";
 import { mayApplyMainHardLockFallback } from "./responses/main-hard-lock-routing";
 import { previewXaiOauthWireModel } from "./responses/core-normalize";
@@ -126,6 +126,8 @@ import { isCanonicalOpenAiForwardProvider } from "../providers/openai-tiers";
 import { CODEX_RESERVE_HELPER_UNSUPPORTED_MESSAGE, isCodexReserveHelperUnsupported } from "../codex/loopback-target";
 import { applyDroidReasoningDefault, droidReasoningDefault, DROID_DEFAULT_EFFORT_HEADER } from "./droid-reasoning-default";
 import { requestWorkload } from "./request-attribution";
+import { dispatchReceiptOf, linkTurnCancellation } from "./lifecycle";
+import { restartCutAnswer } from "./restart-cut-answer";
 
 type Rec = Record<string, unknown>;
 
@@ -607,10 +609,20 @@ async function handleChatCompletionsWithBudget(
   // A named Chat terminal can precede the payload-type terminal awaited by the native reader.
   const projectionSource = new AbortController();
   let namedOutcome: ChatRowTerminal | undefined;
-  const finishNamed = ({ terminalStatus, status }: ChatRowTerminal) => {
-    finalizeNativeLog(status, { terminalStatus, closeReason: "terminal" });
+  const finishRow = ({ terminalStatus, status, originStatus, terminalFacts }: ChatRowTerminal) => {
+    if (originStatus !== undefined) finalLog.noteOriginStatus(originStatus);
+    finalizeNativeLog(status, { terminalStatus, terminalFacts, closeReason: "terminal" });
+  };
+  const finishNamed = (row: ChatRowTerminal) => {
+    finishRow(row);
     projectionSource.abort();
   };
+  // The lease cut is not the caller's signal: read it from here so the buffered answer follows the
+  // turn's receipt instead of a transport 502 (restart-cut-answer.ts).
+  const turnCut = new AbortController();
+  linkTurnCancellation(turnCut, logIds?.turnAdmissionLease);
+  const restartCutOf = () => restartCutAnswer({ callerSignal: req.signal, cutSignal: turnCut.signal,
+    receipt: dispatchReceiptOf(logIds?.turnAdmissionLease), envelope: "openai" });
   const upstream = await handleResponses(internalReq, config, logCtx, {
     clientModelLabel: clientFacingModelLabel(requestedModel),
     openAiSidecarAuth,
@@ -663,12 +675,7 @@ async function handleChatCompletionsWithBudget(
     ...(logIds ? { onFirstOutput: () => recordFirstOutput(logCtx, logIds.start) } : {}),
     onNativePassthroughTerminal: origin => {
       const originStatus = httpStatusForRequestLogTerminal(origin, logCtx);
-      const observedOrigin = origin === "completed" || logCtx.terminalSource === "upstream";
-      const row = chatRequestLogTerminal(logCtx, origin, originStatus);
-      if (observedOrigin && (row.terminalStatus !== origin || row.status !== originStatus)) {
-        finalLog.noteOriginStatus(originStatus);
-      }
-      finalizeNativeLog(row.status, { terminalStatus: row.terminalStatus, closeReason: "terminal" });
+      finishRow(chatRequestLogTerminal(logCtx, origin, originStatus));
     },
     onNativePassthroughCancel: () => {
       if (namedOutcome === undefined || req.signal.aborted) finalizeNativeLog(499, { closeReason: "client_cancel" });
@@ -838,8 +845,8 @@ async function handleChatCompletionsWithBudget(
     const encoding = EncodedPrefixBody.forStream(logCtx, !stream);
     const chatSse = responsesSseToChatCompletionsSse(response.body, requestedModel, {
       translatorBudget, failureVerdictSink, proxyErrorContext: logCtx, encoding,
-      ...(isNativePassthroughSseResponse(upstream) ? { onNamedTerminal: (terminal, status, event) => {
-        namedOutcome = captureNamedChatRow(logCtx, event, terminal, status);
+      ...(isNativePassthroughSseResponse(upstream) ? { onNamedTerminal: event => {
+        namedOutcome = chatTerminalRow(event);
         // Buffered callers can still fail while folding; live callers already have their terminal batch.
         if (stream) finishNamed(namedOutcome);
       } } : {}),
@@ -857,7 +864,7 @@ async function handleChatCompletionsWithBudget(
       });
     }
     const finishCollected = (reply: Response) => {
-      if (namedOutcome) finishNamed(reply.ok || namedOutcome.terminalStatus === "failed" ? namedOutcome
+      if (namedOutcome) finishNamed(reply.ok || failureVerdictSink.verdict ? namedOutcome
         : { terminalStatus: "failed", status: reply.status });
       return reply;
     };
@@ -865,6 +872,8 @@ async function handleChatCompletionsWithBudget(
       const completion = await collectChatCompletion(chatSse, requestedModel, translatorBudget, failureVerdictSink);
       return finishCollected(new Response(JSON.stringify(completion), { status: 200, headers: { "Content-Type": "application/json" } }));
     } catch (err) {
+      const restartCut = restartCutOf();
+      if (restartCut) return finishCollected(restartCut);
       return finishCollected(isChatCompletionsStreamError(err) ? err.toResponse(failureVerdictSink)
         : ownedChatErrorResponse(502, err instanceof Error ? err.message : String(err), "server_error"));
     }
@@ -883,6 +892,9 @@ async function handleChatCompletionsWithBudget(
   try {
     json = await response.json();
   } catch {
+    // A live body the lease tracks errors when the restart cuts it: that is the restart, not a bad body.
+    const restartCut = restartCutOf();
+    if (restartCut) return finishJson(restartCut);
     return finishJson(ownedChatErrorResponse(502, "internal replay returned a non-JSON response", "server_error"));
   }
   const status = (json as Rec)?.status;
