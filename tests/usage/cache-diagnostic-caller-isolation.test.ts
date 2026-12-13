@@ -462,19 +462,19 @@ describe("cache diagnostic authenticated caller isolation", () => {
   const quotaStop = [429, "incomplete", null, "rate_limit_exceeded", 1];
   const policy = [400, "failed", "payload-rejected", "cyber_policy", 1];
   const profiles = [
-    ["output limit", "max_output_tokens", undefined, complete, cutoff, failed],
-    ["content filter", "content_filter", undefined, complete, cutoff, failed],
-    ["policy rejection", "content_filter", "cyber_policy", badCompletion, policy, policy],
-    ["other policy code", "content_filter", "bio_policy", badCompletion, incomplete, failed],
-    ["rate-limited cutoff", "max_output_tokens", "rate_limit_exceeded", badCompletion, quotaStop, quota],
-    ["quota", "insufficient_quota", "insufficient_quota", badCompletion, quotaStop, quota],
-    ["server error", undefined, "server_error", badCompletion, incomplete, failed],
-    ["message-only error", undefined, null, badCompletion, incomplete, failed],
-    ["missing reason", undefined, undefined, complete, incomplete, failed],
-    ["adapter EOF", "adapter_eof", undefined, complete, incomplete, failed],
+    ["output limit", "max_output_tokens", undefined, { code: "output_limit" }, complete, cutoff, failed],
+    ["content filter", "content_filter", undefined, null, complete, cutoff, failed],
+    ["policy rejection", "content_filter", "cyber_policy", null, badCompletion, policy, policy],
+    ["other policy code", "content_filter", "bio_policy", null, badCompletion, incomplete, failed],
+    ["rate-limited cutoff", "max_output_tokens", "rate_limit_exceeded", null, badCompletion, quotaStop, quota],
+    ["quota", "insufficient_quota", "insufficient_quota", null, badCompletion, quotaStop, quota],
+    ["server error", undefined, "server_error", null, badCompletion, incomplete, failed],
+    ["message-only error", undefined, null, null, badCompletion, incomplete, failed],
+    ["missing reason", undefined, undefined, null, complete, incomplete, failed],
+    ["adapter EOF", "adapter_eof", undefined, { code: "adapter_eof" }, complete, incomplete, failed],
   ] as const;
   for (const [index, kind] of (["completed", "incomplete", "failed"] as const).entries()) {
-    test.each(profiles)(`typed and name-only response.${kind} agree for %s`, async (_label, reason, code, ...expected) => {
+    test.each(profiles)(`typed and name-only response.${kind} agree for %s`, async (_label, reason, code, detail, ...expected) => {
       const response = { status: kind, output: [], usage: completed.response.usage,
         ...(reason && { incomplete_details: { reason } }),
         ...(code !== undefined && { error: { ...(code && { code }), message: "Try again later" } }) };
@@ -497,14 +497,14 @@ describe("cache diagnostic authenticated caller isolation", () => {
             await reply.arrayBuffer();
             const rows = rowsFor(reply); expect(rows).toHaveLength(1);
             const row = rows[0]!;
-            outcomes.push([row.status, row.terminalStatus, row.failureCause ?? null, row.errorCode ?? null, failureCount() - before, row.upstreamRequestId ?? null]);
+            outcomes.push([row.status, row.terminalStatus, row.failureCause ?? null, row.errorCode ?? null, failureCount() - before, row.upstreamRequestId ?? null, row.failureDetail ?? null]);
             if (row.status >= 400) {
               const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${row.requestId} .* final=${row.status}(?: |$)`);
               expectedFailedTurns.push(warning);
               expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
             }
           }
-          const expectedRow = [...expected[index], expected[index][0] === 200 ? null : providerRequestId];
+          const expectedRow = [...expected[index], expected[index][0] === 200 ? null : providerRequestId, detail];
           expect(outcomes).toEqual([expectedRow, expectedRow]);
         }
       } finally { setRelayPlatformForTests(undefined); }
@@ -512,15 +512,22 @@ describe("cache diagnostic authenticated caller isolation", () => {
   }
 
   const neutralRateLimit = { response: { status: "failed", error: { code: "rate_limit_exceeded", message: "Try again later" }, usage: completed.response.usage } };
+  const messageLessServerFailure = { response: { status: "failed", error: { code: "server_error" } } };
+  const laterEof = { type: "response.incomplete", response: { status: "incomplete", incomplete_details: { reason: "adapter_eof" } } };
   test.each([
-    ["response.failed", neutralRateLimit, "failed", 429, completed, 200],
+    ["response.failed", neutralRateLimit, "failed", 429, completed, 200, undefined],
     ["response.failed", { response: { status: "failed", error: { code: "server_error", message: "Try again later" } } }, "failed", 502,
-      { type: "response.failed", response: { status: "failed", error: { code: "insufficient_quota", message: "Try again later" } } }, 429],
+      { type: "response.failed", response: { status: "failed", error: { code: "insufficient_quota", message: "Try again later" } } }, 429, undefined],
     ["response.failed", neutralRateLimit, "failed", 429,
-      { type: "response.failed", response: { status: "failed", error: { code: "invalid_api_key", message: "Try again later" } } }, 401],
-    ["response.incomplete", { response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } }, "incomplete", 200, completed, 200],
-    ["response.incomplete", { response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } }, "incomplete", 200, null, 200],
-  ] as const)("eager Chat keeps the first named %s ahead of the native terminal or EOF", async (name, payload, terminalStatus, status, later, originStatus) => {
+      { type: "response.failed", response: { status: "failed", error: { code: "invalid_api_key", message: "Try again later" } } }, 401, undefined],
+    ["response.failed", messageLessServerFailure, "failed", 502, laterEof, 502, undefined],
+    ["response.failed", messageLessServerFailure, "failed", 502,
+      { type: "response.incomplete", response: { status: "incomplete", incomplete_details: { reason: "adapter_eof", message: "Provider connect timeout after 43ms" } } }, 502, undefined],
+    ["response.failed", { response: { status: "failed", error: { code: "rate_limit_exceeded", message: "Provider connect timeout after 17ms" } } },
+      "failed", 429, laterEof, 502, { code: "connect_timeout", value: 17 }],
+    ["response.incomplete", { response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } }, "incomplete", 200, completed, 200, { code: "output_limit" }],
+    ["response.incomplete", { response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } }, "incomplete", 200, null, 200, { code: "output_limit" }],
+  ] as const)("eager Chat keeps the first named %s ahead of the native terminal or EOF", async (name, payload, terminalStatus, status, later, originStatus, detail) => {
     const before = failureCount();
     const chunk = event({ type: "response.output_text.delta", delta: "partial" }) + `event: ${name}\ndata: ${JSON.stringify(payload)}\n\n` + (later ? event(later) : "");
     const cfg = config(() => new Response(chunk, { headers: streamHeaders }));
@@ -545,6 +552,7 @@ describe("cache diagnostic authenticated caller isolation", () => {
         expect(row.failureCause).toBe(status === 502 ? "upstream-fault" : "rate-limit");
       } else expect(wire).toContain('"finish_reason":"length"');
       expect(failureCount() - before).toBe(originStatus >= 400 ? 1 : 0);
+      expect(row.failureDetail).toEqual(detail);
     } finally { setRelayPlatformForTests(undefined); }
   });
 

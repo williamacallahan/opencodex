@@ -1468,7 +1468,7 @@ export function recordKeyWireAttemptUsage(logCtx: RequestLogContext, usage: OcxU
 }
 
 /** An outer projection can describe a different terminal than the physical attempt. */
-export type RequestLogTerminalFacts = Pick<RequestLogContext, "terminalHttpStatus" | "terminalIncompleteReason" | "terminalErrorCode" | "causeHint" | "upstreamErrorCode" | "upstreamErrorType" | "errorCode">;
+export type RequestLogTerminalFacts = Pick<RequestLogContext, "terminalHttpStatus" | "terminalIncompleteReason" | "terminalErrorCode" | "causeHint" | "upstreamErrorCode" | "upstreamErrorType" | "errorCode" | "failureDetail">;
 export type FinalRequestLogMeta = Pick<RequestLogEntry, "terminalStatus" | "closeReason"> & { terminalFacts?: RequestLogTerminalFacts };
 const finalRequestLogInterceptors = new WeakMap<RequestLogContext, (status: number, meta?: FinalRequestLogMeta) => void>();
 
@@ -1721,7 +1721,7 @@ function writeFinalRequestLog(
     ...(errorCode ? { errorCode } : {}),
     ...(meta?.terminalStatus ? { terminalStatus: meta.terminalStatus } : {}),
     ...(closeReason ? { closeReason } : {}),
-    ...(logCtx.upstreamError && !upstreamErrorIsLocal(logCtx) ? { upstreamError: logCtx.upstreamError } : {}), ...(logCtx.failureDetail ? { failureDetail: logCtx.failureDetail } : {}),
+    ...(logCtx.upstreamError && !upstreamErrorIsLocal(logCtx) ? { upstreamError: logCtx.upstreamError } : {}), ...(terminalFacts.failureDetail ? { failureDetail: terminalFacts.failureDetail } : {}),
     ...(logCtx.upstreamCondition ? { upstreamCondition: logCtx.upstreamCondition } : {}),
     ...upstreamDiagnosticLogFields(diagnostics),
     usageStatus,
@@ -1746,7 +1746,7 @@ function writeFinalRequestLog(
     ...(claudeCompatibility ? { claudeCompatibility } : {}),
     ...(protocolTrace ? { protocolTrace } : {}),
     ...attribution,
-  }));
+  }, reserved));
   // A retry's failed sends were also billed prompts but could never hit the cache: the rate reads the
   // attempt that answered, not the sum.
   const answering = (attempts?.length ?? 0) > 1 || isCombo ? logCtx.attempts?.filter(attempt => attempt.status < 400 && attempt.usage).at(-1) : undefined;

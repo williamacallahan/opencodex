@@ -20,6 +20,7 @@ import { ServerShutdownError } from "../lib/abort";
 import { isTranslatorBudgetExceededError } from "../lib/translator-budget";
 import { carryReplayRefusal, isReplayRefusalResponse } from "../lib/upstream-retry";
 import { isUsageDebugEnabled } from "../usage/debug";
+import { failureDetailFor } from "../usage/error-detail";
 import {
   addRequestLog,
   addFinalRequestLog,
@@ -823,7 +824,9 @@ export function chatTerminalRow(event: UpstreamErrorPayload): ChatRowTerminal {
   const terminalStatus = origin === "completed" && !confirmedResponsesEvent(event) ? "failed" : origin ?? "failed";
   const status = httpStatusForRequestLogTerminal(terminalStatus, terminalFacts);
   // Retain the verdict, not the provider's message or text from a later frame.
-  if (status >= 400) terminalFacts.errorCode = requestLogErrorCode(status, upstreamErrorDetailForLog(event)?.text, terminalFacts.terminalErrorCode);
+  const error = upstreamErrorDetailForLog(event);
+  if (error) terminalFacts.failureDetail = failureDetailFor({ failureDetail: error.detail, upstreamError: error.text });
+  if (status >= 400) terminalFacts.errorCode = requestLogErrorCode(status, error?.text, terminalFacts.terminalErrorCode);
   return { terminalStatus, terminalFacts, status,
     ...(origin && origin !== terminalStatus ? { originStatus: httpStatusForRequestLogTerminal(origin, terminalFacts) } : {}) };
 }

@@ -47,7 +47,8 @@ through the disk reader. A row keeps:
   context; `incompleteReasonDetail` maps the known `incomplete_details.reason` values (`max_output_tokens`,
   `upstream_stall_timeout`, `adapter_eof`), and an unknown reason stays on the context only. A relayed error
   that exactly matches one of the proxy's own timeout or client-close sentences (`PROXY_SENTENCES`) becomes
-  its code with the parsed number, bounded to seven digits. `boundedFailureDetail` validates every append,
+  its code with the parsed number, bounded to seven digits. A Chat row takes this detail from the first terminal it honors.
+  If that terminal has no detail, neither a later incomplete reason nor later timeout text fills it in. `boundedFailureDetail` validates every append,
   read and hydration; free text (a row from an earlier build or an edited one) is dropped. The dashboard
   renders the code through `failureDetailLabel` in `gui/src/pages/logs-failure-summary.ts` and the
   `logs.failureDetail.*` catalog keys in every locale.
