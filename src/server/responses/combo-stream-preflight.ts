@@ -759,12 +759,12 @@ export async function preflightComboStreamResponse(
         // The native relay still owns post-header transport failures. Preserve
         // the bounded prefix and the errored reader; cancelling it here would
         // erase the failure before either client relay or inspection sees it.
-        const replay = replay(buffered);
+        const replayedResponse = replay(buffered);
         if (outputCommitted || terminalStatus !== undefined || retryableTerminalPayload) {
-          return { kind: "accepted", response: replay };
+          return { kind: "accepted", response: replayedResponse };
         }
         const stage = observedResponsesStage({ outputCommitted, terminalStatus, responseCreated });
-        return { kind: "read-error", response: replay, error, stage };
+        return { kind: "read-error", response: replayedResponse, error, stage };
       }
       if (next.done) {
         inspector.finish();
@@ -838,9 +838,9 @@ export async function preflightComboStreamResponse(
       if (next.done || terminalStatus !== undefined || outputCommitted
         || bufferedBytes >= COMBO_STREAM_PREFLIGHT_MAX_BYTES
         || buffered.length >= COMBO_STREAM_PREFLIGHT_MAX_CHUNKS) {
-        const replay = replay(buffered);
+        const replayedResponse = replay(buffered);
         if (semanticCommit !== undefined) nativeEvidence?.commit(semanticCommit);
-        return { kind: "accepted", response: replay };
+        return { kind: "accepted", response: replayedResponse };
       }
     }
   } finally {
