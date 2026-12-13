@@ -1,6 +1,8 @@
 /** Keep removal behind producer settlement and actual handle release, not a caller timeout. */
 export function createTestSandboxCleanup(options: {
   drainProducers(): Promise<void>;
+  /** False while a quota write can still land in the root: removal is then skipped, like an unsettled producer. */
+  quotaPersistenceSettled?(): Promise<boolean>;
   waitForReaps(): Promise<void>;
   hasPendingReaps(): boolean;
   remove(): void;
@@ -24,6 +26,9 @@ export function createTestSandboxCleanup(options: {
         running = true;
         try {
           await options.drainProducers();
+          if (options.quotaPersistenceSettled && !await options.quotaPersistenceSettled()) {
+            throw new Error("[test] quota persistence had not settled before final cleanup; keeping the sandbox root");
+          }
           await options.waitForReaps();
           drained = true;
           if (!options.hasPendingReaps()) remove();

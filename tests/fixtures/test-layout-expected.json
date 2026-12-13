@@ -315,6 +315,7 @@
   "quota-fixture-settlement.test.ts": "codex-integration",
   "codex-usage-fetch-guard.test.ts": "codex-integration",
   "pool-retry-harness-guard.test.ts": "codex-integration",
+  "sandbox-quota-barrier.test.ts": "codex-integration",
   "link-relay-bound-transport.test.ts": "clients", "link-peer-compatibility.test.ts": "clients", "pnpm-command-isolation.test.ts": "update",
   "dsh-login.test.ts": "oauth",
   "dsh-account.test.ts": "providers",

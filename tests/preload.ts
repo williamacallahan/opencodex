@@ -165,6 +165,8 @@ const cleanup = createTestSandboxCleanup({
     await flushNativeMainStartupReleases();
     await flushConfigDirHardeningForTests();
   },
+  // Loaded here, at cleanup, so a file that never touched quota does not initialize its graph for this.
+  quotaPersistenceSettled: async () => (await import("./helpers/sandbox-quota-barrier")).quotaPersistenceSettledForSandbox(),
   waitForReaps: () => flushWindowsSecretAclReapsBeforeRemoval(isolated.root),
   hasPendingReaps: () => windowsSecretAclReapPendingAtOrBelow(isolated.root),
   remove: () => isolated.cleanup(),
