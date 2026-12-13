@@ -7,9 +7,11 @@ function harness(memory?: () => { rss: number; heapUsed: number }) {
   let intervalMs = 0;
   let cancelled = false;
   const lines: string[] = [];
+  const info: string[] = [];
   const stop = startEventLoopStallMonitor({
     now: () => clock,
     log: line => lines.push(line),
+    info: line => info.push(line),
     ...(memory ? { memory } : {}),
     schedule: (callback, ms) => {
       tick = callback;
@@ -18,7 +20,7 @@ function harness(memory?: () => { rss: number; heapUsed: number }) {
     },
   });
   return {
-    lines, stop, intervalMs: () => intervalMs, cancelled: () => cancelled,
+    lines, info, stop, intervalMs: () => intervalMs, cancelled: () => cancelled,
     advanceAndTick(ms: number) { clock += ms; tick?.(); },
   };
 }
@@ -50,6 +52,21 @@ describe("event loop stall monitor", () => {
     monitor.advanceAndTick(6_500);
     monitor.advanceAndTick(1_000);
     expect(monitor.lines).toHaveLength(1);
+  });
+
+  test("only ticks strictly over 50 ms late emit a clock pair, including warning-level stalls", () => {
+    const monitor = harness();
+    monitor.advanceAndTick(1_050);
+    expect(monitor.info).toEqual([]);
+    monitor.advanceAndTick(1_050.25);
+    expect(monitor.lines).toEqual([]);
+    monitor.advanceAndTick(2_000);
+    expect(monitor.info).toHaveLength(2);
+    expect(monitor.info[0]).toMatch(/^\[opencodex\] level=info event=event_loop\.late_tick pid=\d+ due_mono_ms=2050 actual_mono_ms=2100\.25 late_ms=50\.25 wall_ms=\d{13} wall_bracket_end_mono_ms=2100\.25$/);
+    expect(monitor.info[1]).toContain("due_mono_ms=3100.25 actual_mono_ms=4100.25 late_ms=1000 ");
+    expect(monitor.lines).toHaveLength(1);
+    expect(monitor.lines[0]).toContain("level=warn event=event_loop.stall stall_ms=1000 ");
+    monitor.stop();
   });
 
   test("stop cancels the timer", () => {

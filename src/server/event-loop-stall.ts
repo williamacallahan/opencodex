@@ -14,6 +14,7 @@ const BYTES_PER_MB = 1024 * 1024;
 type EventLoopStallOptions = {
   now?: () => number;
   log?: (line: string) => void;
+  info?: (line: string) => void;
   /** Reads process memory; may throw (for example when the process is out of file descriptors). */
   memory?: () => { rss: number; heapUsed: number };
   /** Arms the repeating tick and returns its canceller. */
@@ -39,6 +40,13 @@ export function startEventLoopStallMonitor(options?: EventLoopStallOptions): () 
     lastTickAt = tickAt;
     const stalled = stallMs >= STALL_THRESHOLD_MS;
     recordEventLoopTick(Math.max(0, stallMs), stalled);
+    // Each qualifying callback is >1,050 ms after the preceding callback: no log limiter or dropped ticks.
+    if (stallMs > 50) {
+      // Date.now() was read between these two monotonic readings, even if this thread was preempted.
+      const wallMs = Date.now();
+      const wallBracketEnd = now();
+      (options?.info ?? console.info)(`[opencodex] level=info event=event_loop.late_tick pid=${process.pid} due_mono_ms=${tickAt - stallMs} actual_mono_ms=${tickAt} late_ms=${stallMs} wall_ms=${wallMs} wall_bracket_end_mono_ms=${wallBracketEnd}`);
+    }
     if (!stalled) return;
     // The sample is best effort: the stall line is the evidence, so it prints even when memory cannot be read.
     let memoryFields = "memory=unavailable";
