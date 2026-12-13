@@ -224,7 +224,9 @@ test("adoption enumerates every stored scope for a row key", () => inHome(home =
   const db = new Database(join(home, names[0]!));
   const row = db.query("SELECT row_key, account_id, fence, created_at, last_used_at FROM threads LIMIT 1").get() as { row_key: string; account_id: string; fence: string; created_at: number; last_used_at: number };
   const insert = db.query("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?)");
+  db.exec("BEGIN");
   for (let i = 0; i < 80; i++) insert.run(row.row_key, `model-detour:shared:model-${i}`, row.account_id, row.fence, row.created_at, row.last_used_at - i - 1);
+  db.exec("COMMIT");
   db.close();
   const scopes = matrix(home, "scopes").scopes;
   expect(scopes).toHaveLength(81);
