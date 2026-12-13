@@ -1,7 +1,8 @@
 import { OutboundPrefixExchange, type OutboundPrefixContext } from "../../usage/outbound-prefix";
 import type { NativeResponseControl } from "./native-response-control";
 import { BEFORE_DISPATCH_COMMIT, captureBeforeDispatchCommits, ownsDispatchReceipt, physicalAdmission, PHYSICAL_DISPATCH, PHYSICAL_DISPATCH_OBSERVATION, settlePhysicalDispatch, PROVIDER_HEADER_DEADLINE as HEADER_DEADLINE, type ProviderHeaderDeadline as HeaderDeadline } from "../../lib/provider-admission-wait";
-import { isCodexWsUpstreamResponse, type CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
+import { isCodexWsUpstreamResponse } from "./codex-ws-response-evidence";
+import type { CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
 import type { Server } from "bun";
 import {
   codexWsUpstreamFetch,

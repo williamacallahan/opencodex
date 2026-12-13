@@ -243,12 +243,20 @@ describe("Responses fetch-helper import boundary", () => {
       // Import-free in-memory API-key cooldown registry.
       "../../providers/api-key-cooldowns",
       "../../providers/request-pacing",
+      // Import-free wire-prefix hashing at physical dispatch, after pacing and adapter rewrites.
+      "../../usage/outbound-prefix",
       // Turn-state handle redemption at the send (src/server/turn-state-handles.ts); node: built-ins only.
       "../turn-state-handles",
+      // Runtime-import-free response marker distinguishes a WebSocket send from its HTTP fallback.
+      "./codex-ws-response-evidence",
       // Opt-in request-body codec at the final send (#7247); runtime imports are node: built-ins only.
       "./request-compression",
       "./ws-upstream",
     ]);
+  });
+
+  test.each(["../../usage/outbound-prefix.ts", "./codex-ws-response-evidence.ts"])("%s has no runtime dependencies", path => {
+    expect(expectRuntimeImportBoundary(readFileSync(resolve(dirname(helperPath), path), "utf8"))).toEqual([]);
   });
 
   test("the guard recognizes runtime edges and ignores type-only imports", () => {
