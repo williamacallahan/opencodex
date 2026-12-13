@@ -13,8 +13,9 @@ afterEach(() => resetLifecycleDrainStateForTests());
 const run = createAdmittedHttpTurn(() => undefined, () => new Response("busy", { status: 503 }));
 const policy = {} as never;
 const request = (path: string) => new Request(`http://localhost${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+/** The route names its own envelope, as the dispatcher does for every /v1/messages spelling. */
 const answer = async (path: string, work: (lease: ActiveTurnLease) => Promise<Response>) => {
-  const response = await run(request(path), policy, work);
+  const response = await run(request(path), policy, work, undefined, { envelope: path.includes("/messages") ? "anthropic" : "openai" });
   return { response, text: await response.text() };
 };
 
@@ -50,4 +51,13 @@ test("a restart thrown before any send is the retryable shutdown answer", async 
 test("an unrelated exception is rethrown unchanged for the server's 500", async () => {
   const failure = new Error("fixture defect");
   await expect(run(request("/v1/responses"), policy, async () => { throw failure; })).rejects.toBe(failure);
+});
+
+test("an unrelated exception thrown after a real cut is still rethrown for the server's 500", async () => {
+  const failure = new Error("fixture defect after the cut");
+  await expect(run(request("/v1/responses"), policy, async lease => {
+    lease.dispatchReceipt.commit();
+    lease.cancel(new ServerShutdownError());
+    throw failure;
+  })).rejects.toBe(failure);
 });

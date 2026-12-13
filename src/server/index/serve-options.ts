@@ -155,7 +155,7 @@ import {
   EXTERNAL_CALL_PREFIX,
   type LiveCallBindings,
 } from "../live-call-bindings";
-import { clearableDeadline } from "../../lib/abort";
+import { clearableDeadline, ServerShutdownError } from "../../lib/abort";
 import { handleSearch } from "../search";
 import { handleContextHistory } from "../context-history";
 import {
@@ -1514,6 +1514,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             if (archiveError) return withRequestLogId(
               withCors(responseWithDeferredRequestLog(archiveError, requestId, start, logCtx), req, policy), requestId,
             );
+            if (error instanceof ServerShutdownError) throw error; // the admitted-turn wrapper answers it and writes its one row
             // A bounded upstream body can fail before handleResponses returns a client response.
             // Finalize before rethrow so accounting observes the physical send while the caller
             // retains the existing reset/rejection instead of receiving a synthesized response.
@@ -1560,7 +1561,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           await handleClaudeCountTokens(messagesReq, messagesConfig, policy, { claudeIntercept: ingress === "claude-intercept", hybridMessages: hybridMessagesPath, strictMessages: strictMessagesPath, admission, turnAdmissionLease, ...requestMetricsLogContext }),
           req,
           policy,
-        ); }, { requestId, start, logCtx });
+        ); }, { requestId, start, logCtx }, { envelope: "anthropic" });
       }
 
       if (messagesPath === "/v1/messages" && req.method === "POST") {
@@ -1606,7 +1607,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           }),
           req,
           policy,
-        )), { requestId, start, logCtx, onLogged: () => { ownsRequestLog = true; } }, { deferSessionLane: hybridMessagesPath });
+        )), { requestId, start, logCtx, onLogged: () => { ownsRequestLog = true; } }, { deferSessionLane: hybridMessagesPath, envelope: "anthropic" });
         return ownsRequestLog && !strictMessagesRequest ? withMessagesRequestLogId(response, requestId) : response;
       }
 

@@ -23,8 +23,6 @@ export function ownsDispatchReceipt(provider?: object): boolean {
  */
 export interface TurnDispatchReceipt {
   readonly mayHaveSent: boolean;
-  /** The turn's recorded cut, if any. Reading it never commits the receipt. */
-  readonly cut: { readonly reason: unknown } | undefined;
   /**
    * Called synchronously beside the operation that can hand bytes to an executor. A cancelled turn
    * throws its recorded reason and sends nothing, even when an earlier send already committed.
@@ -36,7 +34,6 @@ export function createTurnDispatchReceipt(cancellation: () => { reason: unknown 
   let sent = false;
   return {
     get mayHaveSent() { return sent; },
-    get cut() { return cancellation(); },
     commit() {
       const cut = cancellation();
       if (cut) throw cut.reason;

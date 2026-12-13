@@ -10,15 +10,17 @@ export function providerEgressRefusalResponse(error: unknown): Response | undefi
 import { withCors, type RequestPolicyView } from "./auth-cors";
 import { runAdmittedBodyWork } from "./inbound-body-admission";
 import { tryAdmitTurn, type ActiveTurnLease } from "./lifecycle";
-import { addFinalRequestLog } from "./request-log";
+import { addFinalRequestLog, hasFinalRequestLog } from "./request-log";
 import { sessionLaneIdFromRequest } from "./request-log-conversation";
 import { admitHttpWorkflowTurn, workflowDecisionRefusalResponse, type WorkflowRefusalLog } from "./workflow-refusal";
-import { thrownRestartCutAnswer } from "./restart-cut-answer";
+import { thrownRestartCutAnswer, type RestartCutEnvelope } from "./restart-cut-answer";
 
 export interface AdmittedHttpTurnOptions {
   /** Hybrid Messages determines its conversation lane only after reading the model. */
   deferSessionLane?: boolean;
   mapRefusal?: (response: Response) => Response;
+  /** The error envelope the matched route speaks, for a forced restart that escapes it. Default OpenAI-shaped. */
+  envelope?: RestartCutEnvelope;
   onAdmissionError?: (error: unknown) => Response;
 }
 
@@ -73,9 +75,10 @@ export function createAdmittedHttpTurn(
       // The backstop for any route: a forced restart that surfaces as a thrown value is the turn's receipt
       // answer in the route's envelope, never an unhandled 500. Unrelated errors fall through unchanged.
       const restartCut = thrownRestartCutAnswer({ error, receipt: lease.dispatchReceipt, callerSignal: req.signal,
-        envelope: new URL(req.url).pathname.startsWith("/v1/messages") ? "anthropic" : "openai" });
+        envelope: options?.envelope ?? "openai" });
       if (restartCut) {
-        if (refusalLog) {
+        // This wrapper owns the row for a restart that escaped; a route that already wrote one keeps it.
+        if (refusalLog && !hasFinalRequestLog(refusalLog.logCtx)) {
           addFinalRequestLog(refusalLog.requestId, refusalLog.start, refusalLog.logCtx, restartCut.status);
           refusalLog.onLogged?.();
         }

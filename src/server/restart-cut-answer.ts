@@ -43,9 +43,7 @@ export function thrownRestartCutAnswer(input: {
   callerSignal?: AbortSignal;
   envelope: RestartCutEnvelope;
 }): Response | undefined {
-  const recorded = input.receipt.cut;
-  const reason = input.error instanceof ServerShutdownError ? input.error
-    : recorded !== undefined && input.error === recorded.reason ? recorded.reason : undefined;
-  if (!(reason instanceof ServerShutdownError)) return undefined;
-  return restartCutAnswer({ callerSignal: input.callerSignal, cutSignal: AbortSignal.abort(reason), receipt: input.receipt, envelope: input.envelope });
+  // The lease records the very exception it cuts with, so a thrown cut reason is a ServerShutdownError too.
+  if (!(input.error instanceof ServerShutdownError)) return undefined;
+  return restartCutAnswer({ callerSignal: input.callerSignal, cutSignal: AbortSignal.abort(input.error), receipt: input.receipt, envelope: input.envelope });
 }
