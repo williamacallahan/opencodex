@@ -70,9 +70,13 @@ export function carryProxyIncompleteContext<T extends object>(source: object, ta
  * paused turn is neither replayed on another target nor read as a zero-output token limit.
  */
 const pausedTurns = new WeakSet<object>();
-export function rememberPausedTurn(context: object): void { pausedTurns.add(context); }
+function pauseOwner(context: object): object {
+  const attempt = "activeAttempt" in context ? context.activeAttempt : undefined;
+  return attempt !== null && typeof attempt === "object" ? attempt : context;
+}
+export function rememberPausedTurn(context: object): void { pausedTurns.add(pauseOwner(context)); }
 export function isPausedTurn(context: object | undefined): boolean {
-  return context !== undefined && pausedTurns.has(context);
+  return context !== undefined && pausedTurns.has(pauseOwner(context));
 }
 const CODE_MESSAGES: ReadonlyMap<string, string> = new Map([
   ["context_length_exceeded", CLIENT_ERROR_CONTRACTS.context_overflow],

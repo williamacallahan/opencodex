@@ -1,4 +1,5 @@
-import { confirmedResponsesEvent, type PrefixObservation } from "../usage/outbound-prefix";
+import { confirmedResponsesEvent } from "../responses/completion";
+import type { PrefixObservation } from "../usage/outbound-prefix";
 /**
  * Hosted-web-search bridge for the KEY-auth Responses passthrough (#3761).
  *
@@ -672,7 +673,10 @@ class BridgeStreamState {
     if (payload.type === "response.completed"
       || payload.type === "response.incomplete"
       || payload.type === "response.failed") {
-      if (onOriginCompleted && confirmedResponsesEvent(payload)) onOriginCompleted();
+      if (onOriginCompleted && payload.type === "response.completed") {
+        if (confirmedResponsesEvent(payload)) onOriginCompleted();
+        else onOriginCompleted.veto?.();
+      }
       this.terminalPayload = payload;
       return [];
     }

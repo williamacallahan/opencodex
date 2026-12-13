@@ -6,6 +6,8 @@ import { responsesJsonToChatCompletion, collectChatCompletion, responsesSseToCha
 import { jsonCompletionSse } from "../../src/server/chat-native-sse";
 import { getRequestLogEntries } from "../../src/server/request-log";
 import { readUsageEntries } from "../../src/usage/log";
+import { snapshotRuntimeTelemetryCounters } from "../../src/lib/runtime-telemetry-store";
+import { captureConsole } from "../helpers/captured-console";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 
 let upstream: ReturnType<typeof Bun.serve> | undefined;
@@ -47,18 +49,35 @@ async function streamFixture(output: unknown[], status = "completed", cancel = f
     authMode: "key", apiKey: "fixture-key", allowPrivateNetwork: true, models: ["model"],
   } } };
   takeSpendHome();
+  const upstreamFailures = () => snapshotRuntimeTelemetryCounters().upstreamFailures.reduce((sum, row) => sum + row.count, 0);
+  const incompleteLog = status === "incomplete" ? captureConsole(["info", "warn"]) : undefined;
+  const beforeFailures = incompleteLog ? upstreamFailures() : undefined;
   const response = await handleChatCompletions(new Request("http://localhost/v1/chat/completions", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ model: "fixture/model", stream: !delivery.jsonFinish, messages: [{ role: "user", content: "fixture" }],
       tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object" } } }] }),
-  }), config, { model: "", provider: "" }, { requestId, start: Date.now() });
+  }), config, { model: "", provider: "" }, { requestId, start: Date.now() }).finally(() => incompleteLog?.restore());
   const assertSingleFinal = () => {
     const rows = getRequestLogEntries().filter(entry => entry.requestId === requestId);
     expect(rows).toHaveLength(1);
     expect(rows[0]?.status).toBe(delivery.error ? 502 : 200);
+    if (status === "completed" && delivery.error) expect(rows[0]?.attempts?.at(-1)?.status).toBe(200);
     const persisted = readUsageEntries().filter(entry => entry.requestId === requestId);
     expect(persisted).toHaveLength(1);
     expect(persisted[0]?.status).toBe(delivery.error ? 502 : 200);
+    if (incompleteLog) {
+      expect(incompleteLog.lines("info")).toEqual([expect.stringMatching(/^\[opencodex\] level=info event=prompt_cache\.outcome .* succeeded=false /)]);
+      expect(rows[0]?.usage).toMatchObject({ inputTokens: 11, outputTokens: 7 });
+      if (delivery.error) {
+        expect(incompleteLog.lines("warn")).toEqual([expect.stringContaining("level=warn upstream failure ")]);
+        expect(upstreamFailures()).toBe(beforeFailures! + 1);
+      } else {
+        expect(rows[0]?.terminalStatus).toBe("incomplete");
+        expect(persisted[0]?.terminalStatus).toBe("incomplete");
+        expect(incompleteLog.lines("warn")).toEqual([]);
+        expect(upstreamFailures()).toBe(beforeFailures);
+      }
+    }
   };
   if (delivery.error) {
     expect(response.status).toBe(502);
@@ -170,6 +189,36 @@ test.each([undefined, "max_messages", "steered", "adapter_eof"])("JSON projectio
   } catch (error) {
     expect(isChatCompletionsStreamError(error)).toBe(true);
     expect(error).toMatchObject({ status: 502, type: "upstream_error", code: "upstream_incomplete" });
+  }
+});
+
+test("the buffered Chat collector returns on its named terminal and cancels a held-open source", async () => {
+  const encoder = new TextEncoder(), budget = createTranslatorBudget();
+  const cancelled = Promise.withResolvers<void>();
+  let source!: ReadableStreamDefaultController<Uint8Array>;
+  const provider = new ReadableStream<Uint8Array>({ start(c) {
+    source = c; c.enqueue(encoder.encode('data: {"type":"response.output_text.delta","delta":"answer"}\n\n'
+      + 'event: response.completed\ndata: {"type":"response.output_text.delta","response":{"status":"completed","usage":{"input_tokens":11,"output_tokens":7}}}\n\n'));
+  }, cancel() { cancelled.resolve(); } });
+  const reader = responsesSseToChatCompletionsSse(provider, "model", { translatorBudget: budget }).getReader();
+  let deliveredDone = false;
+  const extraRead = Promise.withResolvers<void>();
+  const chat = new ReadableStream<Uint8Array>({ async pull(c) {
+    if (deliveredDone) extraRead.resolve();
+    const part = await reader.read();
+    if (part.done) c.close();
+    else { deliveredDone = new TextDecoder().decode(part.value).includes("data: [DONE]"); c.enqueue(part.value); }
+  }, cancel(reason) { return reader.cancel(reason); } }, { highWaterMark: 0 });
+  const collected = collectChatCompletion(chat, "model", budget);
+  try {
+    const first = await Promise.race([collected.then(() => "completion"), extraRead.promise.then(() => "read past DONE")]);
+    expect(first).toBe("completion");
+    expect(await collected).toMatchObject({ choices: [{ finish_reason: "stop", message: { content: "answer" } }],
+      usage: { prompt_tokens: 11, completion_tokens: 7 } });
+    await cancelled.promise;
+  } finally {
+    try { source.close(); } catch { /* already cancelled */ }
+    await collected.catch(() => {}); reader.releaseLock(); budget.dispose();
   }
 });
 

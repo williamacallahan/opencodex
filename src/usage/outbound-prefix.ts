@@ -277,18 +277,6 @@ export function upstreamPrefixTerminal(attempt: object | undefined): PrefixObser
   return receipt?.generation ? observation(receipt) : undefined;
 }
 
-export function confirmedResponsesJson(payload: unknown): boolean {
-  return !!payload && typeof payload === "object" && "status" in payload && payload.status === "completed"
-    && "output" in payload && Array.isArray(payload.output) && !("error" in payload && payload.error);
-}
-export function confirmedResponsesEvent(payload: unknown): boolean {
-  if (!payload || typeof payload !== "object" || !("type" in payload) || payload.type !== "response.completed") return false;
-  if (!("response" in payload)) return true;
-  const response = payload.response;
-  return !!response && typeof response === "object" && !("error" in response && response.error)
-    && (!("status" in response) || response.status === "completed");
-}
-
 /** One consumer of rendered bytes. Only the current outer reader can acknowledge client success. */
 export interface PrefixBodyReader {
   pending: boolean;
@@ -381,6 +369,8 @@ export class OutboundPrefixDelivery {
     this.waiting = undefined;
   }
 
+  get rejected(): boolean { return this.delivered === false; }
+
   settle(sent: Receipt): OutboundPrefixResult | Promise<OutboundPrefixResult> {
     if (this.delivered !== undefined || !sent.generation || !sent.upstreamCompleted) {
       return settleReceipt(sent, this.delivered === true);
@@ -397,7 +387,7 @@ export class OutboundPrefixDelivery {
 }
 
 /** The encoder identifies the successful final frame; the outer response reader acknowledges it.
- * Buffered projections publish atomically and use EOF instead. No frame is copied or reparsed. */
+ * A prebuilt body can instead identify the last byte of its validated output. No frame is reparsed. */
 export class EncodedPrefixBody {
   static forStream(context: OutboundPrefixContext & { outboundPrefixDelivery?: OutboundPrefixDelivery }, materialized: boolean) {
     if (!context.outboundPrefixTranscript) return undefined;
@@ -405,6 +395,23 @@ export class EncodedPrefixBody {
     return delivery.encode(materialized, context.activeAttempt);
   }
   readonly terminal = new WeakSet<Uint8Array>();
+  #remaining?: number;
+
+  // The Blob both supplies the final response bytes and gives their exact UTF-8 length. A
+  // reader that takes the last byte and cancels instead of asking for EOF still took the terminal.
+  body(text: string): Blob {
+    const body = new Blob([text]);
+    this.#remaining = body.size;
+    return body;
+  }
+
+  tookTerminal(chunk: Uint8Array): boolean {
+    if (this.#remaining === undefined) return this.terminal.has(chunk);
+    this.#remaining -= chunk.byteLength;
+    return chunk.byteLength > 0 && this.#remaining === 0;
+  }
+
+  completeAtEof(): boolean { return this.materialized && (this.#remaining ?? 0) === 0; }
   constructor(readonly reader: PrefixBodyReader, readonly materialized: boolean) {}
 }
 

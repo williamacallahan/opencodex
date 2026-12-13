@@ -28,6 +28,8 @@ import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-con
 const captured = captureConsoleEachTest(["debug", "log", "info", "warn", "error"]);
 const OPERATOR_LINES = [
   /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  // Translated JSON turns print their prefix verdict once the client takes the projected reply.
+  /^\[opencodex\] level=info event=prompt_cache\.prefix /,
   /^\[opencodex\] level=warn upstream failure request=fixture .* status=429 .* cause=rate-limit final=200$/,
   /^\[codex\] native main refresh: ok status=200 code=none$/,
 ];

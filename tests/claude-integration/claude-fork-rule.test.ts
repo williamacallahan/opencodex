@@ -25,6 +25,8 @@ import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-con
 const logs = captureConsoleEachTest(["info", "warn", "error"]);
 const ALLOWED_LOGS = [
   /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+  // Translated JSON turns print their prefix verdict once the client takes the projected reply.
+  /^\[opencodex\] level=info event=prompt_cache\.prefix /,
 ];
 afterEach(() => {
   expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], ALLOWED_LOGS)).toEqual([]);

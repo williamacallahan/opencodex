@@ -1,3 +1,5 @@
+import { providerConfigSeed } from "../../src/providers/derive";
+import { getProviderRegistryEntry } from "../../src/providers/registry";
 import { createServeOptions } from "../../src/server/index/serve-options";
 import { setRelayPlatformForTests } from "../../src/server/responses/passthrough-delivery";
 import { GROK_FORBIDDEN_TOOL_CALL_REASON } from "../../src/server/grok-responses-snapshot-repair";
@@ -13,7 +15,7 @@ import { handleChatCompletions } from "../../src/server/chat-completions";
 import { handleClaudeMessages } from "../../src/server/claude-messages";
 import { handleResponses } from "../../src/server/responses/core";
 import { tryAdmitTurn } from "../../src/server/lifecycle";
-import { getRequestLogEntries, beginRequestAttempt, type RequestLogContext } from "../../src/server/request-log";
+import { getRequestLogEntries, beginRequestAttempt, nextRequestLogId, type RequestLogContext } from "../../src/server/request-log";
 import { closeRequestHistoryIndex } from "../../src/routing/history/indexer";
 import { clearResponseStateForTests, flushResponseState } from "../../src/responses/state";
 import { cacheDiagnosticPath, observeInbound, tagCacheDiagnosticValue, type PrefixComparison } from "../../src/usage/cache-diagnostic";
@@ -30,9 +32,10 @@ const OPERATOR_LINES = [
   /^\[opencodex\] level=info event=prompt_cache\.outcome /,
   /^\[opencodex\] level=info event=prompt_cache\.prefix request_id=ocx-[a-f0-9]+ (?:outbound_items=\d+ )?outbound_prefix=(?:first|match|changed|shorter|truncated|uncomparable)$/,
 ];
+const expectedFailedTurns: RegExp[] = [];
 afterEach(() => {
   const printed = (["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level));
-  expect(unexpectedLines(printed, OPERATOR_LINES)).toEqual([]);
+  expect(unexpectedLines(printed, [...OPERATOR_LINES, ...expectedFailedTurns.splice(0)])).toEqual([]);
 });
 
 type Protocol = "responses" | "chat" | "messages";
@@ -146,8 +149,9 @@ async function send(protocol: Protocol, cfg: OcxConfig, key: string, header: Cre
   expect(admission).not.toBeNull();
   const principal = contextPrincipalIdOf(admission!);
   if (principal) principals.add(principal);
-  const requestId = crypto.randomUUID();
   const start = Date.now();
+  // This fixture acts as the outer HTTP ingress; its row and deferred event share the public ID.
+  const requestId = nextRequestLogId(start);
   // These are the same log fields the HTTP ingress owns before invoking each handler.
   const log: RequestLogContext = { model: "", provider: "", inboundProtocol: protocol };
   const before = wireBodies.length;
@@ -196,14 +200,23 @@ function expectPrivacy(): void {
 }
 
 describe("cache diagnostic authenticated caller isolation", () => {
-  const latestPrefix = () => captured.lines("info").filter(line => line.includes("event=prompt_cache.outcome")).at(-1)?.match(/\boutbound_prefix=(\w+)/)?.[1];
+  const prefixVerdicts = () => {
+    const lines = captured.lines("info");
+    return lines.filter(line => line.includes("event=prompt_cache.outcome ")).map(origin => {
+      const id = origin.match(/ request_id=(ocx-[0-9a-f]{32})(?: |$)/)?.[1];
+      const verdicts = id ? lines.filter(line => line.includes(`event=prompt_cache.prefix request_id=${id} `)) : [origin];
+      expect(verdicts.length).toBeLessThanOrEqual(1);
+      return verdicts[0]?.match(/\boutbound_prefix=(\w+)/)?.[1];
+    });
+  };
+  const latestPrefix = () => prefixVerdicts().at(-1);
   test("Claude agents in one session have separate predecessors; a Desktop system cohort has none", async () => {
     const cfg = config();
     const session = crypto.randomUUID();
     for (const agent of ["worker-a", "worker-b", "worker-a"]) {
       await send("messages", cfg, CALLER_A, "authorization", false, { session_id: session, "x-claude-code-agent-id": agent });
     }
-    expect(captured.lines("info").filter(line => line.includes("event=prompt_cache.outcome")).map(line => line.match(/\boutbound_prefix=(\w+)/)?.[1])).toEqual(["first", "first", "match"]);
+    expect(prefixVerdicts()).toEqual(["first", "first", "match"]);
     for (let turn = 0; turn < 2; turn++) {
       await send("messages", cfg, CALLER_A, "authorization", false, { session_id: "" }, { system: "shared desktop instructions" });
       expect(latestPrefix()).toBe("uncomparable");
@@ -254,21 +267,66 @@ describe("cache diagnostic authenticated caller isolation", () => {
   const streamHeaders = { "content-type": "text/event-stream" };
   const rowsFor = (response: Response) => getRequestLogEntries().filter(row => row.requestId === response.headers.get("x-opencodex-request-id"));
 
+  function translatedCombo(protocol: "chat" | "messages", provide: () => Response) {
+    const cfg = config(provide), session = crypto.randomUUID();
+    cfg.combos = { prefix: { strategy: "failover", targets: [{ provider: "fixture", model: "model" }] } };
+    const fetch = publicHttp(cfg);
+    return (stream = true) => fetch(new Request(`http://localhost/v1/${protocol === "chat" ? "chat/completions" : "messages"}`, {
+      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${CALLER_A}`,
+        "anthropic-version": "2023-06-01", "thread-id": session, session_id: session, "x-claude-code-agent-id": "worker-a" },
+      body: JSON.stringify({ model: "combo/prefix", stream, max_tokens: 32, messages: [{ role: "user", content: "same input" }] }),
+    }));
+  }
+
+  for (const [protocol, mediaType] of [["messages", "application/json"], ["messages", "Application/JSON; charset=utf-8"], ["chat", "application/json"]] as const) test.each([false, true])(
+    `${protocol}: ${mediaType} confirms only after the client takes the successful projection (stream=%s)`, async stream => {
+      let invalid = false;
+      const request = translatedCombo(protocol, () => Response.json(invalid ? { ...completed.response, end_turn: false } : completed.response,
+        { headers: { "content-type": mediaType } }));
+      for (const mode of protocol === "messages" ? ["unread", "invalid", "first", "match"] : ["unread", "first", "match"]) {
+        invalid = mode === "invalid";
+        const response = await request(stream), id = response.headers.get("x-opencodex-request-id");
+        expect(id).toMatch(/^ocx-/);
+        const entries = () => captured.lines("info").filter(line => line.includes(`request_id=${id}`));
+        const settled = [expect.stringContaining("event=prompt_cache.outcome "),
+          expect.stringContaining(`outbound_prefix=${invalid || mode === "unread" ? "uncomparable" : mode}`)];
+        expect(rowsFor(response)).toHaveLength(1);
+        expect(rowsFor(response)[0]).toMatchObject({ status: 200, terminalStatus: "completed", usage: { inputTokens: 89, outputTokens: 13 } });
+        expect(response.status).toBe(invalid ? 529 : 200);
+        if (invalid) expect((await response.json()).error).toBeDefined();
+        else {
+          expect(entries()).toEqual([expect.stringContaining("event=prompt_cache.outcome ")]);
+          const reader = response.body!.getReader();
+          if (mode !== "unread") {
+            const decoder = new TextDecoder(); let text = "";
+            for (;;) {
+              const part = await reader.read(); expect(part.done).toBe(false);
+              text += decoder.decode(part.value, { stream: true });
+              if (stream ? text.includes(protocol === "messages" ? "event: message_stop" : "data: [DONE]") : text.endsWith("}")) break;
+              expect(entries()).toHaveLength(1);
+            }
+            if (!stream) expect(JSON.parse(text)).toBeDefined();
+            await Promise.resolve();
+            expect(entries()).toEqual(settled); // Reading the last bytes, not cancel or EOF, confirmed this request.
+          }
+          await reader.cancel(); // No extra EOF read after the terminal bytes.
+        }
+        await Promise.resolve();
+        expect(entries()).toEqual(settled);
+      }
+    },
+  );
+
   test.each(["messages", "chat"] as const)("%s combo: origin completion waits for a successful terminal on the final wire", async protocol => {
     let broken = false;
     const provide = () => {
       const snapshot = !broken ? completed.response : protocol === "messages" ? { ...completed.response, end_turn: false }
         : { ...completed.response, output: [{ type: "message", content: [{ type: "refusal", refusal: 7 }] }] };
-      return new Response("event: response.completed\n" + event({ ...completed, response: snapshot }), { headers: streamHeaders });
+      return new Response(event({ ...completed, response: snapshot }), {
+        headers: protocol === "chat" ? { "content-type": "Text/Event-Stream; charset=utf-8" } : streamHeaders,
+      });
     };
-    const cfg = config(provide), session = crypto.randomUUID();
-    cfg.combos = { prefix: { strategy: "failover", targets: [{ provider: "fixture", model: "model" }] } };
-    const fetch = publicHttp(cfg);
-    const request = () => fetch(new Request(`http://localhost/v1/${protocol === "chat" ? "chat/completions" : "messages"}`, {
-      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${CALLER_A}`,
-        "anthropic-version": "2023-06-01", "thread-id": session, session_id: session, "x-claude-code-agent-id": "worker-a" },
-      body: JSON.stringify({ model: "combo/prefix", stream: true, max_tokens: 32, messages: [{ role: "user", content: "same input" }] }),
-    }));
+    const request = translatedCombo(protocol, provide);
     for (const mode of ["unread", "partial", "invalid", "first", "match"]) {
       broken = mode === "invalid";
       const response = await request(), id = response.headers.get("x-opencodex-request-id");
@@ -301,6 +359,137 @@ describe("cache diagnostic authenticated caller isolation", () => {
       expect(records()).toEqual([expect.stringContaining("event=prompt_cache.outcome "),
         expect.stringContaining(`outbound_prefix=${mode === "first" || mode === "match" ? mode : "uncomparable"}`)]);
     }
+  });
+
+  test.each(["responses", "messages"] as const)("%s preserves the terminal but a rejected snapshot cannot become history", async protocol => {
+    const usage = { input_tokens: 89, output_tokens: 13 };
+    const invalid = 'data: { "type" : "response.completed", "response" : null, "usage" : {"input_tokens":89,"output_tokens":13} }\n\n';
+    let malformed = true;
+    const provide = () => new Response(event({ type: "response.output_text.delta", delta: "partial" })
+      + (malformed ? invalid + event(completed) : event({ ...completed, response: { ...completed.response, usage } })), { headers: streamHeaders });
+    const request = protocol === "messages" ? translatedCombo("messages", provide) : nativeHttp(provide);
+    for (const verdict of ["uncomparable", "first", "match"]) {
+      malformed = verdict === "uncomparable";
+      const reply = await request(true), wire = await reply.text();
+      expect(reply.status).toBe(200);
+      expect(rowsFor(reply)).toHaveLength(1);
+      expect(rowsFor(reply)[0]).toMatchObject({ status: 200, terminalStatus: "completed", usage: { inputTokens: 89, outputTokens: 13 } });
+      if (protocol === "responses" && malformed) {
+        expect(wire).toContain(invalid);
+        expect(wire.match(/"response\.completed"/g)).toHaveLength(1); // The valid record behind the terminal is not the answer.
+      }
+      if (protocol === "messages") { expect(wire).toContain('"stop_reason":"end_turn"'); expect(wire).toContain("event: message_stop"); }
+      expect(wire).not.toContain("response.failed"); expect(wire).not.toContain("event: error");
+      expect(latestPrefix()).toBe(verdict);
+    }
+  });
+
+  test.each([false, true])("Chat delivers a statusless JSON snapshot without making it the predecessor (stream=%s)", async stream => {
+    let status: "completed" | undefined;
+    const request = translatedCombo("chat", () => Response.json({ ...completed.response, status }));
+    for (const expected of [undefined, "first", "match"]) {
+      status = expected ? "completed" : undefined;
+      const reply = await request(stream);
+      expect(reply.status).toBe(200);
+      expect(await reply.text()).toContain('"content":"ok"');
+      expect(rowsFor(reply)).toHaveLength(1);
+      const prefix = latestPrefix();
+      if (expected) expect(prefix).toBe(expected);
+      else expect([undefined, "uncomparable"]).toContain(prefix);
+    }
+  });
+
+  test("Chat and the origin row reject invalid completion snapshots and accept sparse completions", async () => {
+    let payload: { type: string; response?: unknown } = completed;
+    const request = translatedCombo("chat", () => new Response(event(payload), { headers: streamHeaders }));
+    for (const response of [null, [], 42, { ...completed.response, status: "in_progress" },
+      { ...completed.response, error: { type: "server_error" } }, { ...completed.response, last_error: { code: "server_error" } }]) {
+      payload = { type: "response.completed", response };
+      const before = captured.lines("info").length;
+      const rejected = await request(), wire = await rejected.text();
+      expect(rejected.status).toBe(200); // Streaming headers have already been sent.
+      expect(rejected.headers.get("x-should-retry")).toBeNull();
+      expect(wire).toContain('"error"');
+      expect(wire).not.toContain('"finish_reason":"stop"');
+      expect(wire).not.toContain("data: [DONE]");
+      const rows = rowsFor(rejected);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ status: 502, terminalStatus: "failed" });
+      const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${rows[0]!.requestId} .* final=502(?: |$)`);
+      expectedFailedTurns.push(warning);
+      expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
+      expect(captured.lines("info").slice(before).filter(line => line.includes("event=prompt_cache.outcome ")))
+        .toEqual([expect.stringContaining(" succeeded=false ")]);
+    }
+    for (const valid of [{ type: "response.completed" }, { type: "response.completed", response: {} },
+      { type: "response.completed", response: { output: [], error: null } }, completed]) {
+      payload = valid;
+      const accepted = await request();
+      expect(await accepted.text()).toContain("data: [DONE]");
+      expect(rowsFor(accepted)).toHaveLength(1);
+      expect(rowsFor(accepted)[0]).toMatchObject({ status: 200, terminalStatus: "completed" });
+      expect(latestPrefix()).toBe("response" in valid ? "match" : "first");
+    }
+  });
+
+  test("Chat uses the explicit terminal event name for both its wire and its request row", async () => {
+    let valid = false;
+    const request = translatedCombo("chat", () => new Response(event({ type: "response.output_text.delta", delta: "partial" })
+      + `event: response.completed\ndata: ${JSON.stringify({ type: "response.output_text.delta", response: valid ? completed.response : null })}\n\n`, { headers: streamHeaders }));
+    for (valid of [false, true]) {
+      const reply = await request(), wire = await reply.text(), rows = rowsFor(reply);
+      expect(wire.includes("data: [DONE]")).toBe(valid);
+      expect(wire.includes('"error"')).toBe(!valid);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ status: valid ? 200 : 502, terminalStatus: valid ? "completed" : "failed" });
+      if (!valid) {
+        const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${rows[0]!.requestId} .* final=502(?: |$)`);
+        expectedFailedTurns.push(warning);
+        expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
+      }
+    }
+  });
+
+  test.each([["buffered", true], ["buffered", false], ["stream-eof", true], ["stream-cancel", true], ["stream-eof", false]] as const)(
+    "%s Chat finishes a named completion while the provider still holds SSE open (valid=%s)", async (mode, valid) => {
+      let source!: ReadableStreamDefaultController<Uint8Array>;
+      const cancelled = Promise.withResolvers<void>();
+      const request = translatedCombo("chat", () => new Response(new ReadableStream<Uint8Array>({ start(c) {
+        source = c;
+        c.enqueue(new TextEncoder().encode(event({ type: "response.output_text.delta", delta: "answer" })
+          + `event: response.completed\ndata: ${JSON.stringify({ type: "response.output_text.delta", response: valid ? completed.response : null })}\n\n`));
+      }, cancel() { cancelled.resolve(); } }), { headers: streamHeaders }));
+      const stream = mode !== "buffered", pending = request(stream);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const stalled = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Chat waited for provider EOF after its terminal")), 3000);
+        });
+        const reply = await Promise.race([pending, stalled]), status = valid ? 200 : 502;
+        expect(reply.status).toBe(stream ? 200 : status);
+        if (stream) {
+          const reader = reply.body!.getReader(), decoder = new TextDecoder(); let wire = "";
+          while (!wire.includes(valid ? "data: [DONE]" : '"error"')) {
+            const next = await Promise.race([reader.read(), stalled]); expect(next.done).toBe(false);
+            wire += decoder.decode(next.value, { stream: true });
+          }
+          expect(wire).toContain('"content":"answer"');
+          expect(wire.includes('"finish_reason":"stop"')).toBe(valid);
+          if (mode === "stream-cancel") await Promise.race([reader.cancel(), stalled]);
+          else expect((await Promise.race([reader.read(), stalled])).done).toBe(true);
+          reader.releaseLock();
+        } else expect(await reply.json()).toMatchObject(valid ? { choices: [{ finish_reason: "stop", message: { content: "answer" } }] } : { error: expect.any(Object) });
+        await Promise.race([cancelled.promise, stalled]);
+        expect(rowsFor(reply)).toHaveLength(1);
+        const row = rowsFor(reply)[0]!;
+        expect(row).toMatchObject({ status, terminalStatus: valid ? "completed" : "failed" });
+        if (!valid) {
+          expect(reply.headers.get("x-should-retry")).toBe(stream ? null : "false");
+          const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${row.requestId} .* final=502(?: |$)`);
+          expectedFailedTurns.push(warning);
+          expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
+        }
+      } finally { clearTimeout(timer); try { source?.close(); } catch { /* already cancelled */ } await pending; }
   });
 
   test("upstream keepalives preserve a combo while preflight holds its head for 32 minutes", async () => {
@@ -391,6 +580,45 @@ describe("cache diagnostic authenticated caller isolation", () => {
       expect((await follow.json()).status).toBe("completed");
       expect(latestPrefix()).toBe("match");
     } finally { setRelayPlatformForTests(undefined); }
+  });
+
+  test.each([false, true])("web search keeps a malformed leg and quarantines only its prefix (repair=%s)", async repair => {
+    const call = { type: "function_call", id: "fc", call_id: "call", name: "web_search", arguments: '{"query":"fixture"}' };
+    const invalid = { type: "response.completed", response: null, usage: { input_tokens: 89, output_tokens: 13 } };
+    const first = [event({ type: "response.output_item.added", output_index: 0, item: call }),
+      event({ type: "response.output_item.done", output_index: 0, item: call }), event(invalid)].join("");
+    let sends = 0, searches = 0;
+    const provide = () => new Response(++sends === 1 ? first : event(sends === 2 ? invalid : completed), { headers: streamHeaders });
+    const cfg = config(provide), denied = globalThis.fetch;
+    const model = repair ? "deepseek/deepseek-v4-flash" : "fixture/model";
+    if (repair) cfg.providers.deepseek = { ...providerConfigSeed(getProviderRegistryEntry("deepseek")!), apiKey: PROVIDER_KEY,
+      webSearchBridge: { enabled: true, backend: "exa" } };
+    else cfg.providers.fixture!.webSearchBridge = { enabled: true, backend: "exa" };
+    cfg.webSearchSidecar = { exaApiKey: "fixture-search" };
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.hostname === "api.exa.ai" && url.pathname === "/search") { searches++; return Response.json({ results: [] }); }
+      if (repair && url.hostname === "api.deepseek.com") return provide();
+      return denied(input, init);
+    }, { preconnect: denied.preconnect });
+    const post = publicHttp(cfg), thread = crypto.randomUUID();
+    try {
+      for (const [i, verdict] of ["uncomparable", "first", "match"].entries()) {
+        const reply = await post(new Request("http://localhost/v1/responses", { method: "POST", headers: {
+          authorization: `Bearer ${CALLER_A}`, "thread-id": thread, "content-type": "application/json" },
+          body: JSON.stringify({ model, stream: true, input: [{ role: "user", content: "one" }], tools: [{ type: "web_search" }] }) }));
+        const wire = await reply.text();
+        const frames = wire.split(/\r?\n/).filter(l => l.startsWith("data: ") && l !== "data: [DONE]").map(l => JSON.parse(l.slice(6)));
+        const terminals = frames.filter(f => f.type === "response.failed" || f.type === "response.completed");
+        expect(terminals).toHaveLength(1);
+        expect(terminals[0]).toMatchObject(i === 0 ? invalid : { type: "response.completed", response: { status: "completed" } });
+        if (i === 0) expect(frames).toContainEqual(expect.objectContaining({ type: "response.output_item.done", item: expect.objectContaining({ type: "web_search_call" }) }));
+        expect(rowsFor(reply)).toHaveLength(1);
+        expect(rowsFor(reply)[0]).toMatchObject({ status: 200, terminalStatus: "completed", usage: { inputTokens: 89, outputTokens: 13 } });
+        expect(latestPrefix()).toBe(verdict);
+        expect(sends).toBe(i + 2); expect(searches).toBe(1);
+      }
+    } finally { globalThis.fetch = denied; }
   });
 
   test("a web-search continuation inherits the outer reader's deadline instead of buying 30 more minutes", async () => {

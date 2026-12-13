@@ -1,4 +1,5 @@
-import { confirmedResponsesEvent, OutboundPrefixDelivery, outboundPrefixResponses, type PrefixObservation, upstreamPrefixTerminal } from "../../usage/outbound-prefix";
+import { confirmedResponsesEvent } from "../../responses/completion";
+import { OutboundPrefixDelivery, outboundPrefixResponses, type PrefixObservation, upstreamPrefixTerminal } from "../../usage/outbound-prefix";
 import { clientFacingModelText } from "../../lib/error-destination";
 import { resolveAdmissionModelScope } from "../admission-model-scope";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";
@@ -1251,6 +1252,7 @@ export async function deliverPassthroughResponse(
         }
         const effectInspector = createSseInspector({
           onTerminal: reportNativeTerminal,
+          chatCompletion: options.inboundWire === "chat",
           logCtx,
           onParsedPayload: inspected,
           onFirstOutput: options.onFirstOutput,
@@ -1316,6 +1318,7 @@ export async function deliverPassthroughResponse(
         }
         const turnAc = new AbortController();
         linkAbortSignal(upstream, turnAc.signal);
+        const unlinkChatDone = linkAbortSignal(turnAc, options.chatProjectionDone);
         registerTurn(turnAc, options.turnAdmissionLease);
         const reportNativeTerminal = recordTerminalOutcomes
           ? (status: ResponsesTerminalStatus, httpStatusOverride?: number) => {
@@ -1338,6 +1341,7 @@ export async function deliverPassthroughResponse(
           : undefined;
         const inspector = (requiredStreamInspector?.inspectorFactory ?? createSseInspector)({
           onTerminal: reportNativeTerminal,
+          chatCompletion: options.inboundWire === "chat",
           logCtx,
           onCompletedResponse: rememberPassthroughResponse && !grokUpstreamEchoEnabled && responseEffects.plaintextV2AgentMessageToolNames.size === 0 ? rememberPassthroughResponseChecked : undefined,
           onParsedPayload: inspected,
@@ -1379,7 +1383,7 @@ export async function deliverPassthroughResponse(
                 responseEffects.responseCompletionCancelled = true;
                 options.onNativePassthroughCancel?.();
               }
-            } finally { unregisterTurn(turnAc); }
+            } finally { unlinkChatDone(); unregisterTurn(turnAc); }
           },
         }, {
           clientGoneSignal: options.abortSignal,
@@ -1412,8 +1416,10 @@ export async function deliverPassthroughResponse(
       // Pace against raw bytes before rewrites, without detaching terminal ownership.
       const [nativeBody, inspectBody] = teeWithBoundedInspection(passthroughSseBody, { clientGoneSignal });
       linkAbortSignal(upstream, turnAc.signal);
+      const unlinkChatDone = linkAbortSignal(turnAc, options.chatProjectionDone);
       registerTurn(turnAc, options.turnAdmissionLease);
       const inspectionConsumerOptions = {
+        chatCompletion: options.inboundWire === "chat",
         ...(requiredStreamInspector ? { inspectorFactory: requiredStreamInspector.inspectorFactory } : {}),
         // Request abort can reject the fetch body before the response cancel hook runs.
         clientGoneSignal, onBodyProgress,
@@ -1448,7 +1454,7 @@ export async function deliverPassthroughResponse(
           inspectBody,
           reportNativeTerminal,
           turnAc.signal,
-          () => unregisterTurn(turnAc),
+          () => { unlinkChatDone(); unregisterTurn(turnAc); },
           logCtx,
           () => {
             responseEffects.responseCompletionCancelled = true;
@@ -1463,7 +1469,7 @@ export async function deliverPassthroughResponse(
           inspectBody,
           logCtx,
           turnAc.signal,
-          () => unregisterTurn(turnAc),
+          () => { unlinkChatDone(); unregisterTurn(turnAc); },
           rememberPassthroughResponse && !grokUpstreamEchoEnabled && responseEffects.plaintextV2AgentMessageToolNames.size === 0 ? rememberPassthroughResponseChecked : undefined,
           options.onFirstOutput,
           inspectionConsumerOptions,
@@ -1505,6 +1511,9 @@ export async function deliverPassthroughResponse(
         return formatErrorResponse(502, "upstream_error", "upstream JSON response stalled before completing");
       }
       const text = bounded.text;
+      if (logCtx.outboundPrefixTranscript && (options.inboundWire === "anthropic" || options.inboundWire === "chat")) {
+        logCtx.outboundPrefixDelivery ??= new OutboundPrefixDelivery();
+      }
       inspectResponseLogJson(logCtx, text, originCompleted);
       let plaintextV2RestoreFailed = false;
       let clientJson = (() => {
