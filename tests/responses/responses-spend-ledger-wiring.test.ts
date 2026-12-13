@@ -26,6 +26,7 @@ import type { OcxConfig } from "../../src/types";
 import { executeComboResponses } from "../../src/server/responses/core-combo";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
 import { clearComboSelectionState, clearComboTargetCooldowns } from "../../src/combos";
+import { createTurnDispatchReceipt } from "../../src/lib/provider-admission-wait";
 
 /**
  * The durable spend ledger had no production caller (#4707).
@@ -319,7 +320,7 @@ describe("the request path books every physical send on the durable ledger", () 
       const body = { model: "combo/spend", input: [] };
       const response = await executeComboResponses(new Request("http://localhost/v1/responses", {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-      }), body, "spend", config, logCtx, { sendBudget, translatorBudget }, {
+      }), body, "spend", config, logCtx, { sendBudget, dispatchReceipt: createTurnDispatchReceipt(), translatorBudget }, {
         handleResponses: async (_req, _config, childLog, options) => {
           const reporter = createPhysicalSendReporter(options!.sendBudget!, () => ({ poolId: childLog.spendPoolId,
             identityId: childLog.accountLogLabel }), options!.comboDispatchPermit);

@@ -5,6 +5,7 @@ import { executeComboResponses } from "../../src/server/responses/core-combo";
 import { handleComboResponses } from "../../src/server/responses/core";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { createTurnDispatchReceipt } from "../../src/lib/provider-admission-wait";
 
 let release: (() => void) | undefined;
 beforeEach(() => { clearComboSelectionState(); clearComboTargetCooldowns(); release = acquireOwnedSpendHome(); });
@@ -18,7 +19,7 @@ async function responseFor(error: { code: string; message: string; type?: string
   const req = new Request("http://localhost/v1/responses", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   const budget = createTranslatorBudget();
   try {
-    const response = await executeComboResponses(req, body, "sample", cfg, { model: "", provider: "" }, { translatorBudget: budget }, {
+    const response = await executeComboResponses(req, body, "sample", cfg, { model: "", provider: "" }, { dispatchReceipt: createTurnDispatchReceipt(), translatorBudget: budget }, {
       handleComboResponses,
       handleResponses: async () => httpStatus === 200
         ? new Response(`event: response.failed\ndata: ${JSON.stringify({ type: "response.failed", response: { status: "failed", output: [], error } })}\n\n`, { headers: { "content-type": "text/event-stream" } })

@@ -7,6 +7,7 @@ import type { ResponsesDispatchers } from "../../src/server/responses/core-optio
 import { jevDecisionReasoningEffort } from "../../src/server/responses/jev-model-invoke";
 import type { RequestLogContext } from "../../src/server/request-log";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
+import { createTurnDispatchReceipt } from "../../src/lib/provider-admission-wait";
 
 beforeEach(() => {
   clearComboSelectionState();
@@ -112,7 +113,7 @@ async function run(config: OcxConfig, decisionReply: (seen: Seen) => Response, p
   });
   const budget = createTranslatorBudget();
   try {
-    const response = await executeComboResponses(request, body, "auto", config, parentLog, { translatorBudget: budget }, dispatchers);
+    const response = await executeComboResponses(request, body, "auto", config, parentLog, { dispatchReceipt: createTurnDispatchReceipt(), translatorBudget: budget }, dispatchers);
     return { response, decisions, targets };
   } finally {
     budget.dispose();

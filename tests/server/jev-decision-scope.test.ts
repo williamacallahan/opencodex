@@ -5,6 +5,7 @@ import { executeComboResponses } from "../../src/server/responses/core-combo";
 import { admissionModelScopeOf, routeAllowedByScope } from "../../src/server/admission-model-scope";
 import type { DataPlaneAdmission } from "../../src/server/auth-cors";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
+import { createTurnDispatchReceipt } from "../../src/lib/provider-admission-wait";
 
 const admission: DataPlaneAdmission = { kind: "configured", keyId: "fixture-key", source: "bearer" };
 afterEach(() => { clearComboSelectionState(); clearComboTargetCooldowns(); });
@@ -40,7 +41,7 @@ async function run(config: OcxConfig) {
   try {
     const response = await executeComboResponses(new Request("http://127.0.0.1/v1/responses", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-    }), body, "auto", config, { model: "", provider: "" }, { translatorBudget: budget, admission }, {
+    }), body, "auto", config, { model: "", provider: "" }, { dispatchReceipt: createTurnDispatchReceipt(), translatorBudget: budget, admission }, {
       async handleResponses(request, _config, _log, options) {
         expect(options?.admission).toEqual(admission);
         const child = (options?.preParsedBody ?? await request.json()) as { model: string };
