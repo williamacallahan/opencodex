@@ -304,7 +304,12 @@ export function sendWithConnectionPolicy(
   const send = (): Promise<Response> => {
     // A strict override returning to the executor still has its final check ahead.
     const queued = deferDispatchReceipt || ownsDispatchReceipt(egress?.provider);
-    if (!queued) settlePhysicalDispatch(init);
+    if (!queued) {
+      // The last point before the receipt commits: a cut or abort that landed after pacing granted
+      // or reacquired a slot, in any await between there and here, must still stop the send.
+      if ((init as Record<symbol, unknown> | undefined)?.[PHYSICAL_DISPATCH]) physicalInit.signal?.throwIfAborted();
+      settlePhysicalDispatch(init);
+    }
     (init as Record<symbol, ((destination: string, headers: Headers) => void) | undefined> | undefined)?.[PHYSICAL_SEND_OBSERVER]?.(target, headers);
     const mask = outboundCredentials().remember(headers, egress?.provider.headers);
     let wireInit = physicalInit;

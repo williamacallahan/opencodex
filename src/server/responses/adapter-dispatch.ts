@@ -27,16 +27,17 @@ import type { ResponsesEffects } from "./response-effects";
 import type { ResponsesSendBudget } from "./request-send-budget";
 import { linkAbortSignal } from "./core-lifetime";
 import type { AdapterRequest } from "../../adapters/base";
-import type { AdapterEvent } from "../../types";
-import { bridgeToResponsesSSE, buildResponseJSON, formatErrorResponse, formatUpstreamFailureResponse } from "../../bridge";
-import { linkTurnCancellation, trackStreamLifetime } from "../lifecycle";
+import { answerLocalTerminal } from "./adapter-local-terminal";
+import { formatErrorResponse, formatUpstreamFailureResponse } from "../../bridge";
+import { linkTurnCancellation } from "../lifecycle";
 import {
   recordAdapterReasoning,
   recordAdapterTier,
   sealRequestAttemptIdentity,
   recordAttemptCredentialSource, notePendingUpstreamResponseHeaders,
 } from "../request-log";
-import { anthropicPoolCooldownResponse, clientCancelledResponse, readDisplaySafeErrorText } from "./core-errors";
+import { anthropicPoolCooldownResponse, clientCancelledResponse, physicalSendRecorded, readDisplaySafeErrorText, turnCutResponse } from "./core-errors";
+import { ServerShutdownError } from "../../lib/abort";
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { redactSecretString } from "../../lib/redact";
 import { rewriteUpstreamPolicyRefusal } from "./policy-refusal";
@@ -253,6 +254,9 @@ export async function prepareAdapterExchange(
   const unlinkClientAbort = linkAbortSignal(upstream, options.abortSignal);
   const unlinkLeaseCut = linkTurnCancellation(upstream, options.turnAdmissionLease);
   const cleanupUpstreamAbort = () => { unlinkClientAbort(); unlinkLeaseCut(); };
+  // A lease cut (forced restart) and a client abort both end the turn; only the cut is the proxy's own outcome.
+  const turnCut = (): boolean => options.abortSignal?.aborted === true || upstream.signal.reason instanceof ServerShutdownError;
+  const turnCutAnswer = (): Response => turnCutResponse(upstream.signal.reason, physicalSendRecorded(logCtx));
   /** Contain replacement negotiation before adapter admission and release its upstream abort link. */
   const resolveRotatedCopilotSelection = async (provider = route.provider): Promise<Response | undefined> => {
     try { await resolveCopilotSelection(parsed, false, provider); }
@@ -289,54 +293,10 @@ export async function prepareAdapterExchange(
   // ordinary event path would therefore reinstate the loop it exists to end.
   const localTerminal = transportState.activeAdapter.localTerminal?.(parsed);
   if (localTerminal) {
-    logCtx.localTerminalReason = localTerminal.reason;
-    // Mark the physical attempt too, not just the parent row. `finishRequestAttempt` finalizes the
-    // attempt through the same estimated-provider path, so without this the row reads exact while
-    // its own attempt still claims an estimate — the detailed accounting a maintainer actually
-    // reads for a zero-send turn.
-    if (logCtx.activeAttempt) logCtx.activeAttempt.locallyAnswered = true;
-    cleanupUpstreamAbort();
-    upstream.abort();
-    const terminalEvents: AdapterEvent[] = [{
-      type: "done",
-      endTurn: true,
-      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-    }];
-    if (parsed.stream) {
-      const localSse = bridgeToResponsesSSE(
-        (async function* () { yield* terminalEvents; })(),
-        parsed._responseModelId ?? parsed.modelId,
-        toolBridgeMaps.toolNsMap,
-        toolBridgeMaps.freeformToolNames,
-        toolBridgeMaps.toolSearchToolNames,
-        cancelResponseCompletion,
-        2_000,
-        {
-          translatorBudget,
-          onCompletedResponse: notifyResponseComplete,
-          ...(options.forceEmptyResponseId ? { responseId: "" } : {}),
-          ...(options.onFirstOutput ? { onFirstOutput: options.onFirstOutput } : {}),
-        },
-      );
-      // Same lifetime tracking as every other streaming return in this function: the turn
-      // admission lease is released when the body finishes or the client disconnects. Returning
-      // the raw stream would hold a lease for a turn that already has all of its output.
-      const localTurnAc = new AbortController();
-      return new Response(
-        trackStreamLifetime(localSse, localTurnAc, undefined, options.turnAdmissionLease),
-        {
-          headers: {
-            "Content-Type": "text/event-stream",
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-          },
-        },
-      );
-    }
-    const json = buildResponseJSON(terminalEvents, parsed._responseModelId ?? parsed.modelId, { translatorBudget });
-    notifyResponseComplete(json);
-    return new Response(JSON.stringify(json), { headers: { "Content-Type": "application/json" } });
+    return answerLocalTerminal({
+      localTerminal, logCtx, options, parsed, toolBridgeMaps, translatorBudget,
+      cancelResponseCompletion, notifyResponseComplete, cleanupUpstreamAbort, upstream,
+    });
   }
   try {
     initialRequest = await transportState.activeAdapter.buildRequest(parsed, {
@@ -567,7 +527,7 @@ export async function prepareAdapterExchange(
   } catch (err) {
     cleanupUpstreamAbort(); notePendingUpstreamResponseHeaders(logCtx, undefined);
     upstream.abort();
-    if (options.abortSignal?.aborted) return clientCancelledResponse();
+    if (turnCut()) return turnCutAnswer();
     const storageRefusal = spendLedgerStorageErrorResponse(err, logCtx);
     if (storageRefusal) {
       releaseCodexAuthContextProbeLease(admissionState.authCtx);
@@ -874,8 +834,8 @@ export async function prepareAdapterExchange(
         }
         cleanupUpstreamAbort();
         upstream.abort();
-        if (options.abortSignal?.aborted) {
-          return { failed: clientCancelledResponse() };
+        if (turnCut()) {
+          return { failed: turnCutAnswer() };
         }
         const refusal = err instanceof UpstreamRetryEvidenceError ? err.cause : err;
         if (refusal instanceof OAuthAccountPausedError) {
@@ -1266,7 +1226,7 @@ export async function prepareAdapterExchange(
         try {
           for await (const _ of prepareSameTarget429Wait({
             body: upstreamResponse.body,
-            signal: options.abortSignal,
+            signal: upstream.signal,
             delayMs: rateLimitRetryDelayMs(rateLimitPolicy, retryAfterHeader, Date.now()),
           })) {
             // pre-stream: no stall watchdog to feed
@@ -1274,14 +1234,14 @@ export async function prepareAdapterExchange(
         } catch {
           cleanupUpstreamAbort();
           upstream.abort();
-          return clientCancelledResponse();
+          return turnCutAnswer();
         }
         // Client cancellation wins over any stale timer edge: re-check before dispatching the
         // replay so an adapter never starts work for a request the client already abandoned.
         if (options.abortSignal?.aborted || upstream.signal.aborted) {
           cleanupUpstreamAbort();
           upstream.abort();
-          return clientCancelledResponse();
+          return turnCutAnswer();
         }
        const result = await rebuildAndRefetch("rate-limit-429");
        if ("failed" in result) return result.failed;

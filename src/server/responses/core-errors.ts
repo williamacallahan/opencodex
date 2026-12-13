@@ -10,7 +10,7 @@ import { isCyberPolicyCode, standalonePolicyRefusal, terminalPolicyError } from 
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { formatErrorResponse, formatUsageLimitReachedResponse } from "../../bridge";
 import type { PreviousResponseReplayFailure } from "../../responses/state";
-import { markResponseNonReplayable } from "../../lib/upstream-retry";
+import { markResponseNonReplayable, replayRefusalResponse } from "../../lib/upstream-retry";
 import { markLocalRequestLogRefusal, type RequestLogContext } from "../request-log";
 import {
   UnsupportedContentEncodingError,
@@ -159,25 +159,31 @@ export function clientCancelledResponse(): Response {
   return markProxyError(formatErrorResponse(499, "client_cancelled", "Client cancelled request"));
 }
 
-/**
- * The answer to a turn cut before its response: a forced restart is the proxy's own 503, never the
- * caller's 499. `server_shutdown` is explicit because Codex reads `server_is_overloaded` as model
- * capacity, and the response is non-replayable so no combo, compaction or translated fallback
- * spends another send on a turn the lifecycle already ended. `Retry-After` is restart advice and
- * only honest when nothing was sent; an interrupted send may have been processed upstream. Unlike
- * the pre-admission refusal it carries no restarting marker, which would let a holding gate replay
- * a turn that already started.
- */
+/** True once any attempt of this request recorded a physical send, so the turn may have run upstream. */
 export function physicalSendRecorded(log: RequestLogContext): boolean {
   return [...(log.attempts ?? []), ...(log.activeAttempt ? [log.activeAttempt] : [])].some(attempt => attempt.sendCount > 0);
 }
+
+/**
+ * The answer to a turn cut before its response. A forced restart is the proxy's own decision, never
+ * the caller's 499. The wire code is explicit because Codex reads `server_is_overloaded` as model
+ * capacity.
+ *
+ * Only a turn proven unsent gets the restart 503 with `Retry-After`, which invites a resend. A turn
+ * that may already have run must not: Codex resends any 5xx by status and the Messages route turns a
+ * 503 into a retryable 529, so that case reuses the replay refusal, whose status and
+ * `x-should-retry: false` no client resends. Shutdown attribution stays in the request log, which
+ * reads the lease's recorded reason rather than this body. Unlike the pre-admission refusal there is
+ * no restarting marker, which would let a holding gate replay a turn that already started.
+ */
 export function turnCutResponse(reason: unknown, sendOccurred = false): Response {
   if (!(reason instanceof ServerShutdownError)) return clientCancelledResponse();
+  if (sendOccurred) return replayRefusalResponse();
   const response = markProxyError(new Response(JSON.stringify({
     error: { type: "server_error", code: "server_shutdown", message: "Proxy shutdown interrupted this request" },
   }), {
     status: 503,
-    headers: { "Content-Type": "application/json", ...(sendOccurred ? {} : { "Retry-After": "5" }) },
+    headers: { "Content-Type": "application/json", "Retry-After": "5" },
   }));
   markResponseNonReplayable(response);
   return response;

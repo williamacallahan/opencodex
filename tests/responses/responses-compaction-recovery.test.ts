@@ -15,6 +15,7 @@ import type { AdapterEvent, OcxConfig, OcxParsedRequest } from "../../src/types"
 import type { RequestLogContext } from "../../src/server/request-log";
 import { ServerShutdownError } from "../../src/lib/abort";
 import { tryAdmitTurn } from "../../src/server/lifecycle";
+import { providerRequestPacingStatus, resetProviderRequestPacingForTest, waitForProviderRequestSlot } from "../../src/providers/request-pacing";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 
 const originalFetch = globalThis.fetch;
@@ -103,6 +104,7 @@ afterEach(() => {
   restoreChatFactory?.();
   restoreChatFactory = undefined;
   globalThis.fetch = originalFetch;
+  resetProviderRequestPacingForTest();
 });
 
 describe("routed compaction emergency integration", () => {
@@ -504,6 +506,24 @@ describe("routed compaction emergency integration", () => {
       await response.text();
       expect(calls.map(call => call.model)).toEqual(["swe-2"]);
     } finally { lease.release(); }
+  });
+
+  test("a lease cut while the selected fallback waits for its pacing slot dispatches no fallback", async () => {
+    const config = settings();
+    const emergency = config.providers.emergency!;
+    emergency.requestPacing = { enabled: true, maxConcurrentRequests: 1 };
+    const held = await waitForProviderRequestSlot("emergency", emergency, "rescue");
+    const logCtx: RequestLogContext = { model: "", provider: "" };
+    const lease = tryAdmitTurn(undefined, undefined, logCtx)!;
+    const pending = handleResponses(request(), config, logCtx, { turnAdmissionLease: lease }).then(response => response.text());
+    void pending.catch(() => {});
+    try {
+      while (providerRequestPacingStatus("emergency", emergency).queued !== 1) await Bun.sleep(5);
+      lease.cancel(new ServerShutdownError());
+      held.release();
+      await pending;
+      expect(calls.map(call => call.model)).toEqual(["swe-2"]);
+    } finally { held.release(); lease.release(); await pending.catch(() => undefined); }
   });
 
   test("one shared send budget blocks emergency when the source consumes the allowance", async () => {

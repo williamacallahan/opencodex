@@ -6,6 +6,7 @@ import { API } from "typescript/unstable/async";
 import { createVirtualFileSystem } from "typescript/unstable/fs";
 import { isCallExpression, isStringLiteral, SyntaxKind, type Node } from "typescript/unstable/ast";
 import { fetchWithHeaderTimeout, physicalSendCommitInit, physicalSendIntegrityInit, providerFetch, sendWithConnectionPolicy, storedPoolReplayDispatchNotifier } from "../../src/server/responses/fetch-helpers";
+import type { OcxProviderConfig } from "../../src/types";
 import { repoRoot as resolveRepoRoot } from "../helpers/repo-root";
 import { createPhysicalSendReporter, createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
 import { errorDestinationLabel, SendBudgetExhaustedError } from "../../src/lib/upstream-retry";
@@ -31,6 +32,23 @@ test("strict nested dispatch commits only after the final credential check", asy
     expect(commits).toBe(stale ? 0 : 1);
     expect(sends).toBe(stale ? 0 : 1);
   }
+});
+
+test("a cancellation that lands after the dispatch override resumes commits no receipt and sends nothing", async () => {
+  const cut = new AbortController();
+  let commits = 0;
+  let sends = 0;
+  const execute = (async () => { sends++; return new Response("ok"); }) as unknown as typeof fetch;
+  const send = providerFetch({ adapter: "openai-responses", baseUrl: "https://gateway.example/v1", fetch: execute } as OcxProviderConfig, undefined, {
+    httpOnly: true,
+    // A credential or session rebuild awaits here, after pacing granted and the caller last checked.
+    dispatchOverride: async (input, init, run) => { await Promise.resolve(); cut.abort(new Error("lease cut")); return run(input, init); },
+  });
+  await expect(send("https://gateway.example/v1/responses", {
+    method: "POST", body: "{}", signal: cut.signal, ...physicalSendCommitInit(() => { commits++; }),
+  })).rejects.toThrow("lease cut");
+  expect(commits).toBe(0);
+  expect(sends).toBe(0);
 });
 
 test("deferred accounting rejects reuse before counting an already consumed reservation", () => {

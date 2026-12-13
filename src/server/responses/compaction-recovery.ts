@@ -137,6 +137,8 @@ export async function runWithCompactionRecovery(
   const sendsBefore = physicalSends(logCtx);
   const firstOptions: Options = {
     ...options,
+    // Every leg, the fallback included, must stop on the cut as well as the caller's signal.
+    abortSignal: signal,
     onCompactionRecoverySendsReported(count) {
       sourceReportedSends += count;
       options.onCompactionRecoverySendsReported?.(count);
@@ -297,7 +299,7 @@ export async function runWithCompactionRecovery(
       }
       fallback = await dispatch(child, config, logCtx, {
         ...options, preParsedBody: undefined, preParsedBodyBytes: undefined, preParsedStringSizes: undefined, preParsedBodyCharged: false,
-        clientModelLabel: firstOptions.clientModelLabel, compactionRecoveryAttempted: true, compactionRecoveryPermit: recoveryPermit,
+        abortSignal: signal, clientModelLabel: firstOptions.clientModelLabel, compactionRecoveryAttempted: true, compactionRecoveryPermit: recoveryPermit,
         compactionRoutingOverride: { sourceModel: originalModel },
         onRequestBodyRead: undefined, onRequestBodyParsed: undefined, onRequestBodyAsSent: undefined,
         onCompactionRecoveryRoute: undefined, onCompactionRecoveryAdapterEvent: undefined,
