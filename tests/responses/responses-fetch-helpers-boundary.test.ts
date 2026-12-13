@@ -201,15 +201,38 @@ interface RuntimeImportScan {
 
 const importTranspiler = new Bun.Transpiler({ loader: "ts" });
 
+// Tokens after which a `/` divides; anywhere else it opens a regular expression literal.
+const VALUE_END = new Set<SyntaxKind>([
+  SyntaxKind.Identifier, SyntaxKind.PrivateIdentifier, SyntaxKind.NumericLiteral, SyntaxKind.BigIntLiteral,
+  SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral, SyntaxKind.TemplateTail,
+  SyntaxKind.RegularExpressionLiteral, SyntaxKind.CloseParenToken, SyntaxKind.CloseBracketToken,
+  SyntaxKind.ThisKeyword, SyntaxKind.SuperKeyword, SyntaxKind.TrueKeyword, SyntaxKind.FalseKeyword,
+  SyntaxKind.NullKeyword, SyntaxKind.PlusPlusToken, SyntaxKind.MinusMinusToken,
+]);
+
 function nonLiteralDynamicImports(source: string): string[] {
   const scanner = createScanner(true, LanguageVariant.Standard, source);
   const imports: string[] = [];
+  let previous = SyntaxKind.Unknown;
+  let lastEnd = -1;
+  const next = (): SyntaxKind => {
+    let token = scanner.scan();
+    // Without a parser the scanner reads `/[?#]/` as a divide, then stalls on `#`; rescan it as one literal.
+    if ((token === SyntaxKind.SlashToken || token === SyntaxKind.SlashEqualsToken) && !VALUE_END.has(previous)) {
+      token = scanner.reScanSlashToken();
+    }
+    const end = scanner.getTokenEnd();
+    if (token !== SyntaxKind.EndOfFile && end <= lastEnd) throw new Error(`import scan stalled at offset ${end}`);
+    lastEnd = end;
+    previous = token;
+    return token;
+  };
   for (;;) {
-    const token = scanner.scan();
+    const token = next();
     if (token === SyntaxKind.EndOfFile) return imports;
     if (token !== SyntaxKind.ImportKeyword) continue;
-    if (scanner.scan() !== SyntaxKind.OpenParenToken) continue;
-    const argument = scanner.scan();
+    if (next() !== SyntaxKind.OpenParenToken) continue;
+    const argument = next();
     if (argument !== SyntaxKind.StringLiteral) imports.push(scanner.getTokenText());
   }
 }
