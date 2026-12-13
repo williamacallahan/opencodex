@@ -652,10 +652,6 @@ describe("filtered usage index crash and multi-writer safety", () => {
   });
 
   test("two processes rebuilding the same ledger both report every row", async () => {
-    // Sixteen insert batches each: enough for the two ingests to interleave under the write lock
-    // without making two cold Bun processes spend seconds of a loaded runner on ingest.
-    // Coverage, not a reproducible regression: whether the first opens collide is up to the
-    // scheduler. The deterministic regression is the still-creating case below.
     const rows = Array.from({ length: 16 * USAGE_FILTER_INDEX_INSERT_BATCH }, (_, index) => syntheticRow(index));
     writeRows(rows);
     const expected = rows.filter(row => row.provider === "openai").length;
@@ -670,27 +666,31 @@ const cleanup = await settleBackgroundWork({ timeoutMs: 20_000 });
 if (!cleanup.settled) throw new Error("pending child work: " + cleanup.pending.join(", "));
 console.log(JSON.stringify({ requests: summary.summary.requests, candidates: result.filterIndex?.candidateRows ?? null }));
 `);
-    const children = [0, 1].map(() => Bun.spawn([process.execPath, scriptPath], {
-      env: { ...process.env, OPENCODEX_HOME: testDir },
-      stdout: "pipe",
-      stderr: "pipe",
-    }));
-    const outputs = await Promise.all(children.map(async child => {
-      const code = await child.exited;
-      const out = await new Response(child.stdout).text();
-      const err = await new Response(child.stderr).text();
+    async function rebuildInPeer() {
+      const child = Bun.spawn([process.execPath, scriptPath], {
+        env: { ...process.env, OPENCODEX_HOME: testDir }, stdout: "pipe", stderr: "pipe",
+      });
+      const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
       return { code, out, err };
-    }));
-    for (const output of outputs) {
-      expect(output.err).toBe("");
-      expect(output.code).toBe(0);
-      const line = output.out.trim().split("\n").at(-1) ?? "";
-      expect(JSON.parse(line)).toEqual({ requests: expected, candidates: expected });
     }
+    // The peer publishes while our staging rows still have a live lease. This races publication,
+    // not schema creation, where sustained contention legitimately falls back to a streaming read.
+    let peer: ReturnType<typeof rebuildInPeer> | undefined;
+    setUsageFilterIndexTestHooksForTests({ beforePublish: async () => { await (peer ??= rebuildInPeer()); } });
+    try {
+      const result = await getFilteredUsageAggregate({ provider: "openai" });
+      expect(summary(result).summary.requests).toBe(expected);
+      expect(result.filterIndex?.candidateRows).toBe(expected);
+    } finally {
+      setUsageFilterIndexTestHooksForTests(null);
+    }
+    const output = await peer;
+    expect(output?.err).toBe("");
+    expect(output?.code).toBe(0);
+    expect(JSON.parse(output!.out.trim().split("\n").at(-1)!)).toEqual({ requests: expected, candidates: expected });
+    await settleUsageFilterIndexReclaimForTests();
     expect(indexGenerations()).toHaveLength(1);
     expect(indexRowCount(publishedGeneration())).toBe(rows.length);
-    // Two processes contend on one 30k-row rebuild; the loser's busy-retry backoff plus the
-    // double scan legitimately exceeds the default 5s timeout.
   }, 30_000);
 
   test("a projection another process is still creating is waited for, not taken as foreign", async () => {

@@ -78,15 +78,30 @@ function recording(make: (index: number) => Worker = () => testWorker(), swallow
     return worker;
   };
 }
-/** A worker that commits what it was asked and then, to the serving thread, fails: the reply is lost. */
-function losingReply(type: RetentionReply["type"]): Worker {
-  const worker = testWorker();
-  const listen = worker.addEventListener.bind(worker);
-  worker.addEventListener = ((kind: string, handler: (event: MessageEvent<RetentionReply>) => void, options?: unknown) => {
-    if (kind !== "message") return listen(kind, handler as never, options as never);
-    return listen(kind, event => { if (event.data.type === type) worker.dispatchEvent(new Event("error")); else handler(event); }, options as never);
-  }) as Worker["addEventListener"];
-  return worker;
+/** Lose only a proved publication's acknowledgement, then hold its real resolution reply until released. */
+function lostPublication() {
+  const held = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let lost = false;
+  const spawn = recording(() => {
+    const worker = testWorker();
+    const listen = worker.addEventListener.bind(worker);
+    worker.addEventListener = ((kind: string, handler: (event: MessageEvent<RetentionReply>) => void, options?: unknown) => {
+      if (kind !== "message") return listen(kind, handler as never, options as never);
+      return listen(kind, event => {
+        const reply: RetentionReply = event.data;
+        if (reply.type === "finalized" && reply.outcome.kind === "published" && !lost) {
+          lost = true;
+          worker.dispatchEvent(new Event("error"));
+        } else if (reply.type === "resolved" && lost) {
+          held.resolve();
+          void release.promise.then(() => handler(event));
+        } else handler(event);
+      }, options as never);
+    }) as Worker["addEventListener"];
+    return worker;
+  });
+  return { spawn, held: held.promise, release: release.resolve };
 }
 const heldTrimWorker = (): Worker => new Worker(new URL("../helpers/gated-command-worker.ts", import.meta.url).href, { env: { ...process.env } });
 const expiryWorker = (): Worker => new Worker(new URL("../helpers/expiry-gated-worker.ts", import.meta.url).href, { env: { ...process.env } });
@@ -154,12 +169,20 @@ trimDescribe("usage ledger trim scheduler", () => {
   });
 
   test("a ledger several caps over its limit is cut in more than one segment, none larger than the cap, and ends under the limit", async () => {
-    // About twelve caps over the limit: one cut of a tenth of the ledger would exceed the cap, so each cut must be sized by the cap itself.
-    const cap = 600 * 1024;
-    const original = ledgerOf(8_000_000);
+    // A tenth of this ledger exceeds the cap; even the first cut must be sized by the cap itself.
+    const cap = 128 * 1024;
+    const original = ledgerOf(LIMIT + 11 * cap);
     writeFileSync(fixture.ledger, original);
-    startOwner(LIMIT, testWorker, { ...FAST, prefixCapBytes: cap });
-    await until(() => (usageLedgerRetentionStatus().publicationEpoch ?? 0) >= 2 && idle() && statSync(fixture.ledger).size <= LIMIT, "the cuts");
+    const finalCut = Promise.withResolvers<void>();
+    startOwner(LIMIT, () => {
+      const worker = testWorker();
+      worker.addEventListener("message", ({ data }: MessageEvent<RetentionReply>) => {
+        if (data.type === "finalized" && data.outcome.kind === "published" && data.outcome.successorBytes <= LIMIT) finalCut.resolve();
+      });
+      return worker;
+    }, { ...FAST, prefixCapBytes: cap });
+    await finalCut.promise;
+    await until(() => (usageLedgerRetentionStatus().publicationEpoch ?? 0) >= 2 && idle() && statSync(fixture.ledger).size <= LIMIT, "the final cut to settle");
 
     const segments = await segmentBytes();
     expect(segments.length).toBeGreaterThan(10);
@@ -338,18 +361,22 @@ trimDescribe("usage ledger trim scheduler", () => {
   test("a trim whose reply is lost after publication is resolved before expiry may run", async () => {
     const original = ledgerOf(LIMIT);
     writeFileSync(fixture.ledger, original);
-    // Workers: startup, the trim (its reply lost), then the resolution, held until the test has seen expiry come due.
-    startOwner(LIMIT, recording(index => (index === 2 ? losingReply("finalized") : index === 3 ? heldTrimWorker() : testWorker())), { ...FAST, expiryFirstMs: 300, expiryRetryMs: [100] }, { finalizeMs: 100 });
+    const fault = lostPublication();
+    let now = Date.now();
+    startOwner(LIMIT, fault.spawn, { ...FAST, tickMs: 0, nowMs: () => now, maxSleepMs: FAST.tickMs });
     await until(idle, "startup");
     append("crossing");
-    await until(() => sent.includes("resolve"), "the resolution");
-    // The due time passes while resolution is running: the pass is owed, not run, and not polled into a busy refusal.
-    await until(() => usageLedgerRetentionStatus().expiry?.nextAtMs === undefined, "the expiry to come due");
-    expect(usageLedgerRetentionStatus()).toMatchObject({ phase: "resolving" });
-    expect(usageLedgerRetentionStatus().expiry?.deferredReason).toBeUndefined();
-    expect(sent).not.toContain("expire-archive");
+    await fault.held;
+    try {
+      const due = usageLedgerRetentionStatus().expiry?.nextAtMs;
+      expect(due).toBeGreaterThan(now);
+      now = due!;
+      await until(() => usageLedgerRetentionStatus().expiry?.nextAtMs === undefined, "the expiry to come due");
+      expect(usageLedgerRetentionStatus()).toMatchObject({ phase: "resolving" });
+      expect(usageLedgerRetentionStatus().expiry?.deferredReason).toBeUndefined();
+      expect(sent).not.toContain("expire-archive");
+    } finally { fault.release(); }
 
-    touch(".command-gate");
     await until(() => usageLedgerRetentionStatus().publicationEpoch === 1 && sent.includes("expire-archive"), "resolution, then expiry");
     expect(sent.indexOf("expire-archive")).toBeGreaterThan(sent.indexOf("resolve"));
     expect(usageLedgerRetentionStatus().lastTrim).toBeUndefined();
@@ -615,19 +642,20 @@ trimDescribe("usage ledger trim scheduler", () => {
 
   test("a result that arrives after the ledger is fenced queues no totals and changes only the epoch", async () => {
     writeFileSync(fixture.ledger, ledgerOf(LIMIT));
-    startOwner(LIMIT, recording(index => (index === 2 ? losingReply("finalized") : index === 3 ? heldTrimWorker() : testWorker())), FAST, { finalizeMs: 100 });
+    const fault = lostPublication();
+    startOwner(LIMIT, fault.spawn);
     await until(idle, "startup");
     append("crossing");
-    await until(() => sent.includes("resolve"), "the held resolution");
-    // The appender is frozen under the unknown cut: rows are journaled, and losing the journal fences at once.
-    appendFencedLedgerRow(row("journaled"), () => {});
-    for (const name of readdirSync(fixture.home).filter(file => file.startsWith("usage-replay-"))) unlinkSync(join(fixture.home, name));
-    try { appendFencedLedgerRow(row("after-loss"), () => {}); } catch { /* refused: the journal is gone */ }
-    await until(() => usageLedgerRetentionStatus().phase === "fenced", "the fence");
-
-    touch(".command-gate");
+    await fault.held;
+    try {
+      // The appender is frozen under the unknown cut: rows are journaled, and losing the journal fences at once.
+      appendFencedLedgerRow(row("journaled"), () => {});
+      for (const name of readdirSync(fixture.home).filter(file => file.startsWith("usage-replay-"))) unlinkSync(join(fixture.home, name));
+      try { appendFencedLedgerRow(row("after-loss"), () => {}); } catch { /* refused: the journal is gone */ }
+      await until(() => usageLedgerRetentionStatus().phase === "fenced", "the fence");
+    } finally { fault.release(); }
     await settleLedgerTrim();
-    await Bun.sleep(200);
+    await until(() => usageLedgerRetentionStatus().publicationEpoch === 1, "the fenced ledger to record the proved epoch");
 
     expect(sent).not.toContain("build-totals");
     expect(usageLedgerRetentionStatus()).toMatchObject({ phase: "fenced", reason: "journal-lost", publicationEpoch: 1 });
