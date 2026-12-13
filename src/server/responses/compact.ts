@@ -229,8 +229,8 @@ import type { EffectiveSubagentRoster, SpawnAgentSurface } from "../../codex/cat
 import { codexAuthContextLogLabel } from "../../codex/account-label";
 import { rebindPoolCreditPolicy } from "../../codex/pool-credit-policy";
 import { poolReserveWireBody } from "../../codex/pool-reserve";
-import { clientCancelledResponse, turnCutResponse } from "./core-errors";
-import { ServerShutdownError } from "../../lib/abort";
+import { clientCancelledResponse } from "./core-errors";
+import { restartCutAnswer } from "../restart-cut-answer";
 
 import {
   codexAccountGatedCanonicalWireModel,
@@ -1042,8 +1042,8 @@ export async function handleResponsesCompact(
     linkTurnCancellation(turnCut, turnAdmissionLease);
     const sendSignal = AbortSignal.any([req.signal, turnCut.signal]);
     // The recorded cut outranks every later outcome of this turn while the caller is still connected.
-    const recordedCut = (): Response | undefined => !req.signal.aborted && turnCut.signal.reason instanceof ServerShutdownError
-      ? turnCutResponse(turnCut.signal.reason, dispatchReceiptOf(turnAdmissionLease)) : undefined;
+    const recordedCut = (): Response | undefined => restartCutAnswer({ callerSignal: req.signal, cutSignal: turnCut.signal,
+      receipt: dispatchReceiptOf(turnAdmissionLease), envelope: "openai" });
     // Two recovery modes, mirroring retryCodexPoolOnAlternateAccount() on the regular
     // path (core.ts:396). The first account keeps the full ladder — transient-5xx retry
     // wrapping reset retry — because those retries happen before any alternate is even

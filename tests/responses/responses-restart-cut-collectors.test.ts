@@ -1,0 +1,168 @@
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { saveConfig } from "../../src/config";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { clearKeyCooldowns, forgetApiKeyRotationCursor } from "../../src/providers/key-failover";
+import { resetProviderRequestPacingForTest } from "../../src/providers/request-pacing";
+import { handleChatCompletions } from "../../src/server/chat-completions";
+import { handleClaudeMessages } from "../../src/server/claude-messages";
+import { resetLifecycleDrainStateForTests, tryAdmitTurn } from "../../src/server/lifecycle";
+import { handleResponses, handleResponsesCompact } from "../../src/server/responses";
+import type { OcxConfig } from "../../src/types";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { removeCompactionFixture } from "../helpers/compaction-routing-fixtures";
+
+/**
+ * Every place the hub buffers or collects an upstream stream or body before answering the caller
+ * must answer a forced restart by the turn's receipt (restart-cut-answer.ts): after one send and
+ * before any terminal output, the no-retry refusal in the route's own envelope; with nothing sent,
+ * the retryable shutdown answer. Each row is one collector; the unsent control cuts the lease before
+ * the handler runs, so the upstream is never reached.
+ */
+type Envelope = "openai" | "anthropic";
+interface Row {
+  readonly name: string;
+  readonly envelope: Envelope;
+  /** What the held upstream answers: its status, content type and the first bytes it sends before stalling. */
+  readonly upstream: { readonly status: number; readonly type: string; readonly first: string };
+  readonly config: () => OcxConfig;
+  readonly call: (config: OcxConfig, lease: NonNullable<ReturnType<typeof tryAdmitTurn>>) => Promise<Response>;
+}
+
+const NAME = "collector-fixture";
+const KEY = "fixture-key-alpha";
+const originalFetch = globalThis.fetch;
+let home: string;
+let previousHome: string | undefined;
+let releaseOwner: () => void;
+let sends: number;
+
+beforeEach(() => {
+  previousHome = process.env.OPENCODEX_HOME;
+  home = mkdtempSync(join(tmpdir(), "ocx-restart-cut-collectors-"));
+  process.env.OPENCODEX_HOME = home;
+  releaseOwner = acquireOwnedSpendHome();
+  sends = 0;
+  clearKeyCooldowns(); forgetApiKeyRotationCursor(); resetProviderRequestPacingForTest();
+});
+afterEach(async () => {
+  globalThis.fetch = originalFetch;
+  releaseOwner();
+  clearKeyCooldowns(); forgetApiKeyRotationCursor(); resetProviderRequestPacingForTest();
+  resetLifecycleDrainStateForTests();
+  await removeCompactionFixture(home);
+  if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+  else process.env.OPENCODEX_HOME = previousHome;
+});
+
+function config(adapter: string, extra: Record<string, unknown> = {}, baseUrl = "https://gateway.example/v1", name = NAME): OcxConfig {
+  const built = { port: 0, defaultProvider: name, protocols: { rollout: { managedMessagesNative: true } }, providers: { [name]: {
+    adapter, baseUrl, authMode: "key", apiKey: KEY, apiKeySelectionRevision: "fixture-revision", models: ["test", "claude-x"],
+    allowPrivateNetwork: true, ...extra,
+  } } } as unknown as OcxConfig;
+  saveConfig(built);
+  return built;
+}
+const json = (body: unknown): BodyInit => JSON.stringify(body);
+const postJson = (path: string, body: unknown): Request => new Request(`http://localhost${path}`, {
+  method: "POST", headers: { "content-type": "application/json" }, body: json(body),
+});
+const ids = () => ({ requestId: "fixture-collector", start: Date.now() });
+const chat = (c: OcxConfig, lease: Parameters<Row["call"]>[1]) => handleChatCompletions(
+  postJson("/v1/chat/completions", { model: `${NAME}/test`, messages: [{ role: "user", content: "fixture question" }], stream: false }),
+  c, { model: "", provider: "" }, { ...ids(), turnAdmissionLease: lease });
+const messages = (model: string) => (c: OcxConfig, lease: Parameters<Row["call"]>[1]) => handleClaudeMessages(
+  postJson("/v1/messages", { model: `${NAME}/${model}`, max_tokens: 16, messages: [{ role: "user", content: "fixture question" }] }),
+  c, { model: "", provider: "" }, { ...ids(), turnAdmissionLease: lease });
+const responses = (c: OcxConfig, lease: Parameters<Row["call"]>[1]) => handleResponses(
+  postJson("/v1/responses", { model: `${NAME}/test`, input: "fixture question", stream: false, store: false }),
+  c, { model: "", provider: "" }, { turnAdmissionLease: lease });
+const compact = (c: OcxConfig, lease: Parameters<Row["call"]>[1]) => handleResponsesCompact(
+  postJson("/v1/responses/compact", { model: `${c.defaultProvider}/test`, input: [{ role: "user", content: "fixture question" }], stream: false }),
+  c, { model: "", provider: "" }, lease);
+
+const RESPONSES_SSE = { status: 200, type: "text/event-stream",
+  first: 'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_fixture","status":"in_progress","output":[]}}\n\n' };
+const CHAT_SSE = { status: 200, type: "text/event-stream",
+  first: 'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n' };
+const ANTHROPIC_SSE = { status: 200, type: "text/event-stream",
+  first: 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-x","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}\n\n' };
+const PARTIAL_JSON = { status: 200, type: "application/json", first: '{"id":"partial","choices":[' };
+const PARTIAL_ERROR = { status: 503, type: "application/json", first: '{"error":{"message":"fixture over' };
+
+const ROWS: readonly Row[] = [
+  { name: "translated Chat (chat-completions.ts collectChatCompletion)", envelope: "openai", upstream: RESPONSES_SSE, config: () => config("openai-responses"), call: chat },
+  { name: "native Chat JSON read (chat-native.ts readBoundedResponseBody)", envelope: "openai", upstream: PARTIAL_JSON, config: () => config("openai-chat"), call: chat },
+  { name: "native Chat SSE fold (chat-native.ts collectChatCompletion)", envelope: "openai", upstream: CHAT_SSE, config: () => config("openai-chat"), call: chat },
+  { name: "native Chat error body (chat-native.ts upstream error read)", envelope: "openai", upstream: PARTIAL_ERROR, config: () => config("openai-chat"), call: chat },
+  { name: "translated Messages (claude-messages.ts collectAnthropicMessage)", envelope: "anthropic", upstream: RESPONSES_SSE, config: () => config("openai-responses"), call: messages("test") },
+  { name: "native Messages JSON read (messages-native.ts readBoundedResponseBody)", envelope: "anthropic", upstream: PARTIAL_JSON, config: () => config("anthropic"), call: messages("claude-x") },
+  { name: "native Messages SSE fold (messages-native.ts collectAnthropicMessage)", envelope: "anthropic", upstream: ANTHROPIC_SSE, config: () => config("anthropic"), call: messages("claude-x") },
+  { name: "native Messages error body (messages-native.ts upstream error read)", envelope: "anthropic", upstream: PARTIAL_ERROR, config: () => config("anthropic"), call: messages("claude-x") },
+  { name: "Responses SSE fold (handleResponses non-streaming)", envelope: "openai", upstream: RESPONSES_SSE, config: () => config("openai-responses", { responsesStreamOnly: true }), call: responses },
+  { name: "native compact buffer (compact-buffer.ts bufferCompactResponse)", envelope: "openai", upstream: PARTIAL_JSON,
+    config: () => config("openai-responses", {}, "https://api.openai.com/v1", "openai-apikey"), call: compact },
+];
+
+function heldFetch(upstream: Row["upstream"]): typeof fetch {
+  return (async (_input, init) => {
+    sends += 1;
+    const signal = init?.signal as AbortSignal | undefined;
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(upstream.first));
+        signal?.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+      },
+    }), { status: upstream.status, headers: { "content-type": upstream.type } });
+  }) as typeof fetch;
+}
+
+function quietLogs() {
+  const spies = [spyOn(console, "warn"), spyOn(console, "info"), spyOn(console, "error")];
+  for (const spy of spies) spy.mockImplementation(() => {});
+  return () => { for (const spy of spies) spy.mockRestore(); };
+}
+
+for (const row of ROWS) {
+  test(`${row.name}: a cut after one send, before any terminal output, is the no-retry refusal`, async () => {
+    const restore = quietLogs();
+    globalThis.fetch = heldFetch(row.upstream);
+    const lease = tryAdmitTurn()!;
+    const pending = row.call(row.config(), lease).then(async response => ({ response, text: await response.text() }));
+    void pending.catch(() => {});
+    try {
+      const deadline = Date.now() + 2_000;
+      while (sends === 0) {
+        if (Date.now() > deadline) throw new Error("the upstream was never reached");
+        await Bun.sleep(5);
+      }
+      await Bun.sleep(60);
+      lease.cancel(new ServerShutdownError());
+      const { response, text } = await Promise.race([pending, Bun.sleep(3_000).then(() => { throw new Error("the collector outlived the cut"); })]);
+      expect(response.status).toBe(429);
+      expect(response.headers.get("x-should-retry")).toBe("false");
+      expect(response.headers.has("retry-after")).toBe(false);
+      expect(text).toContain(row.envelope === "anthropic" ? "OpenCodex was restarting" : "upstream_reset_replay_refused");
+      if (row.envelope === "anthropic") expect(text).toContain('"type":"error"');
+      expect(sends).toBe(1);
+    } finally { restore(); lease.release(); await pending.catch(() => undefined); }
+  }, 10_000);
+
+  test(`${row.name}: an unsent control is the retryable shutdown answer`, async () => {
+    const restore = quietLogs();
+    globalThis.fetch = heldFetch(row.upstream);
+    const lease = tryAdmitTurn()!;
+    lease.cancel(new ServerShutdownError());
+    try {
+      const response = await row.call(row.config(), lease);
+      const text = await response.text();
+      expect(response.headers.get("retry-after")).toBe("5");
+      expect(response.headers.get("x-should-retry")).toBeNull();
+      expect(response.status).toBe(row.envelope === "anthropic" ? 529 : 503);
+      expect(text).not.toContain("upstream_reset_replay_refused");
+      expect(sends).toBe(0);
+    } finally { restore(); lease.release(); }
+  }, 10_000);
+}

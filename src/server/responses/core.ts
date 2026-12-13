@@ -13,7 +13,7 @@ import { finalizeOwnedTranslatorBudget, finalizeAccountLease } from "./core-life
 import type { TranslatorBudget } from "../../lib/translator-budget";
 import { executeComboResponses } from "./core-combo";
 import { dispatchReceiptOf, linkTurnCancellation, registerTurn, unregisterTurn } from "../lifecycle";
-import { turnCutResponse } from "./core-errors";
+import { restartCutAnswer } from "../restart-cut-answer";
 import { runWithCompactionRecovery } from "./compaction-recovery";
 import { captureAdmissionPolicy } from "../capture-admission-policy";
 import { resolveClaudeBridgePoolSession } from "../claude-bridge-pool-session";
@@ -73,9 +73,9 @@ export async function handleResponses(
       : await runRecovery();
     // The web-search and image loops report any abort of their pre-response wait as a 499. When the
     // lease was cut (not the caller), that 499 is the restart: answer it by the turn's receipt.
-    const callerGone = (options.abortSignal ?? req.signal).aborted;
-    const cutResponse = response.status === 499 && !callerGone && turnCut.signal.aborted
-      ? turnCutResponse(turnCut.signal.reason, dispatchReceipt) : response;
+    const cutResponse = response.status === 499
+      ? restartCutAnswer({ callerSignal: options.abortSignal ?? req.signal, cutSignal: turnCut.signal, receipt: dispatchReceipt, envelope: "openai" }) ?? response
+      : response;
     const finalResponse = ownsBudget ? finalizeOwnedTranslatorBudget(cutResponse, translatorBudget, abortSignal) : cutResponse;
     if (!options.comboAttempt && (options.inboundWire ?? "responses") === "responses" && options.inboundTransport !== "websocket") {
       logCtx.outboundPrefixDelivery?.publish();

@@ -572,6 +572,7 @@
         "src/server/index/startup-warnings.ts",
         "src/server/claude-messages.ts",
         "src/server/anthropic-native-passthrough.ts",
+        "src/server/restart-cut-answer.ts",
         "src/server/messages-native.ts",
         "src/claude/outbound.ts",
         "src/protocols/encoders/messages.ts",

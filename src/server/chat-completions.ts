@@ -126,6 +126,8 @@ import { isCanonicalOpenAiForwardProvider } from "../providers/openai-tiers";
 import { CODEX_RESERVE_HELPER_UNSUPPORTED_MESSAGE, isCodexReserveHelperUnsupported } from "../codex/loopback-target";
 import { applyDroidReasoningDefault, droidReasoningDefault, DROID_DEFAULT_EFFORT_HEADER } from "./droid-reasoning-default";
 import { requestWorkload } from "./request-attribution";
+import { dispatchReceiptOf, linkTurnCancellation } from "./lifecycle";
+import { restartCutAnswer } from "./restart-cut-answer";
 
 type Rec = Record<string, unknown>;
 
@@ -615,6 +617,12 @@ async function handleChatCompletionsWithBudget(
     finishRow(row);
     projectionSource.abort();
   };
+  // The lease cut is not the caller's signal: read it from here so the buffered answer follows the
+  // turn's receipt instead of a transport 502 (restart-cut-answer.ts).
+  const turnCut = new AbortController();
+  linkTurnCancellation(turnCut, logIds?.turnAdmissionLease);
+  const restartCutOf = () => restartCutAnswer({ callerSignal: req.signal, cutSignal: turnCut.signal,
+    receipt: dispatchReceiptOf(logIds?.turnAdmissionLease), envelope: "openai" });
   const upstream = await handleResponses(internalReq, config, logCtx, {
     clientModelLabel: clientFacingModelLabel(requestedModel),
     openAiSidecarAuth,
@@ -864,6 +872,8 @@ async function handleChatCompletionsWithBudget(
       const completion = await collectChatCompletion(chatSse, requestedModel, translatorBudget, failureVerdictSink);
       return finishCollected(new Response(JSON.stringify(completion), { status: 200, headers: { "Content-Type": "application/json" } }));
     } catch (err) {
+      const restartCut = restartCutOf();
+      if (restartCut) return finishCollected(restartCut);
       return finishCollected(isChatCompletionsStreamError(err) ? err.toResponse(failureVerdictSink)
         : ownedChatErrorResponse(502, err instanceof Error ? err.message : String(err), "server_error"));
     }

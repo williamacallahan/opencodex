@@ -157,3 +157,51 @@ test("a restart cut during the first web-search backoff answers by the receipt, 
     expect((await run("client", "image_generation")).response.status).toBe(499);
   } finally { warn.mockRestore(); info.mockRestore(); }
 });
+
+test("a restart cut while the web-search or image loop's first model response is pending answers by the receipt; an unsent cut is retryable", async () => {
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  const info = spyOn(console, "info").mockImplementation(() => {});
+  const run = async (tool: string, sendFirst: boolean) => {
+    let sends = 0;
+    const config = {
+      port: 0, defaultProvider: "fixture", ...(tool === "image_generation" ? { images: { bridgeEnabled: true } } : {}),
+      providers: { xai: { adapter: "openai-chat", baseUrl: "https://api.x.ai/v1", apiKey: "xai-test-token" },
+        fixture: { adapter: "openai-chat", baseUrl: "https://fixture.test/v1", authMode: "key", apiKey: "fixture-key", models: ["model"],
+          fetch: ((_input: unknown, init?: RequestInit) => {
+            sends += 1;
+            const signal = init?.signal as AbortSignal | undefined;
+            // The send is out and no header has come back: the first iteration's wait, ended only by the abort.
+            return new Promise<Response>((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason), { once: true }));
+          }) as typeof fetch } },
+    } as unknown as OcxConfig;
+    const client = new AbortController();
+    const lease = tryAdmitTurn(undefined, client.signal)!;
+    if (!sendFirst) lease.cancel(new ServerShutdownError());
+    const pending = handleResponses(new Request("http://localhost/v1/responses", { method: "POST", signal: client.signal,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "fixture/model", input: "search", stream: true, tools: [{ type: tool }] }) }),
+      config, { model: "", provider: "" } as RequestLogContext, { turnAdmissionLease: lease }).then(async response => ({ response, text: await response.text(), sends: () => sends }));
+    void pending.catch(() => {});
+    try {
+      if (sendFirst) {
+        while (sends === 0) await Bun.sleep(5);
+        await Bun.sleep(50);
+        lease.cancel(new ServerShutdownError());
+      }
+      return await Promise.race([pending, Bun.sleep(3_000).then(() => { throw new Error("the loop outlived the cut"); })]);
+    } finally { lease.release(); await pending.catch(() => undefined); }
+  };
+  try {
+    for (const tool of ["web_search", "image_generation"]) {
+      const sent = await run(tool, true);
+      expect(`${tool} ${sent.response.status}`).toBe(`${tool} 429`);
+      expect(sent.response.headers.get("x-should-retry")).toBe("false");
+      expect(sent.response.headers.has("retry-after")).toBe(false);
+      expect(sent.text).toContain("upstream_reset_replay_refused");
+      const unsent = await run(tool, false);
+      expect(`${tool} ${unsent.response.status}`).toBe(`${tool} 503`);
+      expect(unsent.response.headers.get("retry-after")).toBe("5");
+      expect(unsent.sends()).toBe(0);
+    }
+  } finally { warn.mockRestore(); info.mockRestore(); }
+});
