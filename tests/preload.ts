@@ -169,7 +169,7 @@ const cleanup = createTestSandboxCleanup({
   quotaPersistenceSettled: async () => (await import("./helpers/sandbox-quota-barrier")).quotaPersistenceSettledForSandbox(),
   waitForReaps: () => flushWindowsSecretAclReapsBeforeRemoval(isolated.root),
   hasPendingReaps: () => windowsSecretAclReapPendingAtOrBelow(isolated.root),
-  remove: () => isolated.cleanup(),
+  remove: budgetMs => isolated.cleanup(budgetMs),
 });
 // The sequential waits (producers, quota join, reaps) exceed Bun's default hook budget, so the hook names its own.
 afterAll(async () => {

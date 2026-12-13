@@ -104,3 +104,52 @@ test("the preload's final afterAll names a budget that covers its sequential wai
   expect(source).toMatch(/afterAll\(async \(\) => \{\s*await cleanup\.afterAll\(\);[\s\S]*?\}, SANDBOX_CLEANUP_HOOK_MS\);/);
   expect(source).toContain("timeoutMs: SANDBOX_PRODUCER_DRAIN_MS");
 });
+
+test("one deadline bounds the final cleanup: a held reap keeps the root, and finishing late never removes it", async () => {
+  const reap = Promise.withResolvers<void>();
+  let removals = 0;
+  const cleanup = createTestSandboxCleanup({
+    drainProducers: async () => {},
+    waitForReaps: () => reap.promise,
+    hasPendingReaps: () => false,
+    remove: () => { removals += 1; },
+    deadlineMs: 150,
+  });
+  const started = performance.now();
+  const outcome = await cleanup.afterAll().then(() => "finished", (error: Error) => error.message);
+  expect(outcome).toMatch(/ACL reap wait did not finish before the cleanup deadline/);
+  expect(performance.now() - started).toBeLessThan(2_000);
+  expect(removals).toBe(0);
+  // The reap completes after the deadline: that is a late success, and it removes nothing.
+  reap.resolve();
+  await Bun.sleep(20);
+  cleanup.onExit();
+  expect(removals).toBe(0);
+});
+
+test("the producer drain and the removal share the same deadline", async () => {
+  let removalBudget = -1;
+  const held = Promise.withResolvers<void>();
+  const slowProducers = createTestSandboxCleanup({
+    drainProducers: () => held.promise,
+    waitForReaps: async () => {},
+    hasPendingReaps: () => false,
+    remove: () => { removalBudget = 0; },
+    deadlineMs: 100,
+  });
+  expect(await slowProducers.afterAll().then(() => "finished", (error: Error) => error.message)).toMatch(/producer drain did not finish/);
+  expect(removalBudget).toBe(-1);
+  held.resolve();
+
+  const prompt = createTestSandboxCleanup({
+    drainProducers: async () => {},
+    waitForReaps: async () => {},
+    hasPendingReaps: () => false,
+    remove: budgetMs => { removalBudget = budgetMs; },
+    deadlineMs: 5_000,
+  });
+  await prompt.afterAll();
+  // The removal's retries are what is left of the deadline, not a fresh 15 s.
+  expect(removalBudget).toBeGreaterThan(0);
+  expect(removalBudget).toBeLessThanOrEqual(5_000);
+});

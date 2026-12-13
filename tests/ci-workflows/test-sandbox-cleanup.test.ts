@@ -53,7 +53,8 @@ test("sandbox removal waits for producers and the actual reap after the caller b
     pending = cleanup.afterAll();
     expect(barrierEntered).toBe(false);
     producers.resolve();
-    await Promise.resolve();
+    // The producer wait now races the cleanup deadline, so the barrier is entered a few ticks later, not on the next one.
+    await Bun.sleep(0);
     expect(barrierEntered).toBe(true);
     cleanup.onExit();
     expect(removals).toBe(0);

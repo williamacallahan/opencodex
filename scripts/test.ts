@@ -25,7 +25,8 @@ import { listQuarantinedTestTemps } from "./test-temp-lock";
 export interface IsolatedTestEnvironment {
   root: string;
   env: Record<string, string | undefined>;
-  cleanup(): void;
+  /** Removes the sandbox root; `budgetMs` bounds the removal retries (default: the temp-tree policy). */
+  cleanup(budgetMs?: number): void;
 }
 
 /**
@@ -139,8 +140,8 @@ export function createIsolatedTestEnvironment(
       TMP: containedTemp,
       TMPDIR: containedTemp,
     },
-    cleanup() {
-      removeTestTempTree(root);
+    cleanup(budgetMs) {
+      removeTestTempTree(root, budgetMs === undefined ? {} : { budgetMs });
     },
   };
 }
