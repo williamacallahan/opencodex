@@ -80,7 +80,8 @@ test("final sandbox cleanup keeps the root while a quota write is still held, an
 test("final sandbox cleanup keeps the root of a fixture that was left undrained", async () => {
   markQuotaFixtureUndrained("a previous case's quota writer did not settle");
   const undrained = cleanupOver(300);
-  await expect(undrained.cleanup.afterAll()).rejects.toThrow(/quota persistence had not settled/);
+  const outcome = await undrained.cleanup.afterAll().then(() => "finished", (error: Error) => error.message);
+  expect(outcome).toMatch(/quota persistence had not settled/);
   expect(undrained.removals()).toBe(0);
 });
 
