@@ -161,12 +161,26 @@ export function clientCancelledResponse(): Response {
 
 /**
  * The answer to a turn cut before its response: a forced restart is the proxy's own 503, never the
- * caller's 499, so the client retries on the replacement instead of treating itself as gone.
+ * caller's 499. `server_shutdown` is explicit because Codex reads `server_is_overloaded` as model
+ * capacity, and the response is non-replayable so no combo, compaction or translated fallback
+ * spends another send on a turn the lifecycle already ended. `Retry-After` is restart advice and
+ * only honest when nothing was sent; an interrupted send may have been processed upstream. Unlike
+ * the pre-admission refusal it carries no restarting marker, which would let a holding gate replay
+ * a turn that already started.
  */
-export function turnCutResponse(reason: unknown): Response {
-  return reason instanceof ServerShutdownError
-    ? markProxyError(formatErrorResponse(503, "server_error", "Proxy shutdown interrupted this request"))
-    : clientCancelledResponse();
+export function physicalSendRecorded(log: RequestLogContext): boolean {
+  return [...(log.attempts ?? []), ...(log.activeAttempt ? [log.activeAttempt] : [])].some(attempt => attempt.sendCount > 0);
+}
+export function turnCutResponse(reason: unknown, sendOccurred = false): Response {
+  if (!(reason instanceof ServerShutdownError)) return clientCancelledResponse();
+  const response = markProxyError(new Response(JSON.stringify({
+    error: { type: "server_error", code: "server_shutdown", message: "Proxy shutdown interrupted this request" },
+  }), {
+    status: 503,
+    headers: { "Content-Type": "application/json", ...(sendOccurred ? {} : { "Retry-After": "5" }) },
+  }));
+  markResponseNonReplayable(response);
+  return response;
 }
 
 /**

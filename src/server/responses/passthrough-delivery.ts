@@ -63,7 +63,7 @@ import { codexProbeLeaseId, codexProbeQuotaScope, codexTransientProbeGrant, rele
 import { isOwnerCapacityRefusal } from "./owner-capacity-refusal";
 import { upstreamEnvelopeRootCode } from "../../combos/failover";
 import { consumeComboFailure } from "./core-combo-failure";
-import { clientCancelledResponse, normalizeUpstreamErrorText, readDisplaySafeErrorText } from "./core-errors";
+import { clientCancelledResponse, turnCutResponse, normalizeUpstreamErrorText, readDisplaySafeErrorText } from "./core-errors";
 import { streamingContextOverflowResponse, jsonContextOverflowResponse } from "./context-overflow";
 import { formatPassthroughUpstreamError } from "./passthrough-error";
 import { rewriteUpstreamPolicyRefusal } from "./policy-refusal";
@@ -1140,6 +1140,13 @@ export async function deliverPassthroughResponse(
             signal, terminalBoundary: codexSafetyBufferingOptions, read: bufferedRead, retainTranscript: true, onBodyProgress,
           });
         if (!raw.ok) {
+          // A lease cut aborts the upstream body mid-read; that is the lifecycle's shutdown, not an
+          // upstream failure, unless the origin's own terminal was already observed.
+          if (upstream.signal.reason instanceof ServerShutdownError && logCtx.terminalSource !== "upstream") {
+            responseEffects.responseCompletionCancelled = true;
+            options.onNativePassthroughCancel?.();
+            return turnCutResponse(upstream.signal.reason, true);
+          }
           if (raw.kind === "aborted" || signal.aborted) {
             responseEffects.responseCompletionCancelled = true;
             options.onNativePassthroughCancel?.();

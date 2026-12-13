@@ -13,6 +13,8 @@ import { isNonReplayableResponse } from "../../src/lib/upstream-retry";
 import { jsonUtf8Bytes } from "../../src/lib/json-byte-size";
 import type { AdapterEvent, OcxConfig, OcxParsedRequest } from "../../src/types";
 import type { RequestLogContext } from "../../src/server/request-log";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { tryAdmitTurn } from "../../src/server/lifecycle";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 
 const originalFetch = globalThis.fetch;
@@ -24,6 +26,7 @@ let releaseSpend: (() => void) | undefined;
 let restoreFactory: (() => void) | undefined;
 let restoreChatFactory: (() => void) | undefined;
 let abortOnSource: AbortController | undefined;
+let cutOnSource: (() => void) | undefined;
 
 function settings(): OcxConfig {
   return {
@@ -68,6 +71,7 @@ beforeEach(() => {
     { type: "done", usage: { inputTokens: 4, outputTokens: 6, totalTokens: 10 } },
   ];
   abortOnSource = undefined;
+  cutOnSource = undefined;
   globalThis.fetch = (async () => { throw new Error("Unexpected network request in recovery fixture"); }) as typeof fetch;
   const factory = spyOn(ADAPTER_REGISTRY.devin, "create").mockImplementation((_provider, context) => ({
     name: "devin",
@@ -85,6 +89,7 @@ beforeEach(() => {
       const isSource = context.providerId === "source";
       for (const event of isSource ? sourceEvents : fallbackEvents) emit(event);
       if (isSource) abortOnSource?.abort();
+      if (isSource) cutOnSource?.();
     },
   }));
   restoreFactory = () => factory.mockRestore();
@@ -488,6 +493,17 @@ describe("routed compaction emergency integration", () => {
     const response = await handleResponses(request(body(), "responses", abortOnSource.signal), settings(), { model: "", provider: "" });
     await response.text();
     expect(calls.map(call => call.model)).toEqual(["swe-2"]);
+  });
+
+  test("a lease cut after the source send starts dispatches no emergency", async () => {
+    const logCtx: RequestLogContext = { model: "", provider: "" };
+    const lease = tryAdmitTurn(undefined, undefined, logCtx)!;
+    cutOnSource = () => lease.cancel(new ServerShutdownError());
+    try {
+      const response = await handleResponses(request(), settings(), logCtx, { turnAdmissionLease: lease });
+      await response.text();
+      expect(calls.map(call => call.model)).toEqual(["swe-2"]);
+    } finally { lease.release(); }
   });
 
   test("one shared send budget blocks emergency when the source consumes the allowance", async () => {

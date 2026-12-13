@@ -104,7 +104,7 @@ import {
   safeHostLabel,
 } from "./fetch-helpers";
 import { classifyPoolRecoveryDispatch } from "../../routing/probe-lease";
-import { anthropicPoolCooldownResponse, clientCancelledResponse, turnCutResponse } from "./core-errors";
+import { anthropicPoolCooldownResponse, clientCancelledResponse, physicalSendRecorded, turnCutResponse } from "./core-errors";
 import { linkTurnCancellation } from "../lifecycle";
 import { ServerShutdownError } from "../../lib/abort";
 import {
@@ -937,7 +937,7 @@ export async function preparePassthroughExchange(
       if (options.abortSignal?.aborted || req.signal.aborted || upstream.signal.reason instanceof ServerShutdownError) {
         releaseHostLease();
         releaseCodexAuthContextProbeLease(admissionState.authCtx);
-        return turnCutResponse(upstream.signal.reason);
+        return turnCutResponse(upstream.signal.reason, physicalSendRecorded(logCtx));
       }
       if (lastDistributedResponse) recordDistributedResponseFailure(lastDistributedResponse, config, route.providerName, options.abortSignal);
       // A budget refusal is a proxy decision, not an upstream fault. Reporting it as
@@ -1579,20 +1579,20 @@ export async function preparePassthroughExchange(
           try {
             for await (const _ of prepareSameTarget429Wait({
               body: upstreamResponse.body,
-              signal: options.abortSignal,
+              signal: upstream.signal,
               delayMs: rateLimitRetryDelayMs(rateLimitPolicy, retryAfterHeader, Date.now()),
             })) {
               // pre-stream: no stall watchdog to feed
             }
           } catch {
             upstream.abort();
-            return clientCancelledResponse();
+            return turnCutResponse(upstream.signal.reason, true);
           }
           // Client cancellation wins over any stale timer edge: re-check before dispatching the
           // replay so the wire never starts work for a request the client already abandoned.
           if (options.abortSignal?.aborted || upstream.signal.aborted) {
             upstream.abort();
-            return turnCutResponse(upstream.signal.reason);
+            return turnCutResponse(upstream.signal.reason, physicalSendRecorded(logCtx));
           }
           const failoverAccounting = nativeSendAccounting();
           try {
@@ -1811,9 +1811,9 @@ export async function preparePassthroughExchange(
         if (!upstream.signal.aborted) {
           try {
             await sleepWithAbort(CONSOLE_GO_UPLOAD_RETRY_DELAY_MS, upstream.signal);
-          } catch { return clientCancelledResponse(); }
+          } catch { return turnCutResponse(upstream.signal.reason, true); }
         }
-        if (upstream.signal.aborted) return clientCancelledResponse();
+        if (upstream.signal.aborted) return turnCutResponse(upstream.signal.reason, true);
         const result = await rebuildAndRefetch("console-go-upload-retry");
         if ("failed" in result) return result.failed;
         upstreamResponse = result;

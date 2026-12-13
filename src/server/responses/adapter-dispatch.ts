@@ -29,7 +29,7 @@ import { linkAbortSignal } from "./core-lifetime";
 import type { AdapterRequest } from "../../adapters/base";
 import type { AdapterEvent } from "../../types";
 import { bridgeToResponsesSSE, buildResponseJSON, formatErrorResponse, formatUpstreamFailureResponse } from "../../bridge";
-import { trackStreamLifetime } from "../lifecycle";
+import { linkTurnCancellation, trackStreamLifetime } from "../lifecycle";
 import {
   recordAdapterReasoning,
   recordAdapterTier,
@@ -250,7 +250,9 @@ export async function prepareAdapterExchange(
     ambiguousResendAllowanceFor(route.provider, requestIsSelfContained, claimAmbiguousResend),
   ).allowed;
   const upstream = new AbortController();
-  const cleanupUpstreamAbort = linkAbortSignal(upstream, options.abortSignal);
+  const unlinkClientAbort = linkAbortSignal(upstream, options.abortSignal);
+  const unlinkLeaseCut = linkTurnCancellation(upstream, options.turnAdmissionLease);
+  const cleanupUpstreamAbort = () => { unlinkClientAbort(); unlinkLeaseCut(); };
   /** Contain replacement negotiation before adapter admission and release its upstream abort link. */
   const resolveRotatedCopilotSelection = async (provider = route.provider): Promise<Response | undefined> => {
     try { await resolveCopilotSelection(parsed, false, provider); }

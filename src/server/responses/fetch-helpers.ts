@@ -636,10 +636,15 @@ export function providerFetch(
       const deadline = (init as Record<symbol, HeaderDeadline> | undefined)?.[HEADER_DEADLINE];
       deadline?.pause();
       try {
-        slot = await waitForProviderRequestSlot(providerName, refreshed, modelId, deadline?.clientSignal ?? init?.signal ?? undefined);
+        const waitSignal = deadline?.clientSignal ?? init?.signal ?? undefined;
+        slot = await waitForProviderRequestSlot(providerName, refreshed, modelId, waitSignal);
+        waitSignal?.throwIfAborted();
       } finally { deadline?.resume(); }
     };
     try {
+      // A lease cut or client abort can land in the same turn a slot is granted, after the
+      // queued wait already resolved; refuse before the send receipt is committed.
+      init?.signal?.throwIfAborted();
       const response = await unpaced(input, init, reacquirePacing);
       return trackProviderRequestSlotBody(slot, response);
     } catch (error) {

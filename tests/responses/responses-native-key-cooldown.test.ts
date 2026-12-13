@@ -5,11 +5,12 @@ import { join } from "node:path";
 import type { AdapterRequest } from "../../src/adapters/base";
 import { saveConfig } from "../../src/config";
 import { observeBuiltResponsesRequest } from "../helpers/responses-wire-preflight";
-import { markResponseNonReplayable } from "../../src/lib/upstream-retry";
+import { isNonReplayableResponse, markResponseNonReplayable } from "../../src/lib/upstream-retry";
 import { captureProviderApiKeySelection } from "../../src/providers/api-key-selection";
 import { clearKeyCooldowns, forgetApiKeyRotationCursor, getKeyCooldownUntil, recordDistributedKeyFailure } from "../../src/providers/key-failover";
 import { providerRequestPacingStatus, resetProviderRequestPacingForTest, setProviderRequestPacingLimitsForTest, waitForProviderRequestSlot } from "../../src/providers/request-pacing";
 import { ServerShutdownError } from "../../src/lib/abort";
+import { turnCutResponse } from "../../src/server/responses/core-errors";
 import { beginShutdownDrain, getActiveTurnCount, resetLifecycleDrainStateForTests, tryAdmitTurn } from "../../src/server/lifecycle";
 import type { RequestLogContext } from "../../src/server/request-log";
 import { handleResponses } from "../../src/server/responses";
@@ -281,60 +282,131 @@ test("native Responses rotates a non-distributed key pool on 429 before output",
 
 // A forced restart cuts the admitted turn's lease and frees its capacity without touching the
 // client's request signal; a send still queued for a pacing slot must not leave afterwards.
-async function leasedPacingWait(config: OcxConfig) {
+async function leasedRequest(config: OcxConfig, holdSlots: boolean) {
   const provider = config.providers[NAME]!;
   const client = new AbortController();
   const logCtx: RequestLogContext = { model: "", provider: "" };
   const lease = tryAdmitTurn(undefined, client.signal, logCtx)!;
-  const held = [await waitForProviderRequestSlot(NAME, provider), await waitForProviderRequestSlot(NAME, { ...provider, apiKey: KEYS[1] })];
+  const held: Awaited<ReturnType<typeof waitForProviderRequestSlot>>[] = [];
   const req = new Request("http://localhost/v1/responses", { method: "POST", signal: client.signal,
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ model: `${NAME}/test`, input: "fixture question", stream: false, store: false }),
   });
-  const pending = handleResponses(req, config, logCtx, { turnAdmissionLease: lease })
-    .then(async response => ({ response, text: await response.text() }));
-  void pending.catch(() => {});
-  await queued(config);
-  return { client, logCtx, lease, held, pending };
+  let pending: ReturnType<typeof settled> | undefined;
+  const cleanup = async () => { client.abort(); lease.release(); for (const slot of held) slot.release(); await pending?.catch(() => undefined); };
+  const settled = (work: Promise<Response>) => work.then(async response => ({ response, text: await response.text() }));
+  try {
+    if (holdSlots) held.push(await waitForProviderRequestSlot(NAME, provider), await waitForProviderRequestSlot(NAME, { ...provider, apiKey: KEYS[1] }));
+    pending = settled(handleResponses(req, config, logCtx, { turnAdmissionLease: lease }));
+    void pending.catch(() => {});
+    if (holdSlots) await queued(config);
+  } catch (error) { await cleanup(); throw error; }
+  return { client, logCtx, lease, held, pending, cleanup };
 }
-test("a lease cut while a send waits for its pacing slot answers 503 and never sends", async () => {
+const shutdownBody = (text: string) => JSON.parse(text).error as { code: string; message: string };
+test("a lease cut while a send waits for its pacing slot settles it as a shutdown while the slots stay held", async () => {
   const config = fixture();
   intercept(completed);
-  const { client, logCtx, lease, held, pending } = await leasedPacingWait(config);
+  const { client, logCtx, lease, held, pending, cleanup } = await leasedRequest(config, true);
   try {
     lease.cancel(new ServerShutdownError());
     expect(client.signal.aborted).toBe(false);
-    for (const slot of held) slot.release();
-    const result = await pending;
+    const result = await Promise.race([pending, Bun.sleep(1_000).then(() => { throw new Error("cut was not noticed while the slots were held"); })]);
+    expect(providerRequestPacingStatus(NAME, config.providers[NAME]!).queued).toBe(0);
     expect(result.response.status).toBe(503);
-    expect(result.text).toContain("Proxy shutdown interrupted this request");
+    expect(shutdownBody(result.text).code).toBe("server_shutdown");
+    expect(result.response.headers.get("retry-after")).toBe("5");
+    expect(result.response.headers.has("x-opencodex-restarting")).toBe(false);
+    expect(isNonReplayableResponse(result.response)).toBe(true);
     expect(logCtx.cancellationReason).toBeInstanceOf(ServerShutdownError);
+    for (const slot of held) slot.release();
     expect(seen).toEqual([]);
     expect(getActiveTurnCount()).toBe(0);
     unchanged(config);
-  } finally { client.abort(); for (const slot of held) slot.release(); await pending.catch(() => undefined); }
+  } finally { await cleanup(); }
+}, 10_000);
+test("a cut landing in the same turn a slot is granted sends nothing", async () => {
+  const config = fixture();
+  intercept(completed);
+  const { lease, held, pending, cleanup } = await leasedRequest(config, true);
+  try {
+    // The release grants the queued wait in a microtask; the cut lands after the grant resolved the
+    // wait and before the request resumes from it.
+    for (const slot of held) slot.release();
+    await Promise.resolve();
+    lease.cancel(new ServerShutdownError());
+    expect((await pending).response.status).toBe(503);
+    expect(seen).toEqual([]);
+    expect(getActiveTurnCount()).toBe(0);
+  } finally { await cleanup(); }
 }, 10_000);
 test("a client abort while a send waits for its pacing slot keeps its 499", async () => {
   const config = fixture();
   intercept(completed);
-  const { client, held, pending } = await leasedPacingWait(config);
+  const { client, pending, cleanup } = await leasedRequest(config, true);
   try {
     client.abort();
-    for (const slot of held) slot.release();
     expect((await pending).response.status).toBe(499);
     expect(seen).toEqual([]);
     expect(getActiveTurnCount()).toBe(0);
-  } finally { client.abort(); for (const slot of held) slot.release(); await pending.catch(() => undefined); }
+  } finally { await cleanup(); }
 }, 10_000);
 test("graceful draining alone leaves a send waiting for its pacing slot to send when the slot opens", async () => {
   const config = fixture();
   intercept(completed);
-  const { client, lease, held, pending } = await leasedPacingWait(config);
+  const { held, pending, cleanup } = await leasedRequest(config, true);
   try {
     beginShutdownDrain();
     for (const slot of held) slot.release();
     const result = await pending;
     expect(result.response.status).toBe(200);
     expect(seen).toHaveLength(1);
-  } finally { client.abort(); lease.release(); for (const slot of held) slot.release(); await pending.catch(() => undefined); }
+  } finally { await cleanup(); }
 }, 10_000);
+test("a lease cut during 429 backoff answers a shutdown promptly", async () => {
+  const config = fixture();
+  config.providers[NAME]!.retryOn429 = { attempts: 1, intervalMs: 30_000, respectRetryAfter: false };
+  intercept(() => Response.json({ error: { message: "fixture capacity" } }, { status: 429 }));
+  const { lease, pending, cleanup } = await leasedRequest(config, false);
+  try {
+    while (seen.length === 0) await Bun.sleep(5);
+    await Bun.sleep(20);
+    lease.cancel(new ServerShutdownError());
+    const result = await Promise.race([pending, Bun.sleep(2_000).then(() => { throw new Error("backoff outlived the cut"); })]);
+    expect(result.response.status).toBe(503);
+    expect(shutdownBody(result.text).code).toBe("server_shutdown");
+    expect(result.response.headers.has("retry-after")).toBe(false);
+    expect(seen).toHaveLength(1);
+  } finally { await cleanup(); }
+}, 10_000);
+test("a lease cut while the upstream SSE is folded into JSON answers a shutdown, not a 502", async () => {
+  const config = fixture();
+  config.providers[NAME]!.responsesStreamOnly = true;
+  delete config.providers[NAME]!.requestPacing;
+  const encoder = new TextEncoder();
+  globalThis.fetch = (async (_input, init) => {
+    seen.push("sse");
+    const signal = init?.signal as AbortSignal;
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('event: response.created\ndata: {"type":"response.created","response":{"id":"resp_fixture","status":"in_progress","output":[]}}\n\n'));
+        signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  }) as typeof fetch;
+  const { lease, pending, cleanup } = await leasedRequest(config, false);
+  try {
+    while (seen.length === 0) await Bun.sleep(5);
+    await Bun.sleep(50);
+    lease.cancel(new ServerShutdownError());
+    const result = await Promise.race([pending, Bun.sleep(2_000).then(() => { throw new Error("fold outlived the cut"); })]);
+    expect(result.response.status).toBe(503);
+    expect(shutdownBody(result.text).code).toBe("server_shutdown");
+    expect(result.response.headers.has("retry-after")).toBe(false);
+  } finally { await cleanup(); }
+}, 10_000);
+test("a cut before any send advises a retry and a cut after one does not", () => {
+  expect(turnCutResponse(new ServerShutdownError()).headers.get("retry-after")).toBe("5");
+  expect(turnCutResponse(new ServerShutdownError(), true).headers.get("retry-after")).toBeNull();
+  expect(turnCutResponse(new Error("client gone")).status).toBe(499);
+});

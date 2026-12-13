@@ -17,6 +17,9 @@ import { buildCompactV1Output, decodeCompactionSummary, encodeCompactionSummary,
 import { decodeRetainedCompaction, encodeRetainedCompaction } from "../../responses/retained-compaction";
 import { collectReasoningTexts } from "../../responses/reasoning-retention";
 import { finishRequestAttempt, usageFromResponsesPayload, type RequestLogContext } from "../request-log";
+import { ServerShutdownError } from "../../lib/abort";
+import { linkTurnCancellation } from "../lifecycle";
+import { turnCutResponse } from "./core-errors";
 import { linkRequestSessionLane } from "../request-log-conversation";
 import { isNativePassthroughSseResponse, markNativePassthroughSseResponse, isEagerRelaySseResponse, markEagerRelaySseResponse } from "../relay";
 import type { HandleResponsesOptions } from "./core-options";
@@ -122,7 +125,14 @@ export async function runWithCompactionRecovery(
   let restoreSourceLog: ((attemptStatus?: number) => void) | undefined;
   let sourceReportedSends = 0;
   const gate = createChildPassthroughCallbackGate(options);
-  const signal = options.abortSignal ?? req.signal;
+  // A forced restart cuts the lease, not the caller's signal; either ends the turn, so neither may
+  // fund a fallback send or turn the interrupted source into a recoverable upstream failure.
+  const cut = new AbortController();
+  const unlinkCut = linkTurnCancellation(cut, options.turnAdmissionLease);
+  const signal = AbortSignal.any([options.abortSignal ?? req.signal, cut.signal]);
+  const cancelledResponse = () => cut.signal.reason instanceof ServerShutdownError
+    ? turnCutResponse(cut.signal.reason, true)
+    : formatErrorResponse(499, "client_cancelled", "Client cancelled compact request");
   const spentBefore = options.sendBudget?.used ?? 0;
   const sendsBefore = physicalSends(logCtx);
   const firstOptions: Options = {
@@ -303,7 +313,7 @@ export async function runWithCompactionRecovery(
     }
     if (signal.aborted || req.signal.aborted) {
       void fallback.body?.cancel().catch(() => undefined);
-      return formatErrorResponse(499, "client_cancelled", "Client cancelled compact request");
+      return cancelledResponse();
     }
     if (!fallback.ok) {
       void fallback.body?.cancel().catch(() => undefined);
@@ -349,10 +359,11 @@ export async function runWithCompactionRecovery(
     return Response.json(json);
   } catch (error) {
     gate.discard();
-    if (signal.aborted || req.signal.aborted) return formatErrorResponse(499, "client_cancelled", "Client cancelled compact request");
+    if (signal.aborted || req.signal.aborted) return cancelledResponse();
     if (sourceFailure) { restoreSourceLog?.(); return sourceFailure; }
     throw error;
   } finally {
+    unlinkCut();
     if (snapshotBytes) options.translatorBudget.releaseRetained(snapshotBytes, { kind: "request_copies" });
     recoveryPermit?.release();
     snapshot = undefined;
