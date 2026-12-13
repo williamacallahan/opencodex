@@ -396,7 +396,7 @@ describe("agent task recovery turn dispatch receipt", () => {
   test("a recovery answered from the cache sends nothing and leaves the receipt unset", async () => {
     const first = tryAdmitTurn()!;
     let fetches = 0;
-    globalThis.fetch = (async () => { fetches += 1; return new Response(recoverySse("Recovered assignment.")); }) as typeof fetch;
+    globalThis.fetch = (async () => { fetches += 1; return new Response(recoverySse("Recovered assignment.")); }) as unknown as typeof fetch;
     const req = new Request("http://localhost/v1/responses", { headers: codexHeaders() });
     try {
       await recoverEncryptedAgentTaskWithResult(req, encryptedInput(), {}, routedConfig(), { dispatchReceipt: first.dispatchReceipt });

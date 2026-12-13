@@ -126,7 +126,7 @@ describe("advisor plan — turn dispatch receipt", () => {
         config, workerIdentity: "worker", workerModelId: "w", baseUrlOverride: "http://advisor.test", dispatchReceipt: lease.dispatchReceipt,
         admissionScope: { providers: ["p".repeat(20_000)], models: [] },
       })!;
-      await plan.consult(orientedParsed(), "manual");
+      await plan.consult(orientedParsed(), "manual", undefined);
       expect(fetched).toBe(false);
       expect(lease.dispatchReceipt.mayHaveSent).toBe(false);
       expect(turnCutResponse(new ServerShutdownError(), lease.dispatchReceipt).status).toBe(503);
