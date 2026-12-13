@@ -276,7 +276,9 @@ function wantsNativePassthrough(
  * module without importing that lane. Re-exported here because this file was its only
  * home and callers still resolve it from this module.
  */
-import { anthropicNativePassthrough, singleCredentialToken } from "./anthropic-native-passthrough";
+import { anthropicNativePassthrough, shutdownCutResponse, singleCredentialToken } from "./anthropic-native-passthrough";
+import { ServerShutdownError } from "../lib/abort";
+import { dispatchReceiptOf, linkTurnCancellation } from "./lifecycle";
 import {
   anthropicUsageToOcx,
   estimateClaudeRequestTokens,
@@ -1190,6 +1192,10 @@ async function handleClaudeMessagesWithBudget(
     for (const name of EXTERNAL_SESSION_HEADERS) nativeHeaders.delete(name);
     admittedDirectSessionId = callerSessionAlias(nativeHeaders) ?? undefined;
   }
+  // The lease cut is not the caller's signal: a restart that cuts the internal stream is read from here,
+  // so the buffered answer follows the turn's receipt instead of a transport 502.
+  const turnCut = new AbortController();
+  linkTurnCancellation(turnCut, logIds?.turnAdmissionLease);
   const upstream = await handleResponses(internalReq, {
     ...buildClaudeReplayConfig(config),
     // Operator config wins; otherwise the caller's explicit TTLs (all 1h, or a pinned 5m) carry
@@ -1407,6 +1413,9 @@ async function handleClaudeMessagesWithBudget(
         return ownedAnthropicErrorResponse({ status: 413, type: "request_too_large", code: "translation_buffer_limit",
           evidence: { status: 413, message: error.message }, overflow: messagesRelayedOverflowPresentation("", legacy) }, legacy);
       }
+      if (!req.signal.aborted && turnCut.signal.reason instanceof ServerShutdownError) {
+        return shutdownCutResponse(dispatchReceiptOf(logIds?.turnAdmissionLease));
+      }
       const message = error instanceof Error ? error.message : String(error);
       const legacy = anthropicErrorBody(502, message, "api_error");
       return ownedAnthropicErrorResponse({ status: 502, type: "api_error", evidence: { status: 502, message },
@@ -1414,6 +1423,11 @@ async function handleClaudeMessagesWithBudget(
     }
     const legacy = failureVerdictSink.collected ?? message;
     const isError = legacy.type === "error";
+    // The translator folds a stream the restart cut before any terminal into an error message. A genuine
+    // upstream terminal ends the collection before the cut is recorded, so it keeps its own answer.
+    if (isError && !req.signal.aborted && turnCut.signal.reason instanceof ServerShutdownError) {
+      return shutdownCutResponse(dispatchReceiptOf(logIds?.turnAdmissionLease));
+    }
     const translatedError = isError && typeof legacy.error === "object"
       ? (legacy as { error: { code?: unknown; message?: unknown } }).error
       : undefined;
