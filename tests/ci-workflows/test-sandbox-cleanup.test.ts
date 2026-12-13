@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,6 +14,7 @@ import {
   type IcaclsResult,
 } from "../../src/lib/windows-secret-acl";
 import { setSyntheticWindowsPrincipalForTests } from "../../src/lib/windows-user-principal";
+import { REMOVE_RETRY_BUDGET_MS, boundedRemoveBudgetMs, removeRetrySchedule } from "../../scripts/test-temp";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { createTestCaseLifecycle, createTestSandboxCleanup } from "../helpers/test-sandbox-cleanup";
 
@@ -144,4 +145,32 @@ test("case teardown absorbs only its own abort reason", async () => {
   await entered.promise;
   await lifecycle.close();
   await expect(work).rejects.toBe(foreign);
+});
+
+test("time spent in the final pending-reap check expires the cleanup: no path removes the root, and exit never retries it", async () => {
+  let clock = 0;
+  let removals = 0;
+  const cleanup = createTestSandboxCleanup({
+    drainProducers: async () => {}, waitForReaps: async () => {},
+    // The synchronous identity check uses up the remaining time and then reports nothing pending.
+    hasPendingReaps: () => { clock = 1_000; return false; },
+    remove: () => { removals++; },
+    deadlineMs: 500,
+    now: () => clock,
+  });
+  const outcome = await cleanup.afterAll().then(() => "finished", (error: Error) => error.message);
+  expect(outcome).toMatch(/cleanup deadline passed before removal/);
+  expect(removals).toBe(0);
+  cleanup.onExit();
+  expect(removals).toBe(0);
+});
+
+test("removal retries get the remaining time, never more than the removal's own retry cap", () => {
+  expect(boundedRemoveBudgetMs(100_000)).toBe(REMOVE_RETRY_BUDGET_MS);
+  expect(boundedRemoveBudgetMs(2_500)).toBe(2_500);
+  expect(boundedRemoveBudgetMs(-5)).toBe(0);
+  const longest = removeRetrySchedule(boundedRemoveBudgetMs(10 * REMOVE_RETRY_BUDGET_MS)).reduce((sum, delay) => sum + delay, 0);
+  expect(longest).toBeLessThanOrEqual(REMOVE_RETRY_BUDGET_MS);
+  // The sandbox remover applies it to the budget the cleanup hands over.
+  expect(readFileSync(join(import.meta.dir, "..", "..", "scripts", "test.ts"), "utf8")).toContain("budgetMs: boundedRemoveBudgetMs(budgetMs)");
 });

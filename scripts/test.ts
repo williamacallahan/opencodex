@@ -17,6 +17,7 @@ import {
 import {
   createContainedTestTemp,
   recoverStaleTestTempArtifactsOnce,
+  boundedRemoveBudgetMs,
   removeTestTempTree,
   writeTestTempOwner,
 } from "./test-temp";
@@ -141,7 +142,7 @@ export function createIsolatedTestEnvironment(
       TMPDIR: containedTemp,
     },
     cleanup(budgetMs) {
-      removeTestTempTree(root, budgetMs === undefined ? {} : { budgetMs });
+      removeTestTempTree(root, budgetMs === undefined ? {} : { budgetMs: boundedRemoveBudgetMs(budgetMs) });
     },
   };
 }

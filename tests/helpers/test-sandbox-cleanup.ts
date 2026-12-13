@@ -17,10 +17,15 @@ export function createTestSandboxCleanup(options: {
   remove(budgetMs: number): void;
   /** One deadline for every wait and the removal itself; the default is the sum the hook budget was built from. */
   deadlineMs?: number;
+  /** The clock the deadline is spent on, in milliseconds (a test drives it; the default is monotonic). */
+  now?: () => number;
 }) {
+  const now = options.now ?? (() => performance.now());
   let complete = false;
   let drained = false;
   let running = false;
+  /** Set once the deadline has passed anywhere in the cleanup: an expired cleanup is never retried, not even at exit. */
+  let expired = false;
   let cleanup: Promise<void> | undefined;
   const remove = (budgetMs: number) => {
     if (complete) return;
@@ -49,18 +54,26 @@ export function createTestSandboxCleanup(options: {
     afterAll(): Promise<void> {
       return cleanup ??= (async () => {
         running = true;
-        const endsAt = performance.now() + (options.deadlineMs ?? SANDBOX_CLEANUP_HOOK_MS - SANDBOX_CLEANUP_MARGIN_MS);
-        const left = () => Math.max(0, endsAt - performance.now());
+        const endsAt = now() + (options.deadlineMs ?? SANDBOX_CLEANUP_HOOK_MS - SANDBOX_CLEANUP_MARGIN_MS);
+        const left = () => Math.max(0, endsAt - now());
         try {
           await within(options.drainProducers(), left, "producer drain");
           if (options.quotaPersistenceSettled && !await within(options.quotaPersistenceSettled(), left, "quota persistence join")) {
             throw new Error("[test] quota persistence had not settled before final cleanup; keeping the sandbox root");
           }
           await within(options.waitForReaps(), left, "ACL reap wait");
-          // Nothing below this line waits on anything outside the process, so the root is only ever removed inside the deadline.
-          if (left() <= 0) throw new Error("[test] the cleanup deadline passed before removal; keeping the sandbox root");
+          // The pending-reap check can itself spend time, so it comes first; time is judged immediately before deletion is authorized.
+          const reapsPending = options.hasPendingReaps();
+          const budgetMs = left();
+          if (budgetMs <= 0) {
+            expired = true;
+            throw new Error("[test] the cleanup deadline passed before removal; keeping the sandbox root");
+          }
           drained = true;
-          if (!options.hasPendingReaps()) remove(left());
+          if (!reapsPending) remove(budgetMs);
+        } catch (error) {
+          expired = true;
+          throw error;
         } finally {
           running = false;
         }
@@ -69,7 +82,7 @@ export function createTestSandboxCleanup(options: {
     onExit(): void {
       // Exit cannot await. Before the async barrier finishes, even a not-yet-registered
       // reaper may still be produced. Leave that root for ownership-checked stale recovery.
-      if (!drained || running || options.hasPendingReaps()) return;
+      if (!drained || running || expired || options.hasPendingReaps()) return;
       remove(0);
     },
   };
