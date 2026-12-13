@@ -126,22 +126,20 @@ const EXPECTED_LOGS = [
   /^\[codex\] Pool used caller-owned main credential: no selectable stored account\.$/,
   /^Codex affinity persistence unavailable; continuing in memory\.$/,
 ];
-let checkDeferredPrefixes = false;
+// These cases check handles, not cache-event counts. The unread-eager HTTP test correlates
+// the exact origin and verdict with the request ID returned to the client.
+const TRACKED_TURN_INFO = [...EXPECTED_LOGS,
+  /^\[opencodex\] level=info event=prompt_cache\.prefix request_id=ocx-[0-9a-f]{32} (?:outbound_items=\d+ )?outbound_prefix=(?:first|match|changed|shorter|truncated|uncomparable)$/,
+];
+let expectedInfo = EXPECTED_LOGS;
 afterEach(() => {
-  const info = logs.lines("info");
-  // A tracked turn whose origin finishes first emits one later verdict for that same request.
-  const deferredIds = checkDeferredPrefixes ? info.flatMap(line =>
-    /^\[opencodex\] level=info event=prompt_cache\.outcome .* succeeded=true /.test(line)
-      ? line.match(/ request_id=(ocx-[0-9a-f]{32})$/)?.slice(1) ?? [] : []) : [];
-  expect(unexpectedLines(info, EXPECTED_LOGS).sort()).toEqual(deferredIds.sort().map(id => expect.stringMatching(
-    new RegExp(`^\\[opencodex\\] level=info event=prompt_cache\\.prefix request_id=${id} (?:outbound_items=\\d+ )?outbound_prefix=(?:first|match|changed|shorter|truncated|uncomparable)$`),
-  )));
+  expect(unexpectedLines(logs.lines("info"), expectedInfo)).toEqual([]);
   expect(unexpectedLines([...logs.lines("log"), ...logs.lines("warn"), ...logs.lines("error")], EXPECTED_LOGS)).toEqual([]);
 });
 const bearer = `Bearer ${fakeChatGptJwt({ chatgpt_account_id: "turn-state-fixture", exp: Math.floor(Date.now() / 1000) + 3600 })}`;
 
 beforeEach(() => {
-  checkDeferredPrefixes = false;
+  expectedInfo = EXPECTED_LOGS;
   for (const key of [...PROXY_ENV_KEYS, "OPENCODEX_HOME"]) savedEnv[key] = process.env[key];
   for (const key of PROXY_ENV_KEYS) delete process.env[key];
   originalFetch = globalThis.fetch;
@@ -302,7 +300,7 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
   });
 
   test.each([true, false])("reopening affinity keeps the serving identity and its handles (store available at startup: %s)", async durable => {
-    checkDeferredPrefixes = true;
+    expectedInfo = TRACKED_TURN_INFO;
     saveFixtureConfig("0.0.0.0");
     const config = loadConfig();
     config.combos = { pair: { targets: [{ provider: "openai", model: "gpt-5.5" }] } };
@@ -517,6 +515,7 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
   });
 
   test("translated Claude WebSocket turns retain the handshake token per session, miss silently across accounts, and leave native turns untouched", async () => {
+    expectedInfo = TRACKED_TURN_INFO;
     configureAdvisoryPool("websocket");
     installPoolUpstream();
     const server = startServer(0, { inspectNativeCodexOwnership });
@@ -592,6 +591,7 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
   });
 
   test("translated Claude HTTP turns retain response headers before and after a clean restart, encrypted at rest", async () => {
+    expectedInfo = TRACKED_TURN_INFO;
     const config = configureAdvisoryPool("http");
     const seenHeaders: Array<{ url: string; turnState: string | null }> = [];
     installPoolUpstream(request => {
