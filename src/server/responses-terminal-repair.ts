@@ -1,4 +1,5 @@
-import { confirmedResponsesEvent, type PrefixObservation } from "../usage/outbound-prefix";
+import { confirmedResponsesEvent } from "../responses/completion";
+import type { PrefixObservation } from "../usage/outbound-prefix";
 import { rememberProxyIncomplete, carryProxyIncompleteContext } from "../lib/client-error-body";
 import type { TranslatorBudget } from "../lib/translator-budget";
 import type { ResponsesTerminalRepairPolicy } from "../providers/registry";

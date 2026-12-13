@@ -1,4 +1,5 @@
-import { confirmedResponsesEvent, type PrefixObservation } from "../../usage/outbound-prefix";
+import { confirmedResponsesEvent } from "../../responses/completion";
+import type { PrefixObservation } from "../../usage/outbound-prefix";
 import { codexAuthRejection } from "../../codex/quota-rejection";
 import type { CodexWsAuthRejection } from "./codex-ws-wire";
 import { NativeSteeringError } from "./native-steering";

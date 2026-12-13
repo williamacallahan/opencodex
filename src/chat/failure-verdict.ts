@@ -1,6 +1,6 @@
 import type { ClientErrorContract } from "../lib/client-error-body";
 import { isCyberPolicyMessage, isTerminalRefusalCode } from "../lib/errors";
-export interface FailureVerdict { status: number; type: string; code: string | null; message: string }
+export interface FailureVerdict { retryable?: false; status: number; type: string; code: string | null; message: string }
 /** Passed explicitly through producer, lifetime wrappers and collector for one response. */
 export interface FailureVerdictSink { verdict?: FailureVerdict; contract?: ClientErrorContract; proxyAuthored?: boolean }
 export function legacyStreamErrorStatus(message: string): number {

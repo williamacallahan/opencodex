@@ -267,6 +267,7 @@ export function createWebsocketHandler(
               return;
             }
             if (ws.data.nativeControl?.continue(frame)) {
+              ws.data.finishTerminalDrain?.(false);
               ws.data.responsesActivity?.acceptResults(frame.input);
               return;
             }
@@ -284,9 +285,9 @@ export function createWebsocketHandler(
         markActivity("ws response.create");
 
         let nativeControl: NativeResponseControl | undefined;
+        const idleMs = typeof config.stallTimeoutSec === "number" && Number.isFinite(config.stallTimeoutSec)
+          ? Math.max(1, config.stallTimeoutSec) * 1000 : 300_000;
         try {
-          const idleMs = typeof config.stallTimeoutSec === "number" && Number.isFinite(config.stallTimeoutSec)
-            ? Math.max(1, config.stallTimeoutSec) * 1000 : 300_000;
           const mode = nativeResponseControlMode(frame, config);
           nativeControl = mode === "injection" ? new NativeInjectionChannel(frame, idleMs, config.maxUpstreamBodyBytes)
             : mode === "steering" ? new NativeSteeringChannel(frame, idleMs, config.maxUpstreamBodyBytes) : undefined;
@@ -294,6 +295,7 @@ export function createWebsocketHandler(
           sendJsonFrame(ws, buildWsErrorFrame(400, { type: "invalid_request_error", message: "Invalid native steering request settings" }));
           return;
         }
+        ws.data.finishTerminalDrain?.(false);
         ws.data.cancel?.();
         // A superseded turn must not keep ownership during warmup or refusal.
         ws.data.nativeControl = undefined;
@@ -427,19 +429,24 @@ export function createWebsocketHandler(
             }
             await sendResponseToWebSocket(ws, response, isCurrent, {
               untilEof: nativeControl?.relayActive === true,
+              terminalDrainMs: pumpReader ? idleMs : undefined,
               onSsePayload: payload => {
                 ws.data.responsesActivity?.observePayload(payload, providerExecuted);
                 observeLog(payload);
               },
-              onTerminal: (status, source) => {
-                // Only the pump knows which terminal ws.send accepted. The raw status below
-                // remains authoritative for accounting, not evidence of a successful send.
-                pumpReader?.finish(source === "upstream" && status === "completed");
+              onTerminal: (status, source, flushed) => {
+                const completed = source === "upstream" && status === "completed" && flushed !== false;
+                if (pumpReader && completed && flushed) {
+                  // Release the turn normally. The socket owns only this bounded receipt,
+                  // not the origin's accounting, admission lease, or a second send.
+                  const reader = pumpReader; pumpReader = undefined;
+                  void flushed.then(written => { reader.finish(written); reader.end(written); });
+                } else pumpReader?.finish(completed);
                 // Eager inspection can observe an origin terminal that drain prevents
                 // the WS reader from receiving. Control chains retain their last-terminal owner.
                 const observed = nativeControl?.relayActive !== true && logCtx.terminalSource === "upstream"
                   ? logCtx.observedTerminalStatus : undefined;
-                if (source === "synthetic" && observed) { status = observed; source = "upstream"; }
+                if (source === "synthetic" && flushed !== false && observed) { status = observed; source = "upstream"; }
                 // EOF/error fallbacks are not origin terminals. Preserve any earlier
                 // synthetic provenance on a generated SSE tail as well.
                 if (source === "synthetic" || logCtx.terminalSource === undefined) logCtx.terminalSource = source;
@@ -503,7 +510,11 @@ export function createWebsocketHandler(
           }
         });
       },
+      drain(ws: ServerWebSocket<WsData>) {
+        if (ws.data.finishTerminalDrain && ws.getBufferedAmount() === 0) ws.data.finishTerminalDrain(true);
+      },
       close(ws: ServerWebSocket<WsData>, code: number, reason: string) {
+        ws.data.finishTerminalDrain?.(false);
         if (ws.data.kind === "remote-workspace-agent") {
           ws.data.remoteWorkspaceClose?.();
           return;

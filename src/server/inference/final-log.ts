@@ -9,6 +9,8 @@ export interface FinalRequestLogIds {
 export type FinalRequestLogMeta = Pick<RequestLogEntry, "terminalStatus" | "closeReason">;
 
 export interface FinalRequestLog {
+  /** The origin completed before a fallible client projection. Its physical attempt keeps this status. */
+  noteCompletedOrigin(status: number): void;
   /** Write the final request row once. Every later call, from any path, is a no-op. */
   finish(status: number, meta?: FinalRequestLogMeta): void;
   /** True once `finish` has run, whether or not a row was written. */
@@ -25,12 +27,14 @@ export function createFinalRequestLog(
   logIds: FinalRequestLogIds | undefined,
   logCtx: RequestLogContext,
 ): FinalRequestLog {
-  let done = false;
+  let done = false, originStatus: number | undefined;
   return {
+    noteCompletedOrigin: status => { originStatus ??= status; },
     finish: (status, meta) => {
       if (done) return;
       done = true;
-      if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, status, meta);
+      if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, status, originStatus === undefined ? meta
+        : { ...meta, terminalStatus: meta?.terminalStatus ?? (status < 400 ? "completed" : "failed") }, undefined, originStatus);
     },
     finished: () => done,
   };

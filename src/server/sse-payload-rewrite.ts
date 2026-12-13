@@ -187,7 +187,7 @@ export function createSseBlockBuffer(
 }
 
 /** Join all data lines from one SSE event according to the event-stream field rules. */
-export function sseDataPayload(block: string): string | null {
+export function sseDataPayload(block: string, named?: { event?: string }): string | null {
   let result = "";
   let found = false;
   let lineStart = 0;
@@ -202,6 +202,13 @@ export function sseDataPayload(block: string): string | null {
     }
 
     const lineLen = lineEnd - lineStart;
+    if (named && block.startsWith("event", lineStart)) {
+      if (lineLen === 5) named.event = "";
+      else if (block[lineStart + 5] === ":") {
+        const start = lineStart + 6;
+        named.event = block.slice(start + (block[start] === " " ? 1 : 0), lineEnd);
+      }
+    }
     if (lineLen === 4 && block.startsWith("data", lineStart)) {
       if (found) {
         result += "\n";

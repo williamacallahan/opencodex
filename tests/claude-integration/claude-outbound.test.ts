@@ -712,6 +712,13 @@ describe("claude outbound SSE", () => {
       .map((b: Record<string, unknown>) => b.thinking)).toEqual(["A", "B"]);
   });
 
+  test("a named completion with an explicitly null snapshot keeps its Messages stop", async () => {
+    const upstream = dataOnlySse({ type: "response.output_text.delta", delta: "partial" })
+      + sse("response.completed", { response: null }) + DONE_SSE;
+    const events = await collectEvents(responsesSseToAnthropicSse(streamFrom(upstream), "m"));
+    expect(events.filter(e => ["message_delta", "message_stop", "error"].includes(e.name)).map(e => e.name)).toEqual(["message_delta", "message_stop"]);
+  });
+
   test("data-only Responses frames infer event names from payload types", async () => {
     const upstream = [
       dataOnlySse({ type: "response.created", response: { id: "resp_data_only", status: "in_progress" } }),

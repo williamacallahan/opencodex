@@ -973,6 +973,24 @@ describe("the bridged client stream", () => {
     expect(events.filter(event => event.type === "response.failed")).toHaveLength(1);
   });
 
+  test.each([false, true])("a malformed search completion keeps the existing cell and held-call behavior (held=%s)", async held => {
+    let searches = 0, sends = 0, firstConfirmed = false;
+    const records = [frame("response.output_item.added", { output_index: 0, item: searchCall }),
+      ...(held ? [frame("response.output_item.added", { output_index: 1, item: { ...searchCall, id: "held", call_id: "local", name: "local_tool" } })] : []),
+      frame("response.completed", { response: { status: "in_progress" } })];
+    const body = await new Response(createPassthroughWebSearchBridgeStream({ plan, firstLeg: streamFromText(sseBody(...records)), requestBody: initialBody,
+      originTerminalForLeg: first => first ? () => { firstConfirmed = true; } : undefined,
+      execute: async () => { searches++; return { text: "result", sources: [] }; },
+      send: async () => { sends++; return new Response(streamFromText(answerLeg())); },
+    })).text();
+    const events = clientEvents(body), terminals = events.filter(e => e.type === "response.failed" || e.type === "response.completed");
+    expect(events).toContainEqual(expect.objectContaining({ type: "response.output_item.done", item: expect.objectContaining({ type: "web_search_call", status: "completed" }) }));
+    expect(terminals).toHaveLength(1);
+    expect(terminals[0]).toMatchObject({ type: "response.completed", response: { status: held ? "in_progress" : "completed" } });
+    expect(body.includes("local_tool")).toBe(held);
+    expect({ searches, sends, firstConfirmed }).toEqual({ searches: 1, sends: held ? 0 : 1, firstConfirmed: false });
+  });
+
   test("already-hosted web_search_call items pass through without a proxy search", async () => {
     let sends = 0;
     let executes = 0;

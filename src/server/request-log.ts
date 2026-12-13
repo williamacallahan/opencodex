@@ -1,4 +1,7 @@
-import { confirmedResponsesJson, discardOutboundPrefix, type OutboundPrefixDelivery, settleOutboundPrefix, transferOutboundPrefix } from "../usage/outbound-prefix";
+import { isPausedTurn } from "../lib/client-error-body";
+import { confirmedResponsesJson } from "../responses/completion";
+import { isOutputLimitOrFilter } from "../responses/truncated-stop-reason";
+import { discardOutboundPrefix, type OutboundPrefixDelivery, settleOutboundPrefix, transferOutboundPrefix } from "../usage/outbound-prefix";
 import { existsSync, readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { logPromptCacheOutcome, providerReportsNativeCache } from "./prompt-cache-outcome";
@@ -1040,8 +1043,8 @@ export function catalogModelSupportsServiceTier(modelId: string, serviceTier: st
 
 export function applyResponseLogMetadata(logCtx: RequestLogContext, payload: unknown): void {
   if (!payload || typeof payload !== "object") return;
+  const eventType = (payload as { type?: unknown }).type;
   if (logCtx.observedTerminalStatus === undefined) {
-    const eventType = (payload as { type?: unknown }).type;
     const response = (payload as { response?: unknown }).response;
     const responseStatus = response && typeof response === "object"
       ? (response as { status?: unknown }).status
@@ -1057,7 +1060,7 @@ export function applyResponseLogMetadata(logCtx: RequestLogContext, payload: unk
     }
   }
   const source = "response" in payload && typeof (payload as { response?: unknown }).response === "object"
-    ? (payload as { response?: unknown }).response
+    ? (payload as { response?: unknown }).response ?? payload
     : payload;
   if (!source || typeof source !== "object") return;
   recordObservedServedModel(logCtx, (source as { model?: unknown }).model);
@@ -1069,7 +1072,7 @@ export function applyResponseLogMetadata(logCtx: RequestLogContext, payload: unk
   } else if (Object.prototype.hasOwnProperty.call(source, "service_tier")) {
     logCtx.activeTierMetadata?.observeResponseServiceTier(serviceTier);
   }
-  const usage = usageFromResponsesPayload((source as { usage?: unknown }).usage);
+  const usage = usageFromResponsesPayload((source as { usage?: unknown }).usage ?? (payload as { usage?: unknown }).usage);
   if (usage && !logCtx.usageFromBridge) {
     if (!recordKeyWireAttemptUsage(logCtx, usage)) {
       logCtx.usage = usage;
@@ -1249,12 +1252,6 @@ function captureUpstreamErrorParsed(
     const json = parsed as UpstreamErrorPayload;
     captureUpstreamTerminalDiagnostics(logCtx, json);
     const reason = json?.response?.incomplete_details?.reason;
-    if (json.type === "response.incomplete"
-      && logCtx.terminalIncompleteReason === undefined
-      && typeof reason === "string"
-      && reason.trim()) {
-      logCtx.terminalIncompleteReason = reason.trim();
-    }
     if (logCtx.upstreamError) return;
     const message = upstreamErrorMessageFromPayload(parsed);
     if (typeof message === "string" && message.trim()) {
@@ -1299,9 +1296,8 @@ export function httpStatusForRequestLogTerminal(
   if (status === "incomplete" && (logCtx?.terminalHttpStatus === 429 || logCtx?.terminalHttpStatus === 402)) {
     return logCtx.terminalHttpStatus;
   }
-  // Only structured max_output_tokens incompletes map to 200; stall, EOF, and unknown incompletes
-  // stay visible failures, and display text is not a stable classification contract.
-  if (status === "incomplete" && logCtx?.terminalIncompleteReason === "max_output_tokens") {
+  // Structured output limits and filters are valid early finishes; stall, EOF and unknown reasons are not.
+  if (status === "incomplete" && logCtx?.terminalHttpStatus === undefined && isOutputLimitOrFilter(logCtx?.terminalIncompleteReason)) {
     return 200;
   }
   if (status === "failed" && logCtx?.terminalHttpStatus !== undefined) {
@@ -1496,10 +1492,11 @@ export function addFinalRequestLog(
   status: number,
   meta?: Pick<RequestLogEntry, "terminalStatus" | "closeReason">,
   addLog: (entry: RequestLogEntry) => void = addRequestLog,
+  attemptStatus?: number,
 ): void {
   const intercept = finalRequestLogInterceptors.get(logCtx);
-  if (intercept) { intercept(status, meta); return; }
-  writeFinalRequestLog(requestId, start, logCtx, status, meta, addLog);
+  if (intercept) { intercept(attemptStatus ?? status, meta); return; }
+  writeFinalRequestLog(requestId, start, logCtx, status, meta, addLog, attemptStatus);
 }
 
 function writeFinalRequestLog(
@@ -1595,8 +1592,10 @@ function writeFinalRequestLog(
     contextWindowForModel(logCtx.providerAdapter ?? logCtx.provider, logCtx.model),
     logCtx.localTerminalReason !== undefined,
   );
-  const requestFailed = effectiveStatus !== 499
-    && (effectiveStatus >= 400 || meta?.terminalStatus === "failed" || meta?.terminalStatus === "incomplete");
+  const ordinaryCutoff = effectiveStatus >= 200 && effectiveStatus < 300 && logCtx.terminalHttpStatus === undefined
+    && logCtx.terminalSource !== "synthetic" && !isPausedTurn(logCtx) && isOutputLimitOrFilter(logCtx.terminalIncompleteReason);
+  const terminalFailed = meta?.terminalStatus === "failed" || (meta?.terminalStatus === "incomplete" && !ordinaryCutoff);
+  const requestFailed = effectiveStatus !== 499 && (effectiveStatus >= 400 || terminalFailed);
   if (requestFailed || logCtx.attempts?.some(attempt => attempt.status >= 400 && attempt.status !== 499)) {
     resolvePendingUpstreamRequestIds(logCtx, requestFailed);
   }
@@ -1619,7 +1618,7 @@ function writeFinalRequestLog(
     requestId, finalStatus: effectiveStatus, provider: logCtx.provider, model: logCtx.model,
     caller,
     route: logCtx.route ?? logCtx.metricsProtocol ?? logCtx.inboundProtocol,
-    ...(meta?.terminalStatus ? { terminalStatus: meta.terminalStatus } : {}),
+    terminal: terminalFailed ? "failure" : meta?.terminalStatus === "incomplete" ? "cutoff" : undefined,
     attempts: logCtx.attempts, diagnostics: logCtx, localRefusals: logCtx.attempts?.map(attemptLocalRefusalOf),
     attemptErrorType: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptProviderErrorTypeOf(attempt); },
     attemptUpstreamRequestId: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptUpstreamRequestIdOf(attempt); },
@@ -1753,8 +1752,10 @@ function writeFinalRequestLog(
   const comboAnswer = isCombo ? answering : undefined;
   const succeeded = effectiveStatus < 400 && meta?.terminalStatus !== "failed" && meta?.terminalStatus !== "incomplete";
   const prefixOwner = answering ?? (logCtx.activeAttempt && logCtx.activeAttempt.status >= 200 && logCtx.activeAttempt.status < 300 ? logCtx.activeAttempt : undefined);
-  const terminalConfirmed = meta?.terminalStatus === "completed" && meta.closeReason !== "client_cancel" && logCtx.terminalSource !== "synthetic";
-  const outboundPrefix = succeeded && terminalConfirmed && logCtx.localTerminalReason === undefined && prefixOwner
+  // A synthetic terminal can report an explicit delivery veto, never a positive comparison.
+  const terminalForPrefix = meta?.terminalStatus === "completed" && meta.closeReason !== "client_cancel"
+    && (logCtx.terminalSource !== "synthetic" || logCtx.outboundPrefixDelivery?.rejected === true);
+  const outboundPrefix = succeeded && terminalForPrefix && logCtx.localTerminalReason === undefined && prefixOwner
     ? settleOutboundPrefix(prefixOwner, logCtx.outboundPrefixDelivery) : undefined;
   for (const attempt of logCtx.attempts ?? []) discardOutboundPrefix(attempt);
   if (logCtx.activeAttempt) discardOutboundPrefix(logCtx.activeAttempt);

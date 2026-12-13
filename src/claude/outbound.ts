@@ -1,3 +1,4 @@
+import { confirmedResponsesEvent } from "../responses/completion";
 import type { EncodedPrefixBody } from "../usage/outbound-prefix";
 import type { UpstreamConditionEvidence } from "../lib/upstream-condition";
 import { ownedAnthropicErrorPayload, messagesOverflowPresentation } from "../lib/messages-error-body";
@@ -971,7 +972,7 @@ export function responsesSseToAnthropicSse(
               fail(529, "upstream turn ended without a final answer", true, undefined, true);
               break;
             }
-            finish(sawToolUse ? "tool_use" : "end_turn", response.usage, true);
+            finish(sawToolUse ? "tool_use" : "end_turn", response.usage, !opts.encoding || confirmedResponsesEvent(data, eventName));
             break;
           }
           case "response.incomplete": {

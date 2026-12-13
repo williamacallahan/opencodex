@@ -175,7 +175,7 @@ describe("Antigravity direct lane through the Messages ingress", () => {
     for (const catalog of ["empty", "omitted", "partial"] as const) {
       test(`tool catalog ${catalog}, direct=${direct}, SSE=${stream}`, async () => {
         replyTool = "Write";
-        const body = { ...messagesBody(stream), messages: [{ role: "user", content: "fixture question" }] };
+        const body: Record<string, unknown> = { ...messagesBody(stream), messages: [{ role: "user", content: "fixture question" }] };
         if (catalog === "empty") body.tools = [];
         if (catalog === "omitted") delete body.tools;
         const result = await send(antigravityConfig(direct), body, `catalog-${catalog}-${direct}-${stream}`);

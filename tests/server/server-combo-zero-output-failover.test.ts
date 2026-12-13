@@ -11,7 +11,10 @@ import { clearComboSelectionState, clearComboTargetCooldowns, isComboTargetInCoo
 import { clearComboRecallForTests } from "../../src/server/responses/combo-session-recall";
 import { clearKeyCooldowns } from "../../src/providers/key-failover";
 import { clearCodexUpstreamHealth } from "../../src/codex/routing";
-import { clearRequestLogsForTests, type RequestLogContext } from "../../src/server/request-log";
+import { responseWithDeferredRequestLog } from "../../src/server/relay";
+import { captureConsole } from "../helpers/captured-console";
+import { snapshotRuntimeTelemetryCounters } from "../../src/lib/runtime-telemetry-store";
+import { clearRequestLogsForTests, type RequestLogEntry, type RequestLogContext } from "../../src/server/request-log";
 import { activeRegistryMetrics, getActiveTurnCount, tryAdmitTurn } from "../../src/server/lifecycle";
 import { setRelayPlatformForTests } from "../../src/server/responses/passthrough-delivery";
 import {
@@ -1116,13 +1119,22 @@ describe("combo zero-output bare Responses error failover", () => {
       b: provider("openai-responses", baseUrl(backup), "key-b"),
     });
 
+    const parent: RequestLogContext = { model: "", provider: "" };
+    const failures = () => snapshotRuntimeTelemetryCounters().upstreamFailures.reduce((n, row) => n + row.count, 0);
+    const before = failures(), start = Date.now(), rows: RequestLogEntry[] = [];
     const response = await handleResponses(new Request("http://localhost/v1/responses", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "combo/free", input: "hello", stream: true }),
-    }), config, { model: "", provider: "" });
+    }), config, parent);
 
-    const body = await response.text();
+    const log = captureConsole(["warn"]);
+    const body = await responseWithDeferredRequestLog(response, "pause-control", start, parent, row => rows.push(row))
+      .text().finally(() => log.restore());
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: 200, terminalStatus: "incomplete", usage: { inputTokens: 11, outputTokens: 7 } });
+    expect(log.lines("warn").filter(line => line.includes("level=warn upstream failure "))).toHaveLength(1);
+    expect(failures() - before).toBe(1);
     expect(response.status).toBe(200);
     expect(hits).toEqual(["a"]);
     expect(body).toContain("response.incomplete");
