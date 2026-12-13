@@ -130,7 +130,8 @@ if (kind.startsWith("native-pacing")) {
   const route = { providerName: "kiro", modelId: "fixture", provider: { adapter: "anthropic", authMode: "key", apiKey: "synthetic", baseUrl: "https://kiro.fixture.test" } };
   const refused = admissionModelDeniedResponse(new AdmissionModelDeniedError(clientFacingModelLabel(KEY), { providerName: "kiro", modelId: "fixture" }));
   let fetched = 0;
-  const continuations = createAdapterContinuations({ options: {}, config: { providers: {} }, logCtx } as any,
+  const { createTurnDispatchReceipt } = await import("../../src/lib/provider-admission-wait");
+  const continuations = createAdapterContinuations({ options: { dispatchReceipt: createTurnDispatchReceipt() }, config: { providers: {} }, logCtx } as any,
     { route, translatorBudget, inboundWire: "messages", parsed, selectedForwardHeaders: new Headers() } as any,
     { activeAdapter: { name: "anthropic", buildRequest: () => ({ url: route.provider.baseUrl, method: "POST", headers: {}, body: "{}" }), fetchResponse: async () => { fetched++; return refused; } }, imageTierBias: 0, oauthDispatch() {}, noteRoutedAttemptSend() {} } as any,
     {} as any, { sendBudgetExhausted: () => false } as any,
