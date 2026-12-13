@@ -53,18 +53,24 @@ const proxyIncompletes = new WeakMap<object, Set<string>>();
  * identical on the wire and must stay so; this process-local fact is the only distinction, read by a
  * consumer that must not take a proxy-written terminal as evidence of what the provider did.
  */
-const synthesizedTerminals = new WeakSet<object>();
+interface TerminalProvenance { proxyWritten: boolean }
+const terminalProvenance = new WeakMap<object, TerminalProvenance>();
+function provenanceOf(context: object): TerminalProvenance {
+  let cell = terminalProvenance.get(context);
+  if (!cell) { cell = { proxyWritten: false }; terminalProvenance.set(context, cell); }
+  return cell;
+}
 export function rememberProxySynthesizedTerminal(context: object | undefined): void {
-  if (context !== undefined) synthesizedTerminals.add(context);
+  if (context !== undefined) provenanceOf(context).proxyWritten = true;
 }
 export function hasProxySynthesizedTerminal(context: object | undefined): boolean {
-  return context !== undefined && synthesizedTerminals.has(context);
+  return context !== undefined && terminalProvenance.get(context)?.proxyWritten === true;
 }
 export function rememberProxyIncomplete(context: object, reason: ProxyIncompleteReason): void {
   let reasons = proxyIncompletes.get(context);
   if (!reasons) { reasons = new Set(); proxyIncompletes.set(context, reasons); }
   reasons.add(reason);
-  synthesizedTerminals.add(context);
+  provenanceOf(context).proxyWritten = true;
 }
 export function hasProxyIncomplete(context: object | undefined, reason: unknown, message?: unknown): boolean {
   return message === undefined && context !== undefined && typeof reason === "string" && proxyIncompletes.get(context)?.has(reason) === true;
@@ -73,6 +79,9 @@ export function carryProxyIncompleteContext<T extends object>(source: object, ta
   let reasons = proxyIncompletes.get(source);
   if (!reasons) { reasons = new Set(); proxyIncompletes.set(source, reasons); }
   proxyIncompletes.set(target, reasons);
+  // By reference, per attempt: a terminal the relay writes after this hand-off is still seen through the
+  // target, and an attempt that is never carried cannot mark the winner.
+  terminalProvenance.set(target, provenanceOf(source));
   return target;
 }
 /**
