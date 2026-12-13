@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { decryptStreamResponse, FUNCTION_OUTPUT_DECRYPT_MESSAGE, observeBuiltResponsesRequest, observeSentBodyParses,
+  streamedFunctionOutputDecryptFailure, streamedSuccess } from "../helpers/responses-wire-preflight";
 import { ADAPTER_REGISTRY } from "../../src/adapters/registry";
 import { clearReasoningReplayCacheForTests, commitReasoningReplayServingIdentity } from "../../src/responses/reasoning-replay-cache";
 import { parseRequest } from "../../src/responses/parser";
@@ -32,7 +34,6 @@ const FUNCTION_OUTPUT_BLOB = `${Buffer.concat([
   Buffer.alloc(32),
 ]).toString("base64url")}==`;
 const FERNET_SHAPED_PLAINTEXT = `gAAAAA${"A".repeat(189)}`;
-const FUNCTION_OUTPUT_DECRYPT_MESSAGE = "Encrypted function output content could not be decrypted or decoded.";
 const OPENAI_BLOB_ERROR = JSON.stringify({
   error: {
     message: "The encrypted content could not be verified.",
@@ -345,32 +346,6 @@ function nativeAgentMessageRequest(stream = false): Request {
   });
 }
 
-function decryptStreamResponse(wire: string, contentType: string | null): Response {
-  // A string body would implicitly add text/plain even when headers are omitted.
-  const response = new Response(new TextEncoder().encode(wire), {
-    status: 200,
-    ...(contentType === null ? {} : { headers: { "content-type": contentType } }),
-  });
-  expect(response.headers.get("content-type")).toBe(contentType);
-  return response;
-}
-
-function streamedFunctionOutputDecryptFailure(contentType: string | null = "text/event-stream"): Response {
-  const failed = {
-    type: "response.failed",
-    response: {
-      id: "resp-function-output-failed",
-      status: "failed",
-      error: {
-        message: FUNCTION_OUTPUT_DECRYPT_MESSAGE,
-        type: "server_error",
-        code: "upstream_server_error",
-      },
-    },
-  };
-  return decryptStreamResponse(`event: response.failed\ndata: ${JSON.stringify(failed)}\n\ndata: [DONE]\n\n`, contentType);
-}
-
 // The observed ChatGPT production shape: response.created, then a bare error
 // event carrying the decryption rejection, then EOF with no terminal event.
 function streamedFunctionOutputDecryptErrorEvent(
@@ -401,22 +376,6 @@ function streamedFunctionOutputDecryptDetailEvent(): Response {
     `event: error\ndata: ${JSON.stringify({ type: "error", detail: FUNCTION_OUTPUT_DECRYPT_MESSAGE })}\n\n`,
     "text/event-stream",
   );
-}
-
-function streamedSuccess(id: string): Response {
-  const completed = {
-    type: "response.completed",
-    response: {
-      id,
-      status: "completed",
-      model: "model-a",
-      output: [],
-    },
-  };
-  return new Response(`event: response.completed\ndata: ${JSON.stringify(completed)}\n\ndata: [DONE]\n\n`, {
-    status: 200,
-    headers: { "content-type": "text/event-stream" },
-  });
 }
 
 function rejection(body = OPENAI_BLOB_ERROR): Response {
@@ -884,6 +843,69 @@ describe("opaque blob recovery through /v1/responses", () => {
     expect(JSON.stringify(outbound.at(3))).not.toContain(FUNCTION_OUTPUT_BLOB);
     expect(JSON.stringify(outbound.at(3))).toContain("[encrypted content omitted]");
     expect(logCtx.activeAttempt?.recoveryKinds).toEqual(["transient-5xx", "opaque-blob-rejection"]);
+  });
+
+  test.each([false, true])("retained wire input is inspected only for an eligible stream (SSE=%s)", async (stream) => {
+    let inspections = 0;
+    const createSpy = observeBuiltResponsesRequest(built => {
+      const wire = built.wireBodyObject;
+      if (!wire) throw new Error("expected an object-backed request");
+      built.wireBodyObject = { ...wire, get input() {
+        if (new Error().stack?.includes("outboundResponsesInput")) inspections++;
+        return wire.input;
+      } };
+    });
+    const beforeSend: number[] = [];
+    globalThis.fetch = (async () => {
+      beforeSend.push(inspections);
+      return stream ? streamedSuccess("resp-retained") : success("resp-retained");
+    }) as unknown as typeof fetch;
+    try {
+      const req = new Request("http://localhost/v1/responses", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "first/model-a", stream, input: [{ role: "user", content: "hello" }] }) });
+      const response = await handleResponses(req, config(), { model: "", provider: "" });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("resp-retained");
+      expect(beforeSend).toEqual([0]);
+      expect(inspections > 0).toBe(stream);
+    } finally { createSpy.mockRestore(); }
+  });
+
+  test.each([false, true])("a successful stream parses its exact sent body only when string-only: %s", async stringOnly => {
+    const createSpy = observeBuiltResponsesRequest(built => { if (stringOnly) built.wireBodyObject = undefined; });
+    let parses: ReturnType<typeof observeSentBodyParses> | undefined;
+    globalThis.fetch = (async (_input, init) => {
+      if (parses) throw new Error("unexpected replay of successful stream");
+      parses = observeSentBodyParses(init?.body);
+      return streamedSuccess("resp-preflight");
+    }) as typeof fetch;
+    const cfg = nativeConfig();
+    cfg.providers.openai!.upstreamWebsocket = false;
+    try {
+      const response = await handleResponses(nativeAgentMessageRequest(true), cfg, { model: "", provider: "" });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("resp-preflight");
+      expect(parses?.count).toBe(stringOnly ? 1 : 0);
+    } finally { parses?.restore(); createSpy.mockRestore(); }
+  });
+
+  test.each([false, true])("replays a streamed decrypt rejection with a released wire body (string-only=%s)", async (stringOnly) => {
+    const createSpy = observeBuiltResponsesRequest(built => { if (stringOnly) built.wireBodyObject = undefined; });
+    let sends = 0;
+    globalThis.fetch = (async () => {
+      sends++;
+      return sends === 1 ? streamedFunctionOutputDecryptFailure() : streamedSuccess("resp-wire-flags");
+    }) as unknown as typeof fetch;
+    try {
+      const response = await handleResponses(nativeAgentMessageRequest(true), nativeConfig(), { model: "", provider: "" });
+      const body = await response.text();
+      expect(response.status).toBe(200);
+      expect(body).toContain("response.completed");
+      expect(body).not.toContain(FUNCTION_OUTPUT_DECRYPT_MESSAGE);
+      expect(sends).toBe(2);
+    } finally {
+      createSpy.mockRestore();
+    }
   });
 
   test("still hides a streamed agent-message decrypt failure from the client on the canonical backend", async () => {

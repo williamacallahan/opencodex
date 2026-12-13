@@ -3,6 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { observeBuiltResponsesRequest, observeSentBodyParses, streamedFunctionOutputDecryptFailure,
+  streamedSuccess } from "../helpers/responses-wire-preflight";
 import { clearAccountNeedsReauth, clearAccountQuota, isAccountNeedsReauth, updateAccountQuota } from "../../src/codex/auth-api";
 import { codexPoolAffinityKey } from "../../src/codex/auth-context";
 import * as authContextModule from "../../src/codex/auth-context";
@@ -175,24 +177,15 @@ function readStoredGeneration(): number {
   return raw[ACCOUNT_ID]!.generation;
 }
 
-type Harness = {
-  sends: string[];
-  refreshes: string[];
-  recoveryAuths: string[];
-  backupAuths: string[];
-  backupBodies: string[];
-  canonicalAliasSends: number;
-};
-
 /**
  * Upstream rejects the old bearer once, the token endpoint rotates, and the replay with the
  * new bearer succeeds — the reporter's deterministic harness.
  */
 function installHarness(options: {
   refresh?: () => Response;
-  responseForSend?: (authorization: string, sendNumber: number, url: URL, headers: Headers) => Response | undefined;
+  responseForSend?: (authorization: string, sendNumber: number, url: URL, headers: Headers, body: string) => Response | undefined;
   recovery?: (authorization: string, init?: RequestInit) => Response | Promise<Response>;
-} = {}): Harness {
+} = {}) {
   const sends: string[] = [];
   const refreshes: string[] = [];
   const recoveryAuths: string[] = [];
@@ -237,7 +230,7 @@ function installHarness(options: {
       canonicalAliasSends += 1;
     }
     sends.push(authorization);
-    const customResponse = options.responseForSend?.(authorization, sends.length, url, headers);
+    const customResponse = options.responseForSend?.(authorization, sends.length, url, headers, body);
     if (customResponse) return customResponse;
     if (authorization === "Bearer rejected-access") {
       return Response.json({ error: { message: "expired bearer" } }, { status: 401 });
@@ -700,35 +693,74 @@ describe("ordinary pool 401 refresh and replay (#2887)", () => {
       .toEqual(same ? ["original", "replacement"] : ["original"]);
     expect(isAccountNeedsReauth(ACCOUNT_ID)).toBe(false);
   });
-  test("Responses refreshes a time-valid stored credential once and replays the same account", async () => {
-    const harness = installHarness();
-    const response = await handleResponses(
-      request("/v1/responses"),
-      config(),
-      { model: "", provider: "" } as RequestLogContext,
-    );
-
-    // The defect surfaced as a 401 reaching the client with no refresh attempted.
-    expect(response.status).toBe(200);
-    expect(harness.refreshes).toEqual(["refresh-grant"]);
-    expect(harness.sends).toEqual(["Bearer rejected-access", "Bearer refreshed-access"]);
-    // Quarantine is the other half of the report: the account must stay usable.
-    expect(isAccountNeedsReauth(ACCOUNT_ID)).toBe(false);
-    expect(readStoredGeneration()).toBe(4);
+  test.each([[401, false], [429, false], [429, true]] as const)("preflights rebuilt encrypted function output after HTTP %i (string-only=%s)", async (status, stringOnly) => {
+    const alternate = status === 429;
+    if (alternate) writeWorkAndOtherAccounts();
+    const cfg = config({ secondAccount: alternate });
+    cfg.accountPoolStrategy = "fill-first";
+    const encrypted = [
+      { type: "function_call", call_id: "call-wire-flip", name: "example", arguments: "{}" },
+      { type: "function_call_output", call_id: "call-wire-flip", output: [{ type: "encrypted_content", encrypted_content: FERNET_TASK }] },
+    ];
+    const sent: string[] = [];
+    const createSpy = observeBuiltResponsesRequest((built, parsed) => {
+      if (sent.length !== 1 || !built.wireBodyObject) return;
+      // Disable retained-reasoning preflight independently of what the adapter actually sent.
+      parsed._stripReasoningEncryptedContent = true;
+      built.wireBodyObject = { ...built.wireBodyObject, input: encrypted };
+      built.body = JSON.stringify(built.wireBodyObject);
+      if (stringOnly) built.wireBodyObject = undefined;
+    });
+    const harness = installHarness({ responseForSend(_authorization, number, _url, _headers, body) {
+      sent.push(body);
+      if (number === 1) return alternate ? Response.json({ error: { code: "usage_limit_reached" } }, { status }) : undefined;
+      return number === 2 ? streamedFunctionOutputDecryptFailure() : streamedSuccess("resp-flip");
+    } });
+    try {
+      const response = await handleResponses(request("/v1/responses", { stream: true }), cfg, { model: "", provider: "" });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("resp-flip");
+      const replayAuth = alternate ? "Bearer other-access" : "Bearer refreshed-access";
+      expect(harness.sends).toEqual(["Bearer rejected-access", replayAuth, replayAuth]);
+      const [initial, rebuilt, sanitized] = sent.map(body => JSON.parse(body).input);
+      expect(JSON.stringify(initial)).toContain("hello");
+      expect(JSON.stringify(initial)).not.toContain("encrypted_content");
+      expect(rebuilt).toEqual(encrypted);
+      expect(sanitized).toEqual(initial);
+    } finally { createSpy.mockRestore(); }
   });
 
-  test("compact refreshes a time-valid stored credential once and replays the same account", async () => {
-    const harness = installHarness();
-    const response = await handleResponsesCompact(
-      request("/v1/responses/compact"),
-      config(),
-      { model: "", provider: "" } as RequestLogContext,
-    );
+  test.each([[401, false], [429, false], [429, true]] as const)("successful stream after HTTP %i parses only a string-only rebuilt body (%s)", async (status, stringOnly) => {
+    const alternate = status === 429;
+    if (alternate) writeWorkAndOtherAccounts();
+    const cfg = config({ secondAccount: alternate });
+    cfg.accountPoolStrategy = "fill-first";
+    const createSpy = observeBuiltResponsesRequest(built => { if (stringOnly) built.wireBodyObject = undefined; });
+    let parses: ReturnType<typeof observeSentBodyParses> | undefined;
+    const harness = installHarness({ responseForSend(_authorization, number, _url, _headers, body) {
+      if (number === 1) return alternate ? Response.json({ error: { code: "usage_limit_reached" } }, { status }) : undefined;
+      if (parses) throw new Error("unexpected replay of successful stream");
+      parses = observeSentBodyParses(body);
+      return streamedSuccess("resp-rebuilt");
+    } });
+    try {
+      const response = await handleResponses(request("/v1/responses", { stream: true }), cfg, { model: "", provider: "" });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("resp-rebuilt");
+      expect(harness.sends).toEqual(["Bearer rejected-access", alternate ? "Bearer other-access" : "Bearer refreshed-access"]);
+      expect(parses?.count).toBe(stringOnly ? 1 : 0);
+    } finally { parses?.restore(); createSpy.mockRestore(); }
+  });
 
+  test.each(["/v1/responses", "/v1/responses/compact"] as const)("%s refreshes a time-valid stored credential once and replays the same account", async path => {
+    const harness = installHarness();
+    const handle = path === "/v1/responses" ? handleResponses : handleResponsesCompact;
+    const response = await handle(request(path), config(), { model: "", provider: "" });
     expect(response.status).toBe(200);
     expect(harness.refreshes).toEqual(["refresh-grant"]);
     expect(harness.sends).toEqual(["Bearer rejected-access", "Bearer refreshed-access"]);
     expect(isAccountNeedsReauth(ACCOUNT_ID)).toBe(false);
+    if (path === "/v1/responses") expect(readStoredGeneration()).toBe(4);
   });
 
   test.each(["/v1/responses", "/v1/responses/compact"] as const)(
@@ -908,14 +940,7 @@ describe("ordinary pool 401 refresh and replay (#2887)", () => {
   });
 
   test("Responses does not compose a stored-account replay 429 with another Pool account", async () => {
-    writeStoredAccount({
-      [OTHER_ACCOUNT_ID]: storedRecord({
-        accessToken: "other-access",
-        refreshToken: "other-grant",
-        generation: 1,
-        chatgptAccountId: "acc-other",
-      }),
-    });
+    writeWorkAndOtherAccounts();
     const harness = installHarness({
       responseForSend: authorization => {
         if (authorization === "Bearer rejected-access") {
@@ -1052,14 +1077,7 @@ describe("ordinary pool 401 refresh and replay (#2887)", () => {
   for (const replayStatus of [429, 402] as const) {
     test(`compact does not compose a stored-account replay ${replayStatus} with another account or remembered model`, async () => {
       const headers = { "x-codex-parent-thread-id": `compact-refresh-budget-${replayStatus}` };
-      writeStoredAccount({
-        [OTHER_ACCOUNT_ID]: storedRecord({
-          accessToken: "other-access",
-          refreshToken: "other-grant",
-          generation: 1,
-          chatgptAccountId: "acc-other",
-        }),
-      });
+      writeWorkAndOtherAccounts();
       const cfg = config({ secondAccount: true });
       cfg.accountPoolStrategy = "fill-first";
       cfg.providers.seed = {
@@ -1130,14 +1148,7 @@ describe("ordinary pool 401 refresh and replay (#2887)", () => {
     // the entry is dead the moment the replay succeeds, so the account this request just
     // recovered is dropped on the following one. Asserting at replay time cannot see that.
     installHarness();
-    writeStoredAccount({
-      [OTHER_ACCOUNT_ID]: storedRecord({
-        accessToken: "other-access",
-        refreshToken: "other-grant",
-        generation: 1,
-        chatgptAccountId: "acc-other",
-      }),
-    });
+    writeWorkAndOtherAccounts();
     const cfg = config({ secondAccount: true });
     const response = await handleResponses(
       request("/v1/responses", { affined: true }),
@@ -1328,14 +1339,7 @@ describe("ordinary pool 401 refresh and replay (#2887)", () => {
     // The mirror of the case above: a quota failure has no same-account move left, so it is
     // terminal. Asserted with a healthy alternate present, so passing means the budget stopped
     // it rather than there being nowhere to go.
-    writeStoredAccount({
-      [OTHER_ACCOUNT_ID]: storedRecord({
-        accessToken: "other-access",
-        refreshToken: "other-grant",
-        generation: 1,
-        chatgptAccountId: "acc-other",
-      }),
-    });
+    writeWorkAndOtherAccounts();
     const harness = installHarness({
       responseForSend: authorization => {
         if (authorization === "Bearer rejected-access") {
@@ -1374,14 +1378,7 @@ describe("ordinary pool 401 refresh and replay (#2887)", () => {
     // different branch (retryAuthCtx = firstAuthCtx, taken when the refreshed roster still grants
     // the model) and is covered by the opaque-blob case above, which is the ladder this fix was
     // actually reported to have broken.
-    writeStoredAccount({
-      [OTHER_ACCOUNT_ID]: storedRecord({
-        accessToken: "other-access",
-        refreshToken: "other-grant",
-        generation: 1,
-        chatgptAccountId: "acc-other",
-      }),
-    });
+    writeWorkAndOtherAccounts();
     const gatedModel = "gpt-daybreak-blue-latest";
     const harness = installHarness({
       responseForSend: authorization => {

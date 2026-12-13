@@ -62,6 +62,19 @@ export function encryptedFunctionOutputParts(output: unknown): boolean {
 
 type InspectedOutboundBody = string | Record<string, unknown> | undefined;
 
+export function inspectStreamPreflightBody(body: AdapterRequest["wireBodyObject"]) {
+  return {
+    encryptedFunctionOutput: outboundResponsesBodyCarriesEncryptedFunctionOutput(body),
+    opaqueBlob: outboundResponsesBodyCarriesOpaqueBlob(body),
+  };
+}
+
+/** Keep only the answers and their wire identity when the adapter releases the object. */
+export function captureReleasedWireFlags(request: AdapterRequest) {
+  if (!request.releaseBodyObservation || !request.wireBodyObject) return undefined;
+  return { body: request.body, ...inspectStreamPreflightBody(request.wireBodyObject) };
+}
+
 export function outboundResponsesInput(bodyText: InspectedOutboundBody): unknown[] | undefined {
   if (!bodyText) return undefined;
   try {

@@ -2,7 +2,9 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { AdapterRequest } from "../../src/adapters/base";
 import { saveConfig } from "../../src/config";
+import { observeBuiltResponsesRequest } from "../helpers/responses-wire-preflight";
 import { markResponseNonReplayable } from "../../src/lib/upstream-retry";
 import { captureProviderApiKeySelection } from "../../src/providers/api-key-selection";
 import { clearKeyCooldowns, forgetApiKeyRotationCursor, getKeyCooldownUntil, recordDistributedKeyFailure } from "../../src/providers/key-failover";
@@ -118,6 +120,31 @@ function cool(config: OcxConfig, index: number) {
     ...captureProviderApiKeySelection({ ...config.providers[NAME]!, apiKey: KEYS[index] }), distributed: true,
   }, 429, Date.now(), "45")).toBe(true);
 }
+test("a queued key replacement releases the wire object on the live request and its temporary build", async () => {
+  const config = fixture();
+  const slot = await waitForProviderRequestSlot(NAME, config.providers[NAME]!);
+  const builds: AdapterRequest[] = [];
+  const createSpy = observeBuiltResponsesRequest(built => { builds.push(built); });
+  let sharedAtSend = false;
+  intercept(() => {
+    const [live, replacement] = builds;
+    sharedAtSend = !!replacement?.wireBodyObject && live?.wireBodyObject === replacement.wireBodyObject;
+    return completed();
+  });
+  const abort = new AbortController();
+  const pending = start(config, abort.signal);
+  try {
+    await queued(config);
+    cool(config, 0);
+    slot.release();
+    expect((await pending).response.status).toBe(200);
+    expect(seen).toEqual([`Bearer ${KEYS[1]}`]);
+    expect(sharedAtSend).toBe(true);
+    expect(builds.map(built => built.wireBodyObject)).toEqual([undefined, undefined]);
+  } finally {
+    abort.abort(); slot.release(); await pending.catch(() => {}); createSpy.mockRestore();
+  }
+});
 for (const mode of ["exhausted", "expired", "cancelled"] as const) test(`queued native key refusal maps to local status (${mode})`, async () => {
   const config = fixture();
   if (mode === "expired") setProviderRequestPacingLimitsForTest({ maxQueueAgeMs: 50 });
