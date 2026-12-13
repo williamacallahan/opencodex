@@ -28,6 +28,9 @@ let restoreFactory: (() => void) | undefined;
 let restoreChatFactory: (() => void) | undefined;
 let abortOnSource: AbortController | undefined;
 let cutOnSource: (() => void) | undefined;
+/** When set, the source transport signals the latch after its handoff, then withholds its terminal until aborted. */
+let sourceAborted = false;
+let sourceHold: { latch: PromiseWithResolvers<void> } | undefined;
 
 function settings(): OcxConfig {
   return {
@@ -73,10 +76,14 @@ beforeEach(() => {
   ];
   abortOnSource = undefined;
   cutOnSource = undefined;
+  sourceHold = undefined;
+  sourceAborted = false;
   globalThis.fetch = (async () => { throw new Error("Unexpected network request in recovery fixture"); }) as typeof fetch;
   const factory = spyOn(ADAPTER_REGISTRY.devin, "create").mockImplementation((_provider, context) => ({
     name: "devin",
     reportsPhysicalSends: true,
+    // The fixture crosses the physical boundary itself: it commits the receipt beside its handoff.
+    commitsDispatchReceipt: true,
     buildRequest() { throw new Error("runTurn fixture must not build HTTP requests"); },
     async *parseStream() { throw new Error("runTurn fixture must not parse HTTP responses"); },
     async runTurn(parsed, incoming, emit) {
@@ -86,8 +93,15 @@ beforeEach(() => {
         return;
       }
       incoming.onPhysicalSend?.({ ordinal: 1 });
+      incoming.dispatchReceipt?.commit();
       calls.push({ model: parsed.modelId, parsed: structuredClone(parsed), headers: new Headers(incoming.headers) });
       const isSource = context.providerId === "source";
+      if (isSource && sourceHold) {
+        sourceHold.latch.resolve();
+        await new Promise<void>(resolve => incoming.abortSignal?.aborted ? resolve() : incoming.abortSignal?.addEventListener("abort", () => resolve(), { once: true }));
+        sourceAborted = incoming.abortSignal?.aborted === true;
+        return;
+      }
       for (const event of isSource ? sourceEvents : fallbackEvents) emit(event);
       if (isSource) abortOnSource?.abort();
       if (isSource) cutOnSource?.();
@@ -494,6 +508,8 @@ describe("routed compaction emergency integration", () => {
     abortOnSource = new AbortController();
     const response = await handleResponses(request(body(), "responses", abortOnSource.signal), settings(), { model: "", provider: "" });
     await response.text();
+    // The caller is gone: its abort must never read as a forced-restart refusal.
+    expect(response.headers.has("x-should-retry")).toBe(false);
     expect(calls.map(call => call.model)).toEqual(["swe-2"]);
   });
 
@@ -504,6 +520,8 @@ describe("routed compaction emergency integration", () => {
     try {
       const response = await handleResponses(request(), settings(), logCtx, { turnAdmissionLease: lease });
       await response.text();
+      expect(response.status).toBe(429);
+      expect(response.headers.get("x-should-retry")).toBe("false");
       expect(calls.map(call => call.model)).toEqual(["swe-2"]);
     } finally { lease.release(); }
   });
@@ -523,6 +541,47 @@ describe("routed compaction emergency integration", () => {
       held.release();
       await pending;
       expect(calls.map(call => call.model)).toEqual(["swe-2"]);
+    } finally { held.release(); lease.release(); await pending.catch(() => undefined); }
+  });
+
+  test("a lease cut after an adapter-owned send aborts its producer and answers the post-send refusal", async () => {
+    const logCtx: RequestLogContext = { model: "", provider: "" };
+    const lease = tryAdmitTurn(undefined, undefined, logCtx)!;
+    sourceHold = { latch: Promise.withResolvers<void>() };
+    const pending = handleResponses(request(), settings(), logCtx, { turnAdmissionLease: lease });
+    void pending.catch(() => {});
+    try {
+      await sourceHold.latch.promise;
+      lease.cancel(new ServerShutdownError());
+      const response = await Promise.race([pending, Bun.sleep(2_000).then(() => { throw new Error("the cut did not reach the producer"); })]);
+      expect(sourceAborted).toBe(true);
+      expect(response.status).toBe(429);
+      expect(response.headers.get("x-should-retry")).toBe("false");
+      expect(response.headers.has("retry-after")).toBe(false);
+      expect((await response.json()).error.code).toBe("upstream_reset_replay_refused");
+      expect(calls.map(call => call.model)).toEqual(["swe-2"]);
+    } finally { lease.release(); await pending.catch(() => undefined); }
+  });
+
+  test("a lease cut while the adapter-owned send waits for its slot answers a retryable shutdown with zero handoffs", async () => {
+    const config = settings();
+    const source = config.providers.source!;
+    source.requestPacing = { enabled: true, maxConcurrentRequests: 1 };
+    const held = await waitForProviderRequestSlot("source", source, "swe-2");
+    const logCtx: RequestLogContext = { model: "", provider: "" };
+    const lease = tryAdmitTurn(undefined, undefined, logCtx)!;
+    const pending = handleResponses(request(), config, logCtx, { turnAdmissionLease: lease });
+    void pending.catch(() => {});
+    try {
+      while (providerRequestPacingStatus("source", source).queued !== 1) await Bun.sleep(5);
+      lease.cancel(new ServerShutdownError());
+      const response = await Promise.race([pending, Bun.sleep(2_000).then(() => { throw new Error("the cut was not delivered while the slot was held"); })]);
+      expect(response.status).toBe(503);
+      expect(response.headers.get("retry-after")).toBe("5");
+      expect((await response.json()).error.code).toBe("server_shutdown");
+      held.release();
+      await Bun.sleep(20);
+      expect(calls).toEqual([]);
     } finally { held.release(); lease.release(); await pending.catch(() => undefined); }
   });
 

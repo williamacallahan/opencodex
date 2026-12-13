@@ -719,6 +719,8 @@ export function createDevinAdapter(
     // reported from the executor that dispatches it. The caller therefore leaves the first
     // send's accounting here rather than logging it before admission can refuse it.
     reportsPhysicalSends: true,
+    // Every chat RPC goes through the injected executor, which commits at its final handoff.
+    commitsDispatchReceipt: true,
 
     buildRequest() {
       return {

@@ -358,6 +358,9 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
   if (permit && !permit.use()) throw new SendBudgetExhaustedError();
   incoming.onPhysicalSend?.({ ordinal: 1 });
   let child: ChildProcess;
+  // The hub's last handoff to an opaque child. A cut refuses here, outside the spawn-error mapping
+  // below, so it is never reported as a launch failure.
+  incoming.dispatchReceipt?.commit();
   try {
     child = spawnFn(invocation.file, invocation.args, {
       ...invocation.options,

@@ -10,7 +10,7 @@ import { isCyberPolicyCode, standalonePolicyRefusal, terminalPolicyError } from 
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { formatErrorResponse, formatUsageLimitReachedResponse } from "../../bridge";
 import type { PreviousResponseReplayFailure } from "../../responses/state";
-import { markResponseNonReplayable, markShutdownInterrupted, replayRefusalResponse } from "../../lib/upstream-retry";
+import { markResponseNonReplayable, replayRefusalResponse } from "../../lib/upstream-retry";
 import type { TurnDispatchReceipt } from "../../lib/provider-admission-wait";
 import { markLocalRequestLogRefusal, type RequestLogContext } from "../request-log";
 import {
@@ -174,7 +174,7 @@ export function clientCancelledResponse(): Response {
  */
 export function turnCutResponse(reason: unknown, receipt: TurnDispatchReceipt): Response {
   if (!(reason instanceof ServerShutdownError)) return clientCancelledResponse();
-  if (receipt.mayHaveSent) return markShutdownInterrupted(replayRefusalResponse());
+  if (receipt.mayHaveSent) return replayRefusalResponse("shutdown");
   const response = markProxyError(new Response(JSON.stringify({
     error: { type: "server_error", code: "server_shutdown", message: "Proxy shutdown interrupted this request" },
   }), {

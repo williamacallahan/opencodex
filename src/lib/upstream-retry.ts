@@ -22,6 +22,7 @@ import { isDefiniteContextOverflow } from "./context-overflow-verdict";
 import { errorDestinationLabel, errorDestinationText, type ErrorDestinationLabel } from "./error-destination";
 export { errorDestinationLabel, providerErrorDestinationLabel, errorDestinationText } from "./error-destination";
 import { redactSecretString } from "./redact";
+import { CLIENT_ERROR_CONTRACTS } from "./client-error-body";
 
 /**
  * Responses the origin may already be executing. RFC 9110 §9.2.2 forbids an intermediary
@@ -662,16 +663,19 @@ export function applyUpstreamRecoveryInit<T extends RequestInit>(
  * account-recovery layer downstream cannot read it as a replayable upstream fault. The raw
  * exception is never exposed: it can carry credentials or request data.
  */
-export function replayRefusalResponse(): Response {
+export function replayRefusalResponse(cause: "reset" | "shutdown" = "reset"): Response {
+  const shutdown = cause === "shutdown";
   const response = new Response(JSON.stringify({ error: {
     type: "upstream_error",
     code: UPSTREAM_RESET_REPLAY_REFUSED_CODE,
-    message: "The upstream exchange did not complete reliably. The request may already have been processed; automatic replay was stopped.",
+    message: shutdown
+      ? CLIENT_ERROR_CONTRACTS.shutdown_interrupted
+      : "The upstream exchange did not complete reliably. The request may already have been processed; automatic replay was stopped.",
   } }), {
     status: REPLAY_REFUSED_STATUS,
     headers: { "content-type": "application/json", ...REPLAY_REFUSAL_CLIENT_HEADERS },
   });
-  return retainReplayRefusal(response);
+  return shutdown ? markShutdownInterrupted(retainReplayRefusal(response)) : retainReplayRefusal(response);
 }
 
 /**

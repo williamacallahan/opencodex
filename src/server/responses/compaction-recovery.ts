@@ -186,6 +186,12 @@ export async function runWithCompactionRecovery(
   try {
     let response = await dispatch(req, config, logCtx, firstOptions);
     const keep = (value: Response) => { gate.commit(); return value; };
+    // A forced-restart cut outranks a failure the aborted source formatted on its way out; a success
+    // the origin already completed is a genuine terminal and stays.
+    if (cut.signal.reason instanceof ServerShutdownError && !response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      return keep(cancelledResponse());
+    }
     if (!snapshot || !sourceRoute || signal.aborted || req.signal.aborted || isNonReplayableResponse(response)) return keep(response);
     let target: RouteResult;
     try { target = routeConcreteModel(config, recovery.model); } catch { return keep(response); }

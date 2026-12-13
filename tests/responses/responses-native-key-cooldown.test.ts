@@ -9,10 +9,13 @@ import { isNonReplayableResponse, markResponseNonReplayable } from "../../src/li
 import { captureProviderApiKeySelection } from "../../src/providers/api-key-selection";
 import { clearKeyCooldowns, forgetApiKeyRotationCursor, getKeyCooldownUntil, recordDistributedKeyFailure } from "../../src/providers/key-failover";
 import { providerRequestPacingStatus, resetProviderRequestPacingForTest, setProviderRequestPacingLimitsForTest, waitForProviderRequestSlot } from "../../src/providers/request-pacing";
+import { clearComboSelectionState } from "../../src/combos/resolve";
+import { clearComboTargetCooldowns } from "../../src/combos/failover";
 import { ServerShutdownError } from "../../src/lib/abort";
 import { turnCutResponse } from "../../src/server/responses/core-errors";
 import { beginShutdownDrain, getActiveTurnCount, resetLifecycleDrainStateForTests, tryAdmitTurn } from "../../src/server/lifecycle";
 import type { RequestLogContext } from "../../src/server/request-log";
+import { handleChatCompletions } from "../../src/server/chat-completions";
 import { handleClaudeMessages } from "../../src/server/claude-messages";
 import { handleResponses } from "../../src/server/responses";
 import type { OcxConfig } from "../../src/types";
@@ -22,7 +25,7 @@ import { removeCompactionFixture } from "../helpers/compaction-routing-fixtures"
 import { KEY_FAILOVER_LINE, PROMPT_CACHE_OUTCOME_LINE, UPSTREAM_FAILURE_LINE, guardOperatorLogs } from "../helpers/operator-log-guard";
 
 // The translated Messages cases log their interrupted turn and its prompt-cache outcome.
-guardOperatorLogs({ info: [PROMPT_CACHE_OUTCOME_LINE], warn: [KEY_FAILOVER_LINE, UPSTREAM_FAILURE_LINE], error: [] });
+guardOperatorLogs({ info: [PROMPT_CACHE_OUTCOME_LINE], warn: [KEY_FAILOVER_LINE, UPSTREAM_FAILURE_LINE, /^\[combo\] combo \d+: target \d+ \(\w+\) failed with 502 after \d+ms: upstream_failed$/], error: [] });
 
 const NAME = "native-key-fixture";
 const KEYS = ["fixture-key-alpha", "fixture-key-beta"];
@@ -38,6 +41,7 @@ beforeEach(() => {
   releaseOwner = acquireOwnedSpendHome();
   seen = [];
   clearKeyCooldowns(); forgetApiKeyRotationCursor(); resetProviderRequestPacingForTest();
+  clearComboSelectionState(); clearComboTargetCooldowns();
 });
 afterEach(async () => {
   globalThis.fetch = originalFetch;
@@ -545,3 +549,92 @@ test("translated Messages keeps a cut before any send retryable and a cut after 
     expect(result.text).not.toContain("connection closed");
   } finally { await sent.cleanup(); }
 }, 10_000);
+
+// A combo is one turn: what its first target sent counts when a later target is cut.
+function comboConfig(sent: string[], queuedTarget: string[], firstTargetSends: boolean): OcxConfig {
+  const failure = () => Response.json({ error: { message: "fixture upstream failure", type: "server_error" } }, { status: 502 });
+  const chat = (record: string[], reply: () => Response) => ({
+    adapter: "openai-chat", baseUrl: "https://combo.test/v1", authMode: "key", apiKey: "fixture-combo-key", models: ["m"],
+    fetch: (async () => { record.push("request"); return reply(); }) as unknown as typeof fetch,
+  });
+  return {
+    port: 0, defaultProvider: "first",
+    providers: {
+      first: firstTargetSends ? chat(sent, failure) : { ...chat(sent, failure), requestPacing: { enabled: true, maxConcurrentRequests: 1 } },
+      second: { ...chat(queuedTarget, failure), requestPacing: { enabled: true, maxConcurrentRequests: 1 } },
+    },
+    combos: { "cut-chain": { alias: "chain/cut", strategy: "failover", targets: [{ provider: "first", model: "m" }, { provider: "second", model: "m" }] } },
+  } as unknown as OcxConfig;
+}
+async function comboCut(firstTargetSends: boolean, wire: "responses" | "chat" | "messages") {
+  const first: string[] = [], second: string[] = [];
+  const cfg = comboConfig(first, second, firstTargetSends);
+  // The combo hops past a saturated target, so the unsent case saturates both and the turn queues on the last.
+  const blocked = cfg.providers.second!;
+  const blockedName = "second";
+  const holds = [await waitForProviderRequestSlot("second", blocked, "m")];
+  if (!firstTargetSends) holds.push(await waitForProviderRequestSlot("first", cfg.providers.first!, "m"));
+  const client = new AbortController();
+  const logCtx: RequestLogContext = { model: "", provider: "" };
+  const lease = tryAdmitTurn(undefined, client.signal, logCtx)!;
+  const path = wire === "responses" ? "responses" : wire === "chat" ? "chat/completions" : "messages";
+  const body = wire === "responses" ? { model: "chain/cut", input: "fixture question", stream: false, store: false }
+    : wire === "chat" ? { model: "chain/cut", messages: [{ role: "user", content: "fixture question" }] }
+      : { model: "chain/cut", max_tokens: 16, messages: [{ role: "user", content: "fixture question" }] };
+  const req = new Request(`http://localhost/v1/${path}`, { method: "POST", signal: client.signal, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const work = wire === "chat" ? handleChatCompletions(req, cfg, logCtx, { requestId: "fixture-chat", start: Date.now(), turnAdmissionLease: lease })
+    : wire === "messages" ? handleClaudeMessages(req, cfg, logCtx, { requestId: "fixture-messages", start: Date.now(), turnAdmissionLease: lease })
+      : handleResponses(req, cfg, logCtx, { turnAdmissionLease: lease });
+  const pending = work.then(async response => ({ response, text: await response.text() }));
+  void pending.catch(() => {});
+  const cleanup = async () => { client.abort(); lease.release(); for (const hold of holds) hold.release(); await pending.catch(() => undefined); };
+  try {
+    const deadline = Date.now() + 3_000;
+    while (providerRequestPacingStatus(blockedName, blocked).queued + (firstTargetSends ? 0 : providerRequestPacingStatus("first", cfg.providers.first!).queued) !== 1) {
+      if (Date.now() >= deadline) throw new Error("the combo never queued on a held target");
+      await Bun.sleep(5);
+    }
+    lease.cancel(new ServerShutdownError());
+    const result = await Promise.race([pending, Bun.sleep(1_500).then(() => { throw new Error("cut was not delivered while the slot was held"); })]);
+    for (const hold of holds) hold.release();
+    await Bun.sleep(30);
+    return { result, first, second, logCtx };
+  } finally { await cleanup(); }
+}
+test("a combo cut while its second target is queued, after the first target sent, is not resendable", async () => {
+  const { result, first, second } = await comboCut(true, "responses");
+  expectNotResendable(result.response, result.text);
+  expect(result.text).toContain("OpenCodex was restarting");
+  expect(first).toHaveLength(1);
+  expect(second).toHaveLength(0);
+});
+test("a combo cut before any target sent keeps the retryable shutdown, not an overload", async () => {
+  const { result, first, second } = await comboCut(false, "responses");
+  expect(result.response.status).toBe(503);
+  expect(result.response.headers.get("retry-after")).toBe("5");
+  expect(shutdownBody(result.text).code).toBe("server_shutdown");
+  expect(first).toHaveLength(0);
+  expect(second).toHaveLength(0);
+});
+for (const wire of ["chat", "messages"] as const) {
+  test(`a combo cut after its first target sent is not resendable on translated ${wire}`, async () => {
+    const { result, first, second } = await comboCut(true, wire);
+    expect(result.response.status).toBe(429);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(result.response.headers.has("retry-after")).toBe(false);
+    expect(result.text).toContain("upstream_reset_replay_refused");
+    expect(result.text).toContain("OpenCodex was restarting");
+    expect(first).toHaveLength(1);
+    expect(second).toHaveLength(0);
+  });
+  test(`a combo cut before any target sent stays retryable on translated ${wire}`, async () => {
+    const { result, first, second } = await comboCut(false, wire);
+    expect(result.response.status).toBe(wire === "messages" ? 529 : 503);
+    expect(result.response.headers.get("retry-after")).toBe("5");
+    expect(result.response.headers.has("x-should-retry")).toBe(false);
+    if (wire === "chat") expect(result.text).toContain("server_shutdown");
+    expect(result.text).not.toContain("server_is_overloaded");
+    expect(first).toHaveLength(0);
+    expect(second).toHaveLength(0);
+  });
+}

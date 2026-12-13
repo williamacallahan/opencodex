@@ -106,7 +106,7 @@ import { jevChoiceEfforts } from "./jev-combo-choice";
 import { applyDroidResponsesReasoningDefault } from "../droid-reasoning-default";
 import { isPlainObject } from "../../lib/plain-data";
 import {
-  clientCancelledResponse, previousResponseReplayRefusal,
+  turnCutResponse, previousResponseReplayRefusal,
   comboUnavailable, comboUnavailableResponse, targetIncompatibleResponse,
   unreadableEncryptedAgentTaskResponse,
 } from "./core-errors";
@@ -159,6 +159,7 @@ import { createJevModelInvoker } from "./jev-model-invoke";
 import { comboRequestedEffortLabel } from "./combo-requested-effort";
 import { clientWireOf } from "../inference/client-wire";
 import { resolveContextPrincipal } from "../auth-cors";
+import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
 
 /**
  * Sends one combo target may run on its own before the ladder moves on. A target is a whole
@@ -431,6 +432,9 @@ export async function executeComboResponses(
   options: HandleResponsesOptions & { translatorBudget: TranslatorBudget },
   requestDispatchers: ResponsesDispatchers,
 ): Promise<Response> {
+  // A cancelled turn answers by who cut it: a forced restart is the proxy's own outcome, decided by
+  // the turn's dispatch receipt, never generic upstream-failure formatting or a caller 499.
+  const cutAnswer = (): Response => turnCutResponse((options.abortSignal?.aborted ? options.abortSignal : req.signal).reason, requireDispatchReceipt(options));
   const clientModelLabel = options.clientModelLabel ?? clientFacingModelLabel(undefined);
   const responseModel = clientFacingModelText(clientModelLabel);
   const requestedModel = options.mainHardLockFallbackOverride?.sourceModel
@@ -695,7 +699,7 @@ export async function executeComboResponses(
   };
   const missingPrevious = () => formatErrorResponse(400, "previous_response_not_found", "Resend the full conversation without previous_response_id.");
   const unavailableOwner = (missingStore = false): Response => {
-    if (options.abortSignal?.aborted || req.signal.aborted) return clientCancelledResponse();
+    if (options.abortSignal?.aborted || req.signal.aborted) return cutAnswer();
     if (unresolvedPrevious && !handleOwner) return missingPrevious();
     const target = combo.targets.find(target => targetKey(target) === boundTargetKey);
     const now = Date.now();
@@ -751,7 +755,7 @@ export async function executeComboResponses(
       boundTargetKey = targetKey(owner);
     }
     if (!boundTargetKey) {
-      if (options.abortSignal?.aborted || req.signal.aborted) return clientCancelledResponse();
+      if (options.abortSignal?.aborted || req.signal.aborted) return cutAnswer();
       if (lunaReplay.reason === "previous-response-id") return missingPrevious();
       const handleTarget = handleOwner ? (owner && handleOwner.permitsProvider(resolvedComboDestination(config, owner).provider) ? owner : combo.targets.find(t => handleOwner!.permitsProvider(resolvedComboDestination(config, t).provider))) : undefined;
       const fresh = handleOwner ? (!handleOwner.hasLiveHandle() || handleTarget !== undefined ? rebuildTurn() : undefined)
@@ -853,7 +857,7 @@ export async function executeComboResponses(
       prepareReplayEligibility: () => { replayEligibilityBody = preDispatchPort; boundTargetKey = undefined; },
       aborted: () => Boolean(options.abortSignal?.aborted || req.signal.aborted), now: initialNow,
     });
-    if (options.abortSignal?.aborted || req.signal.aborted) return clientCancelledResponse();
+    if (options.abortSignal?.aborted || req.signal.aborted) return cutAnswer();
     if (selected) {
       if (handleOwner) { handleOwner = undefined; turnRebuilt = true; rebuiltFromTarget = combo.targets.find(t => targetKey(t) === savedBoundKey); }
       pick = selected.pick; dispatchBody = preDispatchPort; lunaReplay = { kind: "portable", body: preDispatchPort };
@@ -875,11 +879,11 @@ export async function executeComboResponses(
       if (!options.abortSignal?.aborted && onlyMuseToolIncompatible()) {
         return comboUnavailableResponse("No available targets for combo; targets cannot preserve mandatory tool_choice");
       }
-      return options.abortSignal?.aborted ? clientCancelledResponse() : unavailableFor(recoveryEligible);
+      return options.abortSignal?.aborted ? cutAnswer() : unavailableFor(recoveryEligible);
     }
     if (!(await recoverUnreadableEncryptedTask())) {
       return options.abortSignal?.aborted
-        ? clientCancelledResponse()
+        ? cutAnswer()
         : unreadableEncryptedAgentTaskResponse(recoveryFailureReason);
     }
   }
@@ -894,7 +898,7 @@ export async function executeComboResponses(
     }
     const reserveExclusion = skippedEmptyReserve && lunaLegs
       ? { targetKey: lunaLegs.nativeKey, reason: skippedEmptyReserve } : undefined;
-    return options.abortSignal?.aborted ? clientCancelledResponse() : unavailableFor(targetEligible, reserveExclusion);
+    return options.abortSignal?.aborted ? cutAnswer() : unavailableFor(targetEligible, reserveExclusion);
   }
   // OCX-11: an ordered failover combo that starts on a later target than its first one, for any
   // reason (cooling down, provider disabled, cached quota spent, ineligible for this request),
@@ -971,7 +975,7 @@ export async function executeComboResponses(
         signal: options.abortSignal,
       });
     } catch (error) {
-      if (options.abortSignal?.aborted) return clientCancelledResponse();
+      if (options.abortSignal?.aborted) return cutAnswer();
       decision = {
         backend: jevDecisionBackendFor(combo),
         ...fallback,
@@ -1185,7 +1189,7 @@ export async function executeComboResponses(
   const blockPriorHop = (reason: NonNullable<typeof priorAttemptEvidence>["hopBlockedBy"]) => { if (priorAttemptEvidence) priorAttemptEvidence.hopBlockedBy = reason; };
   try {
   while (pick) {
-    if (options.abortSignal?.aborted) { blockPriorHop("caller-cancelled"); return clientCancelledResponse(); }
+    if (options.abortSignal?.aborted) { blockPriorHop("caller-cancelled"); return cutAnswer(); }
     const firstComboTarget = comboTargetsDispatched === 0;
     const legTargetKey = targetKey(pick.target);
     if (lunaLegs && !evaluatedStrictReserve) lunaStage = legTargetKey === lunaLegs.nativeKey ? "reserve" : legTargetKey === lunaLegs.relayKey ? "relay" : "off";
@@ -1518,7 +1522,7 @@ export async function executeComboResponses(
       callbackGate.discard();
       if (options.abortSignal?.aborted) {
         retainCancelledAttempt();
-        return clientCancelledResponse();
+        return cutAnswer();
       }
       if (retryWithheld) return withheldFailure();
       jevPin?.forget();
@@ -1530,7 +1534,7 @@ export async function executeComboResponses(
       callbackGate.discard();
       void response.body?.cancel(options.abortSignal.reason).catch(() => undefined);
       retainCancelledAttempt();
-      return clientCancelledResponse();
+      return cutAnswer();
     }
 
     if (retryWithheld) {
@@ -1560,7 +1564,7 @@ export async function executeComboResponses(
         if (options.abortSignal?.aborted) {
           attemptEvidence.preflight = "cancelled";
           retainCancelledAttempt();
-          return clientCancelledResponse();
+          return cutAnswer();
         }
         attemptEvidence.preflight = "threw";
         jevPin?.forget();
@@ -1590,7 +1594,7 @@ export async function executeComboResponses(
       callbackGate.discard();
       await response.body?.cancel().catch(() => undefined);
       retainCancelledAttempt();
-      return clientCancelledResponse();
+      return cutAnswer();
     }
 
     if (response.ok) {
@@ -1628,7 +1632,7 @@ export async function executeComboResponses(
     if (!restoredRefusal) callbackGate.discard();
     if (response.status === 499) {
       retainCancelledAttempt();
-      return clientCancelledResponse();
+      return cutAnswer();
     }
     let failure: ConsumedComboFailure;
     try {
@@ -1639,7 +1643,7 @@ export async function executeComboResponses(
     } catch (error) {
       if (options.abortSignal?.aborted) {
         retainCancelledAttempt();
-        return clientCancelledResponse();
+        return cutAnswer();
       }
       jevPin?.forget();
       finishRequestAttempt(attempt, 502, Date.now() - started, childLog.usage);
@@ -1647,7 +1651,7 @@ export async function executeComboResponses(
     }
     if (options.abortSignal?.aborted) {
       retainCancelledAttempt();
-      return clientCancelledResponse();
+      return cutAnswer();
     }
     // A member's local late-attribution refusal reaches the client only as the literal constant
     // envelope: swap the response, keep every classification input, and skip the overflow rewrite.
@@ -1759,12 +1763,12 @@ export async function executeComboResponses(
             }
           },
         });
-        if (options.abortSignal?.aborted) return clientCancelledResponse();
+        if (options.abortSignal?.aborted) return cutAnswer();
         if (recoveredTarget && await recoverUnreadableEncryptedTask()) {
           pick = recoveredTarget;
           continue;
         }
-        if (options.abortSignal?.aborted) return clientCancelledResponse();
+        if (options.abortSignal?.aborted) return cutAnswer();
       }
       // Keep the spent Pool budget sticky even after a recovered routed child:
       // no later failure may reopen ordinary combo/native account hopping.
@@ -1789,7 +1793,7 @@ export async function executeComboResponses(
         forbidSameTarget: isLunaStoreMismatchResponse(failure.response), noOwnerSend: fresh !== undefined,
         aborted: () => Boolean(options.abortSignal?.aborted || req.signal.aborted), now: Date.now(),
       });
-      if (options.abortSignal?.aborted || req.signal.aborted) return clientCancelledResponse();
+      if (options.abortSignal?.aborted || req.signal.aborted) return cutAnswer();
       if (selected) {
         if (reserveWalk) reserveWalk = createPoolReserveWalk(config);
         if (fresh !== undefined) { handleOwner = undefined; turnRebuilt = true; rebuiltFromTarget = failedPick.target; }
@@ -1942,7 +1946,7 @@ export async function executeComboResponses(
       if (prevLunaStage === "relay" && lunaStage === "reserve" && reserveWalk) reserveWalk = createPoolReserveWalk(config);
     }
     if (!pick) {
-      if (options.abortSignal?.aborted) { blockPriorHop("caller-cancelled"); return clientCancelledResponse(); }
+      if (options.abortSignal?.aborted) { blockPriorHop("caller-cancelled"); return cutAnswer(); }
       if (onlyReplayIncompatibleTargetsRemain(combo.targets, config, attemptedTargets, payloadEligible, reasoningReplayEligible)) {
         attemptEvidence.hopBlockedBy = "replay-incompatible";
         if (contextFailure) return exhaustedFailure();
@@ -1962,7 +1966,7 @@ export async function executeComboResponses(
         }
       }
       // Waiting or recovery may have observed cancellation after the check above.
-      if (options.abortSignal?.aborted) { blockPriorHop("caller-cancelled"); return clientCancelledResponse(); }
+      if (options.abortSignal?.aborted) { blockPriorHop("caller-cancelled"); return cutAnswer(); }
       blockPriorHop("no-selectable-target");
     }
     } finally {
