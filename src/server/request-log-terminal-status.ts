@@ -306,6 +306,8 @@ export function warnUpstreamFailures(input: {
   provider: string;
   model: string;
   attempts: readonly FailedAttemptView[] | undefined;
+  /** A logical failure still warrants a warning even when its physical attempt explicitly succeeded. */
+  preservedSuccessfulAttempt?: FailedAttemptView | undefined;
   /** The account-selection refusal that ended each attempt, by the same index, when the hub built the refusal itself. */
   localRefusals?: readonly (CodexLocalRefusalNote | undefined)[] | undefined;
   /** The provider class an attempt's own error body named, by attempt index; read only for a failed attempt. */
@@ -356,7 +358,9 @@ export function warnUpstreamFailures(input: {
       ?? (!hasAttempts && index === lastIndex ? terminalUpstreamRequestId : undefined);
     const refusal = input.localRefusals?.[index];
     const validCause = FAILURE_CAUSES.has(attempt.failureCause as string) ? attempt.failureCause : undefined;
-    if (failed) recordUpstreamFailure(refusal?.provider ?? attempt.provider, attempt.status >= 100 ? attempt.status : undefined, validCause);
+    if (failed && attempt !== input.preservedSuccessfulAttempt) {
+      recordUpstreamFailure(refusal?.provider ?? attempt.provider, attempt.status >= 100 ? attempt.status : undefined, validCause);
+    }
     console.warn(`[opencodex] level=warn upstream failure request=${attributionLabel(input.requestId, snapshot)} caller=${caller} route=${route} attempt=${attempt.ordinal} provider=${attributionLabel(refusal?.provider ?? attempt.provider, snapshot)} model=${attributionLabel(attempt.model, snapshot)} status=${attempt.status >= 100 ? attempt.status : "unknown"} type=${type ?? "unknown"} code=${code ?? "unknown"} cause=${validCause ?? "unknown"}${refusal ? ` local=${refusal.code}` : ""} final=${input.finalStatus}${upstreamRequestId ? ` upstream_request_id=${upstreamRequestId}` : ""}${comboAttemptWarningSuffix(attempt)}${index === lastIndex ? oauthLoginField(input.diagnostics.oauthLoginProvider) : ""}${wsCommit}`);
   });
 }

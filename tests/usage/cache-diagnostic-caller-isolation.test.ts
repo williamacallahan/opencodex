@@ -1,3 +1,4 @@
+import { snapshotRuntimeTelemetryCounters } from "../../src/lib/runtime-telemetry-store";
 import { providerConfigSeed } from "../../src/providers/derive";
 import { getProviderRegistryEntry } from "../../src/providers/registry";
 import { createServeOptions } from "../../src/server/index/serve-options";
@@ -458,6 +459,8 @@ describe("cache diagnostic authenticated caller isolation", () => {
     ["response.incomplete", { response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } }, "incomplete", 200, completed, 200],
     ["response.incomplete", { response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } }, "incomplete", 200, null, 200],
   ] as const)("eager Chat keeps the first named %s ahead of the native terminal or EOF", async (name, payload, terminalStatus, status, later, originStatus) => {
+    const failureCount = () => snapshotRuntimeTelemetryCounters().upstreamFailures.reduce((sum, row) => sum + row.count, 0);
+    const before = failureCount();
     const chunk = event({ type: "response.output_text.delta", delta: "partial" }) + `event: ${name}\ndata: ${JSON.stringify(payload)}\n\n` + (later ? event(later) : "");
     const cfg = config(() => new Response(chunk, { headers: streamHeaders }));
     cfg.streamMode = "eager-relay";
@@ -479,10 +482,15 @@ describe("cache diagnostic authenticated caller isolation", () => {
         expectedFailedTurns.push(warning); expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
         expect(row.upstreamErrorCode).toBe("rate_limit_exceeded");
       } else expect(wire).toContain('"finish_reason":"length"');
+      expect(failureCount() - before).toBe(originStatus === 401 ? 1 : 0);
     } finally { setRelayPlatformForTests(undefined); }
   });
 
+  const quotaCutoff = { response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" },
+    error: neutralRateLimit.response.error, usage: completed.response.usage } };
   const namedTerminals = {
+    namedQuotaCutoff: { name: "response.incomplete", data: quotaCutoff, row: "incomplete", status: 429, finish: "length" },
+    typedQuotaCutoff: { name: null, data: { type: "response.incomplete", ...quotaCutoff }, row: "incomplete", status: 429, finish: "length" },
     completed: { name: "response.completed", data: { type: "response.output_text.delta", response: completed.response }, row: "completed", status: 200, finish: "stop" },
     malformed: { name: "response.completed", data: { type: "response.output_text.delta", response: null }, row: "failed", status: 502, finish: null },
     limit: { name: "response.incomplete", data: { response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, usage: completed.response.usage } }, row: "incomplete", status: 200, finish: "length" },
@@ -492,10 +500,11 @@ describe("cache diagnostic authenticated caller isolation", () => {
     truncated: { name: "response.incomplete", data: { response: { status: "incomplete", incomplete_details: { reason: "adapter_eof" } } }, row: "failed", status: 502, finish: null },
   } as const;
   test.each([["buffered", "completed"], ["buffered", "malformed"], ["stream-eof", "completed"], ["stream-cancel", "completed"], ["stream-eof", "malformed"],
+    ["buffered", "typedQuotaCutoff"], ["stream-eof", "typedQuotaCutoff"], ["buffered", "namedQuotaCutoff"], ["stream-eof", "namedQuotaCutoff"],
     ["buffered", "limit"], ["stream-eof", "limit"], ["stream-cancel", "limit"], ["buffered", "failed"], ["stream-eof", "failed"], ["buffered", "neutralFailed"], ["stream-eof", "neutralFailed"], ["buffered", "typedFailed"], ["stream-eof", "typedFailed"], ["stream-eof", "truncated"]] as const)(
-    "%s Chat finishes a named terminal while the provider still holds SSE open (%s)", async (mode, kind) => {
+    "%s Chat finishes a terminal while the provider still holds SSE open (%s)", async (mode, kind) => {
       const terminal = namedTerminals[kind];
-      const terminalBytes = new TextEncoder().encode(`event: ${terminal.name}\ndata: ${JSON.stringify(terminal.data)}\n\n`);
+      const terminalBytes = new TextEncoder().encode(`${terminal.name ? `event: ${terminal.name}\n` : ""}data: ${JSON.stringify(terminal.data)}\n\n`);
       let source!: ReadableStreamDefaultController<Uint8Array>;
       const cancelled = Promise.withResolvers<string | undefined>();
       const request = translatedCombo("chat", () => new Response(new ReadableStream<Uint8Array>({ start(c) {
@@ -511,7 +520,7 @@ describe("cache diagnostic authenticated caller isolation", () => {
         });
         const reply = await Promise.race([pending, stalled]), { finish, status } = terminal;
         const neutral = kind === "neutralFailed" || kind === "typedFailed";
-        expect(reply.status).toBe(stream ? 200 : neutral ? 502 : status); // Only the row uses the structured code.
+        expect(reply.status).toBe(stream || finish ? 200 : neutral ? 502 : status); // Only the row uses the structured code.
         if (stream) {
           const reader = reply.body!.getReader(), decoder = new TextDecoder(); let wire = "";
           const readUntil = async (marker: string) => {
@@ -533,9 +542,9 @@ describe("cache diagnostic authenticated caller isolation", () => {
         const row = rowsFor(reply)[0]!;
         expect(row).toMatchObject({ status, terminalStatus: terminal.row, closeReason: "terminal" });
         if (neutral) expect(row.upstreamErrorCode).toBe("rate_limit_exceeded");
-        if (kind === "limit" || kind === "failed" || neutral) expect(row.usage).toMatchObject({ inputTokens: 89, outputTokens: 13 });
+        if (finish === "length" || kind === "failed" || neutral) expect(row.usage).toMatchObject({ inputTokens: 89, outputTokens: 13 });
         expect(await Promise.race([cancelled.promise, stalled])).toBe(row.requestId);
-        if (!finish) {
+        if (status >= 400) {
           expect(reply.headers.get("x-should-retry")).toBe(!stream && kind === "malformed" ? "false" : null);
           const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${row.requestId} .* final=${status}(?: |$)`);
           expectedFailedTurns.push(warning);

@@ -814,7 +814,9 @@ export function chatRequestLogTerminal(logCtx: RequestLogContext, origin: Respon
 export function captureNamedChatRow(facts: Pick<RequestLogContext, "terminalHttpStatus" | "terminalIncompleteReason">,
   event: UpstreamErrorPayload, terminalStatus: ResponsesTerminalStatus, fallback: number): ChatRowTerminal {
   captureUpstreamTerminalDiagnostics(facts, event);
-  return { terminalStatus, status: terminalStatus === "failed" ? facts.terminalHttpStatus ?? fallback : fallback,
+  const status = terminalStatus === "incomplete" ? httpStatusForRequestLogTerminal(terminalStatus, facts)
+    : terminalStatus === "failed" ? facts.terminalHttpStatus ?? fallback : fallback;
+  return { terminalStatus, status,
     ...(terminalStatus === "incomplete" && isOutputLimitOrFilter(facts.terminalIncompleteReason) ? { cutoff: facts.terminalIncompleteReason } : {}) };
 }
 

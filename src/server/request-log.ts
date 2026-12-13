@@ -1291,7 +1291,7 @@ export function httpStatusForTerminalStatus(status: ResponsesTerminalStatus): nu
 
 export function httpStatusForRequestLogTerminal(
   status: ResponsesTerminalStatus,
-  logCtx?: RequestLogContext,
+  logCtx?: Pick<RequestLogContext, "terminalHttpStatus" | "terminalIncompleteReason">,
 ): number {
   if (status === "incomplete" && (logCtx?.terminalHttpStatus === 429 || logCtx?.terminalHttpStatus === 402)) {
     return logCtx.terminalHttpStatus;
@@ -1619,6 +1619,7 @@ function writeFinalRequestLog(
     caller,
     route: logCtx.route ?? logCtx.metricsProtocol ?? logCtx.inboundProtocol,
     terminal: terminalFailed ? "failure" : meta?.terminalStatus === "incomplete" ? "cutoff" : undefined,
+    preservedSuccessfulAttempt: attemptStatus !== undefined && attemptStatus >= 200 && attemptStatus < 300 ? logCtx.activeAttempt : undefined,
     attempts: logCtx.attempts, diagnostics: logCtx, localRefusals: logCtx.attempts?.map(attemptLocalRefusalOf),
     attemptErrorType: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptProviderErrorTypeOf(attempt); },
     attemptUpstreamRequestId: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptUpstreamRequestIdOf(attempt); },
