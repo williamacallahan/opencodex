@@ -16,7 +16,13 @@ export function confirmedResponsesEvent(payload: unknown, eventName?: string): b
     && (response.output == null || Array.isArray(response.output));
 }
 
-/** Buffered JSON has no completion event of its own: require the completed status and output. */
+/** A Chat projection needs output and no error. Responses JSON may omit status, but cannot contradict completion. */
+export function deliverableResponsesJson(payload: unknown): payload is Record<string, unknown> {
+  return record(payload) && withoutError(payload) && Array.isArray(payload.output)
+    && (!("status" in payload) || payload.status === "completed");
+}
+
+/** Buffered JSON has no completion event of its own: prefix evidence requires the explicit status as well. */
 export function confirmedResponsesJson(payload: unknown): boolean {
-  return record(payload) && withoutError(payload) && payload.status === "completed" && Array.isArray(payload.output);
+  return deliverableResponsesJson(payload) && payload.status === "completed";
 }

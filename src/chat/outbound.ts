@@ -114,6 +114,11 @@ export function chatCompletionsErrorResponse(
   });
 }
 
+// A fixed proxy failure. Only this identity, never arbitrary upstream text with the same code,
+// may bypass normal frame admission and refuse an automatic resend of the completed request.
+const INVALID_COMPLETION = { message: "upstream completion event has an invalid response", status: 502,
+  type: "upstream_error", contract: "stream_incomplete", retryable: false } as const;
+
 /** Thrown when a Chat Completions SSE stream ends in a typed failure/truncation. */
 export class ChatCompletionsStreamError extends Error {
   readonly status: number;
@@ -133,9 +138,7 @@ export class ChatCompletionsStreamError extends Error {
   }
 
   static invalidCompletion(): ChatCompletionsStreamError {
-    return new ChatCompletionsStreamError("upstream completion event has an invalid response", {
-      status: 502, type: "upstream_error", contract: "stream_incomplete", retryable: false,
-    });
+    return new ChatCompletionsStreamError(INVALID_COMPLETION.message, INVALID_COMPLETION);
   }
 
   toResponse(sink?: FailureVerdictSink): Response {
@@ -193,7 +196,7 @@ export interface ChatCompletionsStreamFailure {
 /**
  * The `data: {error}` payload a streamed Chat failure ends with, and whether it is one of the
  * fixed, bounded failures that must be delivered even when the translation budget is exhausted.
- * Provider text is redacted; the two fixed failures carry no provider text at all.
+ * Provider text is redacted; the fixed failures carry no provider text at all.
  */
 function legacyChatCompletionsStreamErrorPayload(
   message: string,
@@ -236,7 +239,7 @@ function legacyChatCompletionsStreamErrorPayload(
         code: classified.code,
       },
     },
-    bounded: translatorOverflow || details?.code === "invalid_refusal",
+    bounded: translatorOverflow || details?.code === "invalid_refusal" || details === INVALID_COMPLETION,
   };
 }
 
@@ -318,8 +321,8 @@ export function responsesSseToChatCompletionsSse(
   upstream: ReadableStream<Uint8Array>,
   model: string,
   opts: { translatorBudget: TranslatorBudget; failureVerdictSink?: FailureVerdictSink; proxyErrorContext?: object; encoding?: EncodedPrefixBody;
-    /** A buffered Chat caller can finish its own response and release a native relay still waiting for a typed terminal. */
-    onNamedCompletion?: () => void },
+    /** A terminal chosen by event name, not the payload type that stops the native relay. */
+    onNamedCompletion?: (status: number) => void },
 ): ReadableStream<Uint8Array> {
   const translatorBudget = opts.translatorBudget;
   const encoder = new TextEncoder();
@@ -349,6 +352,13 @@ export function responsesSseToChatCompletionsSse(
   let emittedFrames = 0;
   let stepping = false;
   let decoderStarted = false;
+  let namedCompletion = false;
+  let stopping: Promise<void> | undefined;
+  const stopSource = (reason?: unknown) => {
+    if (stopping) return stopping;
+    upstreamAbort.abort(reason); // Wake a pending read before asking the decoder to return.
+    return stopping = (decoderStarted ? sseIterator!.return(undefined) : upstream.cancel(reason)).then(() => {}, () => {});
+  };
   // Raw output/content positions are the ordering authority; IDs only constrain identity.
   // Charge a fixed entry allowance as well as keys/IDs so empty parts remain bounded.
   const refusalEntryBytes = 64;
@@ -487,6 +497,10 @@ export function responsesSseToChatCompletionsSse(
   const releaseDeliveredFrame = () => {
     const bytes = queuedLiveFrameBytes.shift();
     if (bytes !== undefined) translatorBudget.releaseRetained(bytes, { kind: "live_transient" });
+  };
+  const releaseQueuedFrames = () => {
+    for (const bytes of queuedLiveFrameBytes) translatorBudget.releaseRetained(bytes, { kind: "live_transient" });
+    queuedLiveFrameBytes.length = 0;
   };
   const closeToolCalls = () => {
     for (const callId of toolIndexByCallId.keys()) translatorBudget.closeCall(callId);
@@ -650,6 +664,8 @@ export function responsesSseToChatCompletionsSse(
         else opts.encoding?.reader.finish(false);
         terminated = true;
         releaseRefusals();
+        if (namedCompletion) opts.onNamedCompletion?.(200);
+        void stopSource();
       };
       const fail = (message: string, details?: ChatCompletionsStreamFailure) => {
         if (terminated) return;
@@ -658,32 +674,34 @@ export function responsesSseToChatCompletionsSse(
         opts.encoding?.reader.finish(false);
         releaseRefusals();
         closeToolCalls();
-        upstreamAbort.abort(new Error("upstream chat translation failed"));
-        try { void sseIterator?.return(undefined).catch(() => {}); } catch { /* already closed */ }
         // OpenAI-compatible clients need a real error event, not a success completion
         // that embeds `[error] ...` text followed by a clean [DONE].
         // Deliver the error frame then close the stream abnormally (no [DONE]).
         // Do not controller.error() — that can drop already-enqueued bytes from consumers
         // like response.text().
         const { payload, bounded, verdict } = chatCompletionsStreamErrorPayload(message, details);
+        const decision = details === INVALID_COMPLETION ? { ...verdict, status: INVALID_COMPLETION.status, retryable: INVALID_COMPLETION.retryable } : verdict;
+        let emitted = false;
         try {
           const frame = encoder.encode(dataFrame(payload));
           // These fixed, bounded failures must survive even when decoder-owned input
           // still fills the budget. They contain no provider text or IDs.
           if (bounded) controller.enqueue(frame);
           else enqueueLiveFrame(frame);
-          if (opts.failureVerdictSink) {
-            // The buffered HTTP decision is private to the collector, not a field on the 200 SSE wire.
-            opts.failureVerdictSink.verdict = details?.retryable === false
-              ? { ...verdict, status: details.status ?? verdict.status, retryable: false } : verdict;
-            opts.failureVerdictSink.contract = details?.contract;
-            opts.failureVerdictSink.proxyAuthored = details?.proxyAuthored;
-          }
+          emitted = true;
           emittedFrames++;
         } catch {
           /* controller may already be closed */
         }
+        if (opts.failureVerdictSink && (emitted || details === INVALID_COMPLETION)) {
+          // The invalid completion is authoritative even if its fixed error frame couldn't be encoded.
+          opts.failureVerdictSink.verdict = decision;
+          opts.failureVerdictSink.contract = details?.contract;
+          opts.failureVerdictSink.proxyAuthored = details?.proxyAuthored;
+        }
+        if (namedCompletion) opts.onNamedCompletion?.(decision.status);
         try { controller.close(); } catch { /* already closed */ }
+        void stopSource(new Error("upstream chat translation failed"));
       };
 
       const handleFrame = (eventName: string, data: Rec) => {
@@ -821,10 +839,9 @@ export function responsesSseToChatCompletionsSse(
             break;
           }
           case "response.completed": {
-            if (data.type !== eventName) opts.onNamedCompletion?.();
+            namedCompletion = data.type !== eventName;
             if (!confirmedResponsesEvent(data, eventName)) {
-              const invalid = ChatCompletionsStreamError.invalidCompletion();
-              fail(invalid.message, invalid);
+              fail(INVALID_COMPLETION.message, INVALID_COMPLETION);
               break;
             }
             const response = isRec(data.response) ? data.response : {};
@@ -877,10 +894,6 @@ export function responsesSseToChatCompletionsSse(
               if (!cancelled && !terminated) {
                 fail("upstream stream ended before a terminal frame (truncated response)");
               }
-              // Success path: close after [DONE]. Failure path closes inside fail().
-              if (!cancelled && terminated && !failed) {
-                try { controller.close(); } catch { /* already closed */ }
-              }
               break;
             }
             const record = next.value;
@@ -894,8 +907,6 @@ export function responsesSseToChatCompletionsSse(
           }
         } catch (err) {
           if (isTranslatorBudgetExceededError(err)) {
-            upstreamAbort.abort(err);
-            closeToolCalls();
             fail(err.message, { status: 502, type: "upstream_error", code: err.code });
           } else if (isChatCompletionsStreamError(err)) {
             fail(err.message, { status: err.status, type: err.type, code: err.code });
@@ -915,21 +926,21 @@ export function responsesSseToChatCompletionsSse(
     },
     pull() {
       releaseDeliveredFrame();
+      if (terminated) {
+        // At HWM 1 this pull means the terminal batch has drained. Do not read past [DONE].
+        releaseQueuedFrames();
+        closeToolCalls();
+        controller.close();
+        return;
+      }
       return step();
     },
     cancel(reason) {
       cancelled = true;
       releaseRefusals();
-      while (queuedLiveFrameBytes.length > 0) releaseDeliveredFrame();
+      releaseQueuedFrames();
       closeToolCalls();
-      // Abort first: it cancels the decoder's underlying reader, settling any in-flight
-      // read() so the generator's return() below resolves promptly instead of hanging
-      // behind an idle upstream (Sol re-verification blocker).
-      upstreamAbort.abort(reason);
-      if (!decoderStarted) {
-        return upstream.cancel(reason).then(() => undefined, () => undefined);
-      }
-      return sseIterator?.return(undefined).then(() => undefined, () => undefined) ?? Promise.resolve(undefined);
+      return stopSource(reason);
     },
   });
 }
@@ -1198,6 +1209,8 @@ export async function collectChatCompletion(
     // CRLF and multiline data obey the same contract as the streaming response.
     collect: for (;;) {
       const { done, value } = await reader.read();
+      const verdict = failureVerdictSink?.verdict;
+      if (verdict) throw new ChatCompletionsStreamError(verdict.message, verdict);
       if (done) break;
       if (!value) continue;
       buffer.append(decoder.decode(value, { stream: true }));
@@ -1214,10 +1227,6 @@ export async function collectChatCompletion(
         if (!isRec(decoded)) continue;
         const parsed = collectorSource?.take(data) ?? decoded;
         if (isRec(parsed.error)) {
-          if (failureVerdictSink?.verdict) {
-            const verdict = failureVerdictSink.verdict;
-            throw new ChatCompletionsStreamError(verdict.message, verdict);
-          }
           const message = typeof parsed.error.message === "string"
             ? parsed.error.message
             : "upstream request failed";

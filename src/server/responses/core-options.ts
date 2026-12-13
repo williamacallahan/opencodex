@@ -217,8 +217,8 @@ export interface HandleResponsesOptions {
   setTerminalOutcomeRecorder?: (recorder: ((status: ResponsesTerminalStatus, httpStatusOverride?: number) => void) | undefined) => void;
   onNativePassthroughTerminal?: (status: ResponsesTerminalStatus, syntheticServerStatus?: number) => void;
   onNativePassthroughCancel?: () => void;
-  /** The buffered Chat response is complete even though its origin never sent a payload-typed terminal. */
-  bufferedChatDone?: AbortSignal;
+  /** Chat finished its own response even though its origin never sent a payload-typed terminal. */
+  chatProjectionDone?: AbortSignal;
   /** Internal deterministic clock/timer seam for provider terminal repair. */
   responsesTerminalRepairScheduler?: ResponsesTerminalRepairScheduler;
   /** Internal deterministic runtime-identity seam for Codex upstream WS selection tests. */

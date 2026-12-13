@@ -384,6 +384,21 @@ describe("cache diagnostic authenticated caller isolation", () => {
     }
   });
 
+  test.each([false, true])("Chat delivers a statusless JSON snapshot without making it the predecessor (stream=%s)", async stream => {
+    let status: "completed" | undefined;
+    const request = translatedCombo("chat", () => Response.json({ ...completed.response, status }));
+    for (const expected of [undefined, "first", "match"]) {
+      status = expected ? "completed" : undefined;
+      const reply = await request(stream);
+      expect(reply.status).toBe(200);
+      expect(await reply.text()).toContain('"content":"ok"');
+      expect(rowsFor(reply)).toHaveLength(1);
+      const prefix = latestPrefix();
+      if (expected) expect(prefix).toBe(expected);
+      else expect([undefined, "uncomparable"]).toContain(prefix);
+    }
+  });
+
   test("Chat and the origin row reject invalid completion snapshots and accept sparse completions", async () => {
     let payload: { type: string; response?: unknown } = completed;
     const request = translatedCombo("chat", () => new Response(event(payload), { headers: streamHeaders }));
@@ -435,35 +450,46 @@ describe("cache diagnostic authenticated caller isolation", () => {
     }
   });
 
-  test.each([true, false])("buffered Chat finishes a named completion while the provider still holds SSE open (valid=%s)", async valid => {
-    let source!: ReadableStreamDefaultController<Uint8Array>;
-    const cancelled = Promise.withResolvers<void>();
-    const request = translatedCombo("chat", () => new Response(new ReadableStream<Uint8Array>({ start(c) {
-      source = c;
-      c.enqueue(new TextEncoder().encode(event({ type: "response.output_text.delta", delta: "answer" })
-        + `event: response.completed\ndata: ${JSON.stringify({ type: "response.output_text.delta", response: valid ? completed.response : null })}\n\n`));
-    }, cancel() { cancelled.resolve(); } }), { headers: streamHeaders }));
-    const pending = request(false);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const stalled = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("buffered Chat did not finish and cancel the open provider after [DONE]")), 3000);
-      });
-      const reply = await Promise.race([pending, stalled]);
-      await Promise.race([cancelled.promise, stalled]);
-      const status = valid ? 200 : 502;
-      expect(reply.status).toBe(status);
-      expect(await reply.json()).toMatchObject(valid ? { choices: [{ finish_reason: "stop", message: { content: "answer" } }] } : { error: expect.any(Object) });
-      expect(rowsFor(reply)).toHaveLength(1);
-      const row = rowsFor(reply)[0]!;
-      expect(row).toMatchObject({ status, terminalStatus: valid ? "completed" : "failed" });
-      if (!valid) {
-        expect(reply.headers.get("x-should-retry")).toBe("false");
-        const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${row.requestId} .* final=502(?: |$)`);
-        expectedFailedTurns.push(warning);
-        expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
-      }
-    } finally { clearTimeout(timer); try { source?.close(); } catch { /* already cancelled */ } await pending; }
+  test.each([["buffered", true], ["buffered", false], ["stream-eof", true], ["stream-cancel", true], ["stream-eof", false]] as const)(
+    "%s Chat finishes a named completion while the provider still holds SSE open (valid=%s)", async (mode, valid) => {
+      let source!: ReadableStreamDefaultController<Uint8Array>;
+      const cancelled = Promise.withResolvers<void>();
+      const request = translatedCombo("chat", () => new Response(new ReadableStream<Uint8Array>({ start(c) {
+        source = c;
+        c.enqueue(new TextEncoder().encode(event({ type: "response.output_text.delta", delta: "answer" })
+          + `event: response.completed\ndata: ${JSON.stringify({ type: "response.output_text.delta", response: valid ? completed.response : null })}\n\n`));
+      }, cancel() { cancelled.resolve(); } }), { headers: streamHeaders }));
+      const stream = mode !== "buffered", pending = request(stream);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const stalled = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Chat waited for provider EOF after its terminal")), 3000);
+        });
+        const reply = await Promise.race([pending, stalled]), status = valid ? 200 : 502;
+        expect(reply.status).toBe(stream ? 200 : status);
+        if (stream) {
+          const reader = reply.body!.getReader(), decoder = new TextDecoder(); let wire = "";
+          while (!wire.includes(valid ? "data: [DONE]" : '"error"')) {
+            const next = await Promise.race([reader.read(), stalled]); expect(next.done).toBe(false);
+            wire += decoder.decode(next.value, { stream: true });
+          }
+          expect(wire).toContain('"content":"answer"');
+          expect(wire.includes('"finish_reason":"stop"')).toBe(valid);
+          if (mode === "stream-cancel") await Promise.race([reader.cancel(), stalled]);
+          else expect((await Promise.race([reader.read(), stalled])).done).toBe(true);
+          reader.releaseLock();
+        } else expect(await reply.json()).toMatchObject(valid ? { choices: [{ finish_reason: "stop", message: { content: "answer" } }] } : { error: expect.any(Object) });
+        await Promise.race([cancelled.promise, stalled]);
+        expect(rowsFor(reply)).toHaveLength(1);
+        const row = rowsFor(reply)[0]!;
+        expect(row).toMatchObject({ status, terminalStatus: valid ? "completed" : "failed" });
+        if (!valid) {
+          expect(reply.headers.get("x-should-retry")).toBe(stream ? null : "false");
+          const warning = new RegExp(`^\\[opencodex\\] level=warn upstream failure request=${row.requestId} .* final=502(?: |$)`);
+          expectedFailedTurns.push(warning);
+          expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
+        }
+      } finally { clearTimeout(timer); try { source?.close(); } catch { /* already cancelled */ } await pending; }
   });
 
   test("upstream keepalives preserve a combo while preflight holds its head for 32 minutes", async () => {

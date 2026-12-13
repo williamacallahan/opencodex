@@ -6,7 +6,7 @@ import { clientFacingModelLabel, clientFacingModelText, type ClientFacingModelLa
 import { wasAccountAutoPaused } from "../lib/account-auto-pause-response";
 import { ownedChatErrorPayload, isProxyError, LOCAL_CHAT_ERROR_MESSAGES, markProxyError } from "../lib/client-error-body";
 import { NativeHarnessRefusal, nativeHarnessOnly, VIBE_PROVIDER_ID } from "../lib/native-harness";
-import { confirmedResponsesJson } from "../responses/completion";
+import { deliverableResponsesJson } from "../responses/completion";
 import { ChatCompletionsStreamError, ownedChatErrorResponse } from "../chat/outbound";
 import type { FailureVerdictSink } from "../chat/failure-verdict";
 /**
@@ -603,8 +603,12 @@ async function handleChatCompletionsWithBudget(
 
   const finalizeNativeLog = finalLog.finish;
   // A named Chat terminal can precede the payload-type terminal awaited by the native reader.
-  const bufferedSource = stream ? undefined : new AbortController();
-  let collectorOwnsTerminal = false;
+  const projectionSource = new AbortController();
+  let chatOwnsTerminal = false;
+  const finishNamed = (status: number) => {
+    finalizeNativeLog(status, { terminalStatus: status < 400 ? "completed" : "failed", closeReason: "terminal" });
+    projectionSource.abort();
+  };
   const upstream = await handleResponses(internalReq, config, logCtx, {
     clientModelLabel: clientFacingModelLabel(requestedModel),
     openAiSidecarAuth,
@@ -620,7 +624,7 @@ async function handleChatCompletionsWithBudget(
     // The bridge request carries no caller credential, so resolve the replay principal here.
     replayPrincipal: { clientPrincipalId: resolveContextPrincipal(req, config, logIds?.admission) },
     abortSignal: req.signal,
-    ...(bufferedSource ? { bufferedChatDone: bufferedSource.signal } : {}),
+    chatProjectionDone: projectionSource.signal,
     // Body is Responses-shaped by now, but the client spoke Chat Completions.
     inboundWire: "chat",
     preParsedBody: internalBody,
@@ -661,7 +665,7 @@ async function handleChatCompletionsWithBudget(
       finalizeNativeLog(httpStatusForRequestLogTerminal(row, logCtx), { terminalStatus: row, closeReason: "terminal" });
     },
     onNativePassthroughCancel: () => {
-      if (!collectorOwnsTerminal || req.signal.aborted) finalizeNativeLog(499, { closeReason: "client_cancel" });
+      if (!chatOwnsTerminal || req.signal.aborted) finalizeNativeLog(499, { closeReason: "client_cancel" });
     },
     // The direct lane answers through the direct encoder whatever `directEncoders` says: the
     // point of the lane is that neither direction passes through the internal Responses body.
@@ -823,7 +827,11 @@ async function handleChatCompletionsWithBudget(
     const encoding = EncodedPrefixBody.forStream(logCtx, !stream);
     const chatSse = responsesSseToChatCompletionsSse(response.body, requestedModel, {
       translatorBudget, failureVerdictSink, proxyErrorContext: logCtx, encoding,
-      ...(bufferedSource && isNativePassthroughSseResponse(upstream) ? { onNamedCompletion: () => { collectorOwnsTerminal = true; } } : {}),
+      ...(isNativePassthroughSseResponse(upstream) ? { onNamedCompletion: status => {
+        chatOwnsTerminal = true;
+        // Buffered callers can still fail while folding; live callers already have their terminal batch.
+        if (stream) finishNamed(status);
+      } } : {}),
     });
     if (stream) {
       // Stream failures surface as an error SSE frame then abort the body — never a
@@ -838,11 +846,7 @@ async function handleChatCompletionsWithBudget(
       });
     }
     const finishCollected = (reply: Response) => {
-      if (collectorOwnsTerminal) {
-        // Record what was actually folded before releasing the independent origin inspector.
-        finalizeNativeLog(reply.status, { terminalStatus: reply.ok ? "completed" : "failed", closeReason: "terminal" });
-        bufferedSource!.abort();
-      }
+      if (chatOwnsTerminal) finishNamed(reply.status);
       return reply;
     };
     try {
@@ -912,7 +916,7 @@ async function handleChatCompletionsWithBudget(
       classified.code,
     ));
   }
-  if (status !== "incomplete" && !confirmedResponsesJson(json)) {
+  if (status !== "incomplete" && !deliverableResponsesJson(json)) {
     jsonEncoding?.reader.finish(false);
     return finishJson(ChatCompletionsStreamError.invalidCompletion().toResponse());
   }

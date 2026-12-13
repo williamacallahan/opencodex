@@ -1318,7 +1318,7 @@ export async function deliverPassthroughResponse(
         }
         const turnAc = new AbortController();
         linkAbortSignal(upstream, turnAc.signal);
-        const unlinkChatDone = linkAbortSignal(turnAc, options.bufferedChatDone);
+        const unlinkChatDone = linkAbortSignal(turnAc, options.chatProjectionDone);
         registerTurn(turnAc, options.turnAdmissionLease);
         const reportNativeTerminal = recordTerminalOutcomes
           ? (status: ResponsesTerminalStatus, httpStatusOverride?: number) => {
@@ -1416,7 +1416,7 @@ export async function deliverPassthroughResponse(
       // Pace against raw bytes before rewrites, without detaching terminal ownership.
       const [nativeBody, inspectBody] = teeWithBoundedInspection(passthroughSseBody, { clientGoneSignal });
       linkAbortSignal(upstream, turnAc.signal);
-      const unlinkChatDone = linkAbortSignal(turnAc, options.bufferedChatDone);
+      const unlinkChatDone = linkAbortSignal(turnAc, options.chatProjectionDone);
       registerTurn(turnAc, options.turnAdmissionLease);
       const inspectionConsumerOptions = {
         chatCompletion: options.inboundWire === "chat",

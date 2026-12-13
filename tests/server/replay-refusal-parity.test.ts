@@ -194,6 +194,22 @@ test.each(["sse", "json", "json-last-error"] as const)("buffered Chat refuses a 
   } finally { await server.stop(true); }
 });
 
+test.each([false, true])("Chat delivers error-free JSON with output and no status (stream=%s)", async stream => {
+  saveConfig(parityConfig());
+  const sends = countingUpstream(() => Response.json({ output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "status is optional" }] }], error: null }));
+  const server = startServer(0);
+  try {
+    const response = await originalFetch(new URL("/v1/chat/completions", server.url), { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...CHAT_TURN, model: "bridged/model", stream }) });
+    expect(response.status).toBe(200);
+    if (stream) {
+      const wire = await response.text();
+      expect(wire).toContain('"content":"status is optional"'); expect(wire).toContain('"finish_reason":"stop"'); expect(wire).toEndWith("data: [DONE]\n\n");
+    } else expect(await response.json()).toMatchObject({ choices: [{ message: { content: "status is optional" }, finish_reason: "stop" }] });
+    expect(sends()).toBe(1);
+  } finally { await server.stop(true); }
+});
+
 test("buffered Chat leaves the client's normal retry policy intact for an actual upstream truncation", async () => {
   saveConfig(parityConfig());
   const sends = countingUpstream(() => new Response('data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"adapter_eof"}}}\n\n',
