@@ -174,3 +174,36 @@ test("removal retries get the remaining time, never more than the removal's own 
   // The sandbox remover applies it to the budget the cleanup hands over.
   expect(readFileSync(join(import.meta.dir, "..", "..", "scripts", "test.ts"), "utf8")).toContain("budgetMs: boundedRemoveBudgetMs(budgetMs)");
 });
+
+test("a removal that starts in time but throws past the deadline expires the cleanup: exit makes no second attempt", async () => {
+  let clock = 0;
+  const attempts: number[] = [];
+  const cleanup = createTestSandboxCleanup({
+    drainProducers: async () => {}, waitForReaps: async () => {},
+    hasPendingReaps: () => false,
+    remove: budgetMs => { attempts.push(budgetMs); clock = 1_000; throw new Error("EBUSY: the removal ran past the deadline"); },
+    deadlineMs: 500,
+    now: () => clock,
+  });
+  await cleanup.afterAll();
+  expect(attempts).toEqual([500]);
+  cleanup.onExit();
+  expect(attempts).toEqual([500]);
+});
+
+test("exit judges the deadline again after its own pending-reap check", async () => {
+  let clock = 0;
+  let checks = 0;
+  let removals = 0;
+  const cleanup = createTestSandboxCleanup({
+    drainProducers: async () => {}, waitForReaps: async () => {},
+    // The first check (inside afterAll) is quick and sees a pending reap; the exit-time check spends the remaining time.
+    hasPendingReaps: () => { checks += 1; if (checks === 1) return true; clock = 1_000; return false; },
+    remove: () => { removals += 1; },
+    deadlineMs: 500,
+    now: () => clock,
+  });
+  await cleanup.afterAll();
+  cleanup.onExit();
+  expect(removals).toBe(0);
+});

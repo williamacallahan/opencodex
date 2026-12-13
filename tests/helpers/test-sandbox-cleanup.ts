@@ -27,6 +27,9 @@ export function createTestSandboxCleanup(options: {
   /** Set once the deadline has passed anywhere in the cleanup: an expired cleanup is never retried, not even at exit. */
   let expired = false;
   let cleanup: Promise<void> | undefined;
+  /** The absolute deadline, fixed when the cleanup starts and never extended. */
+  let endsAt = Number.POSITIVE_INFINITY;
+  const left = () => Math.max(0, endsAt - now());
   const remove = (budgetMs: number) => {
     if (complete) return;
     try {
@@ -34,6 +37,8 @@ export function createTestSandboxCleanup(options: {
       complete = true;
     } catch {
       // A later run can reclaim the marked root; failure never grants stronger removal.
+      // A removal that ran past the deadline expires the cleanup: exit makes no second attempt.
+      if (left() <= 0) expired = true;
     }
   };
   /** Wait for `work`, but not past the deadline: a step that outlives it keeps the root and is never awaited again. */
@@ -54,8 +59,7 @@ export function createTestSandboxCleanup(options: {
     afterAll(): Promise<void> {
       return cleanup ??= (async () => {
         running = true;
-        const endsAt = now() + (options.deadlineMs ?? SANDBOX_CLEANUP_HOOK_MS - SANDBOX_CLEANUP_MARGIN_MS);
-        const left = () => Math.max(0, endsAt - now());
+        endsAt = now() + (options.deadlineMs ?? SANDBOX_CLEANUP_HOOK_MS - SANDBOX_CLEANUP_MARGIN_MS);
         try {
           await within(options.drainProducers(), left, "producer drain");
           if (options.quotaPersistenceSettled && !await within(options.quotaPersistenceSettled(), left, "quota persistence join")) {
@@ -83,6 +87,8 @@ export function createTestSandboxCleanup(options: {
       // Exit cannot await. Before the async barrier finishes, even a not-yet-registered
       // reaper may still be produced. Leave that root for ownership-checked stale recovery.
       if (!drained || running || expired || options.hasPendingReaps()) return;
+      // The pending-reap check can spend time too: the deadline is judged again right before deletion.
+      if (left() <= 0) { expired = true; return; }
       remove(0);
     },
   };
