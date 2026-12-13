@@ -475,10 +475,10 @@ describe("server background lifecycle", () => {
         bindError = error;
       }
       expect(bindError).toMatchObject({ code: "EADDRINUSE" });
-      await waitForFailedStartRollback(bindError);
-
+      // The survivor must own the next tick before listener and spend rollback settle.
       probe.tick("state-store-sweeper");
       expect(callbacks).toEqual(["older"]);
+      await waitForFailedStartRollback(bindError);
 
       expect((await fetch(new URL("/healthz", older.url))).status).toBe(200);
       expectSharedLoopsActive(probe);
@@ -513,7 +513,8 @@ describe("server background lifecycle", () => {
     const server = trackedStart();
     try {
       // Stop a Worker known to be inside the policy run, not one racing a fixed sleep.
-      await Atomics.waitAsync(loaded, 0, 0, INTERNAL_DEADLINE_MS).value;
+      const readiness = await Atomics.waitAsync(loaded, 0, 0, INTERNAL_DEADLINE_MS).value;
+      expect(readiness).not.toBe("timed-out");
       expect(Atomics.load(loaded, 0)).toBe(1);
       expect(liveStorageWorkerCount()).toBe(1);
       using warnings = spyOn(console, "warn");
