@@ -242,6 +242,8 @@ test("every caller of the shared auth teardown gives its hook the settlement bud
       callers.push(entry);
       if (!/QUOTA_TEARDOWN_HOOK_MS|HOOK_BUDGET_MS/.test(source)) offenders.push(`${entry}: no explicit hook budget`);
     }
+    // Nothing in a guarded file, whichever method it sits in, puts the raw fetch back mid-case: only the teardown restores it.
+    if (/teardown(?:Quota|ServerAuth)Fixture\(/.test(source) && /globalThis\.fetch\s*=\s*(?:realFetch|originalGlobalFetch)\b/.test(source)) offenders.push(`${entry}: reassigns the raw fetch`);
     // The teardown owns fetch restoration; a caller that assigns it inside its own restore callback bypasses the failure path.
     for (const call of source.matchAll(/teardown(?:Quota|ServerAuth)Fixture\(/g)) {
       const window = source.slice(call.index, call.index + 2_000).split("\n").slice(0, 45).join("\n");
