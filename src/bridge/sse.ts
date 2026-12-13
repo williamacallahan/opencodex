@@ -1,4 +1,4 @@
-import { UNDECLARED_TOOL_CALL_MESSAGE, isProxyError, rememberProxyIncomplete, rememberPausedTurn, carryProxyIncompleteContext } from "../lib/client-error-body";
+import { UNDECLARED_TOOL_CALL_MESSAGE, isProxyError, rememberProxySynthesizedTerminal, rememberProxyIncomplete, rememberPausedTurn, carryProxyIncompleteContext } from "../lib/client-error-body";
 import { anthropicProgressItems } from "../responses/anthropic-progress";
 import type {
   AdapterEvent,
@@ -1590,6 +1590,7 @@ export function bridgeToResponsesSSE(
             "proxy_error",
             redactSecretString(err instanceof Error ? err.message : String(err)),
           ), options?.maskCredential);
+          rememberProxySynthesizedTerminal(proxyIncompleteContext);
           emit("response.failed", {
             response: {
               ...responseSnapshot("failed", finishedItems),

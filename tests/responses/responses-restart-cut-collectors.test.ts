@@ -214,3 +214,63 @@ test("native Chat with a parsed finish_reason but no [DONE] at the cut is the no
     expect(text).toContain("upstream_reset_replay_refused");
   } finally { restore(); lease.release(); await pending.catch(() => undefined); }
 }, 10_000);
+
+/**
+ * `consumeForInspection` labels where a reported terminal came from. A terminal in the bytes is
+ * `observed`; a clean end with none is `eof`; a rejected read is `read_error`. (A frame the relay wrote
+ * itself is recorded beside the stream, not in it, so client bytes stay unchanged; see
+ * `hasProxySynthesizedTerminal`.)
+ */
+test("consumeForInspection labels an observed terminal, a clean end and a rejected read apart", async () => {
+  const { consumeForInspection } = await import("../../src/server/relay");
+  const run = (make: (controller: ReadableStreamDefaultController<Uint8Array>) => void) => new Promise<[string, string | undefined]>(resolve => {
+    const body = new ReadableStream<Uint8Array>({ start(controller) { make(controller); } });
+    consumeForInspection(body, (status, _override, origin) => resolve([status, origin]));
+  });
+  const failed = new TextEncoder().encode('event: response.failed\ndata: {"type":"response.failed","response":{"id":"r","status":"failed","error":{"message":"fixture"}}}\n\n');
+  expect(await run(controller => { controller.enqueue(failed); })).toEqual(["failed", "observed"]);
+  expect(await run(controller => { controller.close(); })).toEqual(["incomplete", "eof"]);
+  expect(await run(controller => { controller.error(new Error("reset")); })).toEqual(["failed", "read_error"]);
+});
+
+/**
+ * When the cut closes a passthrough body cleanly with no terminal, the relay writes its own
+ * response.incomplete. Its bytes are the same frame a provider could send, so the proxy records that it
+ * wrote one beside the stream (the request context), never in it: a consumer that parses the frame is
+ * labelled "observed" by `consumeForInspection` and must still ask `hasProxySynthesizedTerminal` before
+ * taking it as evidence of what the provider did. Client bytes are unchanged.
+ */
+test("a relay-synthesized incomplete is recorded as the proxy's and leaves client bytes unchanged", async () => {
+  const { relaySseWithFailedTail, consumeForInspection, adapterEofIncompleteFrame, doneFrame } = await import("../../src/server/relay");
+  const { relaySseEagerBounded: eager } = await import("../../src/server/relay-eager");
+  const { hasProxySynthesizedTerminal } = await import("../../src/lib/client-error-body");
+  const encoder = new TextEncoder();
+  const created = encoder.encode('event: response.created\ndata: {"type":"response.created","response":{"id":"r","status":"in_progress","output":[]}}\n\n');
+  const closedBody = () => new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(created); controller.close(); } });
+  const drain = async (stream: ReadableStream<Uint8Array>): Promise<Uint8Array> => {
+    const chunks: Uint8Array[] = [];
+    const reader = stream.getReader();
+    for (;;) { const { done, value } = await reader.read(); if (done) break; chunks.push(value); }
+    return new Uint8Array(Buffer.concat(chunks));
+  };
+  const expected = new Uint8Array(Buffer.concat([created, adapterEofIncompleteFrame(encoder), doneFrame(encoder)]));
+  const plainContext = {};
+  const plain = await drain(relaySseWithFailedTail(closedBody(), new AbortController(), undefined, {}));
+  const markedContext = {};
+  const marked = await drain(relaySseWithFailedTail(closedBody(), new AbortController(), undefined, { proxyErrorContext: markedContext }));
+  // The proxy's mark leaves the bytes exactly as they were without it.
+  expect(Buffer.from(marked).equals(Buffer.from(plain))).toBe(true);
+  expect(Buffer.from(marked).equals(Buffer.from(expected))).toBe(true);
+  expect(hasProxySynthesizedTerminal(markedContext)).toBe(true);
+  expect(hasProxySynthesizedTerminal(plainContext)).toBe(false);
+  // The inspector sees the frame as a terminal in the bytes: the origin alone cannot tell it from a provider's.
+  const label = await new Promise<string | undefined>(resolve => {
+    consumeForInspection(new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(marked); controller.close(); } }), (_status, _override, origin) => resolve(origin));
+  });
+  expect(label).toBe("observed");
+  // The eager relay marks its synthesized terminal the same way.
+  const eagerContext = {};
+  const eagerBytes = await drain(eager(closedBody(), new AbortController(), { inspectChunk: () => {}, finishInspection: () => {}, sawTerminal: () => false, onSynthetic: () => {}, onClientCancel: () => {} } as never, { proxyErrorContext: eagerContext }));
+  expect(Buffer.from(eagerBytes).includes(Buffer.from(adapterEofIncompleteFrame(encoder)))).toBe(true);
+  expect(hasProxySynthesizedTerminal(eagerContext)).toBe(true);
+});

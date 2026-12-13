@@ -11,6 +11,7 @@ import { clearAccountQuota, setAccountQuotaFromParsed } from "../../src/codex/qu
 import { clearCodexUpstreamHealth, clearThreadAccountMap, getCodexUpstreamHealth } from "../../src/codex/routing";
 import { clearUpstreamHostHealth } from "../../src/codex/upstream-host-health";
 import { handleResponsesCompact } from "../../src/server/responses/compact";
+import * as relayModule from "../../src/server/relay";
 import {
   createRequestExecutionBudget,
   CODEX_TEXT_GUARDED_BUDGET_POLICY,
@@ -593,4 +594,51 @@ describe("native compact answers a recorded restart cut by the turn's receipt", 
       expect(body).not.toContain("server_busy");
     } finally { select.mockRestore(); lease.release(); }
   });
+
+  // A one-target combo over the canonical Codex Responses provider takes the routed SSE path: the child
+  // is a passthrough whose relay writes its own response.incomplete when the cut closes the body. The
+  // combo returns the still-live body on selection, so the relay's mark lands on the child's context
+  // after the hand-off and compact (which holds the parent's) must still see it.
+  test("a cut that closes a selected combo child's SSE body is the restart, not the relay's own incomplete", async () => {
+    const lease = tryAdmitTurn()!;
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const error = spyOn(console, "error").mockImplementation(() => {});
+    const info = spyOn(console, "info").mockImplementation(() => {});
+    let inspecting = false;
+    const originalInspect = relayModule.consumeForInspection;
+    const inspect = spyOn(relayModule, "consumeForInspection").mockImplementation(((...args: Parameters<typeof relayModule.consumeForInspection>) => {
+      // Compact's outer inspection has started: the combo already selected the child and returned its body.
+      inspecting = true;
+      return originalInspect(...args);
+    }) as typeof relayModule.consumeForInspection);
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      sends.push(new Headers(init?.headers).get("authorization"));
+      const signal = init?.signal as AbortSignal | undefined;
+      const encoder = new TextEncoder();
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1","status":"in_progress","output":[]}}\n\n'));
+          controller.enqueue(encoder.encode('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"partial summary"}\n\n'));
+          signal?.addEventListener("abort", () => { try { controller.close(); } catch { /* already closed */ } }, { once: true });
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    }) as unknown as typeof fetch;
+    const config = poolConfig({ combos: { "compact-chain": { alias: "chain/compact", strategy: "failover", targets: [{ provider: "openai", model: "gpt-5.5" }] } } } as Partial<OcxConfig>);
+    const pending = compact({ config, model: "chain/compact", lease });
+    void pending.catch(() => {});
+    try {
+      const deadline = Date.now() + 5_000;
+      while (!inspecting) {
+        if (Date.now() > deadline) throw new Error("compact never started its inspection of the combo's stream");
+        await Bun.sleep(5);
+      }
+      lease.cancel(new ServerShutdownError());
+      const { response, body } = await Promise.race([pending, Bun.sleep(3_000).then(() => { throw new Error("compact outlived the cut"); })]);
+      expect(sends).toHaveLength(1);
+      expect(response.status).toBe(429);
+      expect(response.headers.get("x-should-retry")).toBe("false");
+      expect(response.headers.has("retry-after")).toBe(false);
+      expect(body).toContain("upstream_reset_replay_refused");
+    } finally { inspect.mockRestore(); warn.mockRestore(); error.mockRestore(); info.mockRestore(); lease.release(); await pending.catch(() => undefined); }
+  }, 10_000);
 });

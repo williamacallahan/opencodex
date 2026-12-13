@@ -1402,7 +1402,7 @@ export async function deliverPassthroughResponse(
         }, {
           clientGoneSignal: options.abortSignal,
           onSyntheticServerStatus, terminalBoundary: codexSafetyBufferingOptions,
-          maskCredential,
+          maskCredential, proxyErrorContext: logCtx,
           ...(inlineEagerRewrite ? { rewriteBudget: translatorBudget } : {}),
           ...(logCtx.upstreamError === undefined ? {} : { upstreamError: logCtx.upstreamError }),
         });
@@ -1503,7 +1503,7 @@ export async function deliverPassthroughResponse(
           responseEffects.responseCompletionCancelled = true;
           clientGone.abort(reason);
         },
-        { upstreamError: logCtx.upstreamError, terminalBoundary: codexSafetyBufferingOptions, maskCredential, onSyntheticServerStatus, onDeliveredTerminal, clientRead },
+        { upstreamError: logCtx.upstreamError, terminalBoundary: codexSafetyBufferingOptions, maskCredential, onSyntheticServerStatus, onDeliveredTerminal, clientRead, proxyErrorContext: logCtx },
       );
       return markNativePassthroughSseResponse(new Response(clientBody, {
         status: upstreamResponse.status,
