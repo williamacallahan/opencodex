@@ -1,5 +1,6 @@
 /** startServer owns and releases the shared spend journal lease (#5123). */
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +14,8 @@ import {
 } from "../../src/lib/spend-reservation-ledger";
 import { acquireSpendLedgerOwner, spendLedgerOwnerSnapshot } from "../../src/lib/spend-ledger-owner";
 import { startServer } from "../../src/server";
+import { usageFilterIndexPath } from "../../src/usage/filter-index";
+import { schemaIsCurrent } from "../../src/usage/filter-index-schema";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -54,6 +57,10 @@ test("startServer acquires before serving and final stop releases", async () => 
   const server = startServer(0);
   expect(spendLedgerOwnerSnapshot().ownership).toBe("held");
   try {
+    if (process.platform !== "win32") {
+      const index = new Database(usageFilterIndexPath(home), { readonly: true });
+      try { expect(schemaIsCurrent(index)).toBe(true); } finally { index.close(); }
+    }
     const adminToken = readFileSync(join(home, "admin-api-token"), "utf8").trim();
     const liveness = await fetch(new URL("/healthz", server.url));
     expect(await liveness.json()).not.toHaveProperty("spendLedger");
