@@ -263,6 +263,7 @@ describe("Codex Log Guard reclaim", () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.error).toBe("integrity_check_failed");
+    if (result.error !== "integrity_check_failed") return;
     expect(result.phase).toBe("after");
   });
 
