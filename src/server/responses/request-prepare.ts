@@ -97,6 +97,7 @@ import { configuredAnthropicInstance } from "../../providers/anthropic-instance"
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { bindTurnTerminationScope, rememberDeliveredFinalAnswer } from "../../responses/turn-termination";
 import { noteCodexSelectionAffinity, observeCacheDiagnosticInbound, rebindCacheDiagnosticBody, recordRequestBodyRead, requestLogSpeedLabel, readConfiguredCodexServiceTier } from "../request-log";
+import { managedGrokConversationId } from "../../grok/session-identity";
 import { outboundTranscript } from "../../usage/outbound-prefix";
 import type { RouteResult } from "../../router";
 import {
@@ -713,8 +714,12 @@ export async function prepareResponsesRequest(
     cursorConversationId: parsed._cursorConversationId,
   });
   // A parent thread or a session synthesized from prompt_cache_key can be shared by siblings.
-  const transcript = inboundWire === "anthropic" ? options.claudeBridgePoolSession : inboundOwnThreadId ?? parsed._cursorConversationId;
-  logCtx.outboundPrefixTranscript = outboundTranscript(inboundClientPrincipalId, transcript, inboundWire);
+  const grokConversation = managedGrokConversationId(req.headers);
+  logCtx.outboundPrefixSignal = options.abortSignal ?? req.signal;
+  logCtx.outboundPrefixTranscript = inboundWire === "anthropic" ? outboundTranscript(inboundClientPrincipalId, options.claudeBridgePoolSession, inboundWire)
+    : inboundOwnThreadId ? outboundTranscript(inboundClientPrincipalId, inboundOwnThreadId, inboundWire, inboundClientThreadId)
+    : grokConversation ? outboundTranscript(inboundClientPrincipalId, grokConversation, "managed-grok")
+    : outboundTranscript(inboundClientPrincipalId, parsed._cursorConversationId, "cursor");
   bindTurnTerminationScope(parsed, resolvedConversationId);
   const rememberKiroDeliveredFinalAnswer = (adapterName: string, response: unknown): void => {
     if (adapterName === "kiro") rememberDeliveredFinalAnswer(parsed, response);

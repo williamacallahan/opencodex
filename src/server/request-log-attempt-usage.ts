@@ -1,3 +1,4 @@
+import { discardOutboundPrefix } from "../usage/outbound-prefix";
 import {
   classifyError,
   CYBER_POLICY_ERROR_CODE,
@@ -187,6 +188,7 @@ export function finishRequestAttempt(
     contextWindowForModel(attempt.adapter, attempt.model),
     attempt.locallyAnswered === true,
   );
+  if (status >= 400) discardOutboundPrefix(attempt);
   attempt.status = status;
   attempt.durationMs = Math.max(0, durationMs);
   attempt.usageStatus = finalized.status;

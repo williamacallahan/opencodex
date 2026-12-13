@@ -1,3 +1,5 @@
+import { beginRequestAttempt, finishRequestAttempt } from "../../src/server/request-log";
+import { providerFetch } from "../../src/server/responses/fetch-helpers";
 import { bindOutboundPrefix, captureOutboundPrefix, outboundTranscript, settleOutboundPrefix } from "../../src/usage/outbound-prefix";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
@@ -795,7 +797,7 @@ test("registered cache diagnostic hook retains its live enabled contract", () =>
 describe("outbound wire prefix", () => {
   const scope = (id: string) => outboundTranscript(TEST_PRINCIPAL, id, "responses");
   const stage = (transcript: string | undefined, wire: string, attempt = {}) => {
-    bindOutboundPrefix(attempt, captureOutboundPrefix(transcript, wire));
+    bindOutboundPrefix(attempt, captureOutboundPrefix(transcript, wire, "input"));
     return attempt;
   };
   test("compares finalized item bytes, including property order, without confusing nested fields or quoted delimiters", () => {
@@ -822,12 +824,63 @@ describe("outbound wire prefix", () => {
     send(["selected", "append", "retry answered"], retry);
     expect(settleOutboundPrefix(retry)?.verdict).toBe("match");
   });
-  test("a successful ambiguous payload breaks the chain instead of comparing across the gap", () => {
+  test("the final adapter selects Gemini contents, including the wrapped wire, and ignores decoy fields", async () => {
     const transcript = scope(crypto.randomUUID());
-    const known = '{"input":["a"]}';
-    expect(settleOutboundPrefix(stage(transcript, known))?.verdict).toBe("first");
-    expect(settleOutboundPrefix(stage(transcript, '{"messages":["b"],"input":["a"]}'))?.verdict).toBe("uncomparable");
-    expect(settleOutboundPrefix(stage(transcript, known))?.verdict).toBe("first");
+    const observe = async (body: string, adapter = "google", path = "models/test:generateContent") => {
+      const attempt = beginRequestAttempt(1, "fixture", "model", adapter);
+      const row = { adapter, baseUrl: "https://prefix.invalid", fetch: Object.assign(async () => new Response(null), { preconnect: fetch.preconnect }) };
+      const execute = providerFetch(row, undefined, { httpOnly: true, prefixContext: { activeAttempt: attempt, outboundPrefixTranscript: transcript } });
+      await execute(`${row.baseUrl}/${path}`, { method: "POST", body });
+      return settleOutboundPrefix(attempt);
+    };
+    const first = '{"messages":["decoy"],"contents":[{"parts":[{"text":"one"}]}],"input":["unrelated"]}';
+    expect(await observe(first)).toEqual({ items: 1, verdict: "first" });
+    expect((await observe(first.replace("decoy", "edited")))?.verdict).toBe("match");
+    expect((await observe(first.replace("one", "two")))?.verdict).toBe("changed");
+    expect((await observe('{"input":["not a Responses send"]}', "cursor"))?.verdict).toBe("uncomparable");
+    const wrapped = `{"request":${first}}`;
+    expect(await observe(wrapped, "google", "v1internal:generateContent")).toEqual({ items: 1, verdict: "first" });
+    expect((await observe(wrapped, "google", "v1internal:generateContent"))?.verdict).toBe("match");
+  });
+  test("a rejected HTTP response or thrown fetch leaves no pending prefix length", async () => {
+    const transcript = scope(crypto.randomUUID());
+    for (const items of [1, 2]) {
+      const attempt = beginRequestAttempt(1, "fixture", "model", "openai-responses");
+      const row = { adapter: attempt.adapter, baseUrl: "https://prefix.invalid", fetch: Object.assign(async () => {
+        if (items === 2) throw new Error("synthetic connection reset");
+        return new Response(null, { status: 429 });
+      }, { preconnect: fetch.preconnect }) };
+      const execute = providerFetch(row, undefined, { httpOnly: true, prefixContext: { activeAttempt: attempt, outboundPrefixTranscript: transcript } });
+      const reply = execute(`${row.baseUrl}/responses`, { method: "POST", body: JSON.stringify({ input: Array(items).fill(0) }) });
+      if (items === 1) expect((await reply).status).toBe(429);
+      else await expect(reply).rejects.toThrow("synthetic connection reset");
+    }
+    const next = captureOutboundPrefix(transcript, '{"input":[0,0,0]}', "input");
+    expect(next.fingerprint?.checkpoints.size).toBe(0);
+    const owner = {}; bindOutboundPrefix(owner, next); expect(settleOutboundPrefix(owner)?.verdict).toBe("first");
+  });
+  test("a late completion cannot install history after its transcript generation was evicted", () => {
+    const transcript = scope(crypto.randomUUID());
+    const late = stage(transcript, '{"input":["old"]}');
+    settleOutboundPrefix(stage(transcript, '{"input":["newer"]}'));
+    for (let i = 0; i < 4096; i++) settleOutboundPrefix(stage(scope(`evict-${i}`), '{"input":[0]}'));
+    expect(settleOutboundPrefix(late)?.verdict).toBe("uncomparable");
+    expect(settleOutboundPrefix(stage(transcript, '{"input":["fresh"]}'))?.verdict).toBe("first");
+  });
+  test("failed, canceled, and superseded sends leave no checkpoint work; a live same-length send keeps its checkpoint", () => {
+    const transcript = scope(crypto.randomUUID());
+    const capture = (count: number, signal?: AbortSignal) => captureOutboundPrefix(transcript, JSON.stringify({ input: Array(count).fill(0) }), "input", signal);
+    const failed = beginRequestAttempt(1, "fixture", "model", "openai-responses");
+    bindOutboundPrefix(failed, capture(1)); finishRequestAttempt(failed, 502, 0);
+    const abort = new AbortController(); bindOutboundPrefix({}, capture(2, abort.signal)); abort.abort();
+    const retry = {}, concurrent = {};
+    bindOutboundPrefix(retry, capture(3)); bindOutboundPrefix(concurrent, capture(3)); bindOutboundPrefix(retry, capture(4));
+    const observation = capture(5);
+    expect([...observation.fingerprint!.checkpoints.keys()]).toEqual([3, 4]);
+    settleOutboundPrefix(retry); settleOutboundPrefix(concurrent);
+    const following = capture(6);
+    expect([...following.fingerprint!.checkpoints.keys()]).toEqual([4, 5]);
+    const last = {}; bindOutboundPrefix(last, observation); bindOutboundPrefix(last, following); settleOutboundPrefix(last);
   });
   test("an item outside the inspection limit never earns a match", () => {
     const transcript = scope(crypto.randomUUID());

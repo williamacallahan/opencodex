@@ -2,10 +2,26 @@
 const MAX_ITEMS = 4096;
 const MAX_TRANSCRIPTS = 4096;
 export type OutboundPrefixResult = { items?: number; verdict: "first" | "match" | "changed" | "shorter" | "truncated" | "uncomparable" };
-export interface OutboundPrefixContext { activeAttempt?: object; outboundPrefixTranscript?: string }
+export interface OutboundPrefixContext { activeAttempt?: { adapter: string }; outboundPrefixTranscript?: string; outboundPrefixSignal?: AbortSignal }
 interface Prior { shape: string; items: number; digest: string; truncated: boolean }
 interface Fingerprint extends Prior { checkpoints: ReadonlyMap<number, string> }
-interface Receipt { transcript?: string; sequence: number; fingerprint?: Fingerprint }
+interface Generation { live: number; confirmed: number; prior?: Prior; possible: Map<number, number> }
+interface Receipt { transcript?: string; generation?: Generation; sequence: number; fingerprint?: Fingerprint; released?: boolean; detach?: () => void }
+export type OrderedField = "input" | "messages" | "contents" | "request.contents";
+
+/** Use the actual adapter recorded at dispatch, not a field that happens to exist in an envelope. */
+export function orderedWireField(adapter: string, url: string): OrderedField | undefined {
+  switch (adapter) {
+    case "openai-responses": case "azure": case "azure-openai": return "input";
+    case "openai-chat": case "anthropic": case "ollama-native": case "workbuddy-ai": case "mimo-free": case "dsh-account": return "messages";
+    case "google": {
+      const path = url.split(/[?#]/, 1)[0]!;
+      if (!/:(?:streamGenerateContent|generateContent)$/.test(path)) return undefined;
+      return path.includes("/v1internal:") ? "request.contents" : "contents";
+    }
+    default: return undefined;
+  }
+}
 function compare(sent: Fingerprint, prior?: Prior): OutboundPrefixResult["verdict"] {
   if (sent.truncated || prior?.truncated) return "truncated";
   if (!prior) return "first";
@@ -16,16 +32,14 @@ function compare(sent: Fingerprint, prior?: Prior): OutboundPrefixResult["verdic
   if (prefix === undefined) return "uncomparable"; // Predecessor was not tracked across an eviction.
   return prefix === prior.digest ? "match" : "changed";
 }
-// Only sizes, not histories: any earlier in-flight send can still become the immediate predecessor.
-// At most MAX_ITEMS distinct nonzero checkpoints per transcript; the newest winner releases them all.
-const unsettled = new Map<string, { latest: number; counts: Uint8Array }>();
-const history = new Map<string, { sequence: number; prior?: Prior }>();
+// The object identity is the transcript generation. Recreating an evicted key cannot revive its old receipts.
+const history = new Map<string, Generation>();
 const pending = new WeakMap<object, Receipt>();
 let sequence = 0;
 
 /** The bridge identity already distinguishes the actual Claude agent, even when a fork shares its parent's cache key. */
-export function outboundTranscript(principal: string | undefined, thread: string | undefined, protocol: string): string | undefined {
-  return principal && thread ? Bun.SHA256.hash(JSON.stringify([principal, protocol, thread]), "hex") : undefined;
+export function outboundTranscript(principal: string | undefined, thread: string | undefined, protocol: string, parent?: string): string | undefined {
+  return principal && thread ? Bun.SHA256.hash(JSON.stringify([principal, protocol, parent, thread]), "hex") : undefined;
 }
 
 // Called on serialized JSON, not on untrusted inbound JSON. Jump over strings natively: a tool result
@@ -60,9 +74,9 @@ function valueEnd(text: string, start: number): number {
   }
   return -1;
 }
-function inputStart(text: string, afterComma?: number): { pos: number; field: string } | undefined {
-  let pos = afterComma ?? skipSpace(text, 0);
-  if (afterComma === undefined && text[pos++] !== "{") return undefined;
+function memberStart(text: string, name: string, start = 0): number | undefined {
+  let pos = skipSpace(text, start);
+  if (text[pos++] !== "{") return undefined;
   for (;;) {
     pos = skipSpace(text, pos);
     if (text[pos] !== '"') return undefined;
@@ -72,7 +86,7 @@ function inputStart(text: string, afterComma?: number): { pos: number; field: st
     pos = skipSpace(text, end);
     if (text[pos++] !== ":") return undefined;
     pos = skipSpace(text, pos);
-    if (field === "input" || field === "messages") return { pos, field };
+    if (field === name) return pos;
     pos = valueEnd(text, pos);
     if (pos < 0) return undefined;
     pos = skipSpace(text, pos);
@@ -82,10 +96,11 @@ function inputStart(text: string, afterComma?: number): { pos: number; field: st
 
 /** Feed the already serialized span through one SHA-256 state. Flush only at possible predecessor
  * ends and at the final item, never per object property. No serialized bytes escape this call. */
-function fingerprintInput(body: string, priorItems?: number, inFlight?: Uint8Array): Fingerprint | undefined {
-  const input = inputStart(body);
-  if (!input) return undefined;
-  let { pos } = input;
+function fingerprintInput(body: string, field: OrderedField, priorItems: number | undefined, inFlight: ReadonlySet<number> | undefined): Fingerprint | undefined {
+  const root = field === "request.contents" ? memberStart(body, "request") : 0;
+  const start = root === undefined ? undefined : memberStart(body, field === "request.contents" ? "contents" : field, root);
+  if (start === undefined) return undefined;
+  let pos = start;
   const array = body[pos] === "[";
   if (!array && body[pos] !== '"') return undefined;
   if (array) pos = skipSpace(body, pos + 1);
@@ -102,66 +117,123 @@ function fingerprintInput(body: string, priorItems?: number, inFlight?: Uint8Arr
     if (body[pos] === "]") break;
     if (body[pos++] !== ",") return undefined;
     pos = skipSpace(body, pos);
-    const bit = items - 1;
-    if (items === priorItems || ((inFlight?.[bit >>> 3] ?? 0) & (1 << (bit & 7))) !== 0) {
+    if (items === priorItems || inFlight?.has(items)) {
       state.update(body.slice(from, end));
       from = end;
       checkpoints.set(items, state.copy().digest("hex"));
     }
   }
   const truncated = array && items === MAX_ITEMS && body[pos] !== "]";
-  // Never let a second top-level ordered field silently choose the wrong protocol's evidence.
-  const tail = skipSpace(body, array ? pos + 1 : end);
-  if (!truncated && body[tail] === "," && inputStart(body, tail + 1)) return undefined;
   state.update(body.slice(from, end));
-  return { shape: `${input.field}:${array ? "array" : "string"}`, items, digest: state.digest("hex"), checkpoints, truncated };
+  return { shape: `${field}:${array ? "array" : "string"}`, items, digest: state.digest("hex"), checkpoints, truncated };
 }
 
-export function captureOutboundPrefix(transcript: string | undefined, body: BodyInit | null | undefined): Receipt {
+export function captureOutboundPrefix(transcript: string | undefined, body: BodyInit | null | undefined, field: OrderedField | undefined, signal?: AbortSignal | null): Receipt {
   const order = ++sequence;
-  if (!transcript) return { sequence: order };
-  const existing = unsettled.get(transcript);
-  const fingerprint = typeof body === "string" ? fingerprintInput(body, history.get(transcript)?.prior?.items, existing?.counts) : undefined;
-  const outstanding = existing ?? { latest: order, counts: new Uint8Array(Math.ceil(MAX_ITEMS / 8)) };
+  if (!transcript || signal?.aborted) return { sequence: order, released: signal?.aborted };
+  const generation: Generation = history.get(transcript) ?? { live: 0, confirmed: 0, possible: new Map() };
+  generation.live++;
+  // Rejection/cancel removes a reservation by send id, so another concurrent send of the same size survives.
+  const fingerprint = field && typeof body === "string" ? fingerprintInput(body, field, generation.prior?.items,
+    generation.possible.size ? new Set(generation.possible.values()) : undefined) : undefined;
   if (fingerprint && !fingerprint.truncated && fingerprint.items > 0) {
-    const bit = fingerprint.items - 1;
-    outstanding.counts[bit >>> 3] |= 1 << (bit & 7);
+    generation.possible.set(order, fingerprint.items);
+    if (generation.possible.size > MAX_ITEMS) generation.possible.delete(generation.possible.keys().next().value!);
   }
-  outstanding.latest = order;
-  unsettled.delete(transcript);
-  unsettled.set(transcript, outstanding);
-  if (unsettled.size > MAX_TRANSCRIPTS) unsettled.delete(unsettled.keys().next().value!);
-  return { transcript, sequence: order, fingerprint };
+  history.delete(transcript);
+  history.set(transcript, generation);
+  if (history.size > MAX_TRANSCRIPTS) {
+    const [expired, retired] = history.entries().next().value!;
+    history.delete(expired);
+    retired.possible.clear();
+    retired.prior = undefined;
+  }
+  const receipt: Receipt = { transcript, generation, sequence: order, fingerprint };
+  if (signal) {
+    const cancel = () => releaseOutboundPrefix(receipt);
+    signal.addEventListener("abort", cancel, { once: true });
+    receipt.detach = () => signal.removeEventListener("abort", cancel);
+  }
+  return receipt;
+}
+
+export function releaseOutboundPrefix(receipt: Receipt): void {
+  if (receipt.released) return;
+  receipt.released = true;
+  const generation = receipt.generation;
+  if (generation) {
+    generation.possible.delete(receipt.sequence);
+    generation.live--;
+    if (!generation.live && !generation.confirmed && receipt.transcript && history.get(receipt.transcript) === generation) history.delete(receipt.transcript);
+  }
+  receipt.detach?.();
+  receipt.detach = undefined;
+}
+
+export function discardOutboundPrefix(attempt: object): void {
+  const previous = pending.get(attempt);
+  if (previous) releaseOutboundPrefix(previous);
+  pending.delete(attempt);
 }
 
 export function bindOutboundPrefix(attempt: object, receipt: Receipt): void {
+  const previous = pending.get(attempt);
+  if (previous === receipt) return;
+  if (receipt.released || (previous && previous.sequence > receipt.sequence)) { releaseOutboundPrefix(receipt); return; }
+  discardOutboundPrefix(attempt);
   pending.set(attempt, receipt);
 }
 
 export function transferOutboundPrefix(from: object, to: object): void {
   const receipt = pending.get(from);
-  if (receipt !== undefined) { pending.set(to, receipt); pending.delete(from); }
+  if (receipt) { pending.delete(from); bindOutboundPrefix(to, receipt); }
 }
 
-/** Consuming only the winner prevents retries, combo parents, and repeated finalization from advancing history. */
+/** Only the finalizer's confirmed winner installs a predecessor. */
 export function settleOutboundPrefix(attempt: object): OutboundPrefixResult | undefined {
   const sent = pending.get(attempt);
-  pending.delete(attempt);
-  if (sent === undefined) return undefined;
-  const { transcript, sequence, fingerprint } = sent;
-  if (!transcript) return { verdict: "uncomparable" };
-  if (unsettled.get(transcript)?.latest === sequence) unsettled.delete(transcript);
-  const previous = history.get(transcript);
-  if (previous && previous.sequence > sequence) return { items: fingerprint?.items, verdict: "uncomparable" };
-  let result: OutboundPrefixResult = { verdict: "uncomparable" };
-  let next: Prior | undefined;
-  if (fingerprint) {
-    const { shape, items, digest, truncated } = fingerprint;
-    next = { shape, items, digest, truncated };
-    result = { items, verdict: compare(fingerprint, previous?.prior) };
+  if (!sent) return undefined;
+  const { transcript, generation, fingerprint } = sent;
+  const current = !sent.released && transcript && generation && history.get(transcript) === generation && sent.sequence > generation.confirmed;
+  if (!current || !generation || !transcript) {
+    discardOutboundPrefix(attempt);
+    return fingerprint ? { items: fingerprint.items, verdict: "uncomparable" } : { verdict: "uncomparable" };
   }
-  history.delete(transcript);
-  history.set(transcript, { sequence, prior: next }); // An unreadable successful send breaks consecutiveness.
-  if (history.size > MAX_TRANSCRIPTS) history.delete(history.keys().next().value!);
-  return result;
+  const prior = generation.prior;
+  generation.confirmed = sent.sequence;
+  discardOutboundPrefix(attempt);
+  history.delete(transcript); history.set(transcript, generation);
+  // Older unresolved sends can no longer win, even if a newer request is still outstanding.
+  for (const order of generation.possible.keys()) { if (order > sent.sequence) break; generation.possible.delete(order); }
+  if (!fingerprint) { generation.prior = undefined; return { verdict: "uncomparable" }; }
+  const { shape, items, digest, truncated } = fingerprint;
+  generation.prior = { shape, items, digest, truncated };
+  return { items, verdict: compare(fingerprint, prior) };
+}
+
+/** One transport invocation can bind only its own admitted send and successful response. */
+export class OutboundPrefixExchange {
+  private sent?: { attempt: object; receipt: Receipt };
+  constructor(private readonly context: OutboundPrefixContext) {}
+
+  dispatched(body: BodyInit | null | undefined, target: string, signal?: AbortSignal | null, wire?: "input"): void {
+    const attempt = this.context.activeAttempt;
+    if (!attempt || signal?.aborted || this.sent) return;
+    const field = wire ?? orderedWireField(attempt.adapter, target);
+    this.sent = { attempt, receipt: captureOutboundPrefix(this.context.outboundPrefixTranscript, body, field, this.context.outboundPrefixSignal ?? signal) };
+  }
+
+  async response(send: () => Promise<Response>, ownsResponse?: (response: Response) => boolean): Promise<Response> {
+    try {
+      const response = await send();
+      if (this.sent && response.ok && (!ownsResponse || ownsResponse(response))) {
+        bindOutboundPrefix(this.sent.attempt, this.sent.receipt);
+        this.sent = undefined;
+      }
+      return response;
+    } finally {
+      if (this.sent) releaseOutboundPrefix(this.sent.receipt);
+      this.sent = undefined;
+    }
+  }
 }

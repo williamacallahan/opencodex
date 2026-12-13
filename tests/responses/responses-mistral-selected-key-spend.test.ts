@@ -1,3 +1,5 @@
+import { providerFetch } from "../../src/server/responses/fetch-helpers";
+import { settleOutboundPrefix } from "../../src/usage/outbound-prefix";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { apiKeyAccountLogLabel } from "../../src/codex/account-label";
 import { clearComboTargetCooldowns, isComboTargetInCooldown } from "../../src/combos/failover";
@@ -11,7 +13,7 @@ import { resetProviderRequestPacingForTest } from "../../src/providers/request-p
 import { clearResponseStateForTests, flushResponseState } from "../../src/responses/state";
 import { handleChatCompletions } from "../../src/server/chat-completions";
 import { createInferenceSendBudget } from "../../src/server/inference/context";
-import type { RequestLogContext } from "../../src/server/request-log";
+import { beginRequestAttempt, type RequestLogContext } from "../../src/server/request-log";
 import { handleResponses } from "../../src/server/responses";
 import type { OcxConfig } from "../../src/types";
 import { chatSuccess, responsesSuccess } from "../helpers/combo-failover-upstream";
@@ -296,4 +298,36 @@ for (const [description, rotate, withRoot] of [
     expect(workflowBudgetSnapshot(root)?.sends).toBe(f.wire.length);
     expect(listWorkflowBudgetEvents(1)[0]).toMatchObject({ rootId: root, reason: "workflow-spend-exhausted", spendScope: "identity" });
   }
+});
+
+
+test("prefix history follows Mistral physical dispatch order when one model waits in its pacer", async () => {
+  let now = 0, warm = true;
+  const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const pacer = new MistralBudgetPacer(() => now, async delay => {
+    parked.resolve(); await resume.promise; now += delay;
+  });
+  const arrived: string[] = [];
+  const row = resolveMistralTransport({ adapter: "openai-chat", baseUrl: "https://api.mistral.ai/v1", authMode: "key",
+    fetch: Object.assign(async (_url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      arrived.push(JSON.parse(String(init?.body)).model);
+      if (warm) { warm = false; return new Response(null, { headers: { "retry-after": "1", "x-ratelimit-remaining-req-minute": "0" } }); }
+      return new Response("ok");
+    }, { preconnect: fetch.preconnect }) }, pacer);
+  const url = "https://api.mistral.ai/v1/chat/completions", transcript = crypto.randomUUID();
+  const request = (model: string, messages: string[]): RequestInit => ({ method: "POST", headers: { authorization: "Bearer synthetic-prefix-fixture" }, body: JSON.stringify({ model, messages }) });
+  await row.fetch!(url, request("held", []));
+  const send = async (model: string, messages: string[]) => {
+    const attempt = beginRequestAttempt(1, provider, model, "openai-chat");
+    const execute = providerFetch(row, undefined, { prefixContext: { activeAttempt: attempt, outboundPrefixTranscript: transcript } });
+    await (await execute(url, request(model, messages))).text();
+    return settleOutboundPrefix(attempt)?.verdict;
+  };
+  const held = send("held", ["first", "append"]);
+  try {
+    await Promise.race([parked.promise, held.then(() => { throw new Error("the held send bypassed the pacer"); })]);
+    expect(await send("free", ["first"])).toBe("first");
+  } finally { resume.resolve(); }
+  expect(await held).toBe("match");
+  expect(arrived).toEqual(["held", "free", "held"]);
 });

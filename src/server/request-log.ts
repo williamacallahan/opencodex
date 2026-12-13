@@ -1,4 +1,4 @@
-import { settleOutboundPrefix, transferOutboundPrefix } from "../usage/outbound-prefix";
+import { discardOutboundPrefix, settleOutboundPrefix, transferOutboundPrefix } from "../usage/outbound-prefix";
 import { existsSync, readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { promptCacheOutcomeLine, providerReportsNativeCache } from "./prompt-cache-outcome";
@@ -168,6 +168,7 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   cacheDiagnosticDraft?: CacheDiagnosticDraft;
   /** Process-private hash of the admitted caller and actual transcript, never taken from the cache routing key. */
   outboundPrefixTranscript?: string;
+  outboundPrefixSignal?: AbortSignal;
   /** Live reference to this request's execution budget; not logged. Read at final-log time so the row reports its FINAL state. */
   executionBudget?: RequestExecutionBudget;
   /** True once usage counts came from a parsed response wire; an all-zero cache detail from one is not a measured cache miss. */
@@ -1749,6 +1750,11 @@ function writeFinalRequestLog(
   const comboAnswer = isCombo ? answering : undefined;
   const succeeded = effectiveStatus < 400 && meta?.terminalStatus !== "failed" && meta?.terminalStatus !== "incomplete";
   const prefixOwner = answering ?? (logCtx.activeAttempt && logCtx.activeAttempt.status >= 200 && logCtx.activeAttempt.status < 300 ? logCtx.activeAttempt : undefined);
+  const terminalConfirmed = meta?.terminalStatus === "completed" && meta.closeReason !== "client_cancel" && logCtx.terminalSource !== "synthetic";
+  const outboundPrefix = succeeded && terminalConfirmed && logCtx.localTerminalReason === undefined && prefixOwner
+    ? settleOutboundPrefix(prefixOwner) : undefined;
+  for (const attempt of logCtx.attempts ?? []) discardOutboundPrefix(attempt);
+  if (logCtx.activeAttempt) discardOutboundPrefix(logCtx.activeAttempt);
   if (logCtx.metricsProtocol !== "agy_rpc") console.info(promptCacheOutcomeLine({
     provider: isCombo ? comboAnswer?.provider ?? "combo" : logCtx.provider,
     requestedModel: logCtx.requestedModel ?? logCtx.model,
@@ -1764,7 +1770,7 @@ function writeFinalRequestLog(
     succeeded,
     locallyAnswered: logCtx.localTerminalReason !== undefined,
     comboParent: isCombo && !comboAnswer,
-    outboundPrefix: succeeded && !logCtx.localTerminalReason && prefixOwner ? settleOutboundPrefix(prefixOwner) : undefined,
+    outboundPrefix,
     ...(comboAnswer ? { accountLogLabel: comboAnswer.accountLogLabel ?? comboAnswer.provider } : {}),
     startedAt: start,
     finishedAt: start + durationMs,
