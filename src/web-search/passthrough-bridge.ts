@@ -1,4 +1,4 @@
-import { confirmedResponsesEvent } from "../usage/outbound-prefix";
+import { confirmedResponsesEvent, type PrefixObservation } from "../usage/outbound-prefix";
 /**
  * Hosted-web-search bridge for the KEY-auth Responses passthrough (#3761).
  *
@@ -416,7 +416,7 @@ export interface PassthroughWebSearchBridgeStreamOptions {
   plan: PassthroughWebSearchBridgePlan;
   /** The already-open first upstream leg, obtained through the normal core send path. */
   firstLeg: ReadableStream<Uint8Array>;
-  originTerminalForLeg?: (first: boolean) => (() => void) | undefined;
+  originTerminalForLeg?: (first: boolean) => PrefixObservation | undefined;
   /** The exact outbound body that produced the first leg; continuation legs extend it. */
   requestBody: string;
   /** Sends one continuation leg and resolves with its response. */
@@ -652,7 +652,8 @@ class BridgeStreamState {
    * call events are withheld. The terminal is held: whether it ends the turn is only decided once
    * the whole leg has been read.
    */
-  consume(block: string, isFirstLeg: boolean, onOriginCompleted?: () => void): string[] {
+  consume(block: string, isFirstLeg: boolean, onOriginCompleted?: PrefixObservation): string[] {
+    onOriginCompleted?.progress?.();
     const data = sseDataPayload(block);
     if (data === null) return [block];
     if (data === "[DONE]") return [];

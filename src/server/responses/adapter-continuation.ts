@@ -1,4 +1,4 @@
-import { upstreamPrefixTerminal } from "../../usage/outbound-prefix";
+import { outboundPrefixResponses } from "../../usage/outbound-prefix";
 import { isProviderDone } from "../../adapters/base";
 import { carryProxyError, proxyErrorPresentation, isProxyError, rememberProxyErrorMessage } from "../../lib/client-error-body";
 import { bindAnthropicRejectionResponse } from "../../adapters/anthropic-rejection-memo";
@@ -741,7 +741,7 @@ export function createAdapterContinuations(
       // The shared signal is not aborted on timeout: this generator must still emit
       // the error that the already-live Responses bridge turns into a terminal.
       const parse = async function* (current: Response): AsyncGenerator<AdapterEvent> {
-        const proof = upstreamPrefixTerminal(logCtx.activeAttempt);
+        const proof = outboundPrefixResponses.get(current);
         const bodyInactivityMs = resolveStallTimeoutMs(config.stallTimeoutSec, { localUpstream: isLocalUpstream(transportState.sameTargetRequest?.url ?? route.provider.baseUrl) });
         const maskCredential = responseCredentialMask(current, transportState.sameTargetRequest?.headers);
         const observe = (event: AdapterEvent) => { if (proof && isProviderDone(event)) proof(); return bindTerminalMask(event, maskCredential); };

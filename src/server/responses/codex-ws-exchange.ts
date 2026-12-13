@@ -1,4 +1,4 @@
-import { confirmedResponsesEvent } from "../../usage/outbound-prefix";
+import { confirmedResponsesEvent, type PrefixObservation } from "../../usage/outbound-prefix";
 import { codexAuthRejection } from "../../codex/quota-rejection";
 import type { CodexWsAuthRejection } from "./codex-ws-wire";
 import { NativeSteeringError } from "./native-steering";
@@ -37,7 +37,7 @@ interface ExchangeOptions {
   onQuota?: CodexWsQuotaObserver;
   beforeDispatch?: (headers: Headers) => void;
   onPhysicalDispatch?: () => void;
-  onAcceptedFrame?: (text: string, successor: boolean) => (() => void) | undefined;
+  onAcceptedFrame?: (text: string, successor: boolean) => PrefixObservation | undefined;
   onContinuationDispatch?: (frame: { body: Record<string, unknown>; text: string }) => void;
   /** Bun version string the caller gated on; stamped onto the stage record. */
   bunVersion?: string;
@@ -150,7 +150,7 @@ interface ResolvedExchangeParams {
   beforeContinuation?: () => Promise<void>;
   preOutputRefusalHold?: CodexWsPreOutputRefusalHold;
   onPhysicalDispatch?: () => void;
-  onAcceptedFrame?: (text: string, successor: boolean) => (() => void) | undefined;
+  onAcceptedFrame?: (text: string, successor: boolean) => PrefixObservation | undefined;
   onContinuationDispatch?: (frame: { body: Record<string, unknown>; text: string }) => void;
   metadataContext: ResponseMetadataContext;
 }
@@ -232,7 +232,7 @@ function runCodexWsExchange({
     let pings = 0;
     let pongs = 0;
     let sentAt: number | null = null;
-    let confirmSent: (() => void) | undefined;
+    let confirmSent: PrefixObservation | undefined;
     let firstFrameAt: number | null = null;
     let firstResponseAt: number | null = null;
     // Numeric close code for the durable stage record; the reason string stays
@@ -887,7 +887,11 @@ function runCodexWsExchange({
         failStream("codex websocket response stream closed while enqueueing");
         return;
       }
-      if (!controlFrame) relayedEvents += 1;
+      confirmSent?.progress?.();
+      if (!controlFrame) {
+        relayedEvents += 1;
+        if (confirmSent && confirmedResponsesEvent(normalized.payload)) confirmSent();
+      }
       comboEvidence?.observe(normalized.payload, controlFrame,
         refusalEligible && refusalStatus === undefined && !hardStop && !normalized.ambiguousTerminal
         && upstreamFrames <= MAX_COMBO_WS_OBSERVED_FRAMES && upstreamFrames === relayedEvents + controlFrames
@@ -897,7 +901,6 @@ function runCodexWsExchange({
         if (normalized.ambiguousTerminal) responseEvidence.ambiguousTerminal = true;
       }
       if (nativeControl ? steeringEnded : (type === "response.completed" || type === "response.failed" || type === "response.incomplete" || type === "error")) {
-        if (confirmSent && confirmedResponsesEvent(normalized.payload)) confirmSent();
         const completedId = correlation?.completed(normalized.payload) ?? null;
         const flushAdvisoryTurnState = committedResponse !== null && !hardStop && type !== "response.failed" && type !== "error";
         terminal = true;

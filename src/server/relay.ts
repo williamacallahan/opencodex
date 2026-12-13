@@ -297,6 +297,7 @@ function boundedBareUpstreamError(payload: unknown): {
 }
 
 export type SseTerminalOutputBoundary = {
+  terminalStatus(): ResponsesTerminalStatus | undefined;
   feed(chunk: Uint8Array): Uint8Array;
   finish(): Uint8Array;
   terminalSeen(): boolean;
@@ -356,6 +357,7 @@ export function createSseTerminalOutputBoundary(
   const framer = new BoundedSseFrameBuffer(MAX_INSPECTION_SSE_FRAME_BYTES);
   let terminal = false;
   let done = false;
+  let forwardedStatus: ResponsesTerminalStatus | undefined;
   let pendingDone: { block: Uint8Array; delimiter: Uint8Array } | null = null;
   let disposed = false;
   let upstreamError: string | undefined;
@@ -432,7 +434,9 @@ export function createSseTerminalOutputBoundary(
       // Preserve every frame through the first Responses terminal. Every
       // later non-DONE frame is dropped.
       if (!responsesTerminal) appendOutput(outboundBlock, frame.delimiter);
-      if (!responsesTerminal && payload && terminalStatusFromParsed(parsed)) {
+      const status = !responsesTerminal && payload ? terminalStatusFromParsed(parsed) : null;
+      if (status) {
+        forwardedStatus = policyPayload !== undefined ? "failed" : status;
         responsesTerminal = true;
         if (pendingDone) {
           appendOutput(pendingDone.block, pendingDone.delimiter);
@@ -483,6 +487,7 @@ export function createSseTerminalOutputBoundary(
       const delimiter = encoder.encode(tailText.includes("\r\n") ? "\r\n\r\n" : "\n\n");
       return processFrames([{ block: tail, delimiter }]);
     },
+    terminalStatus: () => forwardedStatus,
     terminalSeen: () => terminal,
     doneSeen: () => done,
     upstreamError: () => upstreamError,
@@ -511,7 +516,7 @@ export function relaySseWithFailedTail(
   body: ReadableStream<Uint8Array>,
   upstream: AbortController,
   onClientGone?: (reason?: unknown) => void,
-  opts?: { upstreamError?: string; terminalBoundary?: CodexSafetyBufferingFilterOptions; maskCredential?: (text: string) => string; onSyntheticServerStatus?: (status: number) => void },
+  opts?: { upstreamError?: string; terminalBoundary?: CodexSafetyBufferingFilterOptions; maskCredential?: (text: string) => string; onSyntheticServerStatus?: (status: number) => void; onDeliveredTerminal?: (status: ResponsesTerminalStatus) => void },
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const encoder = new TextEncoder();
@@ -535,6 +540,7 @@ export function relaySseWithFailedTail(
     }
     closed = true;
     controller.close();
+    opts?.onDeliveredTerminal?.(terminalBoundary.terminalStatus()!);
     const reason = "Responses terminal event received";
     // Notify the tee inspection branch as well. It has already received the
     // same terminal-bearing upstream chunk, so its bounded drain records the
@@ -575,6 +581,7 @@ export function relaySseWithFailedTail(
             }
             terminalBoundary.dispose();
             controller.close();
+            opts?.onDeliveredTerminal?.(terminalBoundary.terminalStatus() ?? ((terminalBoundary.upstreamError() ?? opts?.upstreamError) !== undefined ? "failed" : "incomplete"));
             return;
           }
           const result = relayChunk(controller, value);
@@ -606,6 +613,7 @@ export function relaySseWithFailedTail(
               : failedTailFrame(encoder, err, opts?.maskCredential));
           }
           controller.close();
+          opts?.onDeliveredTerminal?.(terminalBoundary.terminalStatus() ?? "failed");
         } catch { /* client already torn down */ }
         upstream.abort();
       }

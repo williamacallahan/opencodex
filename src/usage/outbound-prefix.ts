@@ -41,6 +41,22 @@ const history = new Map<string, Generation>();
 const active = new Map<string, Generation>();
 const leases = new Map<number, Receipt>(); // insertion order is deadline order (monotonic clock, fixed lifetime)
 const pending = new WeakMap<object, Receipt>();
+export type PrefixObservation = (() => void) & { progress?: () => void; veto?: () => void };
+/** Pacing can replace the Response while keeping the same underlying physical send. */
+export const outboundPrefixResponses = new WeakMap<Response, PrefixObservation>();
+const deadline = (now: number) => Math.ceil(now / 1000) * 1000 + RESERVATION_MS;
+
+function observation(receipt: Receipt): PrefixObservation {
+  return Object.assign(() => { receipt.upstreamCompleted = true; }, { veto: () => releaseOutboundPrefix(receipt), progress: () => {
+    if (receipt.released || receipt.expires === undefined) return;
+    const now = performance.now();
+    if (now >= receipt.expires) { releaseOutboundPrefix(receipt); return; }
+    const next = deadline(now);
+    if (receipt.expires >= next) return;
+    receipt.expires = next; // Refresh at most once per second, only on real body/stream progress.
+    leases.delete(receipt.sequence); leases.set(receipt.sequence, receipt);
+  } });
+}
 let expiry: ReturnType<typeof setTimeout> | undefined;
 function expire(now: number): void {
   for (const receipt of leases.values()) { if (receipt.expires! > now) break; releaseOutboundPrefix(receipt); }
@@ -112,9 +128,12 @@ function memberStart(text: string, name: string, start = 0): number | undefined 
 
 /** Feed the already serialized span through one SHA-256 state. Flush only at possible predecessor
  * ends and at the final item, never per object property. No serialized bytes escape this call. */
-function fingerprintInput(body: string, field: OrderedField, priorItems: number | undefined, inFlight: ReadonlySet<number> | undefined): Fingerprint | undefined {
+function orderedStart(body: string, field: OrderedField): number | undefined {
   const root = field === "request.contents" ? memberStart(body, "request") : 0;
-  const start = root === undefined ? undefined : memberStart(body, field === "request.contents" ? "contents" : field, root);
+  return root === undefined ? undefined : memberStart(body, field === "request.contents" ? "contents" : field, root);
+}
+function fingerprintInput(body: string, field: OrderedField, priorItems: number | undefined, inFlight: ReadonlySet<number> | undefined,
+  start: number | undefined = orderedStart(body, field)): Fingerprint | undefined {
   if (start === undefined) return undefined;
   let pos = start;
   const array = body[pos] === "[";
@@ -149,19 +168,29 @@ export function captureOutboundPrefix(transcript: string | undefined, body: Body
   if (!transcript || signal?.aborted) return { sequence: order, released: signal?.aborted };
   if (!field || typeof body !== "string") return { sequence: order };
   // UTF-8 uses at least one byte per code unit and at most three. Only the middle band needs counting.
+  let start: number | undefined;
   if (body.length > MAX_WIRE_BYTES || (body.length > MAX_WIRE_BYTES / 3 && Buffer.byteLength(body, "utf8") > MAX_WIRE_BYTES)) {
-    return { sequence: order, truncated: true };
+    // A large suffix (tools, instructions) costs nothing to hash. Limit the search for the
+    // member too: do not traverse an unbounded prefix when a provider puts other fields first.
+    const located = orderedStart(body.slice(0, MAX_WIRE_BYTES), field);
+    if (located === undefined) return { sequence: order, truncated: true };
+    const window = body.slice(located, located + MAX_WIRE_BYTES + 1);
+    const end = valueEnd(window, 0);
+    if (end < 1 || end > MAX_WIRE_BYTES) return { sequence: order, truncated: true };
+    body = window.slice(0, end);
+    if (end > MAX_WIRE_BYTES / 3 && Buffer.byteLength(body) > MAX_WIRE_BYTES) return { sequence: order, truncated: true };
+    start = 0;
   }
   const now = performance.now();
   expire(now);
   const generation: Generation = history.get(transcript) ?? active.get(transcript) ?? { live: 0, confirmed: 0, possible: new Map() };
-  const fingerprint = fingerprintInput(body, field, generation.prior?.items, generation.possible.size ? new Set(generation.possible.values()) : undefined);
+  const fingerprint = fingerprintInput(body, field, generation.prior?.items, generation.possible.size ? new Set(generation.possible.values()) : undefined, start);
   if (!fingerprint || fingerprint.truncated) return { sequence: order, truncated: fingerprint?.truncated, inspectedItems: fingerprint?.items };
   if (leases.size >= MAX_PENDING) releaseOutboundPrefix(leases.values().next().value!);
   generation.live++;
   active.set(transcript, generation);
   generation.possible.set(order, fingerprint.items);
-  const receipt: Receipt = { transcript, generation, sequence: order, fingerprint, expires: now + RESERVATION_MS };
+  const receipt: Receipt = { transcript, generation, sequence: order, fingerprint, expires: deadline(now) };
   leases.set(order, receipt); scheduleExpiry(now);
   if (signal) {
     const cancel = () => releaseOutboundPrefix(receipt);
@@ -206,9 +235,9 @@ export function transferOutboundPrefix(from: object, to: object): void {
 }
 
 /** Freeze the receipt identity before consuming a response; a late terminal must not confirm a retry. */
-export function upstreamPrefixTerminal(attempt: object | undefined): (() => void) | undefined {
+export function upstreamPrefixTerminal(attempt: object | undefined): PrefixObservation | undefined {
   const receipt = attempt && pending.get(attempt);
-  return receipt?.generation ? () => { receipt.upstreamCompleted = true; } : undefined;
+  return receipt?.generation ? observation(receipt) : undefined;
 }
 
 export function confirmedResponsesJson(payload: unknown): boolean {
@@ -259,13 +288,13 @@ export class OutboundPrefixExchange {
   private sent?: { attempt: object; receipt: Receipt };
   constructor(private readonly context: OutboundPrefixContext) {}
 
-  dispatched(body: BodyInit | null | undefined, target: string, signal?: AbortSignal | null, wire?: "input"): (() => void) | undefined {
+  dispatched(body: BodyInit | null | undefined, target: string, signal?: AbortSignal | null, wire?: "input"): PrefixObservation | undefined {
     const attempt = this.context.activeAttempt;
     if (!attempt || signal?.aborted || this.sent) return;
     const field = wire ?? orderedWireField(attempt.adapter, target);
     const receipt = captureOutboundPrefix(this.context.outboundPrefixTranscript, body, field, this.context.outboundPrefixSignal ?? signal);
     this.sent = { attempt, receipt };
-    return () => { receipt.upstreamCompleted = true; };
+    return observation(receipt);
   }
 
   async response(send: () => Promise<Response>, ownsResponse?: (response: Response) => boolean): Promise<Response> {
@@ -273,6 +302,7 @@ export class OutboundPrefixExchange {
       const response = await send();
       if (this.sent && response.ok && (!ownsResponse || ownsResponse(response))) {
         bindOutboundPrefix(this.sent.attempt, this.sent.receipt);
+        if (this.sent.receipt.generation && !this.sent.receipt.released) outboundPrefixResponses.set(response, observation(this.sent.receipt));
         this.sent = undefined;
       }
       return response;

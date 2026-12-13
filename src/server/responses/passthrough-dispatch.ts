@@ -1,3 +1,4 @@
+import { outboundPrefixResponses, upstreamPrefixTerminal } from "../../usage/outbound-prefix";
 import { clientFacingModelText } from "../../lib/error-destination";
 import { withPreParsedCodexBody } from "./codex-ws-request";
 import { markProxyError } from "../../lib/client-error-body";
@@ -629,6 +630,7 @@ export async function preparePassthroughExchange(
         recoverableBareCustomWireToolNames,
       ) !== undefined) {
         inspectionSawUndeclaredTool = true;
+        (outboundPrefixResponses.get(upstreamResponse) ?? upstreamPrefixTerminal(logCtx.activeAttempt))?.veto?.();
       }
       if (!inspectionSawUndeclaredTool) rememberIssuedReasoningFromEvent(payload);
       // The snapshot callback opts the inspector into output reconstruction. Compaction

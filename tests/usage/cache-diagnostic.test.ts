@@ -891,6 +891,12 @@ describe("outbound wire prefix", () => {
       expect(complete(owner)?.verdict).toBe("first");
     } finally { clock.mockRestore(); }
   });
+  test("a large ignored suffix does not truncate an in-budget ordered field", () => {
+    const transcript = scope(crypto.randomUUID());
+    const enormous = "雪".repeat(1_500_000);
+    expect(complete(stage(transcript, JSON.stringify({ input: ["a"], tools: [enormous] })))?.verdict).toBe("first");
+    expect(complete(stage(transcript, JSON.stringify({ input: ["a", "b"], instructions: enormous })))?.verdict).toBe("match");
+  });
   test.each([["a", 4 * 1024 * 1024], ["雪", 1_500_000]] as const)("an oversized UTF-8 item (%s) is not hashed or installed", (character, count) => {
     const text = character.repeat(count);
     const id = scope(crypto.randomUUID());

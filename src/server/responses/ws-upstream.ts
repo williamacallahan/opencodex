@@ -1,3 +1,4 @@
+import type { PrefixObservation } from "../../usage/outbound-prefix";
 import { OPENAI_API_RESPONSES_URL } from "./native-response-control";
 import { isInjectionRequest } from "./native-injection-protocol";
 import type { NativeResponseControl } from "./native-response-control";
@@ -182,7 +183,7 @@ export async function codexWsUpstreamFetch(
   preOutputRefusalHold?: CodexWsPreOutputRefusalHold,
   onContinuationDispatch?: (frame: { body: Record<string, unknown>; text: string }) => void,
   configuredHeaders?: Record<string, string>,
-  onAcceptedFrame?: (text: string, successor: boolean) => (() => void) | undefined,
+  onAcceptedFrame?: (text: string, successor: boolean) => PrefixObservation | undefined,
 ): Promise<Response> {
   const prepared = prepareCodexWsRequest(url, init);
   if (!prepared) return sseFallback(url, prepareCodexHttpInit(url, init));

@@ -1,4 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { providerFetch } from "../../src/server/responses/fetch-helpers";
+import { createOpenAIChatAdapter } from "../../src/adapters/openai-chat";
+import { settleOutboundPrefix } from "../../src/usage/outbound-prefix";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { ProviderAdapter } from "../../src/adapters/base";
 import {
   parseStreamWithProgress,
@@ -53,6 +56,34 @@ const drainThenDone: ParseStream = async function* (response) {
 };
 
 describe("web-search streamed-body progress collector", () => {
+  test("only the answering physical sidecar response confirms, including a stream active beyond 30 minutes", async () => {
+    const transcript = crypto.randomUUID(), attempt = { adapter: "openai-chat" }, budget = createTestTranslatorBudget();
+    let now = performance.now(), advance = 16 * 60_000;
+    const clock = spyOn(performance, "now").mockImplementation(() => now);
+    const row = { adapter: attempt.adapter, baseUrl: "https://sidecar.invalid/v1", fetch: Object.assign(async () => {
+      let chunk = 0;
+      return new Response(new ReadableStream<Uint8Array>({ pull(controller) {
+        if (chunk === 2) { controller.close(); return; }
+        now += advance;
+        controller.enqueue(bytes(chunk++ === 0 ? 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n' : 'data: [DONE]\n\n'));
+      } }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } });
+    }, { preconnect: fetch.preconnect }) };
+    const adapter = createOpenAIChatAdapter(row);
+    const send = (messages: string[]) => providerFetch(row, undefined, { httpOnly: true, prefixContext: { activeAttempt: attempt, outboundPrefixTranscript: transcript } })(
+      `${row.baseUrl}/chat/completions`, { method: "POST", body: JSON.stringify({ messages }) });
+    const parse = (response: Response) => collect(parseStreamWithProgress(response, adapter.parseStream.bind(adapter), { inactivityTimeoutMs: 5000, translatorBudget: budget }));
+    try {
+      await parse(await send(["first"]));
+      expect(settleOutboundPrefix(attempt)?.verdict).toBe("first");
+      advance = 0; // This assertion exercises ownership, not expiry.
+      const old = await send(["losing round"]), unread = await send(["not consumed"]);
+      await parse(old);
+      expect(settleOutboundPrefix(attempt)?.verdict).toBe("uncomparable");
+      await unread.body!.cancel();
+      await parse(await send(["first", "answer"]));
+      expect(settleOutboundPrefix(attempt)?.verdict).toBe("match");
+    } finally { clock.mockRestore(); }
+  });
   test("a permanently paused consumer is bounded separately and cancels upstream", async () => {
     let cancelled: unknown;
     const response = new Response(new ReadableStream<Uint8Array>({

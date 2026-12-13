@@ -1,3 +1,4 @@
+import { outboundPrefixResponses } from "../usage/outbound-prefix";
 /** A response-body guard owns one reader, never the request-wide abort controller. */
 export interface ResponseBodyInactivityGuard {
   response: Response;
@@ -27,6 +28,7 @@ export function guardResponseBodyInactivity(
   const source = response.body;
   if (!source) return { response, dispose: () => {} };
 
+  const observation = outboundPrefixResponses.get(response);
   const reader = source.getReader();
   const timeoutEnabled = Number.isFinite(timeoutMs) && timeoutMs > 0;
   const timeoutError = new ResponseBodyInactivityError(timeoutMs);
@@ -120,6 +122,7 @@ export function guardResponseBodyInactivity(
             continue;
           }
           emptyReads = 0;
+          observation?.progress?.();
           pause();
           controller.enqueue(value);
           return;
@@ -134,12 +137,10 @@ export function guardResponseBodyInactivity(
     },
   }, { highWaterMark: 0 });
 
+  const guarded = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+  if (observation) outboundPrefixResponses.set(guarded, observation);
   return {
-    response: new Response(body, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-    }),
+    response: guarded,
     dispose: () => {
       if (!settle()) return;
       try { output.close(); } catch { /* parser already settled */ }

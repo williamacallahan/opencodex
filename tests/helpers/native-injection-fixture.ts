@@ -1,3 +1,4 @@
+import { resolveResponsesApiAuth } from "../../src/server/auth-cors";
 import { afterEach, beforeEach, expect } from "bun:test";
 import type { ServerWebSocket } from "bun";
 import type { OcxConfig } from "../../src/types";
@@ -74,7 +75,8 @@ export function injectionClient(fields: Frame = {}, settings = injectionConfig()
   const sent: Frame[] = [];
   const headers = new Headers({ authorization: `Bearer ${credential}`, "thread-id": `injection-fixture-${++nextId}`, "openai-beta": "fixture_beta=v1" });
   new Headers(requestHeaders).forEach((value, name) => headers.set(name, value));
-  const ws = { readyState: 1, data: { headers } as WsData,
+  const admission = settings.apiKeys?.length ? resolveResponsesApiAuth(new Request("http://localhost/v1/responses", { headers }), settings) : undefined;
+  const ws = { readyState: 1, data: { headers, ...(admission ? { admission } : {}) } as WsData,
     send: (text: string) => { sent.push(JSON.parse(text)); return 1; }, close() { handler.close(ws, 1000, "fixture close"); },
   } as unknown as ServerWebSocket<WsData>;
   const send = (frame: Frame) => handler.message(ws, JSON.stringify(frame));

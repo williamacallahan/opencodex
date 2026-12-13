@@ -1,4 +1,4 @@
-import { bindOutboundPrefix, captureOutboundPrefix, upstreamPrefixTerminal, OutboundPrefixExchange, type OutboundPrefixContext } from "../../usage/outbound-prefix";
+import { outboundPrefixResponses, bindOutboundPrefix, captureOutboundPrefix, upstreamPrefixTerminal, OutboundPrefixExchange, type OutboundPrefixContext } from "../../usage/outbound-prefix";
 import type { NativeResponseControl } from "./native-response-control";
 import { BEFORE_DISPATCH_COMMIT, captureBeforeDispatchCommits, ownsDispatchReceipt, physicalAdmission, PHYSICAL_DISPATCH, PHYSICAL_DISPATCH_OBSERVATION, settlePhysicalDispatch, PROVIDER_HEADER_DEADLINE as HEADER_DEADLINE, type ProviderHeaderDeadline as HeaderDeadline } from "../../lib/provider-admission-wait";
 import { isCodexWsUpstreamResponse } from "./codex-ws-response-evidence";
@@ -53,6 +53,7 @@ import {
 
 export { withUpstreamHttpVersion };
 registerProviderResponseProvenance(physicalCredentialMasks);
+registerProviderResponseProvenance(outboundPrefixResponses);
 
 const egressWebsocketDowngradeWarned = new Set<string>();
 /** A provider name is configuration-controlled, so the notice set is bounded like any cache. */

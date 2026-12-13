@@ -1,4 +1,4 @@
-import { confirmedResponsesEvent } from "../usage/outbound-prefix";
+import { confirmedResponsesEvent, type PrefixObservation } from "../usage/outbound-prefix";
 import { rememberProxyIncomplete, carryProxyIncompleteContext } from "../lib/client-error-body";
 import type { TranslatorBudget } from "../lib/translator-budget";
 import type { ResponsesTerminalRepairPolicy } from "../providers/registry";
@@ -83,7 +83,7 @@ export function relayResponsesSseWithTerminalRepair(
   budget: TranslatorBudget,
   scheduler: ResponsesTerminalRepairScheduler = systemScheduler,
   proxyErrorContext: object = {},
-  onOriginCompleted?: () => void,
+  onOriginCompleted?: PrefixObservation,
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -237,6 +237,7 @@ export function relayResponsesSseWithTerminalRepair(
   const inspectPayload = (payload: string | null): "done" | "ordinary" => {
     if (payload === "[DONE]") return "done";
     if (!payload || realTerminalSeen) return "ordinary";
+    onOriginCompleted?.progress?.();
     let parsed: unknown;
     try {
       parsed = JSON.parse(payload);

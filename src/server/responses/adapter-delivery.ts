@@ -1,4 +1,4 @@
-import { upstreamPrefixTerminal } from "../../usage/outbound-prefix";
+import { outboundPrefixResponses, type PrefixObservation } from "../../usage/outbound-prefix";
 import { isProviderDone } from "../../adapters/base";
 import { proxyErrorPresentation, isProxyError, rememberProxyErrorMessage } from "../../lib/client-error-body";
 import { bindTerminalMask } from "../../bridge/internal";
@@ -67,8 +67,8 @@ export async function deliverAdapterResponse(
   const { logCtx, options, config } = requestContext;
   // An adapter reports the model that actually answered when the provider substituted one (Anthropic's
   // server-side refusal fallback); the bridge echoes the requested selector, so record it here.
-  const initialProof = upstreamPrefixTerminal(logCtx.activeAttempt);
-  const observeAdapterEvent = (event: AdapterEvent, confirm: (() => void) | undefined) => {
+  const initialProof = outboundPrefixResponses.get(adapterExchange.upstreamResponse);
+  const observeAdapterEvent = (event: AdapterEvent, confirm: PrefixObservation | undefined) => {
     if (confirm && isProviderDone(event)) confirm();
     options.onCompactionRecoveryAdapterEvent?.(event);
     if ((event.type === "done" || event.type === "incomplete") && event.servedModel) recordObservedServedModel(logCtx, event.servedModel);
@@ -104,7 +104,7 @@ export async function deliverAdapterResponse(
     thinkingSignatureRecovery.wrap(events, async function* () {
       const result = await refetchThinkingSignature();
       let response = "failed" in result ? result.failed : result;
-      const retryProof = upstreamPrefixTerminal(logCtx.activeAttempt);
+      const retryProof = outboundPrefixResponses.get(response);
       const replacementMask = responseCredentialMask(response);
       // A replacement can be an HTTP/auth/budget refusal; never feed its JSON body to an SSE parser.
       if (!response.ok) {

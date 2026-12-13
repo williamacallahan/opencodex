@@ -1718,12 +1718,12 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
             return;
           }
           emittedDone = true;
-          yield {
+          yield providerDone({
             type: "done",
             usage: usageFromAnthropic(pendingUsage),
             ...(pendingStopReason ? { stopReason: pendingStopReason } : {}),
             ...(servedModel ? { servedModel } : {}),
-          };
+          }, pendingStopReason === "end_turn" || pendingStopReason === "tool_use" || pendingStopReason === "stop_sequence");
         } else if (provider.anthropicEofTolerance === true) {
           // AgentRouter-style compatibility profile (#658): the upstream can close the stream
           // after valid content without terminal frames. Complete only when visible text was

@@ -1,3 +1,4 @@
+import type { ResponsesTerminalStatus } from "../bridge/sse";
 /**
  * Eager bounded single-reader SSE relay (#314 mitigation, WP2).
  *
@@ -33,6 +34,7 @@ import {
   failedTailFrame,
   refusalFailedTailFrame,
   upstreamErrorTailFrame,
+  terminalStatusFromSsePayload,
 } from "./relay";
 import {
   nextSseBlock,
@@ -60,6 +62,7 @@ export type EagerRelayHooks = {
    * rewritePayload when both are set.
    */
   rewriteBlocks?: SseBlockRewrite;
+  onDeliveredTerminal?: (status: ResponsesTerminalStatus) => void;
   /** Flush inspection at upstream end (createSseInspector.finish). */
   finishInspection: () => void;
   /** Drop inspector-owned frame/item state during producer teardown. */
@@ -152,6 +155,23 @@ export function relaySseEagerBounded(
   const rewriteDecoder = activeRewrite ? new TextDecoder() : null;
   const rewriteEncoder = activeRewrite ? new TextEncoder() : null;
   const rewriteBudget = opts?.rewriteBudget;
+  let outputTerminal: ResponsesTerminalStatus | undefined;
+  let delivered = false;
+  const inspectOutput = (block: string): void => {
+    if (delivered || outputTerminal) return;
+    // Most output blocks are text deltas. Parse candidates only; an escaped discriminator or
+    // a misleading string in a tool result is still decided by the parsed event type.
+    if (!/response\.(?:completed|failed|incomplete)|\\u|"error"/.test(block)) return;
+    const payload = sseDataPayload(block);
+    if (payload) outputTerminal = terminalStatusFromSsePayload(payload) ?? undefined;
+  };
+  const deliveredOutput = (fallback?: ResponsesTerminalStatus): void => {
+    const status = outputTerminal ?? (!activeRewrite ? terminalBoundary.terminalStatus() : undefined) ?? fallback;
+    if (!delivered && status) { delivered = true; hooks.onDeliveredTerminal?.(status); }
+  };
+  const deliveredFailure = (): void => {
+    if (!delivered) { delivered = true; hooks.onDeliveredTerminal?.("failed"); }
+  };
   let frameBuffer = "";
   let frameOffset = 0;
   let frameScanOffset = 0;
@@ -210,6 +230,7 @@ export function relaySseEagerBounded(
       const delimiter = match[0];
       consumedBytes += Buffer.byteLength(block, "utf8") + delimiter.length;
       for (const outBlock of activeRewrite!(block)) {
+        if (hooks.onDeliveredTerminal) inspectOutput(outBlock);
         out += outBlock + delimiter;
       }
       frameOffset = end;
@@ -240,6 +261,7 @@ export function relaySseEagerBounded(
     // Decoder-flushed bytes logically follow everything already decoded.
     let tail = (frameOffset > 0 ? frameBuffer.slice(frameOffset) : frameBuffer) + rewriteDecoder!.decode();
     const rewritten = activeRewrite(tail);
+    if (hooks.onDeliveredTerminal) for (const block of rewritten) inspectOutput(block);
     // Multiple emitted blocks must stay separately framed (#893 review);
     // join places the delimiter only between blocks, never after the last.
     tail = rewritten.join(tail.includes("\r\n") ? "\r\n\r\n" : "\n\n");
@@ -361,14 +383,14 @@ export function relaySseEagerBounded(
             if (safeTail && canDeliver()) {
               if (!hooks.sawTerminal()) syntheticKind = "failed";
               queuedBytes += safeTail.byteLength;
-              try { controllerRef?.enqueue(safeTail); } catch { /* client already torn down */ }
+              try { controllerRef?.enqueue(safeTail); deliveredFailure(); } catch { /* client already torn down */ }
               try { controllerRef?.close(); } catch { /* client already gone */ }
             }
             break;
           }
           if (clientTail.byteLength > 0 && !cancelled) {
             queuedBytes += clientTail.byteLength;
-            try { controllerRef?.enqueue(clientTail); } catch { /* client already gone */ }
+            try { controllerRef?.enqueue(clientTail); deliveredOutput(); } catch { /* client already gone */ }
           }
           if (terminalBoundary.terminalSeen()) {
             if (!terminalBoundary.doneSeen() && !cancelled) {
@@ -430,6 +452,7 @@ export function relaySseEagerBounded(
           queuedBytes += outbound.byteLength;
           try {
             controllerRef?.enqueue(outbound);
+            deliveredOutput();
           } catch {
             // Controller already torn down (client went away without cancel()).
             markClientGone();
@@ -490,7 +513,7 @@ export function relaySseEagerBounded(
       }
       if (clientTail.byteLength > 0 && canDeliver()) {
         queuedBytes += clientTail.byteLength;
-        try { controllerRef?.enqueue(clientTail); } catch { /* client already torn down */ }
+        try { controllerRef?.enqueue(clientTail); deliveredOutput(); } catch { /* client already torn down */ }
       }
       if (rewriteFailed && canDeliver()) {
         // Never bypass a client rewrite after it fails: boundedTail can contain
@@ -503,7 +526,7 @@ export function relaySseEagerBounded(
           if (!hooks.sawTerminal()) syntheticKind = "failed";
           deliveryFallbackSent = true;
           queuedBytes += safeTail.byteLength;
-          try { controllerRef?.enqueue(safeTail); } catch { /* client already torn down */ }
+          try { controllerRef?.enqueue(safeTail); deliveredFailure(); } catch { /* client already torn down */ }
           try { controllerRef?.close(); } catch { /* client already gone */ }
         }
       } else if (tailTerminal && canDeliver()) {
@@ -540,6 +563,10 @@ export function relaySseEagerBounded(
         frameBufferBytes = 0;
       }
       terminalBoundary.dispose();
+      if (canDeliver() && !delivered && (syntheticKind || deliveryFallbackSent)) {
+        outputTerminal = undefined; // No partial output from a failed rewrite was accepted.
+        delivered = true; hooks.onDeliveredTerminal?.(syntheticKind ?? "failed");
+      }
       if (syntheticKind && canDeliver()) {
         if (syntheticReason === undefined) hooks.onSynthetic(syntheticKind);
         else hooks.onSynthetic(syntheticKind, syntheticReason);
