@@ -43,6 +43,8 @@ describe("hybrid Messages public HTTP transport", () => {
   const EXPECTED_LOGS = [
     /^\[local-control\] socket path is too long; /,
     /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+    // Translated turns print their deferred prefix verdict once the client reads the terminal.
+    /^\[opencodex\] level=info event=prompt_cache\.prefix /,
     /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ /,
   ];
   afterEach(() => { expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn")], EXPECTED_LOGS)).toEqual([]); });
