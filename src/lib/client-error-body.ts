@@ -47,10 +47,24 @@ export const UNDECLARED_TOOL_CALL_MESSAGE = "routed provider emitted undeclared 
 /** Only producers of synthetic incomplete events register these process-local origins. */
 type ProxyIncompleteReason = "adapter_eof" | "upstream_stall_timeout" | "missing_terminal_event";
 const proxyIncompletes = new WeakMap<object, Set<string>>();
+/**
+ * Contexts whose response stream carries a terminal the PROXY wrote (a synthesized incomplete at a
+ * clean end, a failed tail after a read error), as opposed to one the provider sent. The frame is
+ * identical on the wire and must stay so; this process-local fact is the only distinction, read by a
+ * consumer that must not take a proxy-written terminal as evidence of what the provider did.
+ */
+const synthesizedTerminals = new WeakSet<object>();
+export function rememberProxySynthesizedTerminal(context: object | undefined): void {
+  if (context !== undefined) synthesizedTerminals.add(context);
+}
+export function hasProxySynthesizedTerminal(context: object | undefined): boolean {
+  return context !== undefined && synthesizedTerminals.has(context);
+}
 export function rememberProxyIncomplete(context: object, reason: ProxyIncompleteReason): void {
   let reasons = proxyIncompletes.get(context);
   if (!reasons) { reasons = new Set(); proxyIncompletes.set(context, reasons); }
   reasons.add(reason);
+  synthesizedTerminals.add(context);
 }
 export function hasProxyIncomplete(context: object | undefined, reason: unknown, message?: unknown): boolean {
   return message === undefined && context !== undefined && typeof reason === "string" && proxyIncompletes.get(context)?.has(reason) === true;

@@ -232,6 +232,7 @@ import { rebindPoolCreditPolicy } from "../../codex/pool-credit-policy";
 import { poolReserveWireBody } from "../../codex/pool-reserve";
 import { clientCancelledResponse } from "./core-errors";
 import { restartCutAnswer } from "../restart-cut-answer";
+import { hasProxySynthesizedTerminal } from "../../lib/client-error-body";
 
 import {
   codexAccountGatedCanonicalWireModel,
@@ -1874,7 +1875,7 @@ export async function handleResponsesCompact(
       if (terminal.status !== "completed" || !completed) {
         // An observed upstream terminal keeps its own answer. A synthetic one (a clean end with none, or a
         // read rejection such as the cut erroring a tracked body) is not proof of what the upstream sent.
-        const restartCut = terminal.origin !== "observed" ? routedRestartCut() : undefined;
+        const restartCut = terminal.origin !== "observed" || hasProxySynthesizedTerminal(logCtx) ? routedRestartCut() : undefined;
         if (restartCut) return restartCut;
         return formatErrorResponse(502, "upstream_error", `compaction turn did not complete (status: ${terminal.status})`);
       }

@@ -123,6 +123,8 @@ test("a failed terminal the stream carried keeps its own answer even when the le
   const lease = tryAdmitTurn()!;
   try {
     const { response, text } = await compact(lease);
+    // A cut recorded in the same turn as the terminal would abort the tracked body before compact read the
+    // frame (queued frames are discarded), so an observed terminal can only precede the cut.
     lease.cancel(new ServerShutdownError());
     expect(providerCalls).toBeGreaterThan(0);
     expect(response.status).not.toBe(429);
