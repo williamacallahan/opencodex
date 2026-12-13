@@ -26,9 +26,9 @@ import { directLocalHttpFetch } from "../../src/server/direct-local-http";
 import { requireManagementAuth, type ManagementAuthState } from "../../src/server/management-auth";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { serverAuthConfig } from "../helpers/server-auth-config";
-import { currentServerFixtureConfig, settleServerAuthFixture } from "../helpers/server-auth-fixture";
+import { currentServerFixtureConfig, teardownServerAuthFixture } from "../helpers/server-auth-fixture";
+import { QUOTA_TEARDOWN_HOOK_MS } from "../helpers/quota-settlement";
 
 const SECRET = "A".repeat(43);
 const ADMIN = "ocx-test-connected-stop-admin";
@@ -52,17 +52,19 @@ afterEach(async () => {
   server = undefined;
   await proxy?.stop(true);
   proxy = undefined;
-  if (codexHome) {
-    await settleServerAuthFixture(home, codexHome.path);
-    codexHome.restore();
-    codexHome = undefined;
-  }
-  if (oldHome === undefined) delete process.env.OPENCODEX_HOME;
-  else process.env.OPENCODEX_HOME = oldHome;
-  if (oldAdmin === undefined) delete process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
-  else process.env.OPENCODEX_ADMIN_AUTH_TOKEN = oldAdmin;
-  removeTreeWithRetry(home);
-});
+  await teardownServerAuthFixture({
+    configDir: home,
+    codexHome,
+    removeDirs: [home],
+    restore: () => {
+      codexHome = undefined;
+      if (oldHome === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = oldHome;
+      if (oldAdmin === undefined) delete process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
+      else process.env.OPENCODEX_ADMIN_AUTH_TOKEN = oldAdmin;
+    },
+  });
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 type FixtureOptions = {
   health?: "proxy" | "client" | "foreign";

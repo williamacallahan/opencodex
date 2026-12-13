@@ -172,3 +172,23 @@ test.each(["server-live", "server-live-existing-call", "server-search", "server-
   const hook = source.slice(source.lastIndexOf("beforeEach(", setup), setup);
   expect(hook).not.toMatch(/removeTreeWithRetry|mkdirSync|process\.env\.OPENCODEX_HOME =|globalThis\.fetch =/);
 });
+
+test("every caller of the shared auth teardown gives its hook the settlement budget, and none settles without restoring", () => {
+  const root = join(import.meta.dir, "..");
+  const offenders: string[] = [];
+  const callers: string[] = [];
+  for (const entry of new Bun.Glob("**/*.test.ts").scanSync({ cwd: root })) {
+    const source = readFileSync(join(root, entry), "utf8");
+    // The settle-only helper threw before the caller restored its globals; it no longer exists.
+    if (source.includes(`${"settle"}ServerAuthFixture`)) offenders.push(`${entry}: ${"settle"}ServerAuthFixture`);
+    if (source.includes(`${"teardown"}ServerAuthFixture(`)) {
+      callers.push(entry);
+      if (!/QUOTA_TEARDOWN_HOOK_MS|HOOK_BUDGET_MS/.test(source)) offenders.push(`${entry}: no explicit hook budget`);
+    }
+  }
+  expect(offenders).toEqual([]);
+  expect(callers).toEqual(expect.arrayContaining([
+    "codex-integration/active-registry-admission.test.ts", "server/local-aside-sync-capability.test.ts",
+    "server/server-auth-localhost-bind.test.ts", "service/connected-stop-capability-auth.test.ts",
+  ]));
+});

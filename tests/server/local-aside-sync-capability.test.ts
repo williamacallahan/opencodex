@@ -18,11 +18,11 @@ import { createLocalAttestationChallenge, LOCAL_ATTESTATION_CHALLENGE_HEADER, LO
 import { directLocalHttpFetch } from "../../src/server/direct-local-http";
 import { startServer } from "../../src/server";
 import { setIntegrationPathTestHooks } from "../../src/server/management/integration-routes";
-import { currentServerFixtureConfig, settleServerAuthFixture } from "../helpers/server-auth-fixture";
+import { currentServerFixtureConfig, teardownServerAuthFixture } from "../helpers/server-auth-fixture";
+import { QUOTA_TEARDOWN_HOOK_MS } from "../helpers/quota-settlement";
 import { serverAuthConfig } from "../helpers/server-auth-config";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const secret = "A".repeat(43);
 const previousHome = process.env.OPENCODEX_HOME;
@@ -56,16 +56,21 @@ afterEach(async () => {
   if (server) await server.stop(true);
   server = null;
   setIntegrationPathTestHooks(null);
-  await settleServerAuthFixture(home, codexHome?.path);
-  if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
-  else process.env.OPENCODEX_HOME = previousHome;
-  if (previousAdminToken === undefined) delete process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
-  else process.env.OPENCODEX_ADMIN_AUTH_TOKEN = previousAdminToken;
-  codexHome?.restore();
-  codexHome = null;
-  removeTreeWithRetry(home);
-  home = "";
-});
+  // The globals are restored whatever the settlement does; the homes go only once no quota writer can reach them.
+  await teardownServerAuthFixture({
+    configDir: home,
+    codexHome,
+    removeDirs: [home],
+    restore: () => {
+      if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = previousHome;
+      if (previousAdminToken === undefined) delete process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
+      else process.env.OPENCODEX_ADMIN_AUTH_TOKEN = previousAdminToken;
+      codexHome = null;
+      home = "";
+    },
+  });
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 function signedHeaders(options: { pid?: number; port?: number; expiresAt?: number } = {}): Headers {
   if (!server) throw new Error("listener is not running");

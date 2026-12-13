@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveConfig } from "../../src/config";
 import { startServer, waitForFailedStartRollback } from "../../src/server";
 import { stopServerListener } from "../../src/server/lifecycle";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { serverAuthConfig as config } from "../helpers/server-auth-config";
-import { currentServerFixtureConfig, settleServerAuthFixture } from "../helpers/server-auth-fixture";
+import { currentServerFixtureConfig, teardownServerAuthFixture } from "../helpers/server-auth-fixture";
+import { QUOTA_TEARDOWN_HOOK_MS } from "../helpers/quota-settlement";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
@@ -37,15 +37,19 @@ beforeEach(async () => {
 afterEach(async () => {
   if (server) await stopServerListener(server);
   server = null;
-  await settleServerAuthFixture(TEST_DIR, isolatedCodexHome?.path);
-  if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
-  else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
-  if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
-  else process.env.OPENCODEX_HOME = previousOpencodexHome;
-  isolatedCodexHome?.restore();
-  isolatedCodexHome = null;
-  if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-});
+  await teardownServerAuthFixture({
+    configDir: TEST_DIR,
+    codexHome: isolatedCodexHome,
+    removeDirs: [TEST_DIR],
+    restore: () => {
+      if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
+      else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
+      if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = previousOpencodexHome;
+      isolatedCodexHome = null;
+    },
+  });
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 describe("server local API auth", () => {
   test("fully-qualified localhost binds to the same IPv4 target generated for clients", async () => {

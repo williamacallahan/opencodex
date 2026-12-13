@@ -134,16 +134,12 @@ async function settleFixtureProducers(configDir: string, codexHome?: string): Pr
   return settlement;
 }
 
-/** Settle for a caller that removes nothing itself: a stalled or failed quota write fails the case at its deadline. */
-export async function settleServerAuthFixture(configDir: string, codexHome?: string): Promise<void> {
-  const settlement = await settleFixtureProducers(configDir, codexHome);
-  if (settlement.failure) throw settlement.failure;
-}
-
 /** The server-auth fixture's `afterEach` tail: see `teardownQuotaFixture`. */
 export function teardownServerAuthFixture(options: {
   configDir: string;
   codexHome?: IsolatedCodexHome | null;
+  /** A Codex home the caller owns as a plain path (no `IsolatedCodexHome`): its ACL work is joined, nothing else. */
+  codexHomePath?: string;
   removeDirs: readonly string[];
   restore: () => void;
 }): Promise<void> {
@@ -151,6 +147,6 @@ export function teardownServerAuthFixture(options: {
     removeDirs: options.removeDirs,
     codexHome: options.codexHome,
     restore: options.restore,
-    settle: () => settleFixtureProducers(options.configDir, options.codexHome?.path),
+    settle: () => settleFixtureProducers(options.configDir, options.codexHome?.path ?? options.codexHomePath),
   });
 }
