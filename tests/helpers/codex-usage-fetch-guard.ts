@@ -15,7 +15,7 @@
  */
 export const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 
-const LOOPBACK_HOSTNAMES: ReadonlySet<string> = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+const LOOPBACK_HOSTNAMES: ReadonlySet<string> = new Set(["127.0.0.1", "0.0.0.0", "localhost", "[::1]", "::1"]);
 const unexpectedExternalFetches: string[] = [];
 
 /** Not a 401 and no quota payload: nothing is published and no account is marked for reauthentication. */

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
@@ -9,9 +9,10 @@ import { AGENT_ASSERTION_HEADER, AGENT_ASSERTION_UNSUPPORTED_CODE } from "../../
 import { startServer } from "../../src/server";
 import type { OcxConfig } from "../../src/types";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
-import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
+import type { IsolatedCodexHome } from "../helpers/isolated-codex-home";
+import { guardExternalFetch, takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
+import { QUOTA_TEARDOWN_HOOK_MS, installFixtureHome, teardownQuotaFixture } from "../helpers/quota-settlement";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { SERVER_BUDGET_MS } from "../helpers/test-budget";
 
 // Every case starts a real server; on Windows its config-dir ACL work alone can exceed 5 s.
@@ -53,7 +54,9 @@ function filesUnder(root: string): string[] {
 }
 
 describe("Codex runtime agent assertion routes", () => {
-  const originalFetch = globalThis.fetch;
+  const realFetch = globalThis.fetch;
+  // A pooled account makes startup priming ask `wham/usage`: the guard answers it locally and refuses every other external host.
+  const originalFetch = guardExternalFetch(realFetch);
   let testDir = "";
   let previousHome: string | undefined;
   let isolatedCodexHome: IsolatedCodexHome | null = null;
@@ -63,9 +66,7 @@ describe("Codex runtime agent assertion routes", () => {
 
   beforeEach(() => {
     previousHome = process.env.OPENCODEX_HOME;
-    isolatedCodexHome = installIsolatedCodexHome("ocx-agent-assertion-codex-");
-    testDir = mkdtempSync(join(tmpdir(), "ocx-agent-assertion-"));
-    process.env.OPENCODEX_HOME = testDir;
+    isolatedCodexHome = installFixtureHome(testDir = join(tmpdir(), `ocx-aa-${crypto.randomUUID().slice(0, 6)}`), "ocx-agent-assertion-codex-");
     seen = [];
     upstream = Bun.serve({
       port: 0,
@@ -93,12 +94,19 @@ describe("Codex runtime agent assertion routes", () => {
     if (server) await server.stop(true);
     server = undefined;
     upstream?.stop(true);
-    globalThis.fetch = originalFetch;
-    process.env.OPENCODEX_HOME = previousHome;
-    isolatedCodexHome?.restore();
-    isolatedCodexHome = null;
-    if (testDir) await removeTreeWithRetry(testDir);
-  });
+    // The startup prime and its debounced write are joined while this case's fetch and home are still installed.
+    await teardownQuotaFixture({
+      removeDirs: testDir ? [testDir] : [],
+      codexHome: isolatedCodexHome,
+      restore: () => {
+        globalThis.fetch = realFetch;
+        if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+        else process.env.OPENCODEX_HOME = previousHome;
+        isolatedCodexHome = null;
+      },
+    });
+    expect(takeUnexpectedExternalFetches()).toEqual([]);
+  }, QUOTA_TEARDOWN_HOOK_MS);
 
   function start(config: Partial<OcxConfig>): URL {
     saveConfig({ port: 0, ...config } as OcxConfig);
