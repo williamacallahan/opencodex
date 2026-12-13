@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as authContext from "../../src/codex/auth-context";
+import { CodexInstallationIdUnavailableError } from "../../src/codex/installation-id";
 import { createHash } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -549,5 +550,47 @@ describe("native compact answers a recorded restart cut by the turn's receipt", 
       const { response, body } = await compact({ lease });
       expectPostSendRefusal(response, body);
     } finally { lease.release(); }
+  });
+
+  test("a cut while the forced refresh fails transiently is the restart, not a retryable 503", async () => {
+    const lease = tryAdmitTurn()!;
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const error = spyOn(console, "error").mockImplementation(() => {});
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "https://auth.openai.com/oauth/token") {
+        lease.cancel(new ServerShutdownError());
+        return new Response("temporarily unavailable", { status: 503 });
+      }
+      sends.push(new Headers(init?.headers).get("authorization"));
+      return new Response("unauthorized", { status: 401 });
+    }) as typeof fetch;
+    try {
+      const { response, body } = await compact({ lease });
+      expect(sends).toHaveLength(1);
+      expectPostSendRefusal(response, body);
+      expect(response.headers.has("retry-after")).toBe(false);
+    } finally { warn.mockRestore(); error.mockRestore(); lease.release(); }
+  });
+
+  test.each([
+    ["quota", [() => Response.json({ error: { type: "usage_limit_reached", message: "limit" } }, { status: 429 })]],
+    ["transient", [overloaded(), overloaded(), overloaded()]],
+  ] as const)("a cut while the %s alternate selection fails is the restart, not the selection failure", async (_name, answers) => {
+    const lease = tryAdmitTurn()!;
+    upstream(...answers);
+    const original = authContext.resolveCodexAuthContext;
+    let calls = 0;
+    const select = spyOn(authContext, "resolveCodexAuthContext").mockImplementation(async (...args) => {
+      calls += 1;
+      if (calls === 1) return original(...args);
+      lease.cancel(new ServerShutdownError());
+      throw new CodexInstallationIdUnavailableError();
+    });
+    try {
+      const { response, body } = await compact({ lease });
+      expect(calls).toBeGreaterThan(1);
+      expectPostSendRefusal(response, body);
+      expect(body).not.toContain("server_busy");
+    } finally { select.mockRestore(); lease.release(); }
   });
 });

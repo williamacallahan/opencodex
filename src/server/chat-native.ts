@@ -770,14 +770,22 @@ export async function runNativeChatAttempt(
   dispatchMask = responseCredentialMask(response, activeRequest.headers);
   if (!response.ok) {
     let bodyText = "";
+    let readCut = false;
     try {
       const body = await readBoundedResponseBody(response, {
         signal: upstream.signal,
         maxBytes: MAX_NATIVE_CHAT_ERROR_BYTES,
       });
       if (body.displaySafe) bodyText = body.text;
-    } catch { /* status-only fallback */ }
+    } catch { readCut = true; /* status-only fallback, unless the restart cut the read */ }
     cleanupAbort();
+    // A restart that cut the body read is not the upstream's status: answer by the receipt. An error
+    // body read in full before the cut keeps its own answer.
+    if (readCut && !req.signal.aborted && upstream.signal.reason instanceof ServerShutdownError) {
+      upstream.abort();
+      finishLog(503, "Proxy shutdown interrupted this request");
+      return turnCutResponse(upstream.signal.reason, dispatchReceiptOf(turnLease));
+    }
     if (req.signal.aborted) {
       upstream.abort();
       return failLocal(499, "Client cancelled request", "client_cancelled");

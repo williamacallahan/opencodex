@@ -1389,10 +1389,10 @@ export async function handleResponsesCompact(
               credentialGeneration: poolReplay.quarantineGeneration ?? poolAuthCtx.generation,
             });
           }
-          return replay.response;
+          return recordedCut() ?? replay.response;
         }
         recordCompactPoolOutcome(outcomeCtx, replay.response.status === 401 ? 401 : "connect_neutral");
-        return replay.response;
+        return recordedCut() ?? replay.response;
       }
       authCtx = replay.authCtx;
       outcomeCtx = replay.authCtx;
@@ -1534,7 +1534,7 @@ export async function handleResponsesCompact(
         }
         await upstream.body?.cancel().catch(() => undefined);
         notePendingUpstreamResponseHeaders(logCtx, undefined);
-        return alternate.failure;
+        return recordedCut() ?? alternate.failure;
       }
       // Resolution can await a credential refresh, so the client may have gone away
       // while we were choosing B. Re-check before spending anything: recording A,
@@ -1648,7 +1648,7 @@ export async function handleResponsesCompact(
         recordCompactPoolOutcome(authCtx, firstStatus, { retryAfter: firstRetryAfter, resetAt: firstResetAt });
         await upstream.body?.cancel().catch(() => undefined);
         notePendingUpstreamResponseHeaders(logCtx, undefined);
-        return alternate.failure;
+        return recordedCut() ?? alternate.failure;
       }
       if (alternate && recordedCut()) {
         releaseCodexAuthContextProbeLease(alternate.authCtx);

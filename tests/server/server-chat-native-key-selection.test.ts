@@ -370,3 +370,50 @@ test("a restart cut after Chat headers and partial JSON arrive answers the post-
     expect(result.text).toContain("upstream_reset_replay_refused");
   } finally { warn.mockRestore(); info.mockRestore(); lease.release(); await pending.catch(() => undefined); }
 });
+
+test("a restart cut while a Chat 503 body is still pending answers the post-send refusal, and a fully read error keeps its answer", async () => {
+  const config = fixture();
+  const provider = config.providers[NAME]!;
+  delete provider.apiKeyPool; delete provider.requestPacing;
+  saveConfig(config);
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  const info = spyOn(console, "info").mockImplementation(() => {});
+  const run = async (hold: boolean) => {
+    seen.length = 0;
+    globalThis.fetch = (async (input, init) => {
+      seen.push({ key: null, url: String(input), body: JSON.parse(String(init?.body)) });
+      const signal = init?.signal as AbortSignal;
+      const payload = new TextEncoder().encode('{"error":{"message":"fixture overload","type":"server_error"}}');
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (!hold) { controller.enqueue(payload); controller.close(); return; }
+          controller.enqueue(payload.slice(0, 10));
+          signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+        },
+      }), { status: 503, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    const lease = tryAdmitTurn()!;
+    const req = new Request("http://localhost/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: `${NAME}/test`, messages: [{ role: "user", content: "fixture question" }], stream: false }) });
+    const pending = handleChatCompletions(req, config, { model: "", provider: "" }, { requestId: "fixture-chat-503-cut", start: Date.now(), turnAdmissionLease: lease })
+      .then(async response => ({ response, text: await response.text() }));
+    void pending.catch(() => {});
+    try {
+      if (hold) {
+        while (seen.length === 0) await Bun.sleep(5);
+        await Bun.sleep(50);
+        lease.cancel(new ServerShutdownError());
+      }
+      return await Promise.race([pending, Bun.sleep(2_000).then(() => { throw new Error("the 503 body read outlived the cut"); })]);
+    } finally { if (!hold) lease.cancel(new ServerShutdownError()); lease.release(); await pending.catch(() => undefined); }
+  };
+  try {
+    const held = await run(true);
+    expect(held.response.status).toBe(429);
+    expect(held.response.headers.get("x-should-retry")).toBe("false");
+    expect(held.text).toContain("upstream_reset_replay_refused");
+    const read = await run(false);
+    expect(read.response.status).toBe(503);
+    expect(read.text).toContain("server_is_overloaded");
+  } finally { warn.mockRestore(); info.mockRestore(); }
+});
