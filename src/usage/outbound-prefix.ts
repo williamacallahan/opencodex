@@ -9,7 +9,7 @@ export interface OutboundPrefixContext { activeAttempt?: { adapter: string }; ou
 interface Prior { shape: string; items: number; digest: string; truncated: boolean }
 interface Fingerprint extends Prior { checkpoints: ReadonlyMap<number, string> }
 interface Generation { retired?: boolean; live: number; confirmed: number; prior?: Prior; possible: Map<number, number> }
-interface Receipt { transcript?: string; generation?: Generation; sequence: number; fingerprint?: Fingerprint; released?: boolean; truncated?: boolean; inspectedItems?: number; expires?: number; idleUntil?: number; client?: OutboundPrefixDelivery; onRelease?: () => void; upstreamCompleted?: boolean; detach?: () => void }
+interface Receipt { transcript?: string; generation?: Generation; sequence: number; fingerprint?: Fingerprint; released?: boolean; truncated?: boolean; inspectedItems?: number; expires?: number; idleBucket?: number; client?: OutboundPrefixDelivery; onRelease?: () => void; upstreamCompleted?: boolean; detach?: () => void }
 export type OrderedField = "input" | "messages" | "contents" | "request.contents";
 
 /** Use the actual adapter recorded at dispatch, not a field that happens to exist in an envelope. */
@@ -40,9 +40,6 @@ const history = new Map<string, Generation>();
 // Pending sends may replace only pending reservations; they do not touch committed recency.
 const active = new Map<string, Generation>();
 const leases = new Map<number, Receipt>(); // insertion order is deadline order (monotonic clock, fixed lifetime)
-// Admission/physical activity and downstream demand have independent deadlines. Each queue is
-// ordered by its own clock; refreshing the inspector must not move an idle client to the back.
-const idleClients = new Map<number, Receipt>();
 const deliveryByAttempt = new WeakMap<object, OutboundPrefixDelivery>();
 const pending = new WeakMap<object, Receipt>();
 export type PrefixObservation = (() => void) & { progress?: () => void; veto?: () => void };
@@ -51,14 +48,7 @@ export const outboundPrefixResponses = new WeakMap<Response, PrefixObservation>(
 const deadline = (now: number) => Math.ceil(now / 1000) * 1000 + RESERVATION_MS;
 
 function expired(receipt: Receipt, now: number): boolean {
-  return receipt.expires !== undefined && (now >= receipt.expires
-    || (receipt.idleUntil !== undefined && now >= receipt.idleUntil && !receipt.client?.reader?.pending));
-}
-function noteClientActivity(sent: Receipt, now: number): void {
-  const until = deadline(now);
-  if (sent.idleUntil === until) return;
-  sent.idleUntil = until;
-  idleClients.delete(sent.sequence); idleClients.set(sent.sequence, sent);
+  return receipt.expires !== undefined && (now >= receipt.expires || receipt.client?.idle(now) === true);
 }
 function observation(receipt: Receipt): PrefixObservation {
   return Object.assign(() => { receipt.upstreamCompleted = true; }, { veto: () => releaseOutboundPrefix(receipt), progress: () => {
@@ -71,19 +61,44 @@ function observation(receipt: Receipt): PrefixObservation {
     leases.delete(receipt.sequence); leases.set(receipt.sequence, receipt);
   } });
 }
-let expiry: ReturnType<typeof setTimeout> | undefined;
+// A continuation can inherit a deadline earlier than the last insertion. Index by deadline,
+// not insertion order. At most MAX_PENDING members; empty seconds hold nothing.
+const idleBuckets = new Map<number, Set<Receipt>>();
+let nextIdle = Infinity;
+function unindexIdle(sent: Receipt): void {
+  if (sent.idleBucket === undefined) return;
+  const bucket = idleBuckets.get(sent.idleBucket);
+  if (bucket?.delete(sent) && !bucket.size) idleBuckets.delete(sent.idleBucket);
+  sent.idleBucket = undefined;
+  if (!idleBuckets.size) nextIdle = Infinity;
+}
+function indexIdle(sent: Receipt, due: number, now: number): void {
+  if (sent.idleBucket === due || sent.released || due <= now) return;
+  unindexIdle(sent);
+  const bucket = idleBuckets.get(due) ?? new Set<Receipt>();
+  bucket.add(sent); idleBuckets.set(due, bucket); sent.idleBucket = due;
+  if (due < nextIdle) { nextIdle = due; scheduleExpiry(now); }
+}
+let expiry: ReturnType<typeof setTimeout> | undefined, armedUntil = Infinity;
 function expire(now: number): void {
   for (const receipt of leases.values()) { if (receipt.expires! > now) break; releaseOutboundPrefix(receipt); }
-  for (const receipt of idleClients.values()) {
-    if (receipt.idleUntil! > now) break;
-    if (receipt.client?.reader?.pending) idleClients.delete(receipt.sequence);
-    else releaseOutboundPrefix(receipt);
+  if (now < nextIdle) return;
+  nextIdle = Infinity;
+  for (const [due, bucket] of idleBuckets) {
+    if (due > now) { nextIdle = Math.min(nextIdle, due); continue; }
+    idleBuckets.delete(due);
+    for (const sent of bucket) {
+      sent.idleBucket = undefined;
+      if (expired(sent, now)) releaseOutboundPrefix(sent); // An outstanding read rearms on progress.
+    }
   }
 }
 function scheduleExpiry(now: number): void {
   const next = leases.values().next().value;
-  if (expiry || !next) return;
-  const due = Math.min(next.expires!, idleClients.values().next().value?.idleUntil ?? Infinity);
+  if (!next) return;
+  const due = Math.min(next.expires!, nextIdle);
+  if (expiry && armedUntil <= due) return;
+  clearTimeout(expiry); armedUntil = due;
   expiry = setTimeout(() => { expiry = undefined; const at = performance.now(); expire(at); scheduleExpiry(at); }, Math.max(1, Math.ceil(due - now)));
   expiry.unref();
 }
@@ -223,7 +238,7 @@ export function captureOutboundPrefix(transcript: string | undefined, body: Body
 export function releaseOutboundPrefix(receipt: Receipt): void {
   if (receipt.released) return;
   receipt.released = true;
-  leases.delete(receipt.sequence); idleClients.delete(receipt.sequence); receipt.client = undefined;
+  leases.delete(receipt.sequence); unindexIdle(receipt); receipt.client = undefined;
   const generation = receipt.generation;
   if (generation) {
     generation.possible.delete(receipt.sequence);
@@ -290,37 +305,55 @@ export class OutboundPrefixDelivery {
   private delivered?: boolean;
   private waiting?: (completed: boolean) => void;
 
+  #idleUntil?: number;
+  #encoding?: EncodedPrefixBody;
+
+  idle(now: number): boolean {
+    return this.#idleUntil !== undefined && now >= this.#idleUntil && !this.reader?.pending;
+  }
+
+  // Dispatch starts the physical clock. Only the final transport, when it exposes its body,
+  // starts the client clock. Moving a receipt or choosing another physical leg resets neither.
+  publish(): void {
+    const now = performance.now();
+    this.#idleUntil ??= deadline(now);
+    this.syncIdle(now);
+  }
+
+  private syncIdle(now: number): void {
+    const sent = this.#receipt;
+    if (!sent || sent.released) return;
+    if (expired(sent, now)) releaseOutboundPrefix(sent);
+    else if (this.#idleUntil !== undefined) indexIdle(sent, this.#idleUntil, now);
+  }
+
   watch(sent: Receipt): void {
     if (!sent.generation || sent.released) return;
-    const now = performance.now();
-    if (expired(sent, now)) { releaseOutboundPrefix(sent); return; }
     this.#receipt = sent; sent.client = this;
-    if (sent.idleUntil === undefined) noteClientActivity(sent, now);
+    this.syncIdle(performance.now());
   }
 
   takeReader(attempt?: object): PrefixBodyReader {
     const owner: PrefixBodyReader = {
       pending: false,
       begin: () => {
-        if (this.reader !== owner) return; // A preflight read is not downstream demand.
-        const sent = this.#receipt;
-        if (sent && !sent.released && expired(sent, performance.now())) releaseOutboundPrefix(sent);
+        if (this.reader !== owner || this.#idleUntil === undefined) return;
+        const now = performance.now();
+        if (this.idle(now)) this.finish(false); // Also fences the interval between physical sends.
+        if (this.#receipt && expired(this.#receipt, now)) releaseOutboundPrefix(this.#receipt);
         owner.pending = true;
       },
       end: consumed => {
         owner.pending = false;
-        const sent = this.#receipt;
-        if (this.reader !== owner || !sent || sent.released) return;
+        if (this.reader !== owner || this.#idleUntil === undefined) return;
         const now = performance.now();
-        // The read was outstanding until this point. Consuming bytes refreshes only client
-        // activity; even a real client read cannot extend the physical deadline.
-        if (consumed && sent.expires! > now) noteClientActivity(sent, now);
-        if (expired(sent, now)) releaseOutboundPrefix(sent);
+        if (consumed) this.#idleUntil = deadline(now);
+        this.syncIdle(now);
       },
       finish: completed => {
         if (owner.completed !== undefined) return;
         owner.completed = completed;
-        if (!completed || this.reader === owner) this.finish(completed);
+        if (!completed || (this.reader === owner && this.#idleUntil !== undefined)) this.finish(completed);
       },
     };
     this.reader = owner;
@@ -329,6 +362,16 @@ export class OutboundPrefixDelivery {
       const sent = pending.get(attempt); if (sent) this.watch(sent);
     }
     return owner;
+  }
+
+  encode(materialized: boolean, attempt?: object): EncodedPrefixBody {
+    return this.#encoding = new EncodedPrefixBody(this.takeReader(attempt), materialized);
+  }
+
+  publishEncoding(ok: boolean): EncodedPrefixBody | undefined {
+    if (!ok) this.finish(false);
+    else if (this.#encoding) this.publish();
+    return this.#encoding;
   }
 
   finish(completed: boolean): void {
@@ -344,11 +387,25 @@ export class OutboundPrefixDelivery {
     }
     // The winning receipt still belongs to the bounded lease table. Abort, expiry, or eviction
     // releases this wait even if nobody ever reads or cancels the client stream.
+    this.watch(sent);
+    if (sent.released) return settleReceipt(sent, false);
     return new Promise(resolve => {
       this.waiting = completed => { sent.onRelease = undefined; resolve(settleReceipt(sent, completed)); };
       sent.onRelease = () => this.finish(false);
     });
   }
+}
+
+/** The encoder identifies the successful final frame; the outer response reader acknowledges it.
+ * Buffered projections publish atomically and use EOF instead. No frame is copied or reparsed. */
+export class EncodedPrefixBody {
+  static forStream(context: OutboundPrefixContext & { outboundPrefixDelivery?: OutboundPrefixDelivery }, materialized: boolean) {
+    if (!context.outboundPrefixTranscript) return undefined;
+    const delivery = context.outboundPrefixDelivery ??= new OutboundPrefixDelivery();
+    return delivery.encode(materialized, context.activeAttempt);
+  }
+  readonly terminal = new WeakSet<Uint8Array>();
+  constructor(readonly reader: PrefixBodyReader, readonly materialized: boolean) {}
 }
 
 export function settleOutboundPrefix(attempt: object): OutboundPrefixResult | undefined;

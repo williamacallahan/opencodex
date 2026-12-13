@@ -1,3 +1,4 @@
+import { EncodedPrefixBody } from "../usage/outbound-prefix";
 import { projectLocalModelRefusalLog } from "./request-log-failure-detail";
 import { NativeHarnessRefusal, nativeHarnessOnly, VIBE_PROVIDER_ID } from "../lib/native-harness";
 import { AmbiguousModelIdError } from "../providers/slug-codec";
@@ -57,6 +58,7 @@ import { stripOneMillionMarker } from "../claude/context-windows";
 import { captureAdmissionPolicy } from "./capture-admission-policy";
 import type { CapturedAdmissionPolicy } from "../types/admission-policy";
 import { captureClaudeInbound } from "../claude/inbound-debug";
+import { isRec, type Rec } from "../claude/inbound-records";
 import { declaredAnthropicServerTools, replayedAnthropicServerBlocks, systemCachePrefix } from "../claude/inbound-content-options";
 import { claudeCodeForIngress } from "../claude/intercept/model-bindings";
 import { classifyInterceptClient } from "../claude/intercept/client-class";
@@ -158,7 +160,6 @@ import {
   type ParsedFastRowId,
 } from "./fast-row";
 
-type Rec = Record<string, unknown>;
 
 /** Which listener a Claude Messages request arrived on. Only the intercept ingress honours bindings. */
 export interface ClaudeIngressOptions {
@@ -202,10 +203,6 @@ function decodeNativeClaudePickerAlias(raw: string, cc?: OcxConfig["claudeCode"]
   if (!decoded.startsWith("claude-")) return raw;
   // A picker value saved before the ocx-claude spelling keeps the native passthrough too.
   return claudeCodeNativeAlias(decoded) === raw || legacyAliasForNative(decoded) === raw ? decoded : raw;
-}
-
-function isRec(v: unknown): v is Rec {
-  return !!v && typeof v === "object" && !Array.isArray(v);
 }
 
 function desktopMappingUnavailableResponse(error: DesktopModelMappingUnavailableError): Response {
@@ -635,10 +632,11 @@ export async function handleClaudeMessages(
   const sizes = TurnStringSizes.open(translatorBudget);
   try {
     const response = await handleClaudeMessagesWithBudget(req, config, logCtx, translatorBudget, sizes, logIds, requestPolicy, ingress);
-    const finalized = carryProxyError(response, finalizeTranslatorBudgetResponse(response, translatorBudget, req.signal));
+    const finalized = carryProxyError(response, finalizeTranslatorBudgetResponse(response, translatorBudget, req.signal, logCtx.outboundPrefixDelivery?.publishEncoding(response.ok)));
     const evidence = comboFailureEvidence(response);
     return normalizeMessagesProxyRefusal(req, evidence === undefined ? finalized : attachComboFailureEvidence(finalized, evidence));
   } catch (error) {
+    logCtx.outboundPrefixDelivery?.finish(false);
     translatorBudget.dispose();
     throw error;
   } finally {
@@ -1693,7 +1691,7 @@ async function handleClaudeMessagesWithBudget(
   if (contentType.includes("text/event-stream") && response.body) {
     const failureVerdictSink: MessagesFailureVerdictSink = {};
     const anthropicSse = responsesSseToAnthropicSse(response.body, clientFacingModelText(clientModelLabel), {
-      translatorBudget,
+      translatorBudget, encoding: EncodedPrefixBody.forStream(logCtx, !stream),
       nativeReasoningSelector,
       nativeReasoningTagFor: blob => nativeReasoningTag(nativeReasoningMint.owner, blob),
       failureVerdictSink: stream ? undefined : failureVerdictSink, proxyErrorContext: logCtx,
@@ -1800,7 +1798,8 @@ async function handleClaudeMessagesWithBudget(
       headers: { "Content-Type": "application/json", "Retry-After": "2" },
     });
   }
-  if (isRec(json) && json.status === "completed") rememberCacheGroup();
+  if (status === "completed") { rememberCacheGroup(); logCtx.outboundPrefixDelivery?.encode(true); }
+  else logCtx.outboundPrefixDelivery?.finish(false);
   if (!stream) {
     return new Response(JSON.stringify(message), { status: 200, headers: { "Content-Type": "application/json" } });
   }

@@ -1,3 +1,5 @@
+import { captureConsole } from "../helpers/captured-console";
+import { resolveResponsesApiAuth } from "../../src/server/auth-cors";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { ServerWebSocket } from "bun";
 import { clearComboSelectionState, clearComboTargetCooldowns } from "../../src/combos";
@@ -9,7 +11,7 @@ import { runOptionalShutdownHooks } from "../../src/lib/optional-shutdown-hooks"
 import { clearKeyCooldowns } from "../../src/providers/key-failover";
 import { createWebsocketHandler } from "../../src/server/index/websocket-handler";
 import type { ServeOptionsContext } from "../../src/server/index/serve-options";
-import { clearRequestLogsForTests } from "../../src/server/request-log";
+import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
 import { setRelayPlatformForTests } from "../../src/server/responses/passthrough-delivery";
 import type { WsData } from "../../src/server/ws-bridge";
 import type { OcxConfig } from "../../src/types";
@@ -142,6 +144,31 @@ function fillBusyAndReserve(): AdmissionReservation<ServerWebSocket<WsData>> | n
 const hostedCall = { type: "custom_tool_call", id: "ctc_search", call_id: "xs_call-1",
   name: "x_keyword_search", input: "{}", status: "completed" };
 const clientTool = { type: "function", name: "x_keyword_search", parameters: { type: "object", properties: {} } };
+
+test("a raw completion behind an untyped SSE event is accounted but never credited as sent on the WebSocket", async () => {
+  const settings = config("https://provider.example/v1");
+  settings.hostname = "0.0.0.0";
+  settings.apiKeys = [{ id: "tracked", name: "tracked", key: "fixture-tracked", createdAt: "2026-01-01" }];
+  settings.combos = { tracked: { targets: [{ provider: "fixture", model: "grok-4.6" }] } };
+  const target = client(settings), headers = new Headers({ authorization: "Bearer fixture-tracked" });
+  target.ws.data.admission = resolveResponsesApiAuth(new Request("http://localhost/v1/responses", { headers }), settings)!;
+  const log = captureConsole(["info"]);
+  let invalid = true;
+  upstream = () => new Response((invalid ? "data: {}\n\n" : "") + 'data: {"type":"response.completed","response":{"id":"r","status":"completed","output":[],"usage":{"input_tokens":89,"output_tokens":13}}}\n\n', { headers: { "content-type": "text/event-stream" } });
+  try {
+    const fields = { model: "combo/tracked", input: "same input" };
+    target.handler.message(target.ws, JSON.stringify({ ...fields, type: "response.create" }));
+    await until(() => target.sent.some(frame => frame.type === "error") && !target.ws.data.cancel);
+    expect(target.sent.some(frame => frame.type === "response.completed")).toBe(false);
+    expect(getRequestLogEntries().at(-1)).toMatchObject({ status: 200, terminalStatus: "completed", usage: { inputTokens: 89, outputTokens: 13 } });
+    expect(log.lines("info").filter(line => line.includes("event=prompt_cache.outcome")).at(-1)).toContain("outbound_prefix=uncomparable");
+    invalid = false;
+    for (const verdict of ["first", "match"]) {
+      await turn(target, fields);
+      expect(log.lines("info").filter(line => line.includes("event=prompt_cache.outcome")).at(-1)).toContain(`outbound_prefix=${verdict}`);
+    }
+  } finally { log.restore(); }
+});
 
 test.each([false, true])("completed xAI hosted search is reclaimable; route-injected declaration=%s", async injected => {
   const target = client(config(injected ? "https://cli-chat-proxy.grok.com/v1" : "https://api.x.ai/v1", injected));

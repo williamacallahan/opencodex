@@ -1,3 +1,4 @@
+import type { EncodedPrefixBody } from "../usage/outbound-prefix";
 import { carryReplayRefusal, isNonReplayableResponse, markResponseNonReplayable } from "./upstream-retry";
 
 export const TRANSLATOR_MAX_CALL_ARGUMENT_BYTES = 2 * 1024 * 1024;
@@ -394,8 +395,10 @@ export function resetTranslatorAggregateForTests(): void {
   aggregateOverflows = 0;
 }
 
-export function finalizeTranslatorBudgetResponse(response: Response, budget: TranslatorBudget, signal?: AbortSignal, demandDriven = false): Response {
+export function finalizeTranslatorBudgetResponse(response: Response, budget: TranslatorBudget, signal?: AbortSignal, demandDriven: boolean | EncodedPrefixBody = false): Response {
+  const encoding = typeof demandDriven === "object" ? demandDriven : undefined;
   if (!response.body) {
+    encoding?.reader.finish(false);
     budget.dispose();
     return response;
   }
@@ -403,6 +406,7 @@ export function finalizeTranslatorBudgetResponse(response: Response, budget: Tra
   let finalized = false;
   const finalize = () => {
     if (finalized) return;
+    encoding?.reader.finish(false);
     finalized = true;
     signal?.removeEventListener("abort", finalize);
     budget.dispose();
@@ -411,16 +415,24 @@ export function finalizeTranslatorBudgetResponse(response: Response, budget: Tra
   // accounting here, including when no consumer ever pulls or cancels this body.
   const body = new ReadableStream<Uint8Array>({
     async pull(controller) {
+      let consumed = false;
+      encoding?.reader.begin();
       try {
         const result = await reader.read();
         if (result.done) {
+          if (!finalized && encoding?.materialized) encoding.reader.finish(true);
           finalize();
           controller.close();
-        } else controller.enqueue(result.value);
+        } else {
+          controller.enqueue(result.value);
+          if (encoding && !finalized) {
+            consumed = result.value.byteLength > 0;
+            if (encoding.terminal.has(result.value)) encoding.reader.finish(true);
+          }
+        }
       } catch (error) {
-        finalize();
-        controller.error(error);
-      }
+        finalize(); controller.error(error);
+      } finally { encoding?.reader.end(consumed); }
     },
     async cancel(reason) {
       finalize();

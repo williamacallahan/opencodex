@@ -1,3 +1,4 @@
+import type { EncodedPrefixBody } from "../usage/outbound-prefix";
 import type { UpstreamConditionEvidence } from "../lib/upstream-condition";
 import { ownedAnthropicErrorPayload, messagesOverflowPresentation } from "../lib/messages-error-body";
 import { proxyMessagePresentation, markProxyError, hasProxyErrorMessage, hasProxyIncomplete } from "../lib/client-error-body";
@@ -492,6 +493,7 @@ export function responsesSseToAnthropicSse(
   opts: {
     pingIntervalMs?: number;
     failureVerdictSink?: MessagesFailureVerdictSink;
+    encoding?: EncodedPrefixBody;
     proxyErrorContext?: object;
     translatorBudget: TranslatorBudget;
     /**
@@ -507,7 +509,7 @@ export function responsesSseToAnthropicSse(
   const pingIntervalMs = opts?.pingIntervalMs ?? 20_000;
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
-  let reader: ReadableStreamDefaultReader<Uint8Array>;
+  let sourceReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let started = false;
   let terminated = false;
   // Starting termination can still throw while closing a block or emitting its
@@ -558,8 +560,8 @@ export function responsesSseToAnthropicSse(
 
   return new ReadableStream<Uint8Array>({
     start(controller) {
-      const emit = (name: string, data: Rec, admissionData: Rec = data): boolean => {
-        if (cancelled || closed) return false;
+      const emit = (name: string, data: Rec, admissionData: Rec = data): Uint8Array | undefined => {
+        if (cancelled || closed) return;
         const frame = encoder.encode(sseFrame(name, data));
         const admittedBytes = admissionData === data ? frame.byteLength : Buffer.byteLength(sseFrame(name, admissionData));
         const reservation = translatorBudget.reserveTransient(admittedBytes, { kind: "live_transient" });
@@ -569,12 +571,12 @@ export function responsesSseToAnthropicSse(
           reservation.release();
           closed = true;
           wakeReader();
-          return false;
+          return;
         }
         reservation.commitRetained();
         queuedLiveFrameBytes.push(admittedBytes);
         queuedLiveBytes += admittedBytes;
-        return true;
+        return frame;
       };
       const ensureStarted = () => {
         if (started) return;
@@ -659,7 +661,7 @@ export function responsesSseToAnthropicSse(
         emit("content_block_start", { type: "content_block_start", index, content_block: { type: "text", text: "" } });
         open = { kind, index };
       };
-      const finish = (stopReason: string, usage: unknown) => {
+      const finish = (stopReason: string, usage: unknown, completed: boolean) => {
         if (terminated) return;
         terminated = true;
         ensureStarted();
@@ -669,7 +671,9 @@ export function responsesSseToAnthropicSse(
           delta: { stop_reason: stopReason, stop_sequence: null },
           usage: anthropicUsage(usage, webSearchRequests),
         });
-        emit("message_stop", { type: "message_stop" });
+        const stop = emit("message_stop", { type: "message_stop" });
+        if (stop && completed) opts.encoding?.terminal.add(stop);
+        else opts.encoding?.reader.finish(false);
         terminalDelivered = true;
       };
       // upstreamDerived: transient upstream statuses become overloaded_error so the
@@ -682,6 +686,7 @@ export function responsesSseToAnthropicSse(
         // finish/fail sets terminated before closeOpenBlock. A closure-time
         // allocation failure must still emit one error, without retrying closure.
         if (terminated && (code !== "translation_buffer_limit" || terminalDelivered)) return;
+        opts.encoding?.reader.finish(false);
         terminated = true;
         const type = code === "translation_buffer_limit" ? "request_too_large"
           : upstreamDerived && isTransientUpstreamStatus(status) ? "overloaded_error" : anthropicErrorType(status);
@@ -966,14 +971,14 @@ export function responsesSseToAnthropicSse(
               fail(529, "upstream turn ended without a final answer", true, undefined, true);
               break;
             }
-            finish(sawToolUse ? "tool_use" : "end_turn", response.usage);
+            finish(sawToolUse ? "tool_use" : "end_turn", response.usage, true);
             break;
           }
           case "response.incomplete": {
             const response = isRec(data.response) ? data.response : {};
             const details = isRec(response.incomplete_details) ? response.incomplete_details : {};
             const outcome = anthropicIncompleteOutcome(details.reason, details.message);
-            if ("stopReason" in outcome) finish(outcome.stopReason, response.usage);
+            if ("stopReason" in outcome) finish(outcome.stopReason, response.usage, false);
             else fail(529, outcome.failMessage, true, undefined, hasProxyIncomplete(opts.proxyErrorContext ?? upstream, details.reason, details.message), "stream_incomplete");
             break;
           }
@@ -1037,7 +1042,7 @@ export function responsesSseToAnthropicSse(
           }
         } finally { translatorBudget.releaseRetained(bytes, live); }
       });
-      reader = upstream.getReader();
+      const reader = sourceReader = upstream.getReader();
       void (async () => {
         let readingUpstream = false;
         try {
@@ -1069,6 +1074,7 @@ export function responsesSseToAnthropicSse(
           releaseThinkingBuffer(open);
           frames?.clear();
           try { reader.releaseLock(); } catch { /* ignore */ }
+          sourceReader = undefined;
           if (pingTimer !== undefined) {
             clearInterval(pingTimer);
             pingTimer = undefined;
@@ -1096,7 +1102,7 @@ export function responsesSseToAnthropicSse(
         clearInterval(pingTimer);
         pingTimer = undefined;
       }
-      return reader.cancel(reason);
+      return sourceReader?.cancel(reason);
     },
   });
 }

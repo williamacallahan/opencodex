@@ -1,3 +1,4 @@
+import { OutboundPrefixDelivery, type PrefixBodyReader } from "../../usage/outbound-prefix";
 import { nativeSteeringUnavailableReason, nativeResponseControlMode, type NativeResponseControl } from "../responses/native-response-control";
 import { NativeInjectionChannel } from "../responses/native-injection";
 import { NativeSteeringChannel, NativeSteeringError } from "../responses/native-steering";
@@ -370,6 +371,7 @@ export function createWebsocketHandler(
             logged = true;
             addFinalRequestLog(requestId, start, logCtx, status, meta);
           };
+          let pumpReader: PrefixBodyReader | undefined;
           const baseHeaders = ws.data.headers ?? new Headers();
           const fwd = new Headers({ "content-type": "application/json" });
           baseHeaders.forEach((value, key) => fwd.set(key, value));
@@ -418,6 +420,11 @@ export function createWebsocketHandler(
               ? createNativeSteeringLogObserver(logCtx, () => recordFirstOutput(logCtx, start))
               : (payload: string) => inspectResponseLogSsePayload(logCtx, payload);
             const providerExecuted = responseToolOwnership(response);
+            if (response.ok && logCtx.outboundPrefixTranscript) {
+              const delivery = logCtx.outboundPrefixDelivery ??= new OutboundPrefixDelivery();
+              pumpReader = delivery.takeReader(logCtx.activeAttempt);
+              delivery.publish(); pumpReader.begin();
+            }
             await sendResponseToWebSocket(ws, response, isCurrent, {
               untilEof: nativeControl?.relayActive === true,
               onSsePayload: payload => {
@@ -425,6 +432,9 @@ export function createWebsocketHandler(
                 observeLog(payload);
               },
               onTerminal: (status, source) => {
+                // Only the pump knows which terminal ws.send accepted. The raw status below
+                // remains authoritative for accounting, not evidence of a successful send.
+                pumpReader?.finish(source === "upstream" && status === "completed");
                 // Eager inspection can observe an origin terminal that drain prevents
                 // the WS reader from receiving. Control chains retain their last-terminal owner.
                 const observed = nativeControl?.relayActive !== true && logCtx.terminalSource === "upstream"
@@ -484,6 +494,7 @@ export function createWebsocketHandler(
               /* socket already gone or send dropped */
             }
           } finally {
+            pumpReader?.finish(false); pumpReader?.end(false);
             finishActivity?.();
             turnAdmissionLease.release();
             if (ws.data.nativeControl === nativeControl) ws.data.nativeControl = undefined;
