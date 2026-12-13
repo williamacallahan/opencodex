@@ -847,7 +847,7 @@ export async function preparePassthroughExchange(
       sendConnectMs(),
       true,
       providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-        httpOnly: true,
+        prefixContext: logCtx, httpOnly: true,
         providerName: route.providerName,
         modelId: route.modelId,
         onResponseHeaders,
@@ -1041,7 +1041,7 @@ export async function preparePassthroughExchange(
           noteAttemptSend(recovery);
           return fetchWithHeaderTimeout(request.url, passthroughFetchInit(recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
             providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-              httpOnly: streamOnlyBufferedJson,
+              prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
               nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                 && responseEffects.plaintextV2AgentMessageToolNames.size === 0
                 ? options.nativeControl : undefined,
@@ -1186,7 +1186,7 @@ export async function preparePassthroughExchange(
             noteAttemptSend(innerRecovery ?? recovery);
             return fetchWithHeaderTimeout(request.url, passthroughFetchInit(innerRecovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
               providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                httpOnly: streamOnlyBufferedJson,
+                prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
                 nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                   && responseEffects.plaintextV2AgentMessageToolNames.size === 0
                   ? options.nativeControl : undefined,
@@ -1313,7 +1313,7 @@ export async function preparePassthroughExchange(
         let replayNotified = false;
         const replayAccounting = nativeSendAccounting();
         const oauthReplayExecutor = providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-            httpOnly: streamOnlyBufferedJson,
+            prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
             nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
               && responseEffects.plaintextV2AgentMessageToolNames.size === 0
               ? options.nativeControl : undefined,
@@ -1459,7 +1459,7 @@ export async function preparePassthroughExchange(
             noteAttemptSend(recovery ?? "oauth-401");
             return fetchWithHeaderTimeout(request.url, passthroughFetchInit(recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
               providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                httpOnly: streamOnlyBufferedJson,
+                prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
                 nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                   && responseEffects.plaintextV2AgentMessageToolNames.size === 0
                   ? options.nativeControl : undefined,
@@ -1595,7 +1595,7 @@ export async function preparePassthroughExchange(
                 noteAttemptSend(recovery ?? "rate-limit-429");
                 return fetchWithHeaderTimeout(request.url, passthroughFetchInit(recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
                   providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                    httpOnly: streamOnlyBufferedJson,
+                    prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
                     nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                       && responseEffects.plaintextV2AgentMessageToolNames.size === 0
                       ? options.nativeControl : undefined,

@@ -430,7 +430,7 @@ export async function prepareAdapterExchange(
           onRecoveryWithheld: noteAdapterRecoveryWithheld,
           stream: parsed.stream,
           executor: providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-            pacingSlotAcquired: true,
+            prefixContext: logCtx, pacingSlotAcquired: true,
             pacingSlot,
             dispatchOverride: oauthDispatch(builtInitialRequest),
             providerName: route.providerName,
@@ -509,7 +509,7 @@ export async function prepareAdapterExchange(
             body: builtInitialRequest.body,
           }, recovery), upstream.signal, sendConnectMs(), parsed.stream,
             providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-              dispatchOverride: oauthDispatch(builtInitialRequest),
+              prefixContext: logCtx, dispatchOverride: oauthDispatch(builtInitialRequest),
               providerName: route.providerName,
               modelId: route.modelId, onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
               preOutputRefusalHold: reserve?.hold,
@@ -742,7 +742,7 @@ export async function prepareAdapterExchange(
                 onRecoveryWithheld: noteAdapterRecoveryWithheld,
                 stream: parsed.stream,
                 executor: providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                  pacingSlotAcquired: true,
+                  prefixContext: logCtx, pacingSlotAcquired: true,
                   pacingSlot,
                   dispatchOverride: oauthDispatch(retryRequest),
                   providerName: route.providerName,
@@ -810,7 +810,7 @@ export async function prepareAdapterExchange(
                     method: retryRequest.method, headers: retryRequest.headers, body: retryRequest.body,
                   }, recoveryKind), upstream.signal, sendConnectMs(), parsed.stream,
                   providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                    dispatchOverride: oauthDispatch(retryRequest),
+                    prefixContext: logCtx, dispatchOverride: oauthDispatch(retryRequest),
                     onPhysicalDispatch: deferredRefetch ? () => {
                       reserve?.assertWire(retryRequest);
                       if (!deferredRefetch.beforeDispatch()) throw new SendBudgetExhaustedError(errorDestinationLabel(retryRequest.url));

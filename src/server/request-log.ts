@@ -1,3 +1,4 @@
+import { discardOutboundPrefix, settleOutboundPrefix, transferOutboundPrefix } from "../usage/outbound-prefix";
 import { existsSync, readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { promptCacheOutcomeLine, providerReportsNativeCache } from "./prompt-cache-outcome";
@@ -126,7 +127,6 @@ import type { RequestMetricsProtocol, RequestMetricsRecorder } from "./request-m
 import type {
   CacheDiagnosticDraft,
   CacheDiagnosticFinalFacts,
-  OutboundPrefixResult,
   PromptCacheKeySource,
 } from "../usage/cache-diagnostic";
 
@@ -166,8 +166,9 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   logicalRequestId?: string;
   /** Process-local privacy-bounded cache diagnostic; never persisted with request logs. */
   cacheDiagnosticDraft?: CacheDiagnosticDraft;
-  /** Whether this request's outbound ordered input extended the prior turn's (incident #1579). */
-  outboundPrefix?: OutboundPrefixResult;
+  /** Process-private hash of the admitted caller and actual transcript, never taken from the cache routing key. */
+  outboundPrefixTranscript?: string;
+  outboundPrefixSignal?: AbortSignal;
   /** Live reference to this request's execution budget; not logged. Read at final-log time so the row reports its FINAL state. */
   executionBudget?: RequestExecutionBudget;
   /** True once usage counts came from a parsed response wire; an all-zero cache detail from one is not a measured cache miss. */
@@ -1741,12 +1742,19 @@ function writeFinalRequestLog(
   }));
   // A retry's failed sends were also billed prompts but could never hit the cache: the rate reads the
   // attempt that answered, not the sum.
-  const answering = (attempts?.length ?? 0) > 1 || isCombo ? attempts?.filter(attempt => attempt.status < 400 && attempt.usage).at(-1) : undefined;
+  const answering = (attempts?.length ?? 0) > 1 || isCombo ? logCtx.attempts?.filter(attempt => attempt.status < 400 && attempt.usage).at(-1) : undefined;
   // A combo request is judged as the leg that answered it: that leg's provider, account and usage
   // are what the provider cached against. Left as an unjudged "combo" line, every Claude Code slot
   // on a failover combo (166 requests in one 18-minute sample, 94.2% read from cache against 98.5%
   // on the direct route) was outside every cache alert.
   const comboAnswer = isCombo ? answering : undefined;
+  const succeeded = effectiveStatus < 400 && meta?.terminalStatus !== "failed" && meta?.terminalStatus !== "incomplete";
+  const prefixOwner = answering ?? (logCtx.activeAttempt && logCtx.activeAttempt.status >= 200 && logCtx.activeAttempt.status < 300 ? logCtx.activeAttempt : undefined);
+  const terminalConfirmed = meta?.terminalStatus === "completed" && meta.closeReason !== "client_cancel" && logCtx.terminalSource !== "synthetic";
+  const outboundPrefix = succeeded && terminalConfirmed && logCtx.localTerminalReason === undefined && prefixOwner
+    ? settleOutboundPrefix(prefixOwner) : undefined;
+  for (const attempt of logCtx.attempts ?? []) discardOutboundPrefix(attempt);
+  if (logCtx.activeAttempt) discardOutboundPrefix(logCtx.activeAttempt);
   if (logCtx.metricsProtocol !== "agy_rpc") console.info(promptCacheOutcomeLine({
     provider: isCombo ? comboAnswer?.provider ?? "combo" : logCtx.provider,
     requestedModel: logCtx.requestedModel ?? logCtx.model,
@@ -1759,9 +1767,10 @@ function writeFinalRequestLog(
     // aggregate would call the turn that answered unmeasured.
     usageStatus: answering?.usageStatus ?? usageStatus,
     wireParsed: logCtx.usageWireParsed === true,
-    succeeded: effectiveStatus < 400 && meta?.terminalStatus !== "failed" && meta?.terminalStatus !== "incomplete",
+    succeeded,
     locallyAnswered: logCtx.localTerminalReason !== undefined,
     comboParent: isCombo && !comboAnswer,
+    outboundPrefix,
     ...(comboAnswer ? { accountLogLabel: comboAnswer.accountLogLabel ?? comboAnswer.provider } : {}),
     startedAt: start,
     finishedAt: start + durationMs,
@@ -1887,6 +1896,7 @@ export function noteProviderAttemptSend(
       ...(attempt.deliverySummary ? { deliverySummary: { ...attempt.deliverySummary } } : {}),
       ...(attempt.tierOutcome ? { tierOutcome: { ...attempt.tierOutcome } } : {}) };
     transferAttemptUpstreamState(attempt, completed);
+    transferOutboundPrefix(attempt, completed);
     const attempts = logCtx.attempts ??= [attempt];
     const index = attempts.indexOf(attempt);
     if (index >= 0) attempts.splice(index, 0, completed);

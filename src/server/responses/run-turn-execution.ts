@@ -346,6 +346,7 @@ export async function executeResponsesRunTurn(
           {
             providerName: route.providerName,
             modelId: route.modelId,
+            prefixContext: logCtx,
             // runTurnAttempt acquired this logical turn's first physical-request slot above.
             // Cursor HTTP/1.1 consumes it for RunSSE; every BidiAppend and redial then waits on
             // the same provider queue through this stateful wrapper.

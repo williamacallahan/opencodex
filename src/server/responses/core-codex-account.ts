@@ -1150,7 +1150,7 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
                 connectMs,
                 stream,
                 providerFetch(retryProvider, options.codexWsRuntimeIdentity, {
-                  httpOnly,
+                  prefixContext: logCtx, httpOnly,
                   providerName: route.providerName,
                   modelId: route.modelId,
                   onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),

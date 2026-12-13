@@ -17,6 +17,8 @@ export function ownsDispatchReceipt(provider?: object): boolean {
 }
 
 export const PHYSICAL_DISPATCH = Symbol.for("opencodex.physical-dispatch");
+/** Read-only observation after the owning transport has committed physical admission. */
+export const PHYSICAL_DISPATCH_OBSERVATION = Symbol("physical-dispatch-observation");
 /** Effects a pre-dispatch guard defers until the physical send is admitted. */
 export const BEFORE_DISPATCH_COMMIT = Symbol.for("opencodex.before-dispatch-commit");
 let activeBeforeDispatchCommits: Array<() => void> | undefined;
@@ -39,9 +41,11 @@ export function deferBeforeDispatchCommit(commit: () => void): void {
 export function settlePhysicalDispatch(init?: RequestInit & {
   [PHYSICAL_DISPATCH]?: (body?: BodyInit | null) => void;
   [BEFORE_DISPATCH_COMMIT]?: () => void;
+  [PHYSICAL_DISPATCH_OBSERVATION]?: () => void;
 }): void {
   init?.[PHYSICAL_DISPATCH]?.(init.body);
   init?.[BEFORE_DISPATCH_COMMIT]?.();
+  init?.[PHYSICAL_DISPATCH_OBSERVATION]?.();
 }
 
 /** Internal RequestInit metadata; never serialized into headers or upstream JSON. */

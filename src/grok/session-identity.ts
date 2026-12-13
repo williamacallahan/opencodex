@@ -14,12 +14,15 @@ const SESSION_HEADERS = ["session_id", "session-id", "thread-id"] as const;
 // Grok emits UUIDs and `turn-summary-<uuid>`; anything else is not promoted.
 const SAFE_CONVERSATION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
-export function grokConversationSessionId(headers: Headers): string | undefined {
+export function managedGrokConversationId(headers: Headers): string | undefined {
   if (headers.get(GROK_SURFACE_HEADER) !== "1") return undefined;
-  if (SESSION_HEADERS.some(name => headers.has(name))) return undefined;
   const conversationId = headers.get(GROK_CONVERSATION_HEADER)?.trim();
   if (!conversationId || !SAFE_CONVERSATION_ID.test(conversationId)) return undefined;
   return conversationId;
+}
+
+export function grokConversationSessionId(headers: Headers): string | undefined {
+  return SESSION_HEADERS.some(name => headers.has(name)) ? undefined : managedGrokConversationId(headers);
 }
 
 /** Returns `req` unchanged unless a Grok conversation id can stand in for the missing `session_id`. */

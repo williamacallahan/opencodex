@@ -1,5 +1,7 @@
+import { OutboundPrefixExchange, type OutboundPrefixContext } from "../../usage/outbound-prefix";
 import type { NativeResponseControl } from "./native-response-control";
-import { BEFORE_DISPATCH_COMMIT, captureBeforeDispatchCommits, ownsDispatchReceipt, physicalAdmission, PHYSICAL_DISPATCH, settlePhysicalDispatch, PROVIDER_HEADER_DEADLINE as HEADER_DEADLINE, type ProviderHeaderDeadline as HeaderDeadline } from "../../lib/provider-admission-wait";
+import { BEFORE_DISPATCH_COMMIT, captureBeforeDispatchCommits, ownsDispatchReceipt, physicalAdmission, PHYSICAL_DISPATCH, PHYSICAL_DISPATCH_OBSERVATION, settlePhysicalDispatch, PROVIDER_HEADER_DEADLINE as HEADER_DEADLINE, type ProviderHeaderDeadline as HeaderDeadline } from "../../lib/provider-admission-wait";
+import { isCodexWsUpstreamResponse } from "./codex-ws-response-evidence";
 import type { CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
 import type { Server } from "bun";
 import {
@@ -96,6 +98,18 @@ export function physicalSendObserverInit(observer: AccountAutoPauseObserver | un
 }
 export function physicalSendGuardInit(guard: (destination: string, headers: Headers) => void): Record<symbol, unknown> {
   return { [PHYSICAL_SEND_GUARD]: guard };
+}
+const PREFIX_CONTEXT = Symbol("outbound-prefix-context");
+type PrefixRequestInit = RequestInit & { [PREFIX_CONTEXT]?: OutboundPrefixContext; [PHYSICAL_DISPATCH_OBSERVATION]?: () => void };
+
+/** Chain after credential and budget admission. A transport-owned queue calls this same commit after pacing. */
+function observeDispatch(init: PrefixRequestInit, observe: () => void): PrefixRequestInit {
+  const previous = init[PHYSICAL_DISPATCH_OBSERVATION];
+  let once: (() => void) | undefined = observe;
+  return { ...init, [PHYSICAL_DISPATCH_OBSERVATION]: () => {
+    previous?.();
+    const admitted = once; once = undefined; admitted?.();
+  } };
 }
 // One WS attempt and its HTTP fallback are one logical physical-send receipt.
 const WS_FALLBACK_RECEIPT = Symbol.for("opencodex.ws-fallback-receipt");
@@ -267,7 +281,9 @@ export function sendWithConnectionPolicy(
   const largeCodexBody = !compressed && typeof body === "string"
     && isCanonicalCodexResponsesUrl(target)
     && Buffer.byteLength(body, "utf8") >= 1024 * 1024;
-  const physicalInit: RequestInit = {
+  const prefix = (init as PrefixRequestInit | undefined)?.[PREFIX_CONTEXT];
+  const exchange = !rewriteDone && prefix ? new OutboundPrefixExchange(prefix) : undefined;
+  const physicalInit: PrefixRequestInit = {
     ...init,
     ...(compressed ? { body: compressed.body } : largeCodexBody ? { body: Buffer.from(body, "utf8") } : {}),
     headers,
@@ -277,32 +293,41 @@ export function sendWithConnectionPolicy(
     ...(decide || redirectedToLoopback ? { [EGRESS_DECIDED]: true } : {}),
     ...{ [UPSTREAM_REWRITTEN]: true },
   };
+  if (prefix) delete physicalInit[PREFIX_CONTEXT];
   physicalAdmission.getStore()?.();
   init?.[TURN_STATE_OWNER]?.assertHeaders(headers);
   (init as Record<symbol, ((destination: string, headers: Headers) => void) | undefined> | undefined)?.[PHYSICAL_SEND_GUARD]?.(target, headers);
   (init as Record<symbol, ((url: string, init: RequestInit) => void) | undefined> | undefined)?.[PHYSICAL_SEND_INTEGRITY]?.(target, physicalInit);
-  // A strict override returning to providerFetch's executor still has its final check ahead.
-  if (!deferDispatchReceipt && !ownsDispatchReceipt(egress?.provider)) settlePhysicalDispatch(init);
-  (init as Record<symbol, ((destination: string, headers: Headers) => void) | undefined> | undefined)?.[PHYSICAL_SEND_OBSERVER]?.(target, headers);
-  // Remember only credentials that passed the final dispatch invariant.
-  // An inner execute() pass inside a reselecting dispatchOverride carries the pre-rotation egress
-  // binding; the outer sendWithConnectionPolicy owns quota headers and probe-lease clearing.
   const activeEgress = alreadyDecided ? undefined : egress;
-  const mask = outboundCredentials().remember(headers, egress?.provider.headers);
   const apiKeyEntryId = (activeEgress?.provider as Pick<OcxProviderConfig, "_apiKeyAttempt"> | undefined)?._apiKeyAttempt?.entryId;
-  return physicalFetch(input, physicalInit).then(response => {
-    const quotaCooldownAt = activeEgress
-      ? observeProviderResponseQuotaHeaders(
-        activeEgress.providerName,
-        activeEgress.provider as Pick<OcxProviderConfig, "apiKey" | "apiKeyPool" | "_apiKeyAttempt">,
-        response,
-      )
-      : undefined;
-    if (response.ok && activeEgress && apiKeyEntryId && quotaCooldownAt === undefined) {
-      clearApiKeyProbeLease(activeEgress.providerName, apiKeyEntryId);
+  const send = (): Promise<Response> => {
+    // A strict override returning to the executor still has its final check ahead.
+    const queued = deferDispatchReceipt || ownsDispatchReceipt(egress?.provider);
+    if (!queued) settlePhysicalDispatch(init);
+    (init as Record<symbol, ((destination: string, headers: Headers) => void) | undefined> | undefined)?.[PHYSICAL_SEND_OBSERVER]?.(target, headers);
+    const mask = outboundCredentials().remember(headers, egress?.provider.headers);
+    let wireInit = physicalInit;
+    if (exchange) {
+      // A rebuilt request may commit a different adapter or credential. Read it after that commit,
+      // using the JSON before HTTP content coding; never charge a wait in the transport's queue.
+      const observe = () => exchange.dispatched(body, target, init?.signal);
+      if (queued) wireInit = observeDispatch(physicalInit, observe);
+      else observe();
     }
-    return attachCredentialMask(response, mask);
-  });
+    return physicalFetch(input, wireInit).then(response => {
+      const quotaCooldownAt = activeEgress
+        ? observeProviderResponseQuotaHeaders(
+          activeEgress.providerName,
+          activeEgress.provider as Pick<OcxProviderConfig, "apiKey" | "apiKeyPool" | "_apiKeyAttempt">,
+          response,
+        ) : undefined;
+      if (response.ok && activeEgress && apiKeyEntryId && quotaCooldownAt === undefined) {
+        clearApiKeyProbeLease(activeEgress.providerName, apiKeyEntryId);
+      }
+      return attachCredentialMask(response, mask);
+    });
+  };
+  return exchange ? exchange.response(send) : send();
 }
 
 interface CodexWsExecutor { provider: OcxProviderConfig; http: typeof globalThis.fetch; onSent?: () => void }
@@ -320,6 +345,7 @@ export const codexWsExecutorBinding = (execute: unknown): CodexWsExecutor | unde
   typeof execute === "function" ? codexWsExecutors.get(execute) : undefined;
 
 export interface ProviderFetchOptions {
+  prefixContext?: OutboundPrefixContext;
   accountAutoPause?: (name: string, provider: OcxProviderConfig, headers: Headers) => AccountAutoPauseObserver | undefined;
   /**
    * Keep this send on HTTP even where the WebSocket upstream would normally be selected.
@@ -448,6 +474,7 @@ export function providerFetch(
   // else keeps the provider's HTTP fetch. See ws-upstream.ts for the details.
   const unobserved = async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit & TurnStateConstrained,
     reacquirePacing?: (provider: OcxProviderConfig, modelId?: string) => Promise<void>) => {
+    if (options.prefixContext) init = Object.assign({ ...init }, { [PREFIX_CONTEXT]: options.prefixContext });
     // Turn-state handles are redeemed here, at the send, where the admitted caller, the provider and
     // the outbound account are all settled; a handle bound to anything else is not forwarded.
     const sendHeaders = (sent?: RequestInit) => new Headers(sent?.headers ?? (input instanceof Request ? input.headers : undefined));
@@ -531,17 +558,21 @@ export function providerFetch(
       const fallback = ((url: Parameters<typeof globalThis.fetch>[0], fallbackInit?: RequestInit) =>
         sendHttp(url, { ...fallbackInit, [WS_FALLBACK_RECEIPT]: notifyOnce } as RequestInit, null)) as typeof globalThis.fetch;
       const binding: CodexWsExecutor = { provider, http: markEgressTransparentExecutor(fallback) };
-      const wsSend = codexWsExecutor((url: Parameters<typeof globalThis.fetch>[0], wsInit?: RequestInit) => codexWsUpstreamFetch(String(url),
-        {
+      const wsSend = codexWsExecutor((url: Parameters<typeof globalThis.fetch>[0], wsInit?: RequestInit) => {
+        const exchange = options.prefixContext && new OutboundPrefixExchange(options.prefixContext);
+        const send = () => codexWsUpstreamFetch(String(url), {
           ...withAdvisoryTurnState(wsInit ?? init).init,
           [TURN_STATE_BINDING_INIT]: dialHeaders => turnStateBinding(providerName, dialHeaders),
           ...(advisoryTarget
             ? { [TURN_STATE_OBSERVER_INIT]: (binding: string, value: string) => rememberAdvisoryTurnState(advisoryKey, binding, value) }
             : {}),
-        },
-        fallback, runtime, options.onCodexWsQuota, wsBeforeDispatch, options.nativeControl,
-        async () => { (await waitForPacing(init.signal ?? undefined))?.release(); }, notifyOnce, options.preOutputRefusalHold, options.onContinuationDispatch, provider.headers),
-        binding);
+        }, fallback, runtime, options.onCodexWsQuota, wsBeforeDispatch, options.nativeControl,
+        async () => { (await waitForPacing(init?.signal ?? undefined))?.release(); }, body => {
+          notifyOnce(body);
+          exchange?.dispatched(body, String(url), (wsInit ?? init)?.signal, "input");
+        }, options.preOutputRefusalHold, options.onContinuationDispatch, provider.headers);
+        return exchange ? exchange.response(send, isCodexWsUpstreamResponse) : send();
+      }, binding);
       // A WS frame is a physical send like any other, so it runs the same override: that is where a
       // key-auth send is committed to its attempt row and the send budget is rebound to the
       // credential that left. Without it a key-auth WS turn logged `sendCount: 0`.

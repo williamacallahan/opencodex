@@ -1,3 +1,6 @@
+import { responseWithDeferredRequestLog } from "../../src/server/relay";
+import { bindOutboundPrefix, captureOutboundPrefix, settleOutboundPrefix } from "../../src/usage/outbound-prefix";
+import { withGrokSessionIdentity } from "../../src/grok/session-identity";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +10,7 @@ import { handleChatCompletions } from "../../src/server/chat-completions";
 import { handleClaudeMessages } from "../../src/server/claude-messages";
 import { handleResponses } from "../../src/server/responses/core";
 import { tryAdmitTurn } from "../../src/server/lifecycle";
-import { addFinalRequestLog, type RequestLogContext } from "../../src/server/request-log";
+import { beginRequestAttempt, type RequestLogContext } from "../../src/server/request-log";
 import { closeRequestHistoryIndex } from "../../src/routing/history/indexer";
 import { clearResponseStateForTests, flushResponseState } from "../../src/responses/state";
 import { cacheDiagnosticPath, observeInbound, tagCacheDiagnosticValue, type PrefixComparison } from "../../src/usage/cache-diagnostic";
@@ -124,16 +127,17 @@ function rows(): DiagnosticRow[] {
 }
 
 async function send(protocol: Protocol, cfg: OcxConfig, key: string, header: CredentialHeader,
-  appended = false, extraHeaders: Record<string, string> = {}): Promise<string | undefined> {
+  appended = false, extraHeaders: Record<string, string> = {},
+  outbound?: { system: string } | { model: string; prompt_cache_key: string; input: { type: string; role: string; id: string; content: string }[] }): Promise<string | undefined> {
   const messages = [{ role: "user", content: "synthetic shared prefix" },
     ...(appended ? [{ role: "assistant", content: "synthetic first answer" },
       { role: "user", content: "synthetic next turn" }] : [])];
   const body = { model: "fixture/model", stream: false, max_tokens: 32,
-    ...(protocol === "responses" ? { input: messages } : { messages }) };
-  const req = new Request(`http://localhost/v1/${protocol === "chat" ? "chat/completions" : protocol}`, {
-    method: "POST", headers: { "content-type": "application/json", session_id: "synthetic-shared-session",
+    ...(protocol === "responses" ? { input: messages } : { messages }), ...outbound };
+  const req = withGrokSessionIdentity(new Request(`http://localhost/v1/${protocol === "chat" ? "chat/completions" : protocol}`, {
+    method: "POST", headers: { "content-type": "application/json", ...(!extraHeaders["x-grok-conv-id"] ? { session_id: "synthetic-shared-session" } : {}),
       [header]: header === "authorization" ? `Bearer ${key}` : key, ...extraHeaders }, body: JSON.stringify(body),
-  });
+  }));
   const admission = (protocol === "messages" ? resolveApiAuth : resolveResponsesApiAuth)(req, cfg);
   expect(admission).not.toBeNull();
   const principal = contextPrincipalIdOf(admission!);
@@ -150,11 +154,10 @@ async function send(protocol: Protocol, cfg: OcxConfig, key: string, header: Cre
       ? await handleResponses(req, cfg, log, { admission: admission!, abortSignal: req.signal, turnAdmissionLease })
       : await (protocol === "chat" ? handleChatCompletions : handleClaudeMessages)(
         req, cfg, log, { requestId, start, admission: admission!, turnAdmissionLease });
-    const text = await response.text();
+    const logged = protocol === "responses" ? responseWithDeferredRequestLog(response, requestId, start, log) : response;
+    const text = await logged.text();
     expect(response.status).toBe(200);
     expect(text).toContain("synthetic cache answer");
-    // Responses' HTTP route owns finalization; Chat/Messages finalize their own bridge log.
-    if (protocol === "responses") addFinalRequestLog(requestId, start, log, response.status);
     expect(wireBodies).toHaveLength(before + 1);
     expect(rows()).toHaveLength(before + 1);
     serializedContexts.push(JSON.stringify(log));
@@ -189,6 +192,71 @@ function expectPrivacy(): void {
 }
 
 describe("cache diagnostic authenticated caller isolation", () => {
+  const latestPrefix = () => captured.lines("info").filter(line => line.includes("event=prompt_cache.outcome")).at(-1)?.match(/\boutbound_prefix=(\w+)/)?.[1];
+  test("Claude agents in one session have separate predecessors; a Desktop system cohort has none", async () => {
+    const cfg = config();
+    const session = crypto.randomUUID();
+    for (const agent of ["worker-a", "worker-b", "worker-a"]) {
+      await send("messages", cfg, CALLER_A, "authorization", false, { session_id: session, "x-claude-code-agent-id": agent });
+    }
+    expect(captured.lines("info").filter(line => line.includes("event=prompt_cache.outcome")).map(line => line.match(/\boutbound_prefix=(\w+)/)?.[1])).toEqual(["first", "first", "match"]);
+    for (let turn = 0; turn < 2; turn++) {
+      await send("messages", cfg, CALLER_A, "authorization", false, { session_id: "" }, { system: "shared desktop instructions" });
+      expect(latestPrefix()).toBe("uncomparable");
+    }
+  });
+  test("only managed Grok's validated conversation id identifies a transcript after session promotion", async () => {
+    const cfg = config(), id = crypto.randomUUID();
+    const cases: [Record<string, string>, string][] = [
+      [{ "x-opencodex-grok": "1", "x-grok-conv-id": id }, "first"],
+      [{ "x-opencodex-grok": "1", "x-grok-conv-id": id }, "match"],
+      [{ session_id: id }, "uncomparable"],
+      [{ session_id: id, "x-grok-conv-id": id }, "uncomparable"],
+      [{ "x-opencodex-grok": "1", "x-grok-conv-id": "not a valid id" }, "uncomparable"],
+    ];
+    for (const [headers, verdict] of cases) {
+      await send("responses", cfg, CALLER_A, "authorization", false, headers);
+      expect(latestPrefix()).toBe(verdict);
+    }
+  });
+  test.each(["reset", "cancel"] as const)("a 200 plain stream does not install a predecessor before body %s", async ending => {
+    const transcript = crypto.randomUUID();
+    const attempt = beginRequestAttempt(1, "fixture", "model", "openai-responses");
+    bindOutboundPrefix(attempt, captureOutboundPrefix(transcript, '{"input":["unconfirmed"]}', "input"));
+    const upstream = new ReadableStream<Uint8Array>({ pull(controller) { controller.error(new Error("synthetic body reset")); } }, { highWaterMark: 0 });
+    const response = responseWithDeferredRequestLog(new Response(upstream, { headers: { "content-type": "text/plain" } }),
+      crypto.randomUUID(), Date.now(), { model: "model", provider: "fixture", activeAttempt: attempt }, () => {});
+    if (ending === "reset") await expect(response.text()).rejects.toThrow("synthetic body reset");
+    else await response.body!.cancel();
+    expect(latestPrefix()).toBeUndefined();
+    const next = {};
+    bindOutboundPrefix(next, captureOutboundPrefix(transcript, '{"input":["confirmed"]}', "input"));
+    expect(settleOutboundPrefix(next)?.verdict).toBe("first");
+  });
+  for (const route of ["fixture/model", "combo/prefix"]) {
+    test(`${route}: the answering wire, not the input to preparation, owns one verdict per caller and thread`, async () => {
+      const cfg = config();
+      cfg.combos = { prefix: { strategy: "failover", targets: [{ provider: "fixture", model: "model" }] } };
+      const thread = crypto.randomUUID();
+      const turn = async (caller: string, ownThread: string, id: string, content: string, parent = "shared-parent") => {
+        const headers: Record<string, string> = { "x-codex-parent-thread-id": parent };
+        if (ownThread) headers["thread-id"] = ownThread;
+        await send("responses", cfg, caller, "authorization", false, headers, {
+          model: route, prompt_cache_key: "prefix-key-0", input: [{ type: "message", role: "user", id, content }],
+        });
+        expect(JSON.stringify(wireBodies.at(-1))).not.toContain(id); // the adapter strips the invalid message id
+        return latestPrefix();
+      };
+      expect(await turn(CALLER_A, thread, "invalid-first-id", "first")).toBe("first");
+      expect(await turn(CALLER_A, thread, "invalid-second-id", "first")).toBe("match");
+      expect(await turn(CALLER_B, thread, "invalid-first-id", "other caller")).toBe("first");
+      expect(await turn(CALLER_A, `${thread}-sibling`, "invalid-first-id", "other child")).toBe("first");
+      expect(await turn(CALLER_A, thread, "invalid-first-id", "other parent", "different-parent")).toBe("first");
+      expect(await turn(CALLER_A, thread, "invalid-first-id", "first")).toBe("match");
+      expect(await turn(CALLER_A, thread, "invalid-first-id", "edited")).toBe("changed");
+      expect(await turn(CALLER_A, "", "invalid-first-id", "unidentified sibling")).toBe("uncomparable");
+    });
+  }
   for (const protocol of ["responses", "chat", "messages"] as const) {
     const acceptedHeaders: CredentialHeader[] = protocol === "messages"
       ? ["authorization", "x-opencodex-api-key", "x-api-key"] : ["authorization", "x-opencodex-api-key"];

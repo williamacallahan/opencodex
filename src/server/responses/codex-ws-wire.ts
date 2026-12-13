@@ -12,6 +12,8 @@ import { isRateLimitOrQuotaFailureMessage, recognizedUpstreamError } from "../..
 import type { RequestFailureCause, RequestFailureStage } from "../../lib/request-failure-model";
 import { packageVersion } from "../../lib/package-version";
 import { registerProviderResponseProvenance } from "../../providers/request-pacing";
+import { codexWsUpstreamResponses, type CodexWsResponseEvidence } from "./codex-ws-response-evidence";
+export { isCodexWsUpstreamResponse, type CodexWsAuthRejection, type CodexWsTerminalQuota } from "./codex-ws-response-evidence";
 // If the 101 never arrives (network black hole), give SSE a chance well before
 // the caller's connect timeout (default 200s) would fire.
 export const UPGRADE_DEADLINE_MS = 10_000;
@@ -58,22 +60,6 @@ export const CODEX_WS_CREATE_FRAME_LIMIT_BYTES =
 /** Close code the backend uses for an oversized message (RFC 6455 "message too big"). */
 const WS_CLOSE_MESSAGE_TOO_BIG = 1009;
 
-export interface CodexWsTerminalQuota {
-  confirmedCapacity: boolean;
-  status: 402 | 429;
-  headers: Headers;
-}
-
-export type CodexWsAuthRejection = "credential" | NonNullable<import("../../codex/quota-rejection").CodexPreStreamRejection["denial"]>;
-
-interface CodexWsResponseEvidence {
-  hardStopStatus?: number;
-  authRejection?: CodexWsAuthRejection;
-  ambiguousTerminal?: true;
-  terminalQuota?: CodexWsTerminalQuota;
-}
-
-const codexWsUpstreamResponses = new WeakMap<Response, CodexWsResponseEvidence>();
 const quotaObservedResponses = new WeakMap<Response, true>();
 export type CodexWsPreludeVerdict = "hard-stop" | "confirmed-capacity" | "unconfirmed-capacity" | "ordinary-refusal";
 interface PreludeEvidence { verdict: CodexWsPreludeVerdict; rootCode?: string; credentialRejected?: boolean }
@@ -85,11 +71,6 @@ registerProviderResponseProvenance(codexWsPreludeProjections);
 /** Quota arrived directly at its captured account; do not replay old HTTP prelude headers. */
 export function isCodexWsQuotaObservedResponse(response: Response): boolean {
   return quotaObservedResponses.has(response);
-}
-
-/** True only for a successful Codex WebSocket upgrade, never an HTTP fallback. */
-export function isCodexWsUpstreamResponse(response: Response): boolean {
-  return codexWsUpstreamResponses.has(response);
 }
 
 /** Pre-response projection; its headers retain the exchange's prelude snapshot. */

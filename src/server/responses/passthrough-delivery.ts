@@ -811,7 +811,7 @@ export async function deliverPassthroughResponse(
               providerFetch(route.provider, options.codexWsRuntimeIdentity, {
                 // Pacing can outlive a manual selection change. A continuation must retain the
                 // first leg's key and appended search result, never rebuild from the original turn.
-                beforeDispatch: () => {
+                prefixContext: logCtx, beforeDispatch: () => {
                   if (webSearchBridgeBinding?.kind !== "api-key"
                     || !providerApiKeySelectionIsCurrent(config, route.providerName, webSearchBridgeBinding.provider)) {
                     throw new Error("API key selection changed during a web-search continuation");
