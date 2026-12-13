@@ -4,6 +4,9 @@ import type { AdvisorPreflightLedger } from "../../src/advisor/state";
 import { advisorLedgerKey, createAdvisorPreflightLedger } from "../../src/advisor/state";
 import type { OcxConfig, OcxParsedRequest } from "../../src/types";
 import { parseRequest } from "../../src/responses/parser";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { tryAdmitTurn } from "../../src/server/lifecycle";
+import { turnCutResponse } from "../../src/server/responses/core-errors";
 
 const originalFetch = globalThis.fetch;
 afterEach(() => {
@@ -88,6 +91,31 @@ function makePlan(options: {
     baseUrlOverride: options.baseUrlOverride ?? "http://advisor.test",
   })!;
 }
+
+describe("advisor plan — turn dispatch receipt", () => {
+  test("the receipt commits before a consultation is sent, so a cut after it is not resendable", async () => {
+    const lease = tryAdmitTurn()!;
+    let committedAtSend: boolean | undefined;
+    globalThis.fetch = (async () => {
+      committedAtSend = lease.dispatchReceipt.mayHaveSent;
+      lease.cancel(new ServerShutdownError());
+      return new Response(JSON.stringify({ choices: [{ message: { content: "advice" } }] }), { headers: { "Content-Type": "application/json" } });
+    }) as unknown as typeof fetch;
+    try {
+      const config = configWith({ enabled: true, model: "expert/m", policy: "manual", contextSharingConsent: "v1" });
+      const plan = createAdvisorRuntimePlan({
+        config, workerIdentity: "worker", workerModelId: "w", baseUrlOverride: "http://advisor.test", dispatchReceipt: lease.dispatchReceipt,
+      })!;
+      expect(lease.dispatchReceipt.mayHaveSent).toBe(false);
+      await plan.consult(orientedParsed(), "manual");
+      expect(committedAtSend).toBe(true);
+      const refusal = turnCutResponse(new ServerShutdownError(), lease.dispatchReceipt);
+      expect(refusal.status).toBe(429);
+      expect(refusal.headers.get("x-should-retry")).toBe("false");
+      expect(refusal.headers.has("retry-after")).toBe(false);
+    } finally { lease.release(); }
+  });
+});
 
 describe("advisor plan — eligibility", () => {
   test("switching to question-only after an automatic claim releases it without spending or injection", async () => {

@@ -11,6 +11,8 @@ export interface AdvisorPlanInput {
   admissionScope?: AdmissionModelScope;
   admissionPolicy?: import("../../types/admission-policy").CapturedAdmissionPolicy;
   abortSignal?: AbortSignal;
+  /** The paying turn's receipt, committed before an Advisor consultation is sent for it. */
+  dispatchReceipt?: import("../../lib/provider-admission-wait").TurnDispatchReceipt;
 }
 
 export interface RegisteredAdvisorPlan {

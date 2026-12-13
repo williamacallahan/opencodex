@@ -8,6 +8,9 @@ import { providerConfigSeed } from "../../src/providers/derive";
 import { getProviderRegistryEntry } from "../../src/providers/registry";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { tryAdmitTurn } from "../../src/server/lifecycle";
+import { turnCutResponse } from "../../src/server/responses/core-errors";
 
 const optIn = { allowedModels: ["deepseek-flash"] };
 const image = `data:image/png;base64,${Buffer.alloc(20 * 1024 * 1024, 7).toString("base64")}`;
@@ -215,6 +218,44 @@ describe("DeepSeek image request body limits", () => {
       await expect(pending).rejects.toThrow("Credential selection changed before image upload");
       expect(seen).toEqual([]);
     } finally { slot?.release(); globalThis.fetch = restoreFetch; resetProviderRequestPacingForTest(); releaseSpend(); }
+  });
+
+  test("an image upload is a send of the turn: its receipt commits at the upload handoff and a later cut is not resendable", async () => {
+    const restoreFetch = globalThis.fetch;
+    const releaseSpend = acquireOwnedSpendHome();
+    resetProviderRequestPacingForTest();
+    const lease = tryAdmitTurn()!;
+    const provider = { ...providerConfigSeed(getProviderRegistryEntry("deepseek")!), apiKey: "test-upload-receipt",
+      modelCapabilities: { "deepseek-flash": { deepseekImageFiles: true } }, requestPacing: { enabled: true, maxConcurrentRequests: 1 } };
+    const config = { providers: { deepseek: provider } } as OcxConfig;
+    const slot = await waitForProviderRequestSlot("deepseek", provider, "deepseek-flash");
+    let committedAtUpload: boolean | undefined;
+    globalThis.fetch = (async (url) => {
+      if (String(url).endsWith("/files")) {
+        committedAtUpload = lease.dispatchReceipt.mayHaveSent;
+        lease.cancel(new ServerShutdownError());
+        return Response.json({ id: "file-api-receipt" });
+      }
+      return Response.json({ id: "resp_receipt", object: "response", status: "completed", output: [] });
+    }) as typeof fetch;
+    try {
+      const pending = handleResponses(new Request("http://localhost/v1/responses", { method: "POST", signal: AbortSignal.timeout(4_000),
+        headers: { "content-type": "application/json" }, body: request("receipt").body }), config, { model: "", provider: "" }, { turnAdmissionLease: lease });
+      void pending.catch(() => {});
+      const deadline = Date.now() + 2_000;
+      while (!providerRequestPacingStatus("deepseek", provider).queued) {
+        if (Date.now() > deadline) throw new Error("upload never queued");
+        await Bun.sleep(5);
+      }
+      expect(lease.dispatchReceipt.mayHaveSent).toBe(false);
+      slot?.release();
+      await pending.catch(() => undefined);
+      expect(committedAtUpload).toBe(true);
+      const refusal = turnCutResponse(new ServerShutdownError(), lease.dispatchReceipt);
+      expect(refusal.status).toBe(429);
+      expect(refusal.headers.get("x-should-retry")).toBe("false");
+      expect(refusal.headers.has("retry-after")).toBe(false);
+    } finally { slot?.release(); lease.release(); globalThis.fetch = restoreFetch; resetProviderRequestPacingForTest(); releaseSpend(); }
   });
 
   test("revoking the opt-in while an upload queues prevents the physical upload", async () => {

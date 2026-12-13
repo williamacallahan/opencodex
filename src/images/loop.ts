@@ -1052,6 +1052,8 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
                 vResult = { ok: false, model: videoPlan!.model, prompt: "", files: [], count: 0, error: vArgs.error };
               } else {
                 paidVideoCalls += 1;
+                // Validation and budget checks passed: the next step submits the paid video job.
+                deps.incomingMeta.dispatchReceipt?.commit();
                 const videoTimeout = videoTimeoutMs ?? 300_000;
                 const deadlineSignal = AbortSignal.timeout(videoTimeout);
                 try {
@@ -1125,6 +1127,8 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
                 };
               } else {
                 paidImageCalls += 1;
+                // Validation and budget checks passed: the next step sends the paid image request.
+                deps.incomingMeta.dispatchReceipt?.commit();
                 result = await fulfillImageCall(
                   { id: call.id, name: call.name, arguments: call.args },
                   plan, budget, signal,

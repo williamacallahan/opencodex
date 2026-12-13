@@ -5,6 +5,7 @@ import { boundedBodyDecodeFailure, readBoundedResponseBody } from "../../lib/bou
 import { isTransientUpstreamStatus, retryBackoffDelayMs, sleepWithAbort } from "../../lib/upstream-retry";
 import { isApiAuthRequired, isProxyAdmissionSecret } from "../auth-cors";
 import { MAX_AGENT_TASK_CIPHERTEXT_BYTES, MAX_AGENT_TASK_ENCRYPTED_PARTS, structurallyValidFernetTokens, tailAgentMessageIndex } from "./encrypted-payload";
+import type { TurnDispatchReceipt } from "../../lib/provider-admission-wait";
 import {
   cachedAgentTaskRecovery,
   discardCachedAgentTaskRecovery,
@@ -565,7 +566,7 @@ export async function recoverEncryptedAgentTask(
   input: unknown,
   options: AgentTaskRecoveryOptions,
   config: OcxConfig,
-  context: { parentThreadId?: string | null; abortSignal?: AbortSignal } = {},
+  context: { parentThreadId?: string | null; abortSignal?: AbortSignal; dispatchReceipt?: TurnDispatchReceipt } = {},
 ): Promise<boolean> {
   return (await recoverEncryptedAgentTaskWithResult(req, input, options, config, context)).recovered;
 }
@@ -576,13 +577,16 @@ export async function recoverEncryptedAgentTaskWithResult(
   input: unknown,
   options: AgentTaskRecoveryOptions,
   config: OcxConfig,
-  context: { parentThreadId?: string | null; abortSignal?: AbortSignal } = {},
+  context: { parentThreadId?: string | null; abortSignal?: AbortSignal; dispatchReceipt?: TurnDispatchReceipt } = {},
 ): Promise<AgentTaskRecoveryResult> {
   // Admission is deliberately checked before cache access. A cache hit must not
   // turn this process into a plaintext oracle for an unauthenticated caller.
   const admitted = admittedRecovery(req, input, config, context.parentThreadId);
   if (!admitted.admitted) return { recovered: false, reason: admitted.reason };
   const { admission, cacheKey, envelope } = admitted.recovery;
+  // Past the admission checks, before the cache lookup that may send the recovery request: the turn's
+  // own auxiliary inference. A cache hit commits too, which only errs toward "possibly sent".
+  context.dispatchReceipt?.commit();
   const result = await resolveCachedAgentTaskRecoveryWithResult(
     cacheKey,
     options.cacheEntries ?? 200,

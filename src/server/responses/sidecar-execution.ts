@@ -204,6 +204,7 @@ export async function executeResponsesSidecars(
       admissionScope,
       admissionPolicy: requestState.advisorAdmissionPolicy,
       abortSignal: options.abortSignal,
+      dispatchReceipt: options.dispatchReceipt,
     });
   // Preflight only on real worker turns: a routed-compaction turn is a summarization request,
   // and injecting advice into it would pollute the summary Codex replaces its history with.
@@ -583,7 +584,7 @@ export async function executeResponsesSidecars(
       chatRawReasoningVisible: options.chatRawReasoningVisible,
       ...(transportState.adapter.name === "anthropic" ? { thinkingRecovery } : {}),
       clientToolCatalogRestriction: route.provider.authMode === "forward" ? undefined : requestState.clientToolCatalogRestriction,
-      incomingMeta: { headers: requestState.selectedForwardHeaders, providerName: route.providerName, attribution: options.admission?.attribution, abortSignal: options.abortSignal, translatorBudget, ...(options.comboInitialSend ? { providerFetch: imageProviderFetch } : {}), ...sidecarBudget.incomingMeta },
+      incomingMeta: { dispatchReceipt: requireDispatchReceipt(options), headers: requestState.selectedForwardHeaders, providerName: route.providerName, attribution: options.admission?.attribution, abortSignal: options.abortSignal, translatorBudget, ...(options.comboInitialSend ? { providerFetch: imageProviderFetch } : {}), ...sidecarBudget.incomingMeta },
       onProducerStart: sidecarBudget.takeProducerOwnership,
       onProducerEnd: sidecarBudget.release,
       onIterationEnd: sidecarBudget.releaseUnsentHop,
@@ -732,6 +733,7 @@ export async function executeResponsesSidecars(
         ...thinkingReceipt(request, adapter, recovery),
       }),
       incomingMeta: {
+        dispatchReceipt: requireDispatchReceipt(options),
         headers: requestState.selectedForwardHeaders,
         providerName: route.providerName, attribution: options.admission?.attribution,
         abortSignal: options.abortSignal,

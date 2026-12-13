@@ -1040,6 +1040,8 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
         // signal.aborted both after the await and in the catch (a fulfilled {error} on an aborted
         // signal would otherwise look like an ordinary degradable failure).
         try {
+          // The tool executors below bypass the shared fetch: this is the turn's handoff for them.
+          deps.incomingMeta.dispatchReceipt?.commit();
           if (backend === "anthropic" && anthropicSidecar) {
             outcome = await runAnthropicWebSearch(query, anthropicSidecar.providerName, anthropicSidecar.provider, settings, signal, anthropicSidecar.config, deps.dispatchSidecarSend);
           } else if (backend === "xai") {

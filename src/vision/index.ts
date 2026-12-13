@@ -9,6 +9,7 @@ import { enforceAppOwnedMemoryBudgetIfNeeded } from "../lib/app-owned-memory";
 import type { TranslatorBudget } from "../lib/translator-budget";
 import type { VisionPlan } from "./plan";
 import { carriesImages, descriptionEncoder, syncRawBodyImageDescriptions } from "./image-rewrite";
+import type { TurnDispatchReceipt } from "../lib/provider-admission-wait";
 
 export { describeImage } from "./describe";
 export { isModelVisionSidecarConsumer as isModelTextOnly } from "./eligibility";
@@ -235,7 +236,11 @@ async function executeDescription(
   selectedForwardHeaders: Headers,
   abortSignal?: AbortSignal,
   recordSidecarOutcome?: SidecarOutcomeRecorder,
+  dispatchReceipt?: TurnDispatchReceipt,
 ): Promise<DescribeOutcome> {
+  // Every backend (routed self-fetch, Anthropic, OpenAI forward) sends on this turn's behalf from
+  // here; a cut after this point may already have reached a provider.
+  dispatchReceipt?.commit();
   if (plan.backend === "routed") {
     if (!plan.routedModel || !plan.routedConfig) return { text: "", error: "routed vision sidecar is unavailable" };
     return describeImageRouted(
@@ -291,6 +296,7 @@ export async function describeImagesInPlace(
   abortSignal?: AbortSignal,
   recordSidecarOutcome?: SidecarOutcomeRecorder,
   translatorBudget?: TranslatorBudget,
+  dispatchReceipt?: TurnDispatchReceipt,
 ): Promise<void> {
   const jobs: ImageJob[] = [];
   const targets: { msg: OcxMessage; parts: OcxContentPart[] }[] = [];
@@ -347,7 +353,7 @@ export async function describeImagesInPlace(
     executions.push(async () => {
       let outcome: DescribeOutcome;
       try {
-        outcome = await executeDescription(job, plan, selectedForwardHeaders, abortSignal, recordSidecarOutcome);
+        outcome = await executeDescription(job, plan, selectedForwardHeaders, abortSignal, recordSidecarOutcome, dispatchReceipt);
       } catch (error) {
         outcome = { text: "", error: error instanceof Error ? error.message : String(error) };
       }

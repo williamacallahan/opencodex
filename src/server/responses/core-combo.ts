@@ -730,7 +730,7 @@ export async function executeComboResponses(
         (body as { input?: unknown } | undefined)?.input,
         recovery,
         config,
-        { parentThreadId: inboundClientThreadId, abortSignal: options.abortSignal },
+        { parentThreadId: inboundClientThreadId, abortSignal: options.abortSignal, dispatchReceipt: options.dispatchReceipt },
       );
       recovered = result.recovered;
       recoveryFailureReason = result.recovered ? undefined : result.reason;

@@ -8,6 +8,9 @@ import type { AttemptRecoveryKind } from "../../src/usage/log";
 import type { ImageBridgePlan, ImageCallResult } from "../../src/images/types";
 import type { ImageBridgeDeps } from "../../src/images/loop";
 import { createTestTranslatorBudget } from "../helpers/translator-budget";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { tryAdmitTurn } from "../../src/server/lifecycle";
+import { turnCutResponse } from "../../src/server/responses/core-errors";
 import { PROVIDER_INPUT_TOO_LARGE_MESSAGE } from "../../src/server/responses/context-overflow";
 import { markResponseNonReplayable } from "../../src/lib/upstream-retry";
 import { RequestPacingQueueOverloadError } from "../../src/providers/request-pacing";
@@ -61,7 +64,7 @@ beforeAll(async () => {
     WebSearchStreamProtocolError: class extends Error { /* */ },
   }));
   mock.module("../../src/images/fulfill", () => ({
-    fulfillImageCall: async (): Promise<ImageCallResult> => { fulfillCallCount++; return fulfillResult; },
+    fulfillImageCall: async (): Promise<ImageCallResult> => { fulfillCallCount++; onFulfill?.(); return fulfillResult; },
   }));
   ({
     runWithImageBridge: runWithImageBridgeProduction,
@@ -92,6 +95,7 @@ afterAll(() => {
 
 // --- Mock adapter: yields canned events per iteration from a queue ---
 let streamQueue: AdapterEvent[][] = [];
+let onFulfill: (() => void) | undefined;
 let buildRequestCalls = 0;
 
 const defaultFulfillResult: ImageCallResult = {
@@ -100,6 +104,7 @@ const defaultFulfillResult: ImageCallResult = {
 };
 beforeEach(() => {
   useRealProgressStream = false;
+  onFulfill = undefined;
   fulfillCallCount = 0;
   fulfillResult = { ...defaultFulfillResult, files: [...defaultFulfillResult.files] };
   buildRequestCalls = 0;
@@ -505,6 +510,25 @@ describe("runWithImageBridge", () => {
       { ok: false, model: "grok-imagine-image-quality", prompt: "a cat", files: [], count: 0, error: "xAI unreachable" },
     );
     expect(sse).toContain("Sorry, image generation failed");
+  });
+
+  test("the turn receipt commits before a paid image request, so a cut after it is not resendable", async () => {
+    const lease = tryAdmitTurn()!;
+    let committedAtFulfill: boolean | undefined;
+    onFulfill = () => { committedAtFulfill = lease.dispatchReceipt.mayHaveSent; lease.cancel(new ServerShutdownError()); };
+    streamQueue = [imageCallEvents, [{ type: "text_delta", text: "done" }, { type: "done" }]];
+    try {
+      const response = await runWithImageBridge({
+        parsed: makeParsed(), adapter: mockAdapter, plan,
+        incomingMeta: { headers: new Headers(), translatorBudget: createTestTranslatorBudget(), dispatchReceipt: lease.dispatchReceipt },
+      });
+      await response.text();
+      expect(committedAtFulfill).toBe(true);
+      const refusal = turnCutResponse(new ServerShutdownError(), lease.dispatchReceipt);
+      expect(refusal.status).toBe(429);
+      expect(refusal.headers.get("x-should-retry")).toBe("false");
+      expect(refusal.headers.has("retry-after")).toBe(false);
+    } finally { lease.release(); }
   });
 
   test("image_gen tool call is intercepted — not visible in client SSE", async () => {

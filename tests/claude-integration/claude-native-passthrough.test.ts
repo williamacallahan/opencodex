@@ -1503,3 +1503,34 @@ test.each(["missing-credential", "disabled", "provider-alias", "model-map"])("na
     upstream.stop(true);
   }
 });
+
+test("the raw passthrough commits the turn's receipt before the upstream request, so a later cut is not resendable", async () => {
+  let reached!: () => void;
+  const arrived = new Promise<void>(resolve => { reached = resolve; });
+  const upstream = Bun.serve({ port: 0, fetch: () => { reached(); return new Promise<Response>(() => {}); } });
+  const config = cfg(upstream.url.toString().replace(/\/$/, ""));
+  const { handleClaudeMessages } = await import("../../src/server/claude-messages");
+  const { tryAdmitTurn } = await import("../../src/server/lifecycle");
+  const { ServerShutdownError } = await import("../../src/lib/abort");
+  const { turnCutResponse } = await import("../../src/server/responses/core-errors");
+  const client = new AbortController();
+  const logCtx: RequestLogContext = { model: "", provider: "" };
+  const lease = tryAdmitTurn(undefined, client.signal, logCtx)!;
+  const req = new Request("http://localhost/v1/messages", { method: "POST", headers: OAUTH_HEADERS, body: JSON.stringify(claudeBody()), signal: client.signal });
+  const pending = handleClaudeMessages(req, config, logCtx, { requestId: "fixture-raw", start: Date.now(), turnAdmissionLease: lease }).catch(() => undefined);
+  try {
+    expect(lease.dispatchReceipt.mayHaveSent).toBe(false);
+    await arrived;
+    expect(lease.dispatchReceipt.mayHaveSent).toBe(true);
+    lease.cancel(new ServerShutdownError());
+    const refusal = turnCutResponse(new ServerShutdownError(), lease.dispatchReceipt);
+    expect(refusal.status).toBe(429);
+    expect(refusal.headers.get("x-should-retry")).toBe("false");
+    expect(refusal.headers.has("retry-after")).toBe(false);
+  } finally {
+    client.abort();
+    lease.release();
+    await pending;
+    await upstream.stop(true);
+  }
+});

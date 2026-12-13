@@ -978,6 +978,7 @@ async function handleClaudeMessagesWithBudget(
         if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 413, { closeReason: "non_stream" });
         return anthropicErrorResponse(413, "request translation buffer exceeded the safe limit", "request_too_large", "translation_buffer_limit");
       }
+      (await import("./lifecycle")).dispatchReceiptOf(logIds?.turnAdmissionLease).commit(); // the raw send's handoff: the turn may have run from here
       return await anthropicNativePassthrough(req, config, logCtx, logIds, projectedBody, "/v1/messages");
     }
     if (isRec(anthropicBody) && typeof anthropicBody.model === "string"
