@@ -170,7 +170,7 @@ describe("#2567 the upstream fetch disables Bun's per-request idle timeout", () 
   });
 
   test("fetchWithHeaderDeadline passes timeout: 0 to its injected fetch", async () => {
-    const { fetchWithHeaderDeadline } = await import("../../src/server/claude-messages");
+    const { fetchWithHeaderDeadline } = await import("../../src/server/anthropic-native-passthrough");
     const { calls, fetch } = recordingFetch();
 
     const result = await fetchWithHeaderDeadline(

@@ -400,7 +400,8 @@ normalized general envelope does not copy that reserved extension into `error.co
 `src/lib/messages-error-body.ts` builds fresh Anthropic error envelopes from the shared literal tables
 in `src/lib/client-error-body.ts`. Buffered native errors, caller-forward Messages/count_tokens errors,
 translated replies, the Responses converter and the direct encoder use fixed condition or contract text.
-The writers are `src/server/claude-messages.ts`, `src/server/messages-native.ts`,
+The writers are `src/server/claude-messages.ts`, `src/server/anthropic-native-passthrough.ts` (the raw
+Anthropic passthrough's local failures), `src/server/messages-native.ts`,
 `src/claude/outbound.ts` and `src/protocols/encoders/messages.ts`.
 Special-code and catch returns build the baseline envelope before choosing a fixed sentence.
 Buffer-limit records keep 413 and their code while retaining baseline recovery recognition.

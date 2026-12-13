@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { fetchWithHeaderTimeout } from "../../src/server/responses/fetch-helpers";
-import { fetchWithHeaderDeadline } from "../../src/server/claude-messages";
+import { fetchWithHeaderDeadline } from "../../src/server/anthropic-native-passthrough";
 import { clearableDeadline } from "../../src/lib/abort";
 import { readBoundedResponseBody } from "../../src/lib/bounded-body";
 import { isLocalUpstream } from "../../src/lib/local-upstream";
