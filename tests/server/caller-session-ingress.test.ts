@@ -5,18 +5,18 @@ import * as bodyAdmission from "../../src/server/inbound-body-admission";
 import * as timeouts from "../../src/server/responses/fetch-helpers";
 import { sessionLaneIdFromRequest } from "../../src/server/request-log-conversation";
 import { ACCESS, PROXY_KEY, reserveIngressFixture } from "../helpers/reserve-ingress-fixture";
-import { CLAUDE_INTERCEPT_BANNER, LOCAL_CONTROL_SOCKET_PATH_LINE, PROMPT_CACHE_OUTCOME_LINE, UNAUTHENTICATED_LOOPBACK_BANNER, guardOperatorLogs } from "../helpers/operator-log-guard";
-
-// The ingress fixtures enable the loopback listener and intercept proxy, whose startup banners are expected.
-guardOperatorLogs({
-  info: [PROMPT_CACHE_OUTCOME_LINE],
-  log: [CLAUDE_INTERCEPT_BANNER],
-  warn: [UNAUTHENTICATED_LOOPBACK_BANNER, LOCAL_CONTROL_SOCKET_PATH_LINE],
-  error: [],
-});
+import { CLAUDE_INTERCEPT_BANNER, LOCAL_CONTROL_SOCKET_PATH_LINE, PROMPT_CACHE_OUTCOME_LINE, PROMPT_CACHE_PREFIX_LINE, UNAUTHENTICATED_LOOPBACK_BANNER, guardOperatorLogs } from "../helpers/operator-log-guard";
 
 describe("caller session identity through admitted HTTP ingress", () => {
   for (const transport of ["responses", "messages", "chat"] as const) {
+    describe(transport, () => {
+      // The ingress fixtures enable the loopback listener and intercept proxy.
+      guardOperatorLogs({
+        info: transport === "messages" ? [PROMPT_CACHE_OUTCOME_LINE, PROMPT_CACHE_PREFIX_LINE] : [PROMPT_CACHE_OUTCOME_LINE],
+        log: [CLAUDE_INTERCEPT_BANNER],
+        warn: [UNAUTHENTICATED_LOOPBACK_BANNER, LOCAL_CONTROL_SOCKET_PATH_LINE],
+        error: [],
+      });
     test(`${transport} uses one promoted request for admission and upstream dispatch`, async () => {
       const fixture = await reserveIngressFixture({ configure: config => {
         config.apiKeys = [{ id: "second-caller", name: "Second fixture", createdAt: "2026-01-01T00:00:00.000Z", key: "caller-ingress-fixture-second" }];
@@ -104,6 +104,7 @@ describe("caller session identity through admitted HTTP ingress", () => {
         globalThis.fetch = blockedFetch;
         await fixture.close();
       }
+    });
     });
   }
 });
