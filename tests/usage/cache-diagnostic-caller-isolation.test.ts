@@ -13,7 +13,7 @@ import { handleChatCompletions } from "../../src/server/chat-completions";
 import { handleClaudeMessages } from "../../src/server/claude-messages";
 import { handleResponses } from "../../src/server/responses/core";
 import { tryAdmitTurn } from "../../src/server/lifecycle";
-import { getRequestLogEntries, beginRequestAttempt, type RequestLogContext } from "../../src/server/request-log";
+import { getRequestLogEntries, beginRequestAttempt, nextRequestLogId, type RequestLogContext } from "../../src/server/request-log";
 import { closeRequestHistoryIndex } from "../../src/routing/history/indexer";
 import { clearResponseStateForTests, flushResponseState } from "../../src/responses/state";
 import { cacheDiagnosticPath, observeInbound, tagCacheDiagnosticValue, type PrefixComparison } from "../../src/usage/cache-diagnostic";
@@ -146,8 +146,9 @@ async function send(protocol: Protocol, cfg: OcxConfig, key: string, header: Cre
   expect(admission).not.toBeNull();
   const principal = contextPrincipalIdOf(admission!);
   if (principal) principals.add(principal);
-  const requestId = crypto.randomUUID();
   const start = Date.now();
+  // This fixture acts as the outer HTTP ingress; its row and deferred event share the public ID.
+  const requestId = nextRequestLogId(start);
   // These are the same log fields the HTTP ingress owns before invoking each handler.
   const log: RequestLogContext = { model: "", provider: "", inboundProtocol: protocol };
   const before = wireBodies.length;
