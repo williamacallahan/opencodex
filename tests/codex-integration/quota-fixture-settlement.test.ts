@@ -5,16 +5,16 @@
  * behind that mutates the next case's state. These cases run the real teardown over real homes.
  */
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as atomicWrite from "../../src/config/atomic-write";
 import { getAccountQuota, setAccountQuotaFromParsed, settleQuotaPersistenceForTests } from "../../src/codex/quota";
 import { QUOTA_CACHE_FILENAME } from "../../src/codex/quota-handoff";
-import { assertQuotaFixtureDrained, resetQuotaFixtureDrainForTests } from "../helpers/quota-fixture-drain";
+import { assertQuotaFixtureDrained, markQuotaFixtureUndrained, resetQuotaFixtureDrainForTests } from "../helpers/quota-fixture-drain";
 import { installIsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
-import { settleQuotaProducers, teardownQuotaFixture } from "../helpers/quota-settlement";
+import { QUOTA_TEARDOWN_HOOK_MS, installFixtureHome, settleQuotaProducers, teardownQuotaFixture } from "../helpers/quota-settlement";
 
 const DEBOUNCE_AND_MARGIN_MS = 2_600;
 const previousHome = process.env.OPENCODEX_HOME;
@@ -26,15 +26,19 @@ beforeEach(async () => {
   homeB = mkdtempSync(join(tmpdir(), "ocx-quota-settle-b-"));
   process.env.OPENCODEX_HOME = homeA;
   expect((await settleQuotaProducers()).settled).toBe(true);
-});
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 afterEach(async () => {
+  // This file provokes undrained fixtures on purpose; its own cleanup is the guarded teardown.
   resetQuotaFixtureDrainForTests();
-  expect((await settleQuotaProducers()).settled).toBe(true);
-  if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
-  else process.env.OPENCODEX_HOME = previousHome;
-  for (const dir of [homeA, homeB]) if (existsSync(dir)) removeTreeWithRetry(dir);
-});
+  await teardownQuotaFixture({
+    removeDirs: [homeA, homeB],
+    restore: () => {
+      if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = previousHome;
+    },
+  });
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 test("a pending quota write is settled in its own home before the next home is installed", async () => {
   setAccountQuotaFromParsed("fixture-account", { weeklyPercent: 10 });
@@ -122,4 +126,32 @@ test("an unsettled fixture restores the Codex home environment but deletes neith
   expect(existsSync(codexHome.path)).toBe(true);
   expect(existsSync(homeB)).toBe(true);
   removeTreeWithRetry(codexHome.path);
+});
+
+test("the pool fixtures' real setup refuses before it removes a directory or replaces a global", () => {
+  // The setup every pool fixture's beforeEach calls first: with an undrained writer from the previous
+  // case it must leave that case's directory and the current environment exactly as they are.
+  const sentinel = join(homeB, "writer-still-running");
+  writeFileSync(sentinel, "held");
+  process.env.OPENCODEX_API_AUTH_TOKEN = "kept";
+  const codexHomeBefore = process.env.CODEX_HOME;
+  markQuotaFixtureUndrained("a writer is still running");
+  try {
+    expect(() => installFixtureHome(homeB, "ocx-quota-settle-refused-")).toThrow(/previous case left quota producers running/);
+    expect(readFileSync(sentinel, "utf8")).toBe("held");
+    expect(process.env.OPENCODEX_HOME).toBe(homeA);
+    expect(process.env.OPENCODEX_API_AUTH_TOKEN).toBe("kept");
+    expect(process.env.CODEX_HOME).toBe(codexHomeBefore);
+  } finally {
+    delete process.env.OPENCODEX_API_AUTH_TOKEN;
+  }
+});
+
+test.each(["server-live", "server-live-existing-call", "server-search", "server-images"])("%s starts every case through that setup", name => {
+  const source = readFileSync(join(import.meta.dir, "..", "server", `${name}.test.ts`), "utf8");
+  const setup = source.indexOf("installFixtureHome(TEST_DIR");
+  expect(setup).toBeGreaterThan(-1);
+  // Nothing before the setup in the file's beforeEach removes the directory or sets the home itself.
+  const hook = source.slice(source.lastIndexOf("beforeEach(", setup), setup);
+  expect(hook).not.toMatch(/removeTreeWithRetry|mkdirSync|process\.env\.OPENCODEX_HOME =/);
 });

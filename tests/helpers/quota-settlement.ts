@@ -1,8 +1,8 @@
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { settleBackgroundWork } from "../../src/lib/background-work";
 import { clearAccountQuota, flushQuotaPersistence, settleQuotaPersistenceForTests } from "../../src/codex/quota";
-import type { IsolatedCodexHome } from "./isolated-codex-home";
-import { markQuotaFixtureUndrained } from "./quota-fixture-drain";
+import { installIsolatedCodexHome, type IsolatedCodexHome } from "./isolated-codex-home";
+import { assertQuotaFixtureDrained, markQuotaFixtureUndrained } from "./quota-fixture-drain";
 import { removeTreeWithRetry } from "./remove-tree";
 
 export interface QuotaSettlement {
@@ -96,4 +96,18 @@ export async function teardownQuotaFixture(options: {
     options.codexHome?.removeAfterDrain();
   }
   if (settlement.failure) throw settlement.failure;
+}
+
+/**
+ * A pool fixture's `beforeEach` head. The undrained check comes first, before any directory is
+ * removed or any global replaced: a previous case whose quota writer is still running keeps its
+ * home and its environment until someone looks at the failure.
+ */
+export function installFixtureHome(dir: string, codexHomePrefix: string): IsolatedCodexHome {
+  assertQuotaFixtureDrained();
+  if (existsSync(dir)) removeTreeWithRetry(dir);
+  mkdirSync(dir, { recursive: true });
+  process.env.OPENCODEX_HOME = dir;
+  delete process.env.OPENCODEX_API_AUTH_TOKEN;
+  return installIsolatedCodexHome(codexHomePrefix);
 }

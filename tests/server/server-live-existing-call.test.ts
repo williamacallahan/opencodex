@@ -9,7 +9,6 @@
  * Pool account (openai/codex #35830, covered in server-live.test.ts).
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountQuota } from "../../src/codex/quota";
@@ -22,10 +21,9 @@ import { nativeLiveCalls } from "../../src/server/live-native-calls";
 import type { RequestLogContext } from "../../src/server/request-log";
 import type { OcxConfig } from "../../src/types";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
-import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
+import type { IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { guardExternalFetch, takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
-import { QUOTA_TEARDOWN_HOOK_MS, teardownQuotaFixture } from "../helpers/quota-settlement";
+import { QUOTA_TEARDOWN_HOOK_MS, installFixtureHome, teardownQuotaFixture } from "../helpers/quota-settlement";
 import {
   expectSidebandUpgrade,
   openSidebandClient,
@@ -46,11 +44,7 @@ const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 let isolatedCodexHome: IsolatedCodexHome | null = null;
 
 beforeEach(() => {
-  if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-  mkdirSync(TEST_DIR, { recursive: true });
-  process.env.OPENCODEX_HOME = TEST_DIR;
-  delete process.env.OPENCODEX_API_AUTH_TOKEN;
-  isolatedCodexHome = installIsolatedCodexHome("ocx-live-existing-call-codex-");
+  isolatedCodexHome = installFixtureHome(TEST_DIR, "ocx-live-existing-call-codex-");
   clearCodexUpstreamHealth();
   clearThreadAccountMap();
   clearAccountQuota();
