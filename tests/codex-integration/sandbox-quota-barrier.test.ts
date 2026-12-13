@@ -56,6 +56,8 @@ test("final sandbox cleanup keeps the root while a quota write is still held, an
     await held;
     return realWrite(...args);
   });
+  // A held write needs the async publisher; Windows hardening publishes synchronously and cannot be held.
+  atomicWrite.setWindowsHardeningForTests(false);
   try {
     setAccountQuotaFromParsed("held-write", { weeklyPercent: 10 });
     const blocked = cleanupOver(300);
@@ -73,6 +75,7 @@ test("final sandbox cleanup keeps the root while a quota write is still held, an
     expect(settled.removals()).toBe(1);
   } finally {
     release();
+    atomicWrite.setWindowsHardeningForTests(null);
     spy.mockRestore();
   }
 });

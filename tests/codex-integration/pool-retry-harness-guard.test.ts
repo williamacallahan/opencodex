@@ -86,6 +86,8 @@ test("a settlement that fails leaves outbound fetch closed and the fixture undra
     await held;
     return realWrite(...args);
   });
+  // A held write needs the async publisher; Windows hardening publishes synchronously and cannot be held.
+  atomicWrite.setWindowsHardeningForTests(false);
   try {
     const harness = await startPoolRetryHarness(ok, { secondAccount: false });
     const stopping = stopPoolRetryHarness(harness, { settleDeadlineMs: 300 }).then(() => "stopped", (error: Error) => error.message);
@@ -99,6 +101,7 @@ test("a settlement that fails leaves outbound fetch closed and the fixture undra
     expect(() => assertQuotaFixtureDrained()).toThrow(/did not settle/);
   } finally {
     release();
+    atomicWrite.setWindowsHardeningForTests(null);
     spy.mockRestore();
     await settleQuotaPersistenceForTests();
   }

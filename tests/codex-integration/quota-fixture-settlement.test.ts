@@ -40,18 +40,29 @@ afterEach(async () => {
   });
 }, QUOTA_TEARDOWN_HOOK_MS);
 
-test("a pending quota write is settled in its own home before the next home is installed", async () => {
-  // The settlement clears quota (and its snapshot) once the write is done, so the landing is observed at the write itself.
-  const realWrite = atomicWrite.atomicWriteFileAsync;
+// The snapshot is published by the synchronous writer where Windows hardening applies and by the async one elsewhere; both orders are driven here.
+test.each([{ windows: false }, { windows: true }])("a pending quota write is settled in its own home before the next home is installed (windows hardening: $windows)", async ({ windows }) => {
+  // The settlement clears quota (and its snapshot) once the write is done, so the landing is observed at the write itself, after it completes.
+  const realAsync = atomicWrite.atomicWriteFileAsync;
+  const realSync = atomicWrite.atomicWriteFile;
   const landed: Array<{ path: string; weeklyPercent: unknown; beforeRestore: boolean }> = [];
   let restored = false;
-  const spy = spyOn(atomicWrite, "atomicWriteFileAsync").mockImplementation(async (...args: Parameters<typeof realWrite>) => {
-    const [path, content] = args;
+  const record = (path: unknown, content: unknown) => {
     if (String(path).endsWith(QUOTA_CACHE_FILENAME)) {
       landed.push({ path: String(path), weeklyPercent: JSON.parse(String(content)).quotas?.["fixture-account"]?.weeklyPercent, beforeRestore: !restored });
     }
-    return realWrite(...args);
+  };
+  const asyncSpy = spyOn(atomicWrite, "atomicWriteFileAsync").mockImplementation(async (...args: Parameters<typeof realAsync>) => {
+    const result = await realAsync(...args);
+    record(args[0], args[1]);
+    return result;
   });
+  const syncSpy = spyOn(atomicWrite, "atomicWriteFile").mockImplementation((...args: Parameters<typeof realSync>) => {
+    const result = realSync(...args);
+    record(args[0], args[1]);
+    return result;
+  });
+  atomicWrite.setWindowsHardeningForTests(windows);
   try {
     setAccountQuotaFromParsed("fixture-account", { weeklyPercent: 10 });
     await teardownQuotaFixture({
@@ -64,7 +75,11 @@ test("a pending quota write is settled in its own home before the next home is i
     await Bun.sleep(DEBOUNCE_AND_MARGIN_MS);
     expect(landed.some(write => write.path.startsWith(homeB))).toBe(false);
     expect(existsSync(join(homeB, QUOTA_CACHE_FILENAME))).toBe(false);
-  } finally { spy.mockRestore(); }
+  } finally {
+    atomicWrite.setWindowsHardeningForTests(null);
+    asyncSpy.mockRestore();
+    syncSpy.mockRestore();
+  }
 });
 
 test("a settlement that gives up cannot later clear the next case's quota, keeps its home, and blocks the next fixture", async () => {
@@ -78,6 +93,8 @@ test("a settlement that gives up cannot later clear the next case's quota, keeps
     await held;
     return realWrite(...args);
   });
+  // A held write needs the async publisher; Windows hardening publishes synchronously and cannot be held.
+  atomicWrite.setWindowsHardeningForTests(false);
   try {
     setAccountQuotaFromParsed("held-write", { weeklyPercent: 10 });
     const failed = teardownQuotaFixture({
@@ -101,6 +118,7 @@ test("a settlement that gives up cannot later clear the next case's quota, keeps
     expect(existsSync(join(homeB, QUOTA_CACHE_FILENAME))).toBe(false);
   } finally {
     releaseWrite();
+    atomicWrite.setWindowsHardeningForTests(null);
     spy.mockRestore();
   }
 });
