@@ -859,7 +859,7 @@ describe("opaque blob recovery through /v1/responses", () => {
     globalThis.fetch = (async () => {
       beforeSend.push(inspections);
       return stream ? streamedSuccess("resp-retained") : success("resp-retained");
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     try {
       const req = new Request("http://localhost/v1/responses", { method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ model: "first/model-a", stream, input: [{ role: "user", content: "hello" }] }) });
@@ -895,7 +895,7 @@ describe("opaque blob recovery through /v1/responses", () => {
     globalThis.fetch = (async () => {
       sends++;
       return sends === 1 ? streamedFunctionOutputDecryptFailure() : streamedSuccess("resp-wire-flags");
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     try {
       const response = await handleResponses(nativeAgentMessageRequest(true), nativeConfig(), { model: "", provider: "" });
       const body = await response.text();

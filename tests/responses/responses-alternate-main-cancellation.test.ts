@@ -196,6 +196,7 @@ test.each([false, true])("an alternate 429 carries preflight flags only for a re
     if (result.kind !== "retried") throw new Error(`expected an alternate response, got ${result.kind}`);
     expect(result.upstreamResponse.status).toBe(429);
     await result.upstreamResponse.text();
+    if (sent === undefined) throw new Error("the alternate request sent no body");
     expect(sent).toContain("hello");
     expect(captures).toBe(projection ? 1 : 0);
     expect(result.wireFlags).toEqual(projection ? { body: sent, encryptedFunctionOutput: false, opaqueBlob: false } : undefined);
