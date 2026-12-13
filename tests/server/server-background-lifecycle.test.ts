@@ -3,10 +3,9 @@
  * most recently started listener. These tests exercise real listeners because
  * bind rollback and out-of-order stop are the ownership boundaries that failed.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import {
-  existsSync,
   mkdirSync,
   mkdtempSync,
   utimesSync,
@@ -37,14 +36,14 @@ import {
   liveStorageWorkerCount,
 } from "../../src/storage/worker-lifecycle";
 import type { OcxConfig } from "../../src/types";
-import { SERVER_BUDGET_MS } from "../helpers/test-budget";
+import { INTERNAL_DEADLINE_MS, SERVER_BUDGET_MS } from "../helpers/test-budget";
 import { managementFetch } from "../helpers/management-auth";
 import {
   installIsolatedCodexHome,
   type IsolatedCodexHome,
 } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
-import { INTERNAL_DEADLINE_MS } from "../helpers/test-budget";
+import { currentServerFixtureConfig } from "../helpers/current-server-fixture-config";
 
 type StartedServer = ReturnType<typeof startServer>;
 type IntervalTimer = ReturnType<typeof setInterval>;
@@ -53,14 +52,17 @@ type LoopKind = "memory-watchdog" | "state-store-sweeper" | "storage-policy-sche
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousHome = process.env.OPENCODEX_HOME;
-let testDir = "";
+// Each case publishes its own config and releases every listener. Keep the empty usage
+// index and installation metadata on disk, as they would be across real restarts.
+const testDir = mkdtempSync(join(tmpdir(), "ocx-server-background-lifecycle-"));
 let isolatedCodexHome: IsolatedCodexHome | null = null;
 const servers = new Set<StartedServer>();
 
 function baseConfig(storageCleanupPolicy?: OcxConfig["storageCleanupPolicy"]): OcxConfig {
-  return {
+  return currentServerFixtureConfig({
     port: 0,
     hostname: "127.0.0.1",
+    clientIntegrations: { codex: false },
     defaultProvider: "chatgpt",
     providers: {
       chatgpt: {
@@ -70,7 +72,7 @@ function baseConfig(storageCleanupPolicy?: OcxConfig["storageCleanupPolicy"]): O
       },
     },
     ...(storageCleanupPolicy ? { storageCleanupPolicy } : {}),
-  } as OcxConfig;
+  } as OcxConfig);
 }
 
 function trackedStart(port = 0, deps: StartServerDeps = {}): StartedServer {
@@ -105,8 +107,8 @@ function installBackgroundTimerProbe(): {
   const intervalKinds = new Map<IntervalTimer, LoopKind>();
   const intervalCallbacks = new Map<IntervalTimer, () => void>();
   const clearedIntervals = new Set<IntervalTimer>();
-  const startupTimers = new Set<TimeoutTimer>();
-  const clearedTimeouts = new Set<TimeoutTimer>();
+  const startupTimers = new Set<TimeoutTimer | number>();
+  const clearedTimeouts = new Set<TimeoutTimer | number>();
 
   Object.defineProperty(globalThis, "setInterval", {
     configurable: true,
@@ -255,21 +257,10 @@ function seedArchived(codexHome: string): void {
   db.close();
 }
 
-// Worker spawn behind a live server on a loaded windows-latest shard; platform floor.
-async function waitForLiveStorageWorker(timeoutMs = INTERNAL_DEADLINE_MS): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (liveStorageWorkerCount() > 0) return;
-    await Bun.sleep(5);
-  }
-  throw new Error("startup policy never spawned a storage Worker");
-}
-
 beforeEach(async () => {
   stopStorageCleanupScheduler();
   await resetStorageCleanupPolicyJobForTestsAsync();
   await drainStorageWorkers();
-  testDir = mkdtempSync(join(tmpdir(), "ocx-server-background-lifecycle-"));
   process.env.OPENCODEX_HOME = testDir;
   process.env.OPENCODEX_API_AUTH_TOKEN = "server-background-test-token";
 });
@@ -289,13 +280,15 @@ afterEach(async () => {
   else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
   if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = previousHome;
-  if (testDir && existsSync(testDir)) removeTreeWithRetry(testDir);
-  testDir = "";
 });
+
+afterAll(() => removeTreeWithRetry(testDir));
 
 describe("server background lifecycle", () => {
   test("a server without low-quota work releases its process owner synchronously", async () => {
-    const lease = acquireServerBackgroundLifecycle(() => {}, baseConfig());
+    const config = baseConfig();
+    saveConfig(config);
+    const lease = acquireServerBackgroundLifecycle(() => {}, config);
     const completion = lease.release();
     try {
       expect(getActiveMemoryWatchdog()).toBeNull();
@@ -375,8 +368,8 @@ describe("server background lifecycle", () => {
       const body = await response.json() as { events: Array<{ accountId: string }> };
       return body.events.map(event => event.accountId);
     };
-    await expect(accountIds(first)).resolves.toEqual(["low-quota-a"]);
-    await expect(accountIds(second)).resolves.toEqual(["low-quota-b"]);
+    expect(await accountIds(first)).toEqual(["low-quota-a"]);
+    expect(await accountIds(second)).toEqual(["low-quota-b"]);
     await stopTracked(second);
     await stopTracked(first);
   });
@@ -500,7 +493,8 @@ describe("server background lifecycle", () => {
   test("last-server stop aborts and drains a startup policy Worker", async () => {
     isolatedCodexHome = installIsolatedCodexHome("ocx-server-background-worker-");
     seedArchived(isolatedCodexHome.path);
-    setStorageCleanupPolicyJobTestHooks({ blockMs: 5_000 });
+    const loaded = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+    setStorageCleanupPolicyJobTestHooks({ workerLoadGate: loaded });
     saveConfig(baseConfig(normalizeStorageCleanupPolicy({
       enabled: true,
       trigger: { archivedBytesOver: 0 },
@@ -510,10 +504,16 @@ describe("server background lifecycle", () => {
     })));
 
     const server = trackedStart();
-    await waitForLiveStorageWorker();
-    expect(liveStorageWorkerCount()).toBe(1);
-
-    await stopTracked(server);
+    try {
+      // Stop a Worker known to be inside the policy run, not one racing a fixed sleep.
+      await Atomics.waitAsync(loaded, 0, 0, INTERNAL_DEADLINE_MS).value;
+      expect(Atomics.load(loaded, 0)).toBe(1);
+      expect(liveStorageWorkerCount()).toBe(1);
+      await stopTracked(server);
+    } finally {
+      Atomics.store(loaded, 0, 2);
+      Atomics.notify(loaded, 0);
+    }
 
     expect(liveStorageWorkerCount()).toBe(0);
     expect(getStorageCleanupPolicyJobState()).toMatchObject({
