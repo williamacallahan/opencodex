@@ -41,13 +41,30 @@ afterEach(async () => {
 }, QUOTA_TEARDOWN_HOOK_MS);
 
 test("a pending quota write is settled in its own home before the next home is installed", async () => {
-  setAccountQuotaFromParsed("fixture-account", { weeklyPercent: 10 });
-  await teardownQuotaFixture({
-    removeDirs: [],
-    restore: () => { process.env.OPENCODEX_HOME = homeB; },
+  // The settlement clears quota (and its snapshot) once the write is done, so the landing is observed at the write itself.
+  const realWrite = atomicWrite.atomicWriteFileAsync;
+  const landed: Array<{ path: string; weeklyPercent: unknown; beforeRestore: boolean }> = [];
+  let restored = false;
+  const spy = spyOn(atomicWrite, "atomicWriteFileAsync").mockImplementation(async (...args: Parameters<typeof realWrite>) => {
+    const [path, content] = args;
+    if (String(path).endsWith(QUOTA_CACHE_FILENAME)) {
+      landed.push({ path: String(path), weeklyPercent: JSON.parse(String(content)).quotas?.["fixture-account"]?.weeklyPercent, beforeRestore: !restored });
+    }
+    return realWrite(...args);
   });
-  await Bun.sleep(DEBOUNCE_AND_MARGIN_MS);
-  expect(existsSync(join(homeB, QUOTA_CACHE_FILENAME))).toBe(false);
+  try {
+    setAccountQuotaFromParsed("fixture-account", { weeklyPercent: 10 });
+    await teardownQuotaFixture({
+      removeDirs: [],
+      restore: () => { restored = true; process.env.OPENCODEX_HOME = homeB; },
+    });
+    expect(landed.filter(write => write.weeklyPercent === 10)).toEqual([
+      { path: join(homeA, QUOTA_CACHE_FILENAME), weeklyPercent: 10, beforeRestore: true },
+    ]);
+    await Bun.sleep(DEBOUNCE_AND_MARGIN_MS);
+    expect(landed.some(write => write.path.startsWith(homeB))).toBe(false);
+    expect(existsSync(join(homeB, QUOTA_CACHE_FILENAME))).toBe(false);
+  } finally { spy.mockRestore(); }
 });
 
 test("a settlement that gives up cannot later clear the next case's quota, keeps its home, and blocks the next fixture", async () => {
