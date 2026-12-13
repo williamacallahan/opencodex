@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
 import { BULK_DURABLE_IO_BUDGET_MS } from "../helpers/test-budget";
 import {
   existsSync,
@@ -22,7 +22,6 @@ import {
   flushResponseState,
   getSpilledResponseBytesForTests,
   getStoredResponseBytesForTests,
-  markBodyNonPersistable,
   pendingResponseSpillMetricsForTests,
   previousResponseReplayFailure,
   previousResponseReplayPrefixLength,
@@ -37,7 +36,6 @@ import {
   sweepExpiredResponseStates,
 } from "../../src/responses/state";
 import {
-  deleteResponseSpill,
   responseSpillDirectory,
   setSpillIoForTest,
   writeResponseSpillDurably,
@@ -53,6 +51,11 @@ function fixedResponse(id: string, output: unknown[]): { id: string; output: unk
 function spillFileNames(home: string): string[] {
   const dir = responseSpillDirectory(home);
   return existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith(".spill.json")) : [];
+}
+
+function spillBytesOnDisk(home: string): number {
+  const dir = responseSpillDirectory(home);
+  return spillFileNames(home).reduce((sum, name) => sum + statSync(join(dir, name)).size, 0);
 }
 
 function rememberLarge(id: string, text: string, providers?: Parameters<typeof rememberResponseState>[2]): void {
@@ -108,36 +111,21 @@ describe("Responses previous_response_id async POSIX spill state", () => {
       .toContain("yyyyyyyy");
   });
 
-  test("O(1) spilledResponseBytes matches actual files on disk across insert, replace, tombstone, overflow unlink, and drain", async () => {
-    const sumDiskSpills = () => spillFileNames(home).reduce(
-      (sum, name) => sum + statSync(join(responseSpillDirectory(home), name)).size,
-      0,
-    );
+  test("spill bytes match files on disk across insert, replacement, and snapshot drain", async () => {
     setResponseStateByteCapForTests(1_024);
     rememberLarge("resp_o1_a", "a".repeat(8_000));
     rememberLarge("resp_o1_b", "b".repeat(8_000));
     await flushPendingResponseSpillsForTests();
-    expect(getSpilledResponseBytesForTests()).toBe(sumDiskSpills());
+    expect(spillFileNames(home)).toHaveLength(2);
+    expect(getSpilledResponseBytesForTests()).toBe(spillBytesOnDisk(home));
 
-    // Same-id replacement defers old file in pendingSpillUnlinks; total remains exact.
-    rememberLarge("resp_o1_a", "c".repeat(8_000));
+    rememberLarge("resp_o1_a", "c".repeat(4_000));
     await flushPendingResponseSpillsForTests();
-    expect(getSpilledResponseBytesForTests()).toBe(sumDiskSpills());
-
-    // Overflow pendingSpillUnlinks (>128) unlinks oldest and updates O(1) total accurately.
-    for (let i = 0; i < 130; i += 1) {
-      rememberLarge("resp_o1_a", `gen-${i}-${"x".repeat(4_000)}`);
-      await flushPendingResponseSpillsForTests();
-    }
-    expect(getSpilledResponseBytesForTests()).toBe(sumDiskSpills());
+    expect(getSpilledResponseBytesForTests()).toBe(spillBytesOnDisk(home));
 
     await flushResponseState();
-    expect(getSpilledResponseBytesForTests()).toBe(sumDiskSpills());
-
-    // Non-persistable replacement deletes existing spill cleanly.
-    markBodyNonPersistable({ input: "drop" });
-    expect(getSpilledResponseBytesForTests()).toBe(sumDiskSpills());
-    deleteResponseSpill({ version: 1, fileName: "missing.spill.json", digest: "0".repeat(64), payloadBytes: 123 });
+    expect(spillFileNames(home)).toHaveLength(2);
+    expect(getSpilledResponseBytesForTests()).toBe(spillBytesOnDisk(home));
   });
 
   test("coalesced async directory fsync preserves dir-fsync ordering before stub-swap", async () => {
@@ -499,8 +487,10 @@ describe("Responses previous_response_id async POSIX spill state", () => {
     expect(responseStateMetrics()).toMatchObject({ residentCount: 0, spillStubCount: 0, tombstoneCount: 1 });
     // Old generation unlink is deferred until the replacement tombstone is durable in the snapshot.
     expect(existsSync(join(responseSpillDirectory(home), oldFile))).toBe(true);
+    expect(getSpilledResponseBytesForTests()).toBe(spillBytesOnDisk(home));
     await flushResponseState();
     expect(existsSync(join(responseSpillDirectory(home), oldFile))).toBe(false);
+    expect(getSpilledResponseBytesForTests()).toBe(0);
   });
 
   test("serialization-failure tombstone still submits to the hard cap (C2-1)", () => {
@@ -513,16 +503,30 @@ describe("Responses previous_response_id async POSIX spill state", () => {
     expect(metrics.tombstoneCount).toBe(0);
   });
 
-  test("pending spill-unlink deferral is bounded at 128 superseded generations (C2-2)", async () => {
-    setSpillIoForTest({ write: undefined });
-    setResponseStateByteCapForTests(1_024);
-    for (let i = 0; i < 140; i++) {
-      rememberLarge("resp_unlink_bound", `payload-${i}-${"x".repeat(4_000)}`);
+  test("overflow unlinks the oldest generation and accounts for the 128 deferred files", async () => {
+    // Hold the debounced snapshot until the queue has actually overflowed, regardless of disk speed.
+    jest.useFakeTimers();
+    try {
+      setResponseStateByteCapForTests(1_024);
+      rememberLarge("resp_unlink_bound", "oldest".repeat(2_000));
       await flushPendingResponseSpillsForTests();
+      const [oldest] = spillFileNames(home);
+      expect(oldest).toBeDefined();
+      for (let i = 0; i < 129; i++) {
+        rememberLarge("resp_unlink_bound", `payload-${i}-${"x".repeat(4_000)}`);
+        await flushPendingResponseSpillsForTests();
+      }
+      const files = spillFileNames(home);
+      expect(files).toHaveLength(129); // One live and 128 deferred.
+      expect(files).not.toContain(oldest);
+      expect(getSpilledResponseBytesForTests()).toBe(spillBytesOnDisk(home));
+
+      await flushResponseState();
+      expect(spillFileNames(home)).toHaveLength(1);
+      expect(getSpilledResponseBytesForTests()).toBe(spillBytesOnDisk(home));
+    } finally {
+      jest.useRealTimers();
     }
-    const files = spillFileNames(home);
-    expect(files.length).toBeLessThanOrEqual(129);
-    expect(files.length).toBeGreaterThan(1);
   }, BULK_DURABLE_IO_BUDGET_MS);
 
   test("persistNow settles within the bounded rewrite attempts under revision churn", async () => {
