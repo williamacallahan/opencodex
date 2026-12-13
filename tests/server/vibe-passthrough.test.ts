@@ -309,6 +309,28 @@ describe("vibe pass-through public HTTP lane", () => {
     } finally { warn.mockRestore(); }
   });
 
+  test("a forced restart after Mistral's compressed error headers, while its body stalls, is the no-retry refusal", async () => {
+    await launch({ allowedProviders: [VIBE_PROVIDER_ID] });
+    // The error headers are out and the gzip body never completes: the cut rejects the body reader.
+    reply = () => new Response(new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array([0x1f, 0x8b])); } }), {
+      status: 400, headers: { "content-type": "application/json", "content-encoding": "gzip" },
+    });
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const pending = rawRequest("POST", "/vibe/v1/chat/completions", {
+        body: '{"model":"devstral-latest","messages":[{"role":"user","content":"hi"}],"stream":true}',
+      });
+      while (calls.length === 0) await Bun.sleep(5);
+      await Bun.sleep(100);
+      abortAndReleaseAllTurns();
+      const res = await pending;
+      expect(res.status).toBe(429);
+      expect(res.headers["x-should-retry"]).toBe("false");
+      expect(res.headers["retry-after"]).toBeUndefined();
+      expect(calls).toHaveLength(1);
+    } finally { warn.mockRestore(); }
+  });
+
   test("rejects unknown paths, wrong methods, path traversal, bad auth, non-Vibe UAs, and disabled nativeHarnessOnly before touching upstream", async () => {
     await launch();
 
