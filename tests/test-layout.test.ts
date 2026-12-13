@@ -23,7 +23,10 @@ describe("tests/ layout", () => {
     const stragglers: string[] = [];
     const misplaced: string[] = [];
     const walk = (dir: string) => {
-      for (const entry of readdirSync(dir)) {
+      // The directory itself can vanish too: a parallel worker's scratch directory listed by its parent and removed before this read.
+      let entries: string[];
+      try { entries = readdirSync(dir); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+      for (const entry of entries) {
         const full = join(dir, entry);
         // A scratch directory another parallel worker creates and removes can vanish between the listing and the stat.
         let isDirectory: boolean;
