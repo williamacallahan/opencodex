@@ -1468,6 +1468,10 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
       cleanupAbort();
       upstream.abort();
       bindUsage(logCtx.usage);
+      if (!req.signal.aborted && upstream.signal.reason instanceof ServerShutdownError) {
+        finishLog(503, "Proxy shutdown interrupted this request");
+        return shutdownCutResponse(dispatchReceiptOf(turnAdmissionLease));
+      }
       if (req.signal.aborted) return fail(499, "Client cancelled request", "api_error");
       if (isTranslatorBudgetExceededError(error)) {
         return fail(413, "upstream translation buffer exceeded the safe limit", "request_too_large", "translation_buffer_limit");
@@ -1488,6 +1492,10 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   } catch (error) {
     cleanupAbort();
     upstream.abort();
+    if (!req.signal.aborted && upstream.signal.reason instanceof ServerShutdownError) {
+      finishLog(503, "Proxy shutdown interrupted this request");
+      return shutdownCutResponse(dispatchReceiptOf(turnAdmissionLease));
+    }
     if (req.signal.aborted) return fail(499, "Client cancelled request", "api_error");
     return failEvidence(502, error instanceof Error ? error.message : String(error), "api_error", "transport_failed");
   }

@@ -336,3 +336,37 @@ test("a restart cut during a native Chat 429 backoff answers the post-send refus
     expect(seen).toHaveLength(1);
   } finally { warn.mockRestore(); info.mockRestore(); lease.release(); await pending.catch(() => undefined); }
 });
+
+test("a restart cut after Chat headers and partial JSON arrive answers the post-send refusal, not a 502", async () => {
+  const config = fixture();
+  const provider = config.providers[NAME]!;
+  delete provider.apiKeyPool; delete provider.requestPacing;
+  saveConfig(config);
+  globalThis.fetch = (async (input, init) => {
+    seen.push({ key: null, url: String(input), body: JSON.parse(String(init?.body)) });
+    const signal = init?.signal as AbortSignal;
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"id":"chatcmpl-partial","choices":['));
+        signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+      },
+    }), { headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  const info = spyOn(console, "info").mockImplementation(() => {});
+  const lease = tryAdmitTurn()!;
+  const req = new Request("http://localhost/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: `${NAME}/test`, messages: [{ role: "user", content: "fixture question" }], stream: false }) });
+  const pending = handleChatCompletions(req, config, { model: "", provider: "" }, { requestId: "fixture-chat-body-cut", start: Date.now(), turnAdmissionLease: lease })
+    .then(async response => ({ response, text: await response.text() }));
+  void pending.catch(() => {});
+  try {
+    while (seen.length === 0) await Bun.sleep(5);
+    await Bun.sleep(50);
+    lease.cancel(new ServerShutdownError());
+    const result = await Promise.race([pending, Bun.sleep(2_000).then(() => { throw new Error("the body read outlived the cut"); })]);
+    expect(result.response.status).toBe(429);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(result.text).toContain("upstream_reset_replay_refused");
+  } finally { warn.mockRestore(); info.mockRestore(); lease.release(); await pending.catch(() => undefined); }
+});
