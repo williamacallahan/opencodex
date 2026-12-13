@@ -792,9 +792,18 @@ test("registered cache diagnostic hook retains its live enabled contract", () =>
   expect(hook?.enabled()).toBe(false);
 });
 
-describe("always-on outbound-prefix telemetry (incident #1579)", () => {
+describe("outbound-prefix telemetry", () => {
+  test("a key outside the sample reports its item count without inspecting the input items", () => {
+    const prompt_cache_key = "prefix-key-0"; // SHA-256 starts with c.
+    expect(observeOutboundPrefix({ prompt_cache_key, input: ["first turn"] }))
+      .toEqual({ items: 1, verdict: "not_sampled" });
+    const unreadItem = { get content(): string { throw new Error("inspected an unsampled item"); } };
+    expect(observeOutboundPrefix({ prompt_cache_key, input: ["first turn", unreadItem] }))
+      .toEqual({ items: 2, verdict: "not_sampled" });
+  });
+
   test("first, match on pure append, changed on an early rewrite, shorter on shrink", () => {
-    const key = `pc-${Math.random().toString(16).slice(2)}`;
+    const key = "prefix-key-46"; // SHA-256 starts with 0: every turn is measured.
     const base = [
       { type: "message", role: "user", content: "a" },
       { type: "message", role: "assistant", content: "b" },

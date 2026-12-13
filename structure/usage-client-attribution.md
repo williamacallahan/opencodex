@@ -426,6 +426,8 @@ Per-account summaries still key on `accountLogLabel` and ignore the tag
 
 `GET /api/diagnostics/prompt-cache` reports turns that expected reuse, lost at least 100,000 cached tokens, and were their conversation's third or later consecutive such turn (`PROMPT_CACHE_BREAK_MIN_STREAK`, the streak `opencodex-prompt-cache-break` pages on) in the last 15 minutes. A single miss is left out: Antigravity's provider evicts an idle prefix on about 1% of turns, so a per-turn notice never cleared. `src/server/prompt-cache-breaks.ts` holds the newest 200 breaks in memory, cleared when the hub restarts. `tests/server/prompt-cache-breaks.test.ts` covers the threshold and retention; `tests/server/link-management-relay.test.ts` covers the authenticated endpoint.
 
+On Responses requests with nonempty input and a prompt cache key, `outbound_items` reports up to 4,096 items. `src/usage/cache-diagnostic.ts` compares the ordered input at request preparation for one sixteenth of keys, selected by the key hash. It compares every observation for a selected key while its history is retained. Other keys report `outbound_prefix=not_sampled` without inspecting the items. This field describes the prepared input, not the provider's cache or the final wire bytes; sampling does not affect the reuse verdict or alert.
+
 `src/server/prompt-cache-outcome.ts` emits `reuse_schema=1` with a process epoch, expectation,
 reason and coverage alongside the usage fields. `succeeded` reports the finalized request outcome;
 `usage_status` reports the usage status of the answering attempt when known. On Antigravity pass-through

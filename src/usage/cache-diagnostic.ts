@@ -315,17 +315,10 @@ export function rebindCacheDiagnosticBodyAlias(body: unknown, draft: CacheDiagno
   if (body && typeof body === "object") bodyDrafts.set(body, draft);
 }
 
-/**
- * Always-on outbound-prefix telemetry (incident #1579). The hub could not previously say whether
- * its translated outbound body was a prefix extension of the prior turn, so a provider-side
- * re-read could not be told apart from a hub rewrite. This records, per `prompt_cache_key`,
- * whether each turn's ordered `input` shares a byte-identical prefix with the prior turn, and
- * logs one bounded line with a hash and item counts only — no message content leaves the process.
- */
 const OUTBOUND_PREFIX_MAX_ITEMS = 4096;
 const OUTBOUND_PREFIX_HISTORY_MAX = 4096;
 interface OutboundPrefixMemory { items: number; finalHash: string }
-export interface OutboundPrefixResult { items: number; verdict: "first" | "match" | "changed" | "shorter" | "truncated" }
+export interface OutboundPrefixResult { items: number; verdict: "first" | "match" | "changed" | "shorter" | "truncated" | "not_sampled" }
 const outboundPrefixHistory = new Map<string, OutboundPrefixMemory>();
 
 export function observeOutboundPrefix(body: unknown): OutboundPrefixResult | undefined {
@@ -338,6 +331,8 @@ export function observeOutboundPrefix(body: unknown): OutboundPrefixResult | und
     if (!items || items.length === 0 || !rawKey) return undefined;
     const key = createHash("sha256").update(rawKey).digest("hex").slice(0, 16);
     const limit = Math.min(items.length, OUTBOUND_PREFIX_MAX_ITEMS);
+    // Compare every turn for 1/16 of keys. Sampling turns instead would compare against a stale predecessor.
+    if (!key.startsWith("0")) return { items: limit, verdict: "not_sampled" };
     const prev = outboundPrefixHistory.get(key);
     let hash = "";
     let atPrev: string | undefined;
