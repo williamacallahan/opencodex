@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { observeBuiltResponsesRequest, observePreflightParses, streamedFunctionOutputDecryptFailure,
+import { observeBuiltResponsesRequest, observeSentBodyParses, streamedFunctionOutputDecryptFailure,
   streamedSuccess } from "../helpers/responses-wire-preflight";
 import { clearAccountNeedsReauth, clearAccountQuota, isAccountNeedsReauth, updateAccountQuota } from "../../src/codex/auth-api";
 import { codexPoolAffinityKey } from "../../src/codex/auth-context";
@@ -711,7 +711,6 @@ describe("ordinary pool 401 refresh and replay (#2887)", () => {
       built.body = JSON.stringify(built.wireBodyObject);
       if (stringOnly) built.wireBodyObject = undefined;
     });
-    const parses = observePreflightParses();
     const harness = installHarness({ responseForSend(_authorization, number, _url, _headers, body) {
       sent.push(body);
       if (number === 1) return alternate ? Response.json({ error: { code: "usage_limit_reached" } }, { status }) : undefined;
@@ -728,42 +727,40 @@ describe("ordinary pool 401 refresh and replay (#2887)", () => {
       expect(JSON.stringify(initial)).not.toContain("encrypted_content");
       expect(rebuilt).toEqual(encrypted);
       expect(sanitized).toEqual(initial);
-      expect(parses.bodies.filter(body => body === sent[1])).toHaveLength(stringOnly ? 1 : 0);
-    } finally {
-      parses.restore();
-      createSpy.mockRestore();
-    }
+    } finally { createSpy.mockRestore(); }
   });
 
-  test("Responses refreshes a time-valid stored credential once and replays the same account", async () => {
-    const harness = installHarness();
-    const response = await handleResponses(
-      request("/v1/responses"),
-      config(),
-      { model: "", provider: "" } as RequestLogContext,
-    );
-
-    // The defect surfaced as a 401 reaching the client with no refresh attempted.
-    expect(response.status).toBe(200);
-    expect(harness.refreshes).toEqual(["refresh-grant"]);
-    expect(harness.sends).toEqual(["Bearer rejected-access", "Bearer refreshed-access"]);
-    // Quarantine is the other half of the report: the account must stay usable.
-    expect(isAccountNeedsReauth(ACCOUNT_ID)).toBe(false);
-    expect(readStoredGeneration()).toBe(4);
+  test.each([[401, false], [429, false], [429, true]] as const)("successful stream after HTTP %i parses only a string-only rebuilt body (%s)", async (status, stringOnly) => {
+    const alternate = status === 429;
+    if (alternate) writeWorkAndOtherAccounts();
+    const cfg = config({ secondAccount: alternate });
+    cfg.accountPoolStrategy = "fill-first";
+    const createSpy = observeBuiltResponsesRequest(built => { if (stringOnly) built.wireBodyObject = undefined; });
+    let parses: ReturnType<typeof observeSentBodyParses> | undefined;
+    const harness = installHarness({ responseForSend(_authorization, number, _url, _headers, body) {
+      if (number === 1) return alternate ? Response.json({ error: { code: "usage_limit_reached" } }, { status }) : undefined;
+      if (parses) throw new Error("unexpected replay of successful stream");
+      parses = observeSentBodyParses(body);
+      return streamedSuccess("resp-rebuilt");
+    } });
+    try {
+      const response = await handleResponses(request("/v1/responses", { stream: true }), cfg, { model: "", provider: "" });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("resp-rebuilt");
+      expect(harness.sends).toEqual(["Bearer rejected-access", alternate ? "Bearer other-access" : "Bearer refreshed-access"]);
+      expect(parses?.count).toBe(stringOnly ? 1 : 0);
+    } finally { parses?.restore(); createSpy.mockRestore(); }
   });
 
-  test("compact refreshes a time-valid stored credential once and replays the same account", async () => {
+  test.each(["/v1/responses", "/v1/responses/compact"] as const)("%s refreshes a time-valid stored credential once and replays the same account", async path => {
     const harness = installHarness();
-    const response = await handleResponsesCompact(
-      request("/v1/responses/compact"),
-      config(),
-      { model: "", provider: "" } as RequestLogContext,
-    );
-
+    const handle = path === "/v1/responses" ? handleResponses : handleResponsesCompact;
+    const response = await handle(request(path), config(), { model: "", provider: "" });
     expect(response.status).toBe(200);
     expect(harness.refreshes).toEqual(["refresh-grant"]);
     expect(harness.sends).toEqual(["Bearer rejected-access", "Bearer refreshed-access"]);
     expect(isAccountNeedsReauth(ACCOUNT_ID)).toBe(false);
+    if (path === "/v1/responses") expect(readStoredGeneration()).toBe(4);
   });
 
   test.each(["/v1/responses", "/v1/responses/compact"] as const)(

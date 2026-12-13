@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { decryptStreamResponse, FUNCTION_OUTPUT_DECRYPT_MESSAGE, observeBuiltResponsesRequest, observePreflightParses,
+import { decryptStreamResponse, FUNCTION_OUTPUT_DECRYPT_MESSAGE, observeBuiltResponsesRequest, observeSentBodyParses,
   streamedFunctionOutputDecryptFailure, streamedSuccess } from "../helpers/responses-wire-preflight";
 import { ADAPTER_REGISTRY } from "../../src/adapters/registry";
 import { clearReasoningReplayCacheForTests, commitReasoningReplayServingIdentity } from "../../src/responses/reasoning-replay-cache";
@@ -871,9 +871,26 @@ describe("opaque blob recovery through /v1/responses", () => {
     } finally { createSpy.mockRestore(); }
   });
 
-  test.each([false, true])("stream preflight parses released wire body only when string-only: %s", async (stringOnly) => {
+  test.each([false, true])("a successful stream parses its exact sent body only when string-only: %s", async stringOnly => {
     const createSpy = observeBuiltResponsesRequest(built => { if (stringOnly) built.wireBodyObject = undefined; });
-    const parses = observePreflightParses();
+    let parses: ReturnType<typeof observeSentBodyParses> | undefined;
+    globalThis.fetch = (async (_input, init) => {
+      if (parses) throw new Error("unexpected replay of successful stream");
+      parses = observeSentBodyParses(init?.body);
+      return streamedSuccess("resp-preflight");
+    }) as typeof fetch;
+    const cfg = nativeConfig();
+    cfg.providers.openai!.upstreamWebsocket = false;
+    try {
+      const response = await handleResponses(nativeAgentMessageRequest(true), cfg, { model: "", provider: "" });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("resp-preflight");
+      expect(parses?.count).toBe(stringOnly ? 1 : 0);
+    } finally { parses?.restore(); createSpy.mockRestore(); }
+  });
+
+  test.each([false, true])("replays a streamed decrypt rejection with a released wire body (string-only=%s)", async (stringOnly) => {
+    const createSpy = observeBuiltResponsesRequest(built => { if (stringOnly) built.wireBodyObject = undefined; });
     let sends = 0;
     globalThis.fetch = (async () => {
       sends++;
@@ -886,9 +903,7 @@ describe("opaque blob recovery through /v1/responses", () => {
       expect(body).toContain("response.completed");
       expect(body).not.toContain(FUNCTION_OUTPUT_DECRYPT_MESSAGE);
       expect(sends).toBe(2);
-      expect(parses.bodies).toHaveLength(stringOnly ? 1 : 0);
     } finally {
-      parses.restore();
       createSpy.mockRestore();
     }
   });

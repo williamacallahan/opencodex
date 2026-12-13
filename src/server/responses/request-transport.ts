@@ -1192,6 +1192,12 @@ export async function prepareResponsesTransport(
         for (const [name, value] of Object.entries(rebuilt.headers)) headers.set(name, value);
         wireRequest.releaseBodyObservation?.();
         Object.assign(wireRequest, rebuilt);
+        // The adapter's release closes over the temporary build, not this live copy.
+        const releaseRebuilt = rebuilt.releaseBodyObservation;
+        wireRequest.releaseBodyObservation = rebuilt.wireBodyObject && releaseRebuilt ? () => {
+          wireRequest.wireBodyObject = undefined;
+          releaseRebuilt();
+        } : releaseRebuilt;
         copyVertexRequestAuthority(rebuilt, wireRequest);
         const binding = requestBindings.get(rebuilt);
         if (binding) requestBindings.set(wireRequest, binding);

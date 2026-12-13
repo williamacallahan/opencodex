@@ -1261,7 +1261,9 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
       }
       if (!entitledCodexAccountIdsForModel(refreshed, route.modelId)?.has(retryAuthCtx.accountId)) break;
     }
-    wireFlags = args.captureReleasedWireFlags?.(request);
+    if (upstreamResponse.ok || isCodexWsPreOutputRefusal(upstreamResponse)) {
+      wireFlags = args.captureReleasedWireFlags?.(request);
+    }
   } finally {
     request.releaseBodyObservation?.();
   }

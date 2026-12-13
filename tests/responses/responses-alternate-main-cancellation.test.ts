@@ -15,6 +15,8 @@ import { parseRequest } from "../../src/responses/parser";
 import { handleClaudeMessages } from "../../src/server/claude-messages";
 import { codexAccountSelectionForTurn, tryAdmitTurn } from "../../src/server/lifecycle";
 import { retryCodexPoolOnAlternateAccount } from "../../src/server/responses/core-codex-account";
+import { captureReleasedWireFlags } from "../../src/server/responses/core-opaque-recovery";
+import { markCodexWsPreOutputRefusal } from "../../src/server/responses/codex-ws-wire";
 import type { OcxConfig } from "../../src/types";
 import { fakeChatGptJwt } from "../helpers/agent-task-recovery";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
@@ -147,6 +149,13 @@ async function dispatch(entry: Entry, controller: AbortController, turn: Turn, b
     });
     return { status: response.status, body: await response.text() };
   }
+  const result = await retryOnMain(controller, turn, budget);
+  if (result.kind !== "retried") return { kind: result.kind };
+  expect(result.authCtx.kind).toBe("main-pool");
+  return { kind: result.kind, status: result.upstreamResponse.status, body: await result.upstreamResponse.text() };
+}
+
+async function retryOnMain(controller: AbortController, turn: Turn, budget: TranslatorBudget, capture?: typeof captureReleasedWireFlags) {
   const callerAuthHeaders = new Headers();
   const firstAuthCtx = await resolveCodexAuthContext(callerAuthHeaders, config, "pool", {
     modelId: "gpt-5.5", signal: controller.signal,
@@ -155,18 +164,43 @@ async function dispatch(entry: Entry, controller: AbortController, turn: Turn, b
   expect(firstAuthCtx.kind).toBe("pool");
   if (firstAuthCtx.kind !== "pool") throw new Error("fixture did not select the first pool account");
   expect(firstAuthCtx.accountId).toBe(POOL_ID);
-  const result = await retryCodexPoolOnAlternateAccount({
+  return retryCodexPoolOnAlternateAccount({
     callerAuthHeaders, config, firstAuthCtx, firstResponse: quotaRefusal(), outcomeStatus: 429,
     route: { providerName: "openai", modelId: "gpt-5.5", provider: config.providers.openai! },
     parsed: parseRequest({ model: "gpt-5.5", input: "hello", stream: false }),
     logCtx: { model: "", provider: "" },
     options: { abortSignal: controller.signal, translatorBudget: budget, turnAdmissionLease: turn },
-    upstream: controller, connectMs: 10_000, stream: false, httpOnly: true,
+    upstream: controller, connectMs: 10_000, stream: false, httpOnly: true, captureReleasedWireFlags: capture,
   });
-  if (result.kind !== "retried") return { kind: result.kind };
-  expect(result.authCtx.kind).toBe("main-pool");
-  return { kind: result.kind, status: result.upstreamResponse.status, body: await result.upstreamResponse.text() };
 }
+
+test.each([false, true])("an alternate 429 carries preflight flags only for a restorable WebSocket stream (projection=%s)", async projection => {
+  const turn = tryAdmitTurn()!;
+  const budget = createTranslatorBudget();
+  let sent: string | undefined;
+  globalThis.fetch = (async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.href === "https://auth.openai.com/oauth/token") return refreshReply(false);
+    if (typeof init?.body !== "string" || !url.pathname.endsWith("/responses")) throw new Error("unexpected request");
+    sent = init.body;
+    const response = quotaRefusal();
+    if (projection) markCodexWsPreOutputRefusal(response, completedInference);
+    return response;
+  }) as typeof fetch;
+  try {
+    let captures = 0;
+    const result = await retryOnMain(new AbortController(), turn, budget, request => {
+      captures++;
+      return captureReleasedWireFlags(request);
+    });
+    if (result.kind !== "retried") throw new Error(`expected an alternate response, got ${result.kind}`);
+    expect(result.upstreamResponse.status).toBe(429);
+    await result.upstreamResponse.text();
+    expect(sent).toContain("hello");
+    expect(captures).toBe(projection ? 1 : 0);
+    expect(result.wireFlags).toEqual(projection ? { body: sent, encryptedFunctionOutput: false, opaqueBlob: false } : undefined);
+  } finally { turn.release(); budget.dispose(); }
+});
 
 for (const entry of ["retry helper", "messages ingress"] as const) {
   describe(`pool to native main cancellation through ${entry}`, () => {

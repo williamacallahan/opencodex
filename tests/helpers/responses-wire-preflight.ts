@@ -18,17 +18,16 @@ export function observeBuiltResponsesRequest(observe: (built: AdapterRequest, pa
   });
 }
 
-/** Count outbound preflight reads, not the later parsing of a rejection or a sanitized replay. */
-export function observePreflightParses() {
+/** Start at the mock upstream, after request preparation has already consumed the wire text. */
+export function observeSentBodyParses(body: RequestInit["body"]) {
+  if (typeof body !== "string" || !body.length) throw new Error("expected a serialized Responses request");
   const originalParse = JSON.parse;
-  const bodies: string[] = [];
+  let count = 0;
   const spy = spyOn(JSON, "parse").mockImplementation((text, reviver) => {
-    const frames = new Error().stack?.split("\n") ?? [];
-    const parser = frames.findIndex(frame => frame.includes("parseOutboundRequestBody"));
-    if (parser >= 0 && frames[parser + 1]?.includes("passthrough-dispatch.ts")) bodies.push(text);
+    if (text === body) count++;
     return originalParse(text, reviver);
   });
-  return { bodies, restore: () => spy.mockRestore() };
+  return { get count() { return count; }, restore: () => spy.mockRestore() };
 }
 
 export const FUNCTION_OUTPUT_DECRYPT_MESSAGE = "Encrypted function output content could not be decrypted or decoded.";
