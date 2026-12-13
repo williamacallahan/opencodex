@@ -410,6 +410,13 @@ loops, the Responses folds and the direct and translated Responses error-body re
 recorded lease cut first, then the turn's receipt, then the route's own envelope (the no-retry 429 refusal
 once a send may have happened, the retryable shutdown answer before one). A collector that remembered an
 error frame and kept reading to EOF does not prove which came first; the receipt makes that safe.
+Admission outside the HTTP wrapper answers a cut the same way where the transport has a place to say so:
+Devin, Vibe and Agy refuse with the receipt's answer, caller-owned Live and external live-call creation commit
+the receipt at their physical POST, and a Responses WebSocket turn that throws the restart frames it as the same
+error a returned cut answer gets (429 with the refusal code after a send, 503 with `Retry-After` before one). Live
+and dictation socket upgrades have no such place: a cut ends the socket with a WebSocket close, and the protocol's
+close codes (1012 service restart, 1013 try again later) only advise retrying, with no code for "do not retry a sent
+turn", so those sockets are closed without a receipt-based signal.
 Special-code and catch returns build the baseline envelope before choosing a fixed sentence.
 Buffer-limit records keep 413 and their code while retaining baseline recovery recognition.
 Fixed proxy budget, guard, usage and unfinished-turn sentences retain their wording; upstream

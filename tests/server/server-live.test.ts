@@ -14,7 +14,9 @@ import {
   attachLiveSidebandUpstream, enqueueLiveSidebandPendingFrame, exceedsLiveSidebandFrameByteLimit,
   exceedsLiveSidebandPendingByteLimit, MAX_WS_FRAME_BYTES, openLiveSidebandUpstream, startServer, type StartServerDeps,
 } from "../../src/server";
-import { activeRegistryMetrics, beginShutdownDrain, isDraining, resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
+import { abortAndReleaseAllTurns, activeRegistryMetrics, beginShutdownDrain, isDraining, resetLifecycleDrainStateForTests, tryAdmitTurn } from "../../src/server/lifecycle";
+import { handleLive } from "../../src/server/live";
+import { ServerShutdownError } from "../../src/lib/abort";
 import type { OcxConfig } from "../../src/types";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
@@ -38,7 +40,7 @@ const DIRECT_CHATGPT_TOKEN = fakeChatGptJwt({ chatgpt_account_id: "acct-123" });
 // Relay refusals, rejected sideband joins and per-request prompt-cache lines are what these cases provoke.
 const captured = captureConsoleEachTest(["debug", "log", "info", "warn", "error"]);
 const OPERATOR_LINES = [/^\[opencodex\] level=info event=prompt_cache\.outcome /, /^\[test-phase\] /,
-  /^\[opencodex\] level=warn upstream failure .* route=(ws:)?\/v1\/live .* status=(400|401|502) /, /^\[live\] standalone realtime relay dropping credential-shaped query param: \w+$/,
+  /^\[opencodex\] level=warn upstream failure .* route=(ws:)?\/v1\/live .* status=(400|401|429|502|503) /, /^\[live\] standalone realtime relay dropping credential-shaped query param: \w+$/,
   /^\[live\] sideband upstream handshake failed: voice upstream rejected the sideband join$/];
 afterEach(() => expect(unexpectedLines((["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level)), OPERATOR_LINES)).toEqual([]));
 
@@ -2247,3 +2249,69 @@ test("an upstream that opens then closes before relay attachment refuses the cli
     await server.stop(true);
   }
 }, { timeout: 10_000 });
+
+// Caller-owned Live creation hands one POST to the provider. A forced restart after that POST and before its
+// headers may already have created the call: the no-retry refusal. Before the POST nothing was sent: retryable.
+test("a restart after the caller-owned live POST and before its headers is the no-retry refusal", async () => {
+  let posts = 0;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+    if (url.hostname === "chatgpt.com" && url.pathname === "/backend-api/wham/usage") {
+      return Promise.resolve(Response.json({ rate_limit: { allowed: true, primary_window: { used_percent: 0, limit_window_seconds: 18_000 } } }));
+    }
+    if (init?.method !== "POST" || !/\/(live|realtime\/calls)$/.test(url.pathname)) return Promise.resolve(Response.json({}));
+    posts += 1;
+    const signal = init.signal as AbortSignal;
+    return new Promise<Response>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  }) as unknown as typeof fetch;
+  saveConfig(forwardConfig());
+  const server = startTestServer(0);
+  caseTeardown = async () => { await server.stop(true); };
+  const { body, contentType } = multipartLiveBody("v=0-offer");
+  const pending = originalFetch(new URL("/v1/live", server.url), {
+    method: "POST",
+    headers: { "content-type": contentType, authorization: `Bearer ${DIRECT_CHATGPT_TOKEN}`, "chatgpt-account-id": "acct-123" },
+    body: body as unknown as BodyInit,
+  }).then(async response => ({ response, text: await response.text() }));
+  void pending.catch(() => {});
+  const deadline = Date.now() + 5_000;
+  while (posts === 0) {
+    if (Date.now() > deadline) throw new Error("the live POST was never sent");
+    await Bun.sleep(5);
+  }
+  abortAndReleaseAllTurns();
+  const { response, text } = await Promise.race([pending, Bun.sleep(3_000).then(() => { throw new Error("live outlived the cut"); })]);
+  expect(posts).toBe(1);
+  expect(response.status).toBe(429);
+  expect(response.headers.get("x-should-retry")).toBe("false");
+  expect(response.headers.has("retry-after")).toBe(false);
+  expect(text).toContain("upstream_reset_replay_refused");
+});
+
+test("a restart before the caller-owned live POST sends nothing and is the retryable shutdown answer", async () => {
+  let posts = 0;
+  globalThis.fetch = ((input: RequestInfo | URL) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+    if (url.hostname === "chatgpt.com" && url.pathname === "/backend-api/wham/usage") {
+      return Promise.resolve(Response.json({ rate_limit: { allowed: true, primary_window: { used_percent: 0, limit_window_seconds: 18_000 } } }));
+    }
+    posts += 1;
+    return Promise.resolve(new Response("v=0", { status: 201 }));
+  }) as unknown as typeof fetch;
+  const config = forwardConfig();
+  saveConfig(config);
+  const { body, contentType } = multipartLiveBody("v=0-offer");
+  const lease = tryAdmitTurn()!;
+  lease.cancel(new ServerShutdownError());
+  try {
+    const response = await handleLive(new Request("http://localhost/v1/live", {
+      method: "POST",
+      headers: { "content-type": contentType, authorization: `Bearer ${DIRECT_CHATGPT_TOKEN}`, "chatgpt-account-id": "acct-123" },
+      body: body as unknown as BodyInit,
+    }), config, { model: "", provider: "" }, lease);
+    await response.text();
+    expect(posts).toBe(0);
+    expect(response.status).toBe(503);
+    expect(response.headers.get("retry-after")).toBe("5");
+  } finally { lease.release(); }
+});

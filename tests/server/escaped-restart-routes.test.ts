@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { saveConfig } from "../../src/config";
 import { ServerShutdownError } from "../../src/lib/abort";
 import * as claudeModule from "../../src/server/claude-messages";
-import { resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
+import { abortAndReleaseAllTurns, resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
 import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
 import * as responsesModule from "../../src/server/responses";
 import type { OcxConfig } from "../../src/types";
@@ -30,7 +30,7 @@ beforeEach(async () => {
   release = acquireOwnedSpendHome();
   clearRequestLogsForTests();
   const config = {
-    port: 0, hostname: "0.0.0.0", defaultProvider: "fixture",
+    port: 0, hostname: "0.0.0.0", defaultProvider: "fixture", websockets: true,
     apiKeys: [{ id: "k", name: "fixture", key: hubKey, createdAt: "2026-01-01T00:00:00.000Z" }],
     providers: { fixture: { adapter: "openai-chat", authMode: "key", apiKey: "fixture-key", baseUrl: "https://fixture.test/v1", models: ["m"] } },
     clientIntegrations: { codex: false }, checkForUpdates: false, syncResumeHistory: false,
@@ -89,9 +89,10 @@ test("an unsent restart on the strict Messages alias and its token count is the 
   } finally { messages.mockRestore(); counting.mockRestore(); for (const spy of quiet) spy.mockRestore(); }
 });
 
-// The cut escapes the handler, but the caller disconnected first: the wrapper has no answer to give, yet the
-// request still owes exactly one row.
-test("a restart escaping after the caller disconnected still writes exactly one request-log row", async () => {
+// The lease is cut, then the caller disconnects, then the cut escapes the handler: the wrapper has no answer to
+// give the departed caller, yet the request owes exactly one row. The caller saw nothing, so the row is its own
+// 499 client_cancel, and it still records the cut (server_shutdown).
+test("a restart cut, then the caller leaving, writes exactly one 499 row that still records the cut", async () => {
   const quiet = [spyOn(console, "warn"), spyOn(console, "info"), spyOn(console, "error")];
   for (const spy of quiet) spy.mockImplementation(() => {});
   const started = Promise.withResolvers<void>();
@@ -109,6 +110,7 @@ test("a restart escaping after the caller disconnected still writes exactly one 
       body: JSON.stringify({ model: "m", input: "hi", stream: false }),
     }).catch(() => undefined);
     await started.promise;
+    abortAndReleaseAllTurns();
     client.abort();
     await pending;
     const deadline = Date.now() + 3_000;
@@ -117,5 +119,47 @@ test("a restart escaping after the caller disconnected still writes exactly one 
     const rows = getRequestLogEntries();
     expect(rows).toHaveLength(1);
     expect(rows[0]!.status).toBe(499);
+    expect(rows[0]!.closeReason).toBe("client_cancel");
+    expect(rows[0]!.errorCode).toBe("server_shutdown");
   } finally { handler.mockRestore(); for (const spy of quiet) spy.mockRestore(); }
+});
+
+// A Responses WebSocket turn that throws the forced-restart exception is framed like a returned cut answer.
+async function wsErrorFrame(commit: boolean): Promise<{ status: number; headers: Record<string, string>; error: { code?: string } }> {
+  const quiet = [spyOn(console, "warn"), spyOn(console, "info"), spyOn(console, "error")];
+  for (const spy of quiet) spy.mockImplementation(() => {});
+  const handler = spyOn(responsesModule, "handleResponses").mockImplementation((async (_req: Request, _config: OcxConfig, _log: unknown, options: { turnAdmissionLease?: { dispatchReceipt: { commit(): void } } }) => {
+    if (commit) options.turnAdmissionLease!.dispatchReceipt.commit();
+    throw new ServerShutdownError();
+  }) as unknown as typeof responsesModule.handleResponses);
+  try {
+    const target = new URL("/v1/responses", `http://127.0.0.1:${proxy!.port}`);
+    target.protocol = "ws:";
+    return await new Promise(resolve => {
+      const socket = new WebSocket(target, { headers: { "X-OpenCodex-API-Key": hubKey } } as unknown as string[]);
+      const timer = setTimeout(() => { socket.close(); throw new Error("no error frame arrived"); }, 5_000);
+      socket.addEventListener("open", () => socket.send(JSON.stringify({ type: "response.create", model: "m", input: "hi" })));
+      socket.addEventListener("message", event => {
+        const frame = JSON.parse(String(event.data));
+        if (frame.type !== "error") return;
+        clearTimeout(timer); socket.close(); resolve(frame);
+      });
+    });
+  } finally { handler.mockRestore(); for (const spy of quiet) spy.mockRestore(); }
+}
+
+test("a restart escaping a Responses WebSocket turn after a send is the no-retry error frame", async () => {
+  const frame = await wsErrorFrame(true);
+  expect(frame.status).toBe(429);
+  expect(frame.error.code).toBe("upstream_reset_replay_refused");
+  // A WebSocket frame carries only the headers its framing allows (as for a returned cut answer): the 429 status and the
+  // refusal code are the no-retry signal, and no Retry-After advice rides on it.
+  expect(frame.headers["retry-after"]).toBeUndefined();
+});
+
+test("a restart escaping a Responses WebSocket turn before a send is the retryable error frame", async () => {
+  const frame = await wsErrorFrame(false);
+  expect(frame.status).toBe(503);
+  expect(frame.error.code).toBe("server_shutdown");
+  expect(frame.headers["retry-after"]).toBe("5");
 });

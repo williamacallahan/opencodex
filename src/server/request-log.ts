@@ -1520,9 +1520,15 @@ function writeFinalRequestLog(
   // A genuine terminal already read from the origin wins a simultaneous shutdown abort.
   const shutdown = logCtx.cancellationReason instanceof ServerShutdownError
     && !(meta?.terminalStatus && logCtx.terminalSource === "upstream");
+  // Precedence when both happened: a caller that left after the cut never saw an answer, so the request-level
+  // outcome stays the caller's own 499 and client_cancel; a cut the caller was still connected for is a 503.
+  // Either way the row records the cut itself (error code, cause, synthetic terminal).
+  const callerLeft = status === 499 && meta?.closeReason === "client_cancel";
   if (shutdown) {
-    status = 503;
-    meta = undefined; // No caller cancellation or genuine terminal was observed.
+    if (!callerLeft) {
+      status = 503;
+      meta = undefined; // No caller cancellation or genuine terminal was observed.
+    }
     logCtx.errorCode = "server_shutdown";
     logCtx.causeHint = "transport-ambiguous"; // Shutdown does not prove the origin never processed it.
     logCtx.terminalSource = "synthetic";

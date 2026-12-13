@@ -6,6 +6,7 @@ import { createNativeSteeringLogObserver } from "../responses/native-steering-lo
 import { reasoningArchiveErrorResponse } from "../responses/reasoning-archive-error";
 import { captureAdmissionPolicy } from "../capture-admission-policy";
 import type { Server, ServerWebSocket } from "bun";
+import { thrownRestartCutAnswer } from "../restart-cut-answer";
 import {
   LIVE_SIDEBAND_UPSTREAM_OPEN_TIMEOUT_MS,
   MAX_WS_FRAME_BYTES,
@@ -490,6 +491,15 @@ export function createWebsocketHandler(
                 finalizeLog(archiveError.status);
                 const body = await archiveError.json() as { error: Record<string, unknown> };
                 sendJsonFrame(ws, buildWsErrorFrame(archiveError.status, body.error));
+                return;
+              }
+              // A forced restart that escaped is framed as the same error a returned cut answer gets.
+              const restartCut = thrownRestartCutAnswer({ error: err, receipt: turnAdmissionLease.dispatchReceipt, envelope: "openai" });
+              if (restartCut) {
+                logCtx.causeHint = "transport-ambiguous";
+                logCtx.terminalSource = "synthetic";
+                finalizeLog(restartCut.status);
+                await sendResponseToWebSocket(ws, restartCut, isCurrent);
                 return;
               }
               finalizeLog(502);
