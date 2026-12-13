@@ -35,6 +35,7 @@ import { codexWsPool, codexWsReuseIdentity } from "./codex-ws-pool";
 import { CODEX_WS_CREATE_FRAME_LIMIT_BYTES, type CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
 import { isLoopbackUrl, rewriteWebSocketDial } from "../../plugins/upstream-hooks";
 import { attachCredentialMask, outboundCredentials, type CredentialMask } from "../../lib/outbound-credential-registry";
+import { dispatchReceiptOfInit } from "../../lib/provider-admission-wait";
 export { CODEX_WS_LIVENESS_PING_INTERVAL_MS, CODEX_WS_RESPONSE_PRELUDE_TIMEOUT_MS, MAX_CODEX_WS_FRAME_BYTES, MAX_CODEX_WS_QUEUE_BYTES,
   MAX_CODEX_WS_CREATE_FRAME_BYTES, CODEX_WS_CREATE_FRAME_LIMIT_BYTES, codexWsCreateFrameExceedsLimit,
   isCodexWsQuotaObservedResponse, isCodexWsUpstreamResponse, isCodexWsPreludeProjection } from "./codex-ws-wire";
@@ -185,6 +186,7 @@ export async function codexWsUpstreamFetch(
   configuredHeaders?: Record<string, string>,
   onAcceptedFrame?: (text: string, successor: boolean) => PrefixObservation | undefined,
 ): Promise<Response> {
+  const dispatchReceipt = dispatchReceiptOfInit(init);
   const prepared = prepareCodexWsRequest(url, init);
   if (!prepared) return sseFallback(url, prepareCodexHttpInit(url, init));
   init = prepared.httpInit;
@@ -286,6 +288,7 @@ export async function codexWsUpstreamFetch(
     } : beforeDispatch,
     nativeControl: control,
     beforeContinuation,
+    dispatchReceipt,
     onPhysicalDispatch: () => {
       const sentText = dispatchFrameText;
       dispatchFrameText = undefined;

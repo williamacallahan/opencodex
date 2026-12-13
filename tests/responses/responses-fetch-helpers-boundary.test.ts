@@ -8,7 +8,9 @@ import { isCallExpression, isStringLiteral, SyntaxKind, type Node } from "typesc
 import { fetchWithHeaderTimeout, physicalSendCommitInit, physicalSendIntegrityInit, providerFetch, sendWithConnectionPolicy, storedPoolReplayDispatchNotifier } from "../../src/server/responses/fetch-helpers";
 import type { OcxProviderConfig } from "../../src/types";
 import { ServerShutdownError } from "../../src/lib/abort";
-import { tryAdmitTurn } from "../../src/server/lifecycle";
+import { resolveMistralTransport } from "../../src/providers/mistral-transport";
+import { turnCutResponse } from "../../src/server/responses/core-errors";
+import { linkTurnCancellation, tryAdmitTurn } from "../../src/server/lifecycle";
 import { repoRoot as resolveRepoRoot } from "../helpers/repo-root";
 import { createPhysicalSendReporter, createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
 import { errorDestinationLabel, SendBudgetExhaustedError } from "../../src/lib/upstream-retry";
@@ -68,6 +70,53 @@ test("a turn that sent stays possibly executed and refuses any later handoff onc
     expect(sends).toBe(1);
     expect(lease.dispatchReceipt.mayHaveSent).toBe(true);
   } finally { lease.release(); }
+});
+
+test("a Mistral queue commits only at its handoff: the queued turn stays unsent and the sent one is not resendable", async () => {
+  const hold = Promise.withResolvers<void>();
+  const reached = Promise.withResolvers<void>();
+  const sentBodies: string[] = [];
+  let primed = false;
+  const base = (async () => {
+    sentBodies.push("request");
+    if (!primed) { primed = true; return new Response("{}", { status: 429, headers: { "retry-after": "1" } }); }
+    reached.resolve();
+    await hold.promise;
+    return new Response("{}", { headers: { "content-type": "application/json" } });
+  }) as unknown as typeof fetch;
+  const resolved = resolveMistralTransport({
+    adapter: "openai-chat", baseUrl: "https://api.mistral.ai/v1", authMode: "key", apiKey: "fixture-mistral-boundary", fetch: base, retryOn429: { attempts: 0, intervalMs: 1, maxIntervalMs: 5_000 },
+  } as OcxProviderConfig & { fetch: typeof fetch });
+  const send = (lease: ReturnType<typeof tryAdmitTurn>) => {
+    // The turn's upstream controller is what a real dispatch hands the executor as its signal.
+    const upstream = new AbortController();
+    linkTurnCancellation(upstream, lease!);
+    return providerFetch(resolved as OcxProviderConfig, undefined, { dispatchReceipt: lease!.dispatchReceipt })(
+      "https://api.mistral.ai/v1/chat/completions",
+      { method: "POST", signal: upstream.signal, headers: { authorization: "Bearer fixture-mistral-boundary" }, body: JSON.stringify({ model: "mistral-boundary", messages: [] }) },
+    );
+  };
+  const priming = tryAdmitTurn()!, sent = tryAdmitTurn()!, queued = tryAdmitTurn()!;
+  try {
+    expect((await send(priming)).status).toBe(429);
+    // Both turns wait out the server's delay; the first then holds the single recovery probe.
+    const first = send(sent).catch((error: unknown) => error);
+    await Bun.sleep(10);
+    const second = send(queued).catch((error: unknown) => error);
+    await reached.promise;
+    await Bun.sleep(30);
+    expect(sentBodies).toHaveLength(2);
+    queued.cancel(new ServerShutdownError());
+    expect(await second).toBeInstanceOf(ServerShutdownError);
+    expect(queued.dispatchReceipt.mayHaveSent).toBe(false);
+    expect(turnCutResponse(new ServerShutdownError(), queued.dispatchReceipt).status).toBe(503);
+    sent.cancel(new ServerShutdownError());
+    expect(sent.dispatchReceipt.mayHaveSent).toBe(true);
+    expect(turnCutResponse(new ServerShutdownError(), sent.dispatchReceipt).status).toBe(429);
+    hold.resolve();
+    await first;
+    expect(sentBodies).toHaveLength(2);
+  } finally { hold.resolve(); priming.release(); sent.release(); queued.release(); }
 });
 
 test("deferred accounting rejects reuse before counting an already consumed reservation", () => {

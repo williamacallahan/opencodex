@@ -319,7 +319,9 @@ export function sendWithConnectionPolicy(
     // The last hub-controlled handoff: every fallible local check and observer above has run, so a
     // cut that landed in any await since pacing granted the slot still stops the send, and nothing
     // sits between the commit and the executor.
-    dispatchReceiptOfInit(init)?.commit();
+    // A transport that owns its own queue (or a nested checked executor) still has its final handoff
+    // ahead; it receives the receipt on the init and commits there.
+    if (!queued) dispatchReceiptOfInit(init)?.commit();
     return physicalFetch(input, wireInit).then(response => {
       const quotaCooldownAt = activeEgress
         ? observeProviderResponseQuotaHeaders(
@@ -571,6 +573,7 @@ export function providerFetch(
         const exchange = options.prefixContext && new OutboundPrefixExchange(options.prefixContext);
         const send = () => codexWsUpstreamFetch(String(url), {
           ...withAdvisoryTurnState(wsInit ?? init).init,
+          ...(options.dispatchReceipt ? { [DISPATCH_RECEIPT]: options.dispatchReceipt } : {}),
           [TURN_STATE_BINDING_INIT]: dialHeaders => turnStateBinding(providerName, dialHeaders),
           ...(advisoryTarget
             ? { [TURN_STATE_OBSERVER_INIT]: (binding: string, value: string) => rememberAdvisoryTurnState(advisoryKey, binding, value) }

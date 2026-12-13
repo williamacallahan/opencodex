@@ -8,6 +8,9 @@ import { clearCodexUpstreamHealthForAccount } from "../../src/codex/routing";
 import { clearMainAccountInfoCache, observeMainQuotaCredential, observeMainQuotaIdentity } from "../../src/codex/main-account-cache";
 import { getMainReserveAuthorization, isMainReserveAuthorizationLive } from "../../src/codex/reserve-availability";
 import type { OcxProviderConfig } from "../../src/types";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { tryAdmitTurn } from "../../src/server/lifecycle";
+import { turnCutResponse } from "../../src/server/responses/core-errors";
 
 const URL = "https://chatgpt.com/backend-api/codex/responses";
 const realWebSocket = globalThis.WebSocket;
@@ -309,5 +312,95 @@ describe("synchronous Reserve dispatch callbacks on WebSocket", () => {
     expect(outcome.error).toBe(refusal);
     expect(socket.sent).toEqual([]);
     expect(httpSends).toBe(0);
+  });
+
+  describe("the turn's dispatch receipt", () => {
+    const provider = (httpSends: { count: number }): OcxProviderConfig & { fetch: typeof fetch } => ({
+      adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex",
+      fetch: Object.assign(async () => { httpSends.count += 1; return new Response("{}", { headers: { "content-type": "application/json" } }); }, { preconnect() {} }),
+    });
+    const socketFor = () => {
+      let constructed!: (socket: DelayedWebSocket) => void;
+      const created = new Promise<DelayedWebSocket>(resolve => { constructed = resolve; });
+      DelayedWebSocket.constructed = constructed;
+      return created;
+    };
+
+    test("a throwing accounting hook is not a frame: a later cut is the retryable shutdown", async () => {
+      install();
+      const lease = tryAdmitTurn()!;
+      const httpSends = { count: 0 };
+      const created = socketFor();
+      const executor = providerFetch(provider(httpSends), "1.4.0", {
+        dispatchReceipt: lease.dispatchReceipt,
+        onPhysicalDispatch: () => { throw new Error("accounting refused before the frame"); },
+      });
+      try {
+        const observed = executor(URL, init()).catch((error: unknown) => error);
+        const socket = await created;
+        socket.dispatchEvent(new Event("open"));
+        expect(await observed).toBeInstanceOf(Error);
+        lease.cancel(new ServerShutdownError());
+        const answer = turnCutResponse(new ServerShutdownError(), lease.dispatchReceipt);
+        expect(answer.status).toBe(503);
+        expect(answer.headers.get("retry-after")).toBe("5");
+        expect(socket.sent).toEqual([]);
+        expect(httpSends.count).toBe(0);
+      } finally { lease.release(); }
+    });
+
+    test("a written create frame makes a later cut non-resendable", async () => {
+      install();
+      const lease = tryAdmitTurn()!;
+      const created = socketFor();
+      const executor = providerFetch(provider({ count: 0 }), "1.4.0", { dispatchReceipt: lease.dispatchReceipt });
+      try {
+        const pending = executor(URL, init());
+        const socket = await created;
+        socket.dispatchEvent(new Event("open"));
+        expect(socket.sent).toHaveLength(1);
+        lease.cancel(new ServerShutdownError());
+        const answer = turnCutResponse(new ServerShutdownError(), lease.dispatchReceipt);
+        expect(answer.status).toBe(429);
+        expect(answer.headers.get("x-should-retry")).toBe("false");
+        expect(answer.headers.has("retry-after")).toBe(false);
+        void pending.catch(() => undefined);
+      } finally { lease.release(); }
+    });
+
+    test("an upgrade failure's HTTP fallback commits at its own leaf, so a cut before it sends nothing", async () => {
+      install();
+      const lease = tryAdmitTurn()!;
+      const httpSends = { count: 0 };
+      const created = socketFor();
+      const executor = providerFetch(provider(httpSends), "1.4.0", { dispatchReceipt: lease.dispatchReceipt });
+      try {
+        const observed = executor(URL, init()).catch((error: unknown) => error);
+        const socket = await created;
+        lease.cancel(new ServerShutdownError());
+        socket.close();
+        expect(await observed).toBeInstanceOf(ServerShutdownError);
+        expect(httpSends.count).toBe(0);
+        expect(socket.sent).toEqual([]);
+        expect(turnCutResponse(new ServerShutdownError(), lease.dispatchReceipt).status).toBe(503);
+      } finally { lease.release(); }
+    });
+
+    test("an upgrade failure's HTTP fallback that sent once makes a later cut non-resendable", async () => {
+      install();
+      const lease = tryAdmitTurn()!;
+      const httpSends = { count: 0 };
+      const created = socketFor();
+      const executor = providerFetch(provider(httpSends), "1.4.0", { dispatchReceipt: lease.dispatchReceipt });
+      try {
+        const pending = executor(URL, init());
+        const socket = await created;
+        socket.close();
+        expect((await pending).status).toBe(200);
+        expect(httpSends.count).toBe(1);
+        lease.cancel(new ServerShutdownError());
+        expect(turnCutResponse(new ServerShutdownError(), lease.dispatchReceipt).status).toBe(429);
+      } finally { lease.release(); }
+    });
   });
 });
