@@ -843,7 +843,10 @@ async function handleChatCompletionsWithBudget(
   // A translated JSON body (including synthesized SSE) has not reached the caller at upstream EOF.
   const jsonEncoding = EncodedPrefixBody.forStream(logCtx, true);
   const finishJson = (result: Response): Response => {
-    finalizeNativeLog(result.status, { closeReason: "non_stream" });
+    finalizeNativeLog(result.status, {
+      closeReason: "non_stream",
+      ...(result.ok && logCtx.observedTerminalStatus === "incomplete" ? { terminalStatus: "incomplete" } : {}),
+    });
     return result;
   };
   let json: unknown;

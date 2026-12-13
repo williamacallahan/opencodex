@@ -1,3 +1,4 @@
+import { hasResponseMediaType } from "../lib/http-response-semantics";
 import { EncodedPrefixBody } from "../usage/outbound-prefix";
 import { projectLocalModelRefusalLog } from "./request-log-failure-detail";
 import { NativeHarnessRefusal, nativeHarnessOnly, VIBE_PROVIDER_ID } from "../lib/native-harness";
@@ -1596,7 +1597,7 @@ async function handleClaudeMessagesWithBudget(
   // Native combo children report through gated callbacks, not the Responses log inspector.
   const nativeMessages = clientWireOf(upstream) === "messages";
   if (nativeMessages && upstream.ok && settledRoute?.combo) return upstream;
-  const jsonEncoding = !nativeMessages && upstream.ok && upstream.headers.get("content-type")?.includes("application/json")
+  const jsonEncoding = !nativeMessages && upstream.ok && hasResponseMediaType(upstream.headers, "application/json")
     ? EncodedPrefixBody.forStream(logCtx, true) : undefined;
   const response = logIds && !originLogged() ? responseWithDeferredRequestLog(upstream, logIds.requestId, logIds.start, logCtx) : upstream;
   if (nativeMessages) return response;
@@ -1689,8 +1690,7 @@ async function handleClaudeMessagesWithBudget(
     return attachComboFailureEvidence(carryProxyError(response, carryReplayRefusal(response, out)), legacyBody);
   }
 
-  const contentType = response.headers.get("content-type") ?? "";
-  if (contentType.includes("text/event-stream") && response.body) {
+  if (hasResponseMediaType(response.headers, "text/event-stream") && response.body) {
     const failureVerdictSink: MessagesFailureVerdictSink = {};
     const anthropicSse = responsesSseToAnthropicSse(response.body, clientFacingModelText(clientModelLabel), {
       translatorBudget, encoding: EncodedPrefixBody.forStream(logCtx, !stream),

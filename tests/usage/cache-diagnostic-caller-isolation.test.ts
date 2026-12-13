@@ -275,15 +275,18 @@ describe("cache diagnostic authenticated caller isolation", () => {
     }));
   }
 
-  for (const protocol of ["messages", "chat"] as const) test.each([false, true])(
-    `${protocol}: bounded Responses JSON confirms only after the client takes the successful projection (stream=%s)`, async stream => {
+  for (const [protocol, mediaType] of [["messages", "application/json"], ["messages", "Application/JSON; charset=utf-8"], ["chat", "application/json"]] as const) test.each([false, true])(
+    `${protocol}: ${mediaType} confirms only after the client takes the successful projection (stream=%s)`, async stream => {
       let invalid = false;
-      const request = translatedCombo(protocol, () => Response.json(invalid ? { ...completed.response, end_turn: false } : completed.response));
+      const request = translatedCombo(protocol, () => Response.json(invalid ? { ...completed.response, end_turn: false } : completed.response,
+        { headers: { "content-type": mediaType } }));
       for (const mode of protocol === "messages" ? ["unread", "invalid", "first", "match"] : ["unread", "first", "match"]) {
         invalid = mode === "invalid";
         const response = await request(stream), id = response.headers.get("x-opencodex-request-id");
         expect(id).toMatch(/^ocx-/);
         const entries = () => captured.lines("info").filter(line => line.includes(`request_id=${id}`));
+        const settled = [expect.stringContaining("event=prompt_cache.outcome "),
+          expect.stringContaining(`outbound_prefix=${invalid || mode === "unread" ? "uncomparable" : mode}`)];
         expect(rowsFor(response)).toHaveLength(1);
         expect(rowsFor(response)[0]).toMatchObject({ status: 200, terminalStatus: "completed", usage: { inputTokens: 89, outputTokens: 13 } });
         expect(response.status).toBe(invalid ? 529 : 200);
@@ -300,12 +303,13 @@ describe("cache diagnostic authenticated caller isolation", () => {
               expect(entries()).toHaveLength(1);
             }
             if (!stream) expect(JSON.parse(text)).toBeDefined();
+            await Promise.resolve();
+            expect(entries()).toEqual(settled); // Reading the last bytes, not cancel or EOF, confirmed this request.
           }
           await reader.cancel(); // No extra EOF read after the terminal bytes.
         }
         await Promise.resolve();
-        expect(entries()).toEqual([expect.stringContaining("event=prompt_cache.outcome "),
-          expect.stringContaining(`outbound_prefix=${invalid || mode === "unread" ? "uncomparable" : mode}`)]);
+        expect(entries()).toEqual(settled);
       }
     },
   );
@@ -350,6 +354,20 @@ describe("cache diagnostic authenticated caller isolation", () => {
       expect(records()).toEqual([expect.stringContaining("event=prompt_cache.outcome "),
         expect.stringContaining(`outbound_prefix=${mode === "first" || mode === "match" ? mode : "uncomparable"}`)]);
     }
+  });
+
+  test("Chat rejects a data-only completion whose response is still in progress", async () => {
+    let status = "in_progress";
+    const request = translatedCombo("chat", () => new Response(event({ ...completed, response: { ...completed.response, status } }), { headers: streamHeaders }));
+    const rejected = await request(), wire = await rejected.text();
+    expect(rejected.status).toBe(200); // The response was already streaming.
+    expect(wire).toContain('"error"');
+    expect(wire).not.toContain('"finish_reason":"stop"');
+    expect(wire).not.toContain("data: [DONE]");
+    status = "completed";
+    const accepted = await request();
+    expect(await accepted.text()).toContain("data: [DONE]");
+    expect(latestPrefix()).toBe("first");
   });
 
   test("upstream keepalives preserve a combo while preflight holds its head for 32 minutes", async () => {

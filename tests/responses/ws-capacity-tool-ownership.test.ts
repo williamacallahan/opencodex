@@ -177,11 +177,11 @@ for (const json of [false, true]) test.each(["drain", "close", "supersede", "tim
     if (action === "timeout") settings.stallTimeoutSec = 1;
     settings.apiKeys = [{ id: "tracked", name: "tracked", key: "fixture-tracked", createdAt: "2026-01-01" }];
     const thread = crypto.randomUUID(), headers = new Headers({ authorization: "Bearer fixture-tracked" });
-    let queue = true, buffered = 0;
+    let terminalsToQueue = action === "supersede" ? 2 : 1, buffered = 0;
     const connect = () => {
       const target = client(settings, frame => {
-        if (frame.type !== "response.completed" || !queue) return 1;
-        queue = false; buffered = 12; return -1;
+        if (frame.type !== "response.completed" || terminalsToQueue === 0) return 1;
+        terminalsToQueue--; buffered += 12; return -1;
       }, () => buffered);
       target.ws.data.headers!.set("thread-id", thread);
       target.ws.data.admission = resolveResponsesApiAuth(new Request("http://localhost/v1/responses", { headers }), settings)!;
@@ -196,18 +196,34 @@ for (const json of [false, true]) test.each(["drain", "close", "supersede", "tim
       const rows = getRequestLogEntries(); expect(rows).toHaveLength(1);
       const id = rows[0]!.requestId;
       expect(rows[0]).toMatchObject({ status: 200, terminalStatus: "completed", usage: { inputTokens: 89, outputTokens: 13 } });
-      const records = () => log.lines("info").filter(line => line.includes(`request_id=${id}`));
+      const records = (requestId = id) => log.lines("info").filter(line => line.includes(`request_id=${requestId}`));
+      let replacementId: string | undefined;
       expect(records()).toEqual([expect.stringContaining("event=prompt_cache.outcome ")]);
       first.handler.drain(first.ws); // Writable again, but the terminal bytes are still queued.
       await Promise.resolve(); expect(records()).toHaveLength(1);
       if (action === "close") { first.ws.close(1000, "before drain"); target = connect(); }
-      if (action === "supersede") await turn(target, {});
+      if (action === "supersede") {
+        await turn(target, {}); // Both terminals are now queued on the same socket.
+        expect(buffered).toBe(24);
+        const replacement = getRequestLogEntries().at(-1)!;
+        replacementId = replacement.requestId;
+        expect(replacementId).not.toBe(id);
+        expect(replacement).toMatchObject({ status: 200, terminalStatus: "completed", usage: { inputTokens: 89, outputTokens: 13 } });
+        await until(() => records().length === 2);
+        expect(records()[1]).toContain("outbound_prefix=uncomparable");
+        buffered = 12; first.handler.drain(first.ws);
+        await Bun.sleep(0);
+        expect(records(replacementId)).toEqual([expect.stringContaining("event=prompt_cache.outcome ")]);
+      }
       if (action === "timeout") await until(() => records().length === 2);
       buffered = 0; first.handler.drain(first.ws); first.handler.drain(first.ws);
       await until(() => records().length === 2);
       expect(records()[1]).toContain(`outbound_prefix=${action === "drain" ? "first" : "uncomparable"}`);
-      // A superseding turn was the first written completion; a later stale drain cannot credit its predecessor.
-      if (action === "supersede") expect(log.lines("info").filter(line => line.includes("event=prompt_cache.outcome ")).at(-1)).toContain("outbound_prefix=first");
+      if (replacementId !== undefined) {
+        await until(() => records(replacementId).length === 2);
+        expect(records(replacementId)).toEqual([expect.stringContaining("event=prompt_cache.outcome "), expect.stringContaining("outbound_prefix=first")]);
+        expect(records()).toEqual([expect.stringContaining("event=prompt_cache.outcome "), expect.stringContaining("outbound_prefix=uncomparable")]);
+      }
       await turn(target, {});
       expect(log.lines("info").filter(line => line.includes("event=prompt_cache.outcome ")).at(-1))
         .toContain(`outbound_prefix=${action === "drain" || action === "supersede" ? "match" : "first"}`);

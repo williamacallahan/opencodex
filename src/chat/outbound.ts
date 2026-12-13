@@ -796,6 +796,10 @@ export function responsesSseToChatCompletionsSse(
           }
           case "response.completed": {
             const response = isRec(data.response) ? data.response : {};
+            if (Object.hasOwn(response, "status") && response.status !== "completed") {
+              fail("upstream completion event contradicts the response status", { status: 502, contract: "stream_incomplete" });
+              break;
+            }
             snapshotRefusals(response);
             finish(sawToolUse ? "tool_calls" : "stop", response.usage, true);
             break;

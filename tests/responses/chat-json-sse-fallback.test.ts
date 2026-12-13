@@ -6,6 +6,7 @@ import { responsesJsonToChatCompletion, collectChatCompletion, responsesSseToCha
 import { jsonCompletionSse } from "../../src/server/chat-native-sse";
 import { getRequestLogEntries } from "../../src/server/request-log";
 import { readUsageEntries } from "../../src/usage/log";
+import { captureConsole } from "../helpers/captured-console";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 
 let upstream: ReturnType<typeof Bun.serve> | undefined;
@@ -47,11 +48,12 @@ async function streamFixture(output: unknown[], status = "completed", cancel = f
     authMode: "key", apiKey: "fixture-key", allowPrivateNetwork: true, models: ["model"],
   } } };
   takeSpendHome();
+  const incompleteLog = status === "incomplete" && !delivery.error ? captureConsole(["info"]) : undefined;
   const response = await handleChatCompletions(new Request("http://localhost/v1/chat/completions", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ model: "fixture/model", stream: !delivery.jsonFinish, messages: [{ role: "user", content: "fixture" }],
       tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object" } } }] }),
-  }), config, { model: "", provider: "" }, { requestId, start: Date.now() });
+  }), config, { model: "", provider: "" }, { requestId, start: Date.now() }).finally(() => incompleteLog?.restore());
   const assertSingleFinal = () => {
     const rows = getRequestLogEntries().filter(entry => entry.requestId === requestId);
     expect(rows).toHaveLength(1);
@@ -60,6 +62,11 @@ async function streamFixture(output: unknown[], status = "completed", cancel = f
     const persisted = readUsageEntries().filter(entry => entry.requestId === requestId);
     expect(persisted).toHaveLength(1);
     expect(persisted[0]?.status).toBe(delivery.error ? 502 : 200);
+    if (incompleteLog) {
+      expect(incompleteLog.lines("info")).toEqual([expect.stringMatching(/^\[opencodex\] level=info event=prompt_cache\.outcome .* succeeded=false /)]);
+      expect(rows[0]).toMatchObject({ terminalStatus: "incomplete", usage: { inputTokens: 11, outputTokens: 7 } });
+      expect(persisted[0]?.terminalStatus).toBe("incomplete");
+    }
   };
   if (delivery.error) {
     expect(response.status).toBe(502);
