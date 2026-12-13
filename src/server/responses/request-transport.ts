@@ -131,6 +131,7 @@ import { bindAttemptDeliveryRecorder } from "../../usage/attempt-delivery";
 import { resolvePassiveRouteSubjectId } from "../passive-route-linker";
 import { anthropicPoolCooldownResponse, clientCancelledResponse } from "./core-errors";
 import { acquireAccountLease, KIRO_ACCOUNT_WAIT_MS } from "../../oauth/kiro-account-load";
+import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
 
 /** Return a renewed Chat wire to the native owner before sending inference. */
 export class CopilotAutoAdapterHandoff extends Error {
@@ -818,7 +819,7 @@ export async function prepareResponsesTransport(
           // Ordinary uploads use provider pacing. A queued rebuild retains its enclosing
           // fetch lease; reacquiring that same concurrency slot would deadlock at a limit of one.
           const uploadFetch = providerFetch(fileProvider, options.codexWsRuntimeIdentity, {
-            httpOnly: true, providerName: fileProviderName, modelId: requestParsed.modelId,
+            dispatchReceipt: requireDispatchReceipt(options), httpOnly: true, providerName: fileProviderName, modelId: requestParsed.modelId,
             onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
             beforeDispatch: () => {
               clearUpstreamRequestState(logCtx);
@@ -1025,7 +1026,7 @@ export async function prepareResponsesTransport(
           sent = true;
         };
         const fetch = providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-          prefixContext: logCtx, providerName: route.providerName, modelId: route.modelId, pacingSlotAcquired: true,
+          dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, providerName: route.providerName, modelId: route.modelId, pacingSlotAcquired: true,
           onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
           pacingSlot: attemptSlot,
           turnScopedPacing: true,

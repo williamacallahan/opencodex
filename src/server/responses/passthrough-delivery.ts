@@ -193,6 +193,7 @@ import {
   type BufferedResponsesSseResult,
 } from "./buffered-sse-json";
 import { bufferedResetSelectionStartedAt } from "./passthrough-completion";
+import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
 
 const PLAINTEXT_V2_SSE_PREFIX_LIMIT = 4096;
 
@@ -819,7 +820,7 @@ export async function deliverPassthroughResponse(
               providerFetch(route.provider, options.codexWsRuntimeIdentity, {
                 // Pacing can outlive a manual selection change. A continuation must retain the
                 // first leg's key and appended search result, never rebuild from the original turn.
-                prefixContext: logCtx, beforeDispatch: () => {
+                dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, beforeDispatch: () => {
                   if (webSearchBridgeBinding?.kind !== "api-key"
                     || !providerApiKeySelectionIsCurrent(config, route.providerName, webSearchBridgeBinding.provider)) {
                     throw new Error("API key selection changed during a web-search continuation");
@@ -1145,7 +1146,7 @@ export async function deliverPassthroughResponse(
           if (upstream.signal.reason instanceof ServerShutdownError && logCtx.terminalSource !== "upstream") {
             responseEffects.responseCompletionCancelled = true;
             options.onNativePassthroughCancel?.();
-            return turnCutResponse(upstream.signal.reason, true);
+            return turnCutResponse(upstream.signal.reason, requireDispatchReceipt(options));
           }
           if (raw.kind === "aborted" || signal.aborted) {
             responseEffects.responseCompletionCancelled = true;
@@ -1511,7 +1512,7 @@ export async function deliverPassthroughResponse(
         if (!(upstream.signal.reason instanceof ServerShutdownError) || logCtx.terminalSource === "upstream") throw error;
         responseEffects.responseCompletionCancelled = true;
         options.onNativePassthroughCancel?.();
-        return turnCutResponse(upstream.signal.reason, true);
+        return turnCutResponse(upstream.signal.reason, requireDispatchReceipt(options));
       }
       if (bounded.oversized) {
         return formatErrorResponse(502, "upstream_error", "upstream JSON response exceeded the safe body limit");

@@ -61,6 +61,7 @@ import { orderDevinMessagesOutput } from "../../claude/devin-output-order";
 import { unboundPoolSpendRefusalMessage } from "../workflow-refusal";
 import { claudeUsagePreflight } from "../../adapters/claude-cli/usage-admission";
 import { responsesHasInstructionImage } from "../../adapters/claude-cli/instruction-images";
+import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
 
 // LOCAL PATCH (runturn-websearch): top-level fields route binding or the
 // adapter itself may write during a turn. Iteration-local `turnParsed` objects
@@ -344,6 +345,7 @@ export async function executeResponsesRunTurn(
           route.provider,
           options.codexWsRuntimeIdentity,
           {
+            dispatchReceipt: requireDispatchReceipt(options),
             providerName: route.providerName,
             modelId: route.modelId,
             prefixContext: logCtx,

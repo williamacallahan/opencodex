@@ -71,6 +71,7 @@ import {
 } from "../../lib/response-body-inactivity";
 import { resolveStallTimeoutMs } from "../../stall-timeout";
 import { guardTerminalEventStream } from "./terminal-guard";
+import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
 
 /** One responsibility of the Responses request pipeline; state owners are explicit. */
 export function createAdapterContinuations(
@@ -268,7 +269,7 @@ export function createAdapterContinuations(
               onRecoveryWithheld: noteAdapterRecoveryWithheld,
               stream: nextParsed.stream,
               executor: providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                prefixContext: logCtx, pacingSlotAcquired: true,
+                dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, pacingSlotAcquired: true,
                 pacingSlot,
                 dispatchOverride: oauthDispatch(builtContinuationRequest, nextParsed),
                 providerName: route.providerName,
@@ -303,7 +304,7 @@ export function createAdapterContinuations(
               route.provider.authMode === "forward" ? connectMs : 0,
               nextParsed.stream,
               providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-              prefixContext: logCtx, dispatchOverride: oauthDispatch(builtContinuationRequest, nextParsed),
+              dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, dispatchOverride: oauthDispatch(builtContinuationRequest, nextParsed),
                 onPhysicalDispatch: deferredContinuation ? () => {
                   if (!deferredContinuation.beforeDispatch()) throw new SendBudgetExhaustedError(errorDestinationLabel(builtContinuationRequest.url));
                 } : undefined,

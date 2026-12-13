@@ -28,6 +28,7 @@ import { preflightComboStreamResponse } from "./combo-stream-preflight";
 import { conversationCarriesUploadedFiles } from "./account-change-state";
 import { selfContainedResponsesBody } from "./reset-replay";
 import { decideCompactionRecovery, readCompactionRecoveryConfig } from "./compaction-recovery-policy";
+import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
 
 type Options = HandleResponsesOptions & { translatorBudget: TranslatorBudget };
 type Dispatch = (req: Request, config: OcxConfig, log: RequestLogContext, options: Options) => Promise<Response>;
@@ -131,7 +132,7 @@ export async function runWithCompactionRecovery(
   const unlinkCut = linkTurnCancellation(cut, options.turnAdmissionLease);
   const signal = AbortSignal.any([options.abortSignal ?? req.signal, cut.signal]);
   const cancelledResponse = () => cut.signal.reason instanceof ServerShutdownError
-    ? turnCutResponse(cut.signal.reason, true)
+    ? turnCutResponse(cut.signal.reason, requireDispatchReceipt(options))
     : formatErrorResponse(499, "client_cancelled", "Client cancelled compact request");
   const spentBefore = options.sendBudget?.used ?? 0;
   const sendsBefore = physicalSends(logCtx);

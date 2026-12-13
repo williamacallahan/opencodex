@@ -507,10 +507,14 @@ test("a lease cut during a translated 429 backoff is not resendable and returns 
   } finally { await cleanup(); }
 }, 10_000);
 test("a cut before any send advises a retry and a cut after one is not resendable", async () => {
-  expect(turnCutResponse(new ServerShutdownError()).headers.get("retry-after")).toBe("5");
-  const sent = turnCutResponse(new ServerShutdownError(), true);
-  expectNotResendable(sent, await sent.text());
-  expect(turnCutResponse(new Error("client gone")).status).toBe(499);
+  const lease = tryAdmitTurn()!;
+  try {
+    expect(turnCutResponse(new ServerShutdownError(), lease.dispatchReceipt).headers.get("retry-after")).toBe("5");
+    lease.dispatchReceipt.commit();
+    const sent = turnCutResponse(new ServerShutdownError(), lease.dispatchReceipt);
+    expectNotResendable(sent, await sent.text());
+    expect(turnCutResponse(new Error("client gone"), lease.dispatchReceipt).status).toBe(499);
+  } finally { lease.release(); }
 });
 test("translated Messages keeps a cut before any send retryable and a cut after one not resendable", async () => {
   const config = fixture();

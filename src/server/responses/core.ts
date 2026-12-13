@@ -12,7 +12,7 @@ import { createInferenceSendBudget } from "../inference/context";
 import { finalizeOwnedTranslatorBudget, finalizeAccountLease } from "./core-lifetime";
 import type { TranslatorBudget } from "../../lib/translator-budget";
 import { executeComboResponses } from "./core-combo";
-import { registerTurn, unregisterTurn } from "../lifecycle";
+import { dispatchReceiptOf, linkTurnCancellation, registerTurn, unregisterTurn } from "../lifecycle";
 import { runWithCompactionRecovery } from "./compaction-recovery";
 import { captureAdmissionPolicy } from "../capture-admission-policy";
 import { resolveClaudeBridgePoolSession } from "../claude-bridge-pool-session";
@@ -29,7 +29,12 @@ export async function handleResponses(
 ): Promise<Response> {
   const ownsBudget = options.translatorBudget === undefined;
   const translatorBudget = options.translatorBudget ?? createTranslatorBudget();
-  const abortSignal = options.abortSignal ?? req.signal;
+  // The lease cut (a forced restart) is not the caller's signal: link it so every leg, the compaction
+  // fast path included, stops on it, while the caller signal stays separate for a connected client.
+  const turnCut = new AbortController();
+  const unlinkTurnCut = linkTurnCancellation(turnCut, options.turnAdmissionLease);
+  const abortSignal = AbortSignal.any([options.abortSignal ?? req.signal, turnCut.signal]);
+  const dispatchReceipt = options.dispatchReceipt ?? dispatchReceiptOf(options.turnAdmissionLease);
   const accountLoad = { lease: null as import("../../oauth/kiro-account-load").AccountLease | null,
     cancelled: abortSignal.aborted };
   function release() { accountLoad.lease?.release(); accountLoad.lease = null; abortSignal.removeEventListener("abort", cancel); }
@@ -45,7 +50,7 @@ export async function handleResponses(
       ? claudeBridgePoolSession
       : undefined;
     const runRecovery = () => runWithCompactionRecovery(req, config, logCtx, {
-      ...options, abortSignal,
+      ...options, abortSignal, dispatchReceipt,
       claudeBridgePoolSession,
       advisorAdmissionPolicy: options.advisorAdmissionPolicy ?? captureAdmissionPolicy(config, options.admission, options.admissionScope),
       openAiSidecarAuth: options.openAiSidecarAuth === undefined
@@ -73,6 +78,7 @@ export async function handleResponses(
     return finalizeAccountLease(finalResponse, release);
   } catch (error) {
     release();
+    unlinkTurnCut();
     if (ownsBudget) translatorBudget.dispose();
     throw error;
   } finally {

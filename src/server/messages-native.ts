@@ -162,6 +162,7 @@ import { clientFacingModelLabel } from "../lib/error-destination";
 import { nativeMessagesToolScopeDenial } from "./messages-native-scope";
 import { retainUpstreamMessagesRequestId } from "./messages-response-headers";
 import { conversationIdFromClaudeMetadata, normalizeLogConversationId } from "./request-log-conversation";
+import { dispatchReceiptOf } from "./lifecycle";
 
 export {
   isNativeMessagesRouteEligible,
@@ -829,6 +830,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
         0, // Final physical send owns the header clock after queued credential/destination refresh.
         requestedStream && !isStrictIntegrity,
         providerFetch(activeProvider, undefined, {
+          dispatchReceipt: dispatchReceiptOf(turnAdmissionLease),
           providerName: route.providerName,
           modelId: route.modelId,
           onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),

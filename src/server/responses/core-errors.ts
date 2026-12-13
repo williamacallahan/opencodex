@@ -11,7 +11,7 @@ import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { formatErrorResponse, formatUsageLimitReachedResponse } from "../../bridge";
 import type { PreviousResponseReplayFailure } from "../../responses/state";
 import { markResponseNonReplayable, markShutdownInterrupted, replayRefusalResponse } from "../../lib/upstream-retry";
-import type { OutboundPrefixContext } from "../../usage/outbound-prefix";
+import type { TurnDispatchReceipt } from "../../lib/provider-admission-wait";
 import { markLocalRequestLogRefusal, type RequestLogContext } from "../request-log";
 import {
   UnsupportedContentEncodingError,
@@ -161,14 +161,6 @@ export function clientCancelledResponse(): Response {
 }
 
 /**
- * True once a physical dispatch committed its receipt, so bytes may have reached the origin. The
- * attempt counter cannot say this: OAuth and local routes count a send before it waits for pacing.
- */
-export function physicalSendRecorded(log: OutboundPrefixContext): boolean {
-  return log.physicalDispatchCommitted === true;
-}
-
-/**
  * The answer to a turn cut before its response. A forced restart is the proxy's own decision, never
  * the caller's 499. The wire code is explicit because Codex reads `server_is_overloaded` as model
  * capacity.
@@ -180,9 +172,9 @@ export function physicalSendRecorded(log: OutboundPrefixContext): boolean {
  * reads the lease's recorded reason rather than this body. Unlike the pre-admission refusal there is
  * no restarting marker, which would let a holding gate replay a turn that already started.
  */
-export function turnCutResponse(reason: unknown, sendOccurred = false): Response {
+export function turnCutResponse(reason: unknown, receipt: TurnDispatchReceipt): Response {
   if (!(reason instanceof ServerShutdownError)) return clientCancelledResponse();
-  if (sendOccurred) return markShutdownInterrupted(replayRefusalResponse());
+  if (receipt.mayHaveSent) return markShutdownInterrupted(replayRefusalResponse());
   const response = markProxyError(new Response(JSON.stringify({
     error: { type: "server_error", code: "server_shutdown", message: "Proxy shutdown interrupted this request" },
   }), {

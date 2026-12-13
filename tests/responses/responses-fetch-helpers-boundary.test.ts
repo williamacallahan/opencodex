@@ -7,6 +7,8 @@ import { createVirtualFileSystem } from "typescript/unstable/fs";
 import { isCallExpression, isStringLiteral, SyntaxKind, type Node } from "typescript/unstable/ast";
 import { fetchWithHeaderTimeout, physicalSendCommitInit, physicalSendIntegrityInit, providerFetch, sendWithConnectionPolicy, storedPoolReplayDispatchNotifier } from "../../src/server/responses/fetch-helpers";
 import type { OcxProviderConfig } from "../../src/types";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { tryAdmitTurn } from "../../src/server/lifecycle";
 import { repoRoot as resolveRepoRoot } from "../helpers/repo-root";
 import { createPhysicalSendReporter, createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
 import { errorDestinationLabel, SendBudgetExhaustedError } from "../../src/lib/upstream-retry";
@@ -34,21 +36,38 @@ test("strict nested dispatch commits only after the final credential check", asy
   }
 });
 
-test("a cancellation that lands after the dispatch override resumes commits no receipt and sends nothing", async () => {
-  const cut = new AbortController();
-  let commits = 0;
+test("a turn cut after the dispatch override resumes commits no receipt and sends nothing", async () => {
+  const lease = tryAdmitTurn()!;
   let sends = 0;
   const execute = (async () => { sends++; return new Response("ok"); }) as unknown as typeof fetch;
   const send = providerFetch({ adapter: "openai-responses", baseUrl: "https://gateway.example/v1", fetch: execute } as OcxProviderConfig, undefined, {
     httpOnly: true,
+    dispatchReceipt: lease.dispatchReceipt,
     // A credential or session rebuild awaits here, after pacing granted and the caller last checked.
-    dispatchOverride: async (input, init, run) => { await Promise.resolve(); cut.abort(new Error("lease cut")); return run(input, init); },
+    dispatchOverride: async (input, init, run) => { await Promise.resolve(); lease.cancel(new ServerShutdownError()); return run(input, init); },
   });
-  await expect(send("https://gateway.example/v1/responses", {
-    method: "POST", body: "{}", signal: cut.signal, ...physicalSendCommitInit(() => { commits++; }),
-  })).rejects.toThrow("lease cut");
-  expect(commits).toBe(0);
-  expect(sends).toBe(0);
+  try {
+    await expect(send("https://gateway.example/v1/responses", { method: "POST", body: "{}" })).rejects.toBeInstanceOf(ServerShutdownError);
+    expect(sends).toBe(0);
+    expect(lease.dispatchReceipt.mayHaveSent).toBe(false);
+  } finally { lease.release(); }
+});
+
+test("a turn that sent stays possibly executed and refuses any later handoff once cut", async () => {
+  const lease = tryAdmitTurn()!;
+  let sends = 0;
+  const execute = (async () => { sends++; return new Response("ok"); }) as unknown as typeof fetch;
+  const send = providerFetch({ adapter: "openai-responses", baseUrl: "https://gateway.example/v1", fetch: execute } as OcxProviderConfig, undefined, {
+    httpOnly: true, dispatchReceipt: lease.dispatchReceipt,
+  });
+  try {
+    expect((await send("https://gateway.example/v1/responses", { method: "POST", body: "{}" })).status).toBe(200);
+    expect(lease.dispatchReceipt.mayHaveSent).toBe(true);
+    lease.cancel(new ServerShutdownError());
+    await expect(send("https://gateway.example/v1/responses", { method: "POST", body: "{}" })).rejects.toBeInstanceOf(ServerShutdownError);
+    expect(sends).toBe(1);
+    expect(lease.dispatchReceipt.mayHaveSent).toBe(true);
+  } finally { lease.release(); }
 });
 
 test("deferred accounting rejects reuse before counting an already consumed reservation", () => {

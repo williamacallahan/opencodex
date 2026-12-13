@@ -195,7 +195,7 @@ import { stampApiKeyAccountLabel } from "../../providers/label";
 import { shouldAttemptImageTierRetry } from "../image-retry";
 import { resolveProviderTransport } from "../../providers/xai-transport";
 import type { WsData } from "../ws-bridge";
-import { codexAccountSelectionForTurn, registerTurn, trackStreamLifetime, unregisterTurn } from "../lifecycle";
+import { codexAccountSelectionForTurn, dispatchReceiptOf, registerTurn, trackStreamLifetime, unregisterTurn } from "../lifecycle";
 import type { AdmissionLease } from "../../lib/admission";
 import { redactSecretString } from "../../lib/redact";
 import { readBoundedResponseBytes } from "../../lib/bounded-body";
@@ -1268,6 +1268,7 @@ export async function handleResponsesCompact(
         sendProvider.authMode !== "forward" && sendProvider.apiKey ? 0 : connectMs(),
         false,
         providerFetch(sendProvider, undefined, {
+          dispatchReceipt: dispatchReceiptOf(turnAdmissionLease),
           providerName: route.providerName,
           modelId: route.modelId,
           onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),

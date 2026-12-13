@@ -11,6 +11,7 @@ import type { ResponsesTransport } from "./request-transport";
 import { poolPreOutputRefusalHold, PoolPreOutputRefusals, usesCodexForwardPoolAuth } from "./core-codex-account";
 import { classifyPoolRecoveryDispatch } from "../../routing/probe-lease";
 import { settlePoolResponse } from "./pool-response-alternate";
+import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
 
 /** Compaction still uses the adapter's summary request and compaction encoder. Only the
  * pre-output Responses exchange is shared with native Reserve placement. */
@@ -31,7 +32,7 @@ export function reserveCompactionPlacement({ options, req, config, logCtx }: Res
       noteProviderAttemptSend(logCtx, route.providerName, route.provider, request.usageLog?.inputTokens, recovery, { wireModel: request.outboundModelId });
     },
     async settle(response: Response) {
-      const settled = await settlePoolResponse({ config, route, parsed, logCtx, options: { ...options, workflowRootId }, callerAuthHeaders: state.callerAuthHeaders,
+      const settled = await settlePoolResponse({ config, route, parsed, logCtx, options: { ...options, workflowRootId, dispatchReceipt: requireDispatchReceipt(options) }, callerAuthHeaders: state.callerAuthHeaders,
         firstAuthCtx: ctx, firstResponse: response, firstPlacement: true, reserveWalk: walk, reserveDeadline: deadline,
         ambiguousResendSpent: isRequestExecutionBudget(options.sendBudget) && options.sendBudget.ambiguousResendSpent === true,
         refusals: new PoolPreOutputRefusals(), upstream, connectMs, stream: true, preOutputRefusalHold: hold,

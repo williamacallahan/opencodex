@@ -104,7 +104,7 @@ import {
   safeHostLabel,
 } from "./fetch-helpers";
 import { classifyPoolRecoveryDispatch } from "../../routing/probe-lease";
-import { anthropicPoolCooldownResponse, clientCancelledResponse, physicalSendRecorded, turnCutResponse } from "./core-errors";
+import { anthropicPoolCooldownResponse, clientCancelledResponse, turnCutResponse } from "./core-errors";
 import { linkTurnCancellation } from "../lifecycle";
 import { ServerShutdownError } from "../../lib/abort";
 import {
@@ -186,6 +186,7 @@ import { unboundPoolSpendRefusalResponse } from "../workflow-refusal";
 import { createNativeContinuationDispatch } from "./native-continuation-send";
 import { resolvePassthroughOutboundRequestBody } from "./outbound-request-body";
 import { guardPassthroughCompletion, isResetReplacementStream, parseOutboundRequestBody, selectPassthroughResetResponse } from "./passthrough-completion";
+import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
 
 /** Transfer an uncommitted Copilot exchange to the existing translated pipeline without new admission. */
 export interface PassthroughAdapterHandoff { kind: "adapter-handoff" }
@@ -855,7 +856,7 @@ export async function preparePassthroughExchange(
       sendConnectMs(),
       true,
       providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-        prefixContext: logCtx, httpOnly: true,
+        dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, httpOnly: true,
         providerName: route.providerName,
         modelId: route.modelId,
         onResponseHeaders,
@@ -937,7 +938,7 @@ export async function preparePassthroughExchange(
       if (options.abortSignal?.aborted || req.signal.aborted || upstream.signal.reason instanceof ServerShutdownError) {
         releaseHostLease();
         releaseCodexAuthContextProbeLease(admissionState.authCtx);
-        return turnCutResponse(upstream.signal.reason, physicalSendRecorded(logCtx));
+        return turnCutResponse(upstream.signal.reason, requireDispatchReceipt(options));
       }
       if (lastDistributedResponse) recordDistributedResponseFailure(lastDistributedResponse, config, route.providerName, options.abortSignal);
       // A budget refusal is a proxy decision, not an upstream fault. Reporting it as
@@ -1049,7 +1050,7 @@ export async function preparePassthroughExchange(
           noteAttemptSend(recovery);
           return fetchWithHeaderTimeout(request.url, passthroughFetchInit(recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
             providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-              prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
+              dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
               nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                 && responseEffects.plaintextV2AgentMessageToolNames.size === 0
                 ? options.nativeControl : undefined,
@@ -1194,7 +1195,7 @@ export async function preparePassthroughExchange(
             noteAttemptSend(innerRecovery ?? recovery);
             return fetchWithHeaderTimeout(request.url, passthroughFetchInit(innerRecovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
               providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
+                dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
                 nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                   && responseEffects.plaintextV2AgentMessageToolNames.size === 0
                   ? options.nativeControl : undefined,
@@ -1321,7 +1322,7 @@ export async function preparePassthroughExchange(
         let replayNotified = false;
         const replayAccounting = nativeSendAccounting();
         const oauthReplayExecutor = providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-            prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
+            dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
             nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
               && responseEffects.plaintextV2AgentMessageToolNames.size === 0
               ? options.nativeControl : undefined,
@@ -1467,7 +1468,7 @@ export async function preparePassthroughExchange(
             noteAttemptSend(recovery ?? "oauth-401");
             return fetchWithHeaderTimeout(request.url, passthroughFetchInit(recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
               providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
+                dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
                 nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                   && responseEffects.plaintextV2AgentMessageToolNames.size === 0
                   ? options.nativeControl : undefined,
@@ -1586,13 +1587,13 @@ export async function preparePassthroughExchange(
             }
           } catch {
             upstream.abort();
-            return turnCutResponse(upstream.signal.reason, true);
+            return turnCutResponse(upstream.signal.reason, requireDispatchReceipt(options));
           }
           // Client cancellation wins over any stale timer edge: re-check before dispatching the
           // replay so the wire never starts work for a request the client already abandoned.
           if (options.abortSignal?.aborted || upstream.signal.aborted) {
             upstream.abort();
-            return turnCutResponse(upstream.signal.reason, physicalSendRecorded(logCtx));
+            return turnCutResponse(upstream.signal.reason, requireDispatchReceipt(options));
           }
           const failoverAccounting = nativeSendAccounting();
           try {
@@ -1603,7 +1604,7 @@ export async function preparePassthroughExchange(
                 noteAttemptSend(recovery ?? "rate-limit-429");
                 return fetchWithHeaderTimeout(request.url, passthroughFetchInit(recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
                   providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                    prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
+                    dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
                     nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                       && responseEffects.plaintextV2AgentMessageToolNames.size === 0
                       ? options.nativeControl : undefined,
@@ -1650,7 +1651,7 @@ export async function preparePassthroughExchange(
     if (usesCodexForwardPoolAuth(admissionState.authCtx, route.provider)) {
       const authBeforeWalk = admissionState.authCtx;
       const settled = await settlePoolResponse({ callerAuthHeaders, config, route, parsed, logCtx, bindClaudeToolLoading: transportState.bindClaudeToolLoading,
-        options: { ...options, workflowRootId }, firstAuthCtx: admissionState.authCtx, firstResponse: upstreamResponse,
+        options: { ...options, workflowRootId, dispatchReceipt: requireDispatchReceipt(options) }, firstAuthCtx: admissionState.authCtx, firstResponse: upstreamResponse,
         reserveWalk: options.reserveWalk, reserveDeadline, firstPlacement: admissionState.authCtx === firstPoolContext,
         sameAccountOnly: codex401ReplayKind === "stored", ambiguousResendSpent: sendBudgetState.ambiguousResendSpent,
         refusals: preOutputRefusals, upstream, connectMs, passthroughEstimate, stream: upstreamRequestsStream,
@@ -1811,9 +1812,9 @@ export async function preparePassthroughExchange(
         if (!upstream.signal.aborted) {
           try {
             await sleepWithAbort(CONSOLE_GO_UPLOAD_RETRY_DELAY_MS, upstream.signal);
-          } catch { return turnCutResponse(upstream.signal.reason, true); }
+          } catch { return turnCutResponse(upstream.signal.reason, requireDispatchReceipt(options)); }
         }
-        if (upstream.signal.aborted) return turnCutResponse(upstream.signal.reason, true);
+        if (upstream.signal.aborted) return turnCutResponse(upstream.signal.reason, requireDispatchReceipt(options));
         const result = await rebuildAndRefetch("console-go-upload-retry");
         if ("failed" in result) return result.failed;
         upstreamResponse = result;

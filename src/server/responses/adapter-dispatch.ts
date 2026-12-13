@@ -36,7 +36,7 @@ import {
   sealRequestAttemptIdentity,
   recordAttemptCredentialSource, notePendingUpstreamResponseHeaders,
 } from "../request-log";
-import { anthropicPoolCooldownResponse, clientCancelledResponse, physicalSendRecorded, readDisplaySafeErrorText, turnCutResponse } from "./core-errors";
+import { anthropicPoolCooldownResponse, clientCancelledResponse, readDisplaySafeErrorText, turnCutResponse } from "./core-errors";
 import { ServerShutdownError } from "../../lib/abort";
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { redactSecretString } from "../../lib/redact";
@@ -126,6 +126,7 @@ import { isAntigravityValidationRefusal } from "./antigravity-validation-refusal
 import { createAntigravityModelDenialRecovery, recoverAntigravityAccount } from "./antigravity-model-denial-recovery";
 import { unboundPoolSpendRefusalResponse, workflowSendCeilingRefusalResponse } from "../workflow-refusal";
 import { AdmissionModelDeniedError, admissionModelDeniedResponse, projectAdmissionModelDeniedLog } from "../admission-model-scope";
+import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
 /** One responsibility of the Responses request pipeline; state owners are explicit. */
 export async function prepareAdapterExchange(
   requestContext: Pick<ResponsesRequestContext, "options" | "config" | "logCtx" | "req">,
@@ -256,7 +257,7 @@ export async function prepareAdapterExchange(
   const cleanupUpstreamAbort = () => { unlinkClientAbort(); unlinkLeaseCut(); };
   // A lease cut (forced restart) and a client abort both end the turn; only the cut is the proxy's own outcome.
   const turnCut = (): boolean => options.abortSignal?.aborted === true || upstream.signal.reason instanceof ServerShutdownError;
-  const turnCutAnswer = (): Response => turnCutResponse(upstream.signal.reason, physicalSendRecorded(logCtx));
+  const turnCutAnswer = (): Response => turnCutResponse(upstream.signal.reason, requireDispatchReceipt(options));
   /** Contain replacement negotiation before adapter admission and release its upstream abort link. */
   const resolveRotatedCopilotSelection = async (provider = route.provider): Promise<Response | undefined> => {
     try { await resolveCopilotSelection(parsed, false, provider); }
@@ -392,7 +393,7 @@ export async function prepareAdapterExchange(
           onRecoveryWithheld: noteAdapterRecoveryWithheld,
           stream: parsed.stream,
           executor: providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-            prefixContext: logCtx, pacingSlotAcquired: true,
+            dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, pacingSlotAcquired: true,
             pacingSlot,
             dispatchOverride: oauthDispatch(builtInitialRequest),
             providerName: route.providerName,
@@ -471,7 +472,7 @@ export async function prepareAdapterExchange(
             body: builtInitialRequest.body,
           }, recovery), upstream.signal, sendConnectMs(), parsed.stream,
             providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-              prefixContext: logCtx, dispatchOverride: oauthDispatch(builtInitialRequest),
+              dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, dispatchOverride: oauthDispatch(builtInitialRequest),
               providerName: route.providerName,
               modelId: route.modelId, onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),
               preOutputRefusalHold: reserve?.hold,
@@ -704,7 +705,7 @@ export async function prepareAdapterExchange(
                 onRecoveryWithheld: noteAdapterRecoveryWithheld,
                 stream: parsed.stream,
                 executor: providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                  prefixContext: logCtx, pacingSlotAcquired: true,
+                  dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, pacingSlotAcquired: true,
                   pacingSlot,
                   dispatchOverride: oauthDispatch(retryRequest),
                   providerName: route.providerName,
@@ -772,7 +773,7 @@ export async function prepareAdapterExchange(
                     method: retryRequest.method, headers: retryRequest.headers, body: retryRequest.body,
                   }, recoveryKind), upstream.signal, sendConnectMs(), parsed.stream,
                   providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                    prefixContext: logCtx, dispatchOverride: oauthDispatch(retryRequest),
+                    dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, dispatchOverride: oauthDispatch(retryRequest),
                     onPhysicalDispatch: deferredRefetch ? () => {
                       reserve?.assertWire(retryRequest);
                       if (!deferredRefetch.beforeDispatch()) throw new SendBudgetExhaustedError(errorDestinationLabel(retryRequest.url));

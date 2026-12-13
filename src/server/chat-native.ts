@@ -101,6 +101,7 @@ import type { ProtocolEnvelope } from "../protocols/envelope";
 import { protocolTraceSuppressed } from "../protocols/trace";
 import { nativeChatReplayScope, bindNativeChatReplayScope, nativeChatReasoningCapture } from "./chat-native-reasoning";
 import { resolveMistralTransport } from "../providers/mistral-transport";
+import { dispatchReceiptOf } from "./lifecycle";
 
 export { isNativeChatRouteEligible, nativeChatDeclineReason } from "./chat-native-eligibility";
 
@@ -532,6 +533,7 @@ export async function runNativeChatAttempt(
           0, // Final physical send owns the header clock after queued credential/destination refresh.
           requestedStream,
           providerFetch(activeProvider, undefined, {
+            dispatchReceipt: dispatchReceiptOf(execution.turnAdmissionLease ?? logIds?.turnAdmissionLease),
             providerName: route.providerName,
             modelId: route.modelId,
             onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),

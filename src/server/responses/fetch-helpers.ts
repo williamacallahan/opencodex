@@ -1,6 +1,6 @@
 import { outboundPrefixResponses, bindOutboundPrefix, captureOutboundPrefix, upstreamPrefixTerminal, OutboundPrefixExchange, type OutboundPrefixContext } from "../../usage/outbound-prefix";
 import type { NativeResponseControl } from "./native-response-control";
-import { BEFORE_DISPATCH_COMMIT, captureBeforeDispatchCommits, ownsDispatchReceipt, physicalAdmission, PHYSICAL_DISPATCH, PHYSICAL_DISPATCH_OBSERVATION, settlePhysicalDispatch, PROVIDER_HEADER_DEADLINE as HEADER_DEADLINE, type ProviderHeaderDeadline as HeaderDeadline } from "../../lib/provider-admission-wait";
+import { BEFORE_DISPATCH_COMMIT, DISPATCH_RECEIPT, dispatchReceiptOfInit, captureBeforeDispatchCommits, ownsDispatchReceipt, physicalAdmission, PHYSICAL_DISPATCH, PHYSICAL_DISPATCH_OBSERVATION, settlePhysicalDispatch, PROVIDER_HEADER_DEADLINE as HEADER_DEADLINE, type ProviderHeaderDeadline as HeaderDeadline } from "../../lib/provider-admission-wait";
 import { isCodexWsUpstreamResponse } from "./codex-ws-response-evidence";
 import type { CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
 import type { Server } from "bun";
@@ -11,6 +11,7 @@ import {
   type BunRuntimeGateInput,
 } from "./ws-upstream";
 import type { OcxProviderConfig } from "../../types";
+import type { TurnDispatchReceipt } from "../../lib/provider-admission-wait";
 import type { WsData } from "../ws-bridge";
 import {
   registerProviderResponseProvenance,
@@ -304,24 +305,21 @@ export function sendWithConnectionPolicy(
   const send = (): Promise<Response> => {
     // A strict override returning to the executor still has its final check ahead.
     const queued = deferDispatchReceipt || ownsDispatchReceipt(egress?.provider);
-    if (!queued) {
-      // The last point before the receipt commits: a cut or abort that landed after pacing granted
-      // or reacquired a slot, in any await between there and here, must still stop the send.
-      if ((init as Record<symbol, unknown> | undefined)?.[PHYSICAL_DISPATCH]) physicalInit.signal?.throwIfAborted();
-      settlePhysicalDispatch(init);
-      if (prefix) prefix.physicalDispatchCommitted = true;
-    }
+    if (!queued) settlePhysicalDispatch(init);
     (init as Record<symbol, ((destination: string, headers: Headers) => void) | undefined> | undefined)?.[PHYSICAL_SEND_OBSERVER]?.(target, headers);
     const mask = outboundCredentials().remember(headers, egress?.provider.headers);
     let wireInit = physicalInit;
-    if (queued && prefix) wireInit = observeDispatch(physicalInit, () => { prefix.physicalDispatchCommitted = true; });
     if (exchange) {
       // A rebuilt request may commit a different adapter or credential. Read it after that commit,
       // using the JSON before HTTP content coding; never charge a wait in the transport's queue.
       const observe = () => exchange.dispatched(body, target, init?.signal);
-      if (queued) wireInit = observeDispatch(wireInit, observe);
+      if (queued) wireInit = observeDispatch(physicalInit, observe);
       else observe();
     }
+    // The last hub-controlled handoff: every fallible local check and observer above has run, so a
+    // cut that landed in any await since pacing granted the slot still stops the send, and nothing
+    // sits between the commit and the executor.
+    dispatchReceiptOfInit(init)?.commit();
     return physicalFetch(input, wireInit).then(response => {
       const quotaCooldownAt = activeEgress
         ? observeProviderResponseQuotaHeaders(
@@ -354,6 +352,8 @@ export const codexWsExecutorBinding = (execute: unknown): CodexWsExecutor | unde
 
 export interface ProviderFetchOptions {
   prefixContext?: OutboundPrefixContext;
+  /** The admitted turn's receipt, committed at the final physical handoff; absent for work that is not a turn. */
+  dispatchReceipt?: TurnDispatchReceipt;
   accountAutoPause?: (name: string, provider: OcxProviderConfig, headers: Headers) => AccountAutoPauseObserver | undefined;
   /**
    * Keep this send on HTTP even where the WebSocket upstream would normally be selected.
@@ -467,6 +467,7 @@ export function providerFetch(
       let notified = false;
       const dispatchInit = { ...withUpstreamHttpVersion(input, init, provider), timeout: 0,
         ...(commitBeforeDispatch ? { [BEFORE_DISPATCH_COMMIT]: commitBeforeDispatch } : {}),
+        ...(options.dispatchReceipt ? { [DISPATCH_RECEIPT]: options.dispatchReceipt } : {}),
         ...(sharedReceipt ? { [PHYSICAL_DISPATCH]: sharedReceipt } : options.onPhysicalDispatch ? { [PHYSICAL_DISPATCH]: (body: BodyInit | null | undefined) => {
           if (!notified) { options.onPhysicalDispatch!(body); notified = true; }
         } } : {}),
@@ -557,7 +558,6 @@ export function providerFetch(
       const notifyOnce = (body: BodyInit | null | undefined): void => {
         check?.();
         if (notified) return;
-        if (options.prefixContext) options.prefixContext.physicalDispatchCommitted = true;
         options.onPhysicalDispatch?.(body);
         commitWsBeforeDispatch?.();
         commitWsBeforeDispatch = undefined;
