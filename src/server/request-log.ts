@@ -126,6 +126,7 @@ import type { RequestMetricsProtocol, RequestMetricsRecorder } from "./request-m
 import type {
   CacheDiagnosticDraft,
   CacheDiagnosticFinalFacts,
+  OutboundPrefixResult,
   PromptCacheKeySource,
 } from "../usage/cache-diagnostic";
 
@@ -165,6 +166,8 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   logicalRequestId?: string;
   /** Process-local privacy-bounded cache diagnostic; never persisted with request logs. */
   cacheDiagnosticDraft?: CacheDiagnosticDraft;
+  /** Whether this request's outbound ordered input extended the prior turn's (incident #1579). */
+  outboundPrefix?: OutboundPrefixResult;
   /** Live reference to this request's execution budget; not logged. Read at final-log time so the row reports its FINAL state. */
   executionBudget?: RequestExecutionBudget;
   /** True once usage counts came from a parsed response wire; an all-zero cache detail from one is not a measured cache miss. */

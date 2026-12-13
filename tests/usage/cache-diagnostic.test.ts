@@ -14,6 +14,7 @@ import {
   observe,
   observeInbound,
   observeOutbound,
+  observeOutboundPrefix,
   rebindCacheDiagnosticBodyAlias,
   tagCacheDiagnosticValue,
   type CacheDiagnosticFinalFacts,
@@ -789,4 +790,32 @@ test("registered cache diagnostic hook retains its live enabled contract", () =>
   expect(hook?.enabled()).toBe(true);
   delete process.env.OPENCODEX_CACHE_DEBUG;
   expect(hook?.enabled()).toBe(false);
+});
+
+describe("always-on outbound-prefix telemetry (incident #1579)", () => {
+  test("first, match on pure append, changed on an early rewrite, shorter on shrink", () => {
+    const key = `pc-${Math.random().toString(16).slice(2)}`;
+    const base = [
+      { type: "message", role: "user", content: "a" },
+      { type: "message", role: "assistant", content: "b" },
+    ];
+    expect(observeOutboundPrefix({ model: "gpt-6-luna", prompt_cache_key: key, input: base }))
+      .toEqual({ items: 2, verdict: "first" });
+    // A pure append keeps the earlier items byte-identical.
+    expect(observeOutboundPrefix({
+      model: "gpt-6-luna", prompt_cache_key: key,
+      input: [...base, { type: "message", role: "user", content: "c" }],
+    })).toEqual({ items: 3, verdict: "match" });
+    // An earlier item rewritten — the hub-reserialization signature the telemetry exists to catch.
+    expect(observeOutboundPrefix({
+      model: "gpt-6-luna", prompt_cache_key: key,
+      input: [{ type: "message", role: "assistant", content: "edited" }, base[1]!, { type: "message", role: "user", content: "c" }],
+    })).toEqual({ items: 3, verdict: "changed" });
+    // A body shorter than the prior turn's cannot be a prefix extension.
+    expect(observeOutboundPrefix({ model: "gpt-6-luna", prompt_cache_key: key, input: [base[0]!] }))
+      .toEqual({ items: 1, verdict: "shorter" });
+    // Without a stable key or input there is nothing to compare.
+    expect(observeOutboundPrefix({ model: "gpt-6-luna", input: base })).toBeUndefined();
+    expect(observeOutboundPrefix({ model: "gpt-6-luna", prompt_cache_key: key })).toBeUndefined();
+  });
 });

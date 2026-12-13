@@ -265,6 +265,11 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     ["reuse_coverage_reason", reuse.reuse_coverage_reason],
     ["expected_cached_tokens", reuse.expected_cached_tokens],
     ["lost_cached_tokens", reuse.lost_cached_tokens],
+    // Incident #1579: did this outbound body extend the prior turn's ordered input byte-for-byte,
+    // or rewrite it? `changed` in the same conversation means the hub rewrote the prefix; `match`
+    // with a provider re-read means the provider evicted. Absent when the outbound had no stable key.
+    ["outbound_items", logCtx?.outboundPrefix?.items],
+    ["outbound_prefix", logCtx?.outboundPrefix?.verdict],
     // Why an estimated turn read less than its predecessor left cached; absent when it held.
     ["break_cause", estimated ? estimate.break_cause : undefined],
     ["break_streak", breakStreak],
