@@ -547,16 +547,8 @@ itself; **Copy code & open** copies the code and opens the verification page in 
 the dashboard keeps waiting for as long as the provider's code stays valid. In the desktop app
 these links open in your default browser.
 
-To stop the proxy from opening a browser at all, tick **Don't open a browser on the proxy machine**
-beside the login button, or set it permanently:
-
-```json
-{ "oauthOpenBrowser": false }
-```
-
-Absent and `true` both open, so nothing changes for an existing install; only an explicit
-`false` declines. `POST /api/oauth/login` and `POST /api/codex-auth/login` also accept a
-per-request `openBrowser` boolean that overrides the stored setting for that login.
+To stop the proxy from opening a browser, use **Don't open a browser on the proxy machine**
+beside the login button. See [`oauthOpenBrowser`](/reference/configuration/server/) for the permanent setting and per-request overrides.
 
 Two cases behave differently, and it is worth knowing which you are in:
 
