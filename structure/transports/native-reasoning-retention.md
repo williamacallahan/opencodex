@@ -46,6 +46,10 @@ When the pinned target is unavailable or fails, normal selection and failover ru
 
 `src/server/responses/core-opaque-recovery.ts` selects bounded zero-output stream preflight from
 opaque state in the actual outbound body, even without a process-local serving record after restart.
+When dispatch retains the wire object, it checks for encrypted function output and opaque state only
+for an eligible stream. Otherwise it saves those two answers before the adapter releases the object,
+including on an alternate-account send. The answers apply only to the matching serialized body;
+if only text is available, preflight parses it once.
 The flat SSE error projector preserves a caller-validated 400 rejection identity, including its
 dedicated code or exact verification wording. A successful native replay remains untouched.
 Only the existing explicit rejection identities can

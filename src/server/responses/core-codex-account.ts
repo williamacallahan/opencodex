@@ -35,6 +35,7 @@ import { upstreamErrorMessageFromPayload, isRateLimitOrQuotaFailureMessage } fro
 import { inspectedPolicyRefusal, inspectPolicyRefusal, isNonReplayableResponse, isTransientUpstreamStatus, SendBudgetExhaustedError } from "../../lib/upstream-retry";
 import { clearableDeadline } from "../../lib/abort";
 import { inspectedReserveRefusal } from "./reserve-refusal-body";
+import type { captureReleasedWireFlags } from "./core-opaque-recovery";
 import { sendReserveSeat, StaleReserveSeat } from "./reserve-seat-dispatch";
 import { applyClaudeBridgePoolSession } from "../claude-bridge-pool-session";
 import {
@@ -593,6 +594,7 @@ export interface CodexPoolAccountRetryArgs {
   httpOnly?: boolean;
   /** Pre-output refusal hold for the alternate's WebSocket send (#6969); the caller restores. */
   preOutputRefusalHold?: CodexWsPreOutputRefusalHold;
+  captureReleasedWireFlags?: typeof captureReleasedWireFlags;
   onPhysicalSend?: (request: AdapterRequest, body: BodyInit | null | undefined) => void;
   onResponse?: (
     response: Response,
@@ -605,6 +607,7 @@ export interface CodexPoolAccountRetryArgs {
 export type CodexPoolAccountRetryResult =
   | {
     kind: "retried";
+    wireFlags?: ReturnType<typeof captureReleasedWireFlags>;
     authCtx: CodexAuthContext;
     request: Awaited<ReturnType<ReturnType<typeof resolveAdapter>["buildRequest"]>>;
     upstreamResponse: Response;
@@ -1088,6 +1091,7 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
     : outcomeStatus === 402 ? "oauth-account-402"
     : isTransientUpstreamStatus(outcomeStatus) ? "transient-5xx" : undefined;
   let upstreamResponse = firstResponse;
+  let wireFlags: ReturnType<typeof captureReleasedWireFlags>;
   try {
     while (true) {
       // A same-account rung uses its bounded recovery owner. Only an account move takes the
@@ -1257,6 +1261,7 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
       }
       if (!entitledCodexAccountIdsForModel(refreshed, route.modelId)?.has(retryAuthCtx.accountId)) break;
     }
+    wireFlags = args.captureReleasedWireFlags?.(request);
   } finally {
     request.releaseBodyObservation?.();
   }
@@ -1286,6 +1291,7 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
   }
   return {
     kind: "retried",
+    wireFlags,
     authCtx: retryAuthCtx,
     request,
     upstreamResponse,

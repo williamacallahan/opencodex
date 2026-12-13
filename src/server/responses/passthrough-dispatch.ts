@@ -165,7 +165,7 @@ import {
   type OpaqueBlobRecoveryGuard,
   attemptOpaqueBlobRecovery,
   isEncryptedFunctionOutputRejection, retainedReasoningStreamCandidate, retainedReasoningStreamRejection,
-  outboundResponsesBodyCarriesEncryptedFunctionOutput, outboundResponsesBodyCarriesOpaqueBlob,
+  captureReleasedWireFlags, inspectStreamPreflightBody,
   resetStreamedOpaqueBlobLogContext,
   consoleGoUploadRejectionBody,
   CONSOLE_GO_UPLOAD_RETRY_DELAY_MS,
@@ -438,7 +438,7 @@ export async function preparePassthroughExchange(
     // Copilot can legitimately return a client-understood call when `tools` was omitted
     // (github-copilot-stream-contract.test.ts), so treating absence as empty truncates that turn.
     let inspectedWireText: string | undefined;
-    let inspectedWireFlags: { encryptedFunctionOutput: boolean; opaqueBlob: boolean } | undefined;
+    let inspectedWireFlags: ReturnType<typeof captureReleasedWireFlags>;
     let outboundRequestBody: Record<string, unknown> | undefined;
     const declaredWireToolNames = new Set<string>();
     const declaredBareWireToolNames = new Set<string>();
@@ -472,16 +472,13 @@ export async function preparePassthroughExchange(
       return repairFunctionCallsInJson(backfillResponsesFieldsJson(snapshot), functionRepairSchemas);
     };
     let undeclaredToolGuardActive = false;
-    const refreshUndeclaredToolGuard = (builtRequest: AdapterRequest): void => {
+    const refreshUndeclaredToolGuard = (builtRequest: AdapterRequest, releasedFlags?: ReturnType<typeof captureReleasedWireFlags>): void => {
       inspectedWireText = builtRequest.body;
-      inspectedWireFlags = builtRequest.wireBodyObject ? {
-        encryptedFunctionOutput: outboundResponsesBodyCarriesEncryptedFunctionOutput(builtRequest.wireBodyObject),
-        opaqueBlob: outboundResponsesBodyCarriesOpaqueBlob(builtRequest.wireBodyObject),
-      } : undefined;
       const needsOutboundBody = hasResponsesSnapshotRepair(route.provider.responsesSnapshotRepair)
         || isXaiResponsesDestination(route.provider) || logCtx.surface === "grok"
         || (replayedInputPrefixLength === 0 && route.provider.authMode !== "forward");
       outboundRequestBody = resolvePassthroughOutboundRequestBody(builtRequest, needsOutboundBody);
+      inspectedWireFlags = releasedFlags ?? (outboundRequestBody ? undefined : captureReleasedWireFlags(builtRequest));
       providerExecutedCallTypes.clear();
       if (isXaiResponsesDestination(route.provider)) {
         // Preserve the caller-declared authorization recognized by the original classifier, then
@@ -1654,13 +1651,13 @@ export async function preparePassthroughExchange(
         reserveWalk: options.reserveWalk, reserveDeadline, firstPlacement: admissionState.authCtx === firstPoolContext,
         sameAccountOnly: codex401ReplayKind === "stored", ambiguousResendSpent: sendBudgetState.ambiguousResendSpent,
         refusals: preOutputRefusals, upstream, connectMs, passthroughEstimate, stream: upstreamRequestsStream,
-        httpOnly: streamOnlyBufferedJson, preOutputRefusalHold, onPhysicalSend: replayGuard.record,
+        httpOnly: streamOnlyBufferedJson, preOutputRefusalHold, onPhysicalSend: replayGuard.record, captureReleasedWireFlags,
         onResponse: (response, ctx, sent) => { adoptCodexWsStage(response, logCtx); captureAffinityResponse(response, ctx, sent, ctx.kind !== "main"); },
         onMove: retry => {
           admissionState.authCtx = retry.authCtx;
           request = retry.request;
           refreshRequestToolAliases(request);
-          refreshUndeclaredToolGuard(request);
+          refreshUndeclaredToolGuard(request, retry.wireFlags);
           requestState.selectedForwardHeaders = retry.selectedForwardHeaders;
           requestState.subagentFallbackAccountId = retry.authCtx.accountId;
         },
@@ -1708,13 +1705,13 @@ export async function preparePassthroughExchange(
       && (recoveryContentType.includes("text/event-stream") || (!recoveryContentType && upstreamRequestsStream))
       && !opaqueBlobRecoveryGuard.attempted
       && !configuredTransientSendBudgetExhausted();
-    // Parse the physical body once for this attempt; the stream callback below reuses only the two answers.
-    const wireFlags = request.body === inspectedWireText ? inspectedWireFlags : undefined;
-    const preflightBody = !streamPreflightEligible || wireFlags || typeof inspectedBody !== "string" ? inspectedBody : parseOutboundRequestBody(inspectedBody);
-    const carriesEncryptedFunctionOutput = streamPreflightEligible && (wireFlags?.encryptedFunctionOutput ?? outboundResponsesBodyCarriesEncryptedFunctionOutput(preflightBody));
-    const carriesOpaqueBlob = streamPreflightEligible && (wireFlags?.opaqueBlob ?? outboundResponsesBodyCarriesOpaqueBlob(preflightBody));
-    const streamedFunctionOutputCandidate = streamPreflightEligible && (carriesEncryptedFunctionOutput || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamCandidate(parsed, carriesOpaqueBlob)));
-    if (streamedFunctionOutputCandidate) {
+    const savedFlags = inspectedWireFlags?.body === request.body ? inspectedWireFlags : undefined;
+    const wireFlags = streamPreflightEligible
+      ? savedFlags ?? inspectStreamPreflightBody(typeof inspectedBody === "string" ? parseOutboundRequestBody(inspectedBody) : inspectedBody)
+      : undefined;
+    if (wireFlags && (wireFlags.encryptedFunctionOutput
+      || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamCandidate(parsed, wireFlags.opaqueBlob)))) {
+      const { opaqueBlob } = wireFlags;
       const preflightLog: RequestLogContext = { model: logCtx.model, provider: logCtx.provider };
       const preflight = await preflightComboStreamResponse(upstreamResponse, preflightLog,
         payload => {
@@ -1726,7 +1723,7 @@ export async function preparePassthroughExchange(
           // intentionally understands only Responses error/message fields. Preserve only this
           // exact identity so the projected 502 can enter the existing single-shot recovery.
           if (decryptRejection) preflightLog.upstreamError = ENCRYPTED_FUNCTION_OUTPUT_REJECTION;
-          return decryptRejection || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamRejection(payload, parsed, carriesOpaqueBlob, preflightLog));
+          return decryptRejection || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamRejection(payload, parsed, opaqueBlob, preflightLog));
         }, {
           allowMissingContentType: !recoveryContentType && upstreamRequestsStream,
           replayReadErrors: true,
