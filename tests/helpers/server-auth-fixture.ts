@@ -4,6 +4,7 @@ import { flushNativeMainStartupReleases } from "../../src/codex/native-profile-s
 import * as codexRuntime from "../../src/codex/runtime";
 import { deriveStartupHealth } from "../../src/codex/autostart-health";
 import { clearAccountNeedsReauth, clearAccountQuota } from "../../src/codex/auth-api";
+import { flushQuotaPersistence, settleQuotaPersistenceForTests } from "../../src/codex/quota";
 import { clearCodexUpstreamHealth, clearThreadAccountMap } from "../../src/codex/routing";
 import { resetCodexModelEntitlementCacheForTests } from "../../src/codex/model-entitlements";
 import { saveConfig } from "../../src/config";
@@ -113,7 +114,10 @@ export async function settleServerAuthFixture(configDir: string, codexHome?: str
   clearThreadAccountMap();
   clearAccountNeedsReauth("pool-a");
   clearAccountNeedsReauth("pool-b");
+  await flushQuotaPersistence();
+  await settleQuotaPersistenceForTests();
   clearAccountQuota();
+  await settleQuotaPersistenceForTests();
   resetCodexModelEntitlementCacheForTests();
   resetDebugSettingsForTests();
   resetDebugLogBufferForTests();
