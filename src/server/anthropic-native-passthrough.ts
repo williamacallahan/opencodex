@@ -80,7 +80,7 @@ const PASSTHROUGH_ERROR_DETAIL_MAX_CHARS = 64 * 1024;
  * `x-should-retry: false`, no `Retry-After`, restart wording); before that it is the retryable 529
  * with `Retry-After: 5`.
  */
-function shutdownCutResponse(receipt: TurnDispatchReceipt): Response {
+export function shutdownCutResponse(receipt: TurnDispatchReceipt): Response {
   const headers = new Headers({ "Content-Type": "application/json" });
   if (receipt.mayHaveSent) {
     applyReplayRefusalClientHeaders(headers);
