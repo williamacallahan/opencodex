@@ -427,7 +427,7 @@
   "tests/responses/responses-spend-ledger-wiring.test.ts": ["combo", "opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure"],
   "tests/responses/responses-state-snapshot-stubs.test.ts": ["responses"],
   "tests/responses/responses-state-write-amplification.test.ts": ["app-owned-memory"],
-  "tests/responses/responses-translated-replay-principal.test.ts": ["opencodex/info/prompt_cache.outcome"],
+  "tests/responses/responses-translated-replay-principal.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/info/prompt_cache.prefix"],
   "tests/responses/responses-websocket-workflow-ceiling.test.ts": ["opencodex/info/prompt_cache.outcome", "opencodex/warn/upstream failure", "upstream-retry"],
   "tests/responses/responses-workflow-send-ceiling.test.ts": ["upstream-retry"],
   "tests/responses/shadow-intercept-target-lifecycle.test.ts": ["source:src/server/responses/shadow-target-availability.ts"],
