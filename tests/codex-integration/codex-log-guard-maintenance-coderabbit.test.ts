@@ -192,6 +192,8 @@ describe("CodeRabbit Log Guard reclaim regressions", () => {
     expect(checks).toBe(2);
   });
 
+  // 64 one-page batches each commit with synchronous=FULL and a FULL checkpoint: four fsyncs per batch,
+  // ~99% of its 4.8-9 s. That durability is the behavior under test, so this case gets its own deadline.
   test("classifies continuous progress stopped by MAX_ITERATIONS as bounded work", () => {
     const { codexHome } = fixture();
     const result = compactCodexLogs(deps(codexHome, {
@@ -206,7 +208,7 @@ describe("CodeRabbit Log Guard reclaim regressions", () => {
     expect(result.report.pagesReclaimed).toBeGreaterThan(0);
     expect(result.report.after.freelistPages).toBeGreaterThan(0);
     expect(result.report.stopReason).toBe("page_budget");
-  });
+  }, 30_000);
 
   test("refuses compaction when a WAL reader prevents the initial FULL checkpoint", () => {
     const { codexHome, databasePath } = fixture();
