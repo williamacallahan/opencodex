@@ -189,6 +189,19 @@ describe("GET /api/usage/archive/rows", () => {
     expect(longestGap).toBeLessThan(250);
   }, 90_000);
 
+  test("a zero-byte index left by interrupted creation catches up and releases the archived rows", async () => {
+    await builtSegment("607", archiveRows(4, 60_000));
+    mkdirSync(dirname(usageFilterIndexPath(home)), { recursive: true });
+    writeFileSync(usageFilterIndexPath(home), "");
+    mkdirSync(dirname(usageLogPath()), { recursive: true });
+    writeFileSync(usageLogPath(), jsonl(archiveRows(10, 1_000, 100).map(row => ({ ...row, timestamp: row.timestamp + 24 * HOUR }))));
+    const query = window(ARCHIVE_FIRST_ROW_AT, ARCHIVE_FIRST_ROW_AT + HOUR);
+    let result = (await rowsGet(query)).body;
+    for (const started = Date.now(); result.incomplete && Date.now() - started < 2_000; result = (await rowsGet(query)).body) await Bun.sleep(25);
+    expect(result).toMatchObject({ incomplete: false, coverage: { ambiguousSegments: [] } });
+    expect(result.entries).toHaveLength(4);
+  });
+
   test("a rows request abandoned during its last totals stat starts no index work and queues no build", async () => {
     const path = await builtSegment("608", archiveRows(4, 60_000));
     const totalsPath = path.replace(/\.jsonl$/, ".hourly.json");

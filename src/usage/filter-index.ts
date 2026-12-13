@@ -498,7 +498,7 @@ function openIndexForWrite(dir: string, path: string, busyTimeoutMs = SQLITE_BUS
 
 export function createUsageFilterIndexIfMissing(dir: string): void {
   try {
-    if (isPassiveRead() || didRunOptionalShutdownHooks()) return;
+    if (process.platform === "win32" || isPassiveRead() || didRunOptionalShutdownHooks()) return;
     const path = usageFilterIndexPath(dir);
     if (lstatSync(path, { throwIfNoEntry: false })) return;
     openIndexForWrite(dir, path, 0).close();
@@ -1709,6 +1709,14 @@ function readUsageLedgerMinimum(): UsageLedgerMinimum {
         : { state: "verified", minTimestamp: meta.minTimestamp };
     }));
   } catch {
+    if (!isPassiveRead()) {
+      try {
+        if (assertPrivateSqliteEntryOrMissing(path)) {
+          assertPrivateSqliteSidecars(path);
+          if (withUsageFilterIndexReader(path, db => classifyDatabase(db)) === "fresh") return { state: "behind" };
+        }
+      } catch { /* an unsafe or unreadable index remains unavailable */ }
+    }
     return { state: "unavailable" };
   }
 }

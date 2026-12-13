@@ -62,7 +62,7 @@ async function drainContinuations(): Promise<void> {
   for (let turn = 0; turn < 8; turn += 1) await Promise.resolve();
 }
 
-test("starting retention creates the current usage filter index before listeners", async () => {
+test.skipIf(process.platform === "win32")("starting retention creates the current usage filter index before listeners", async () => {
   const lifecycle = acquireSpendLedgerServerLifecycle(home);
   try {
     lifecycle.startRetention(home, undefined);
@@ -119,7 +119,20 @@ test.skipIf(process.platform === "win32")("startup leaves a dangling index symli
   }
 });
 
-test("an index creation failure is logged without stopping retention startup", async () => {
+test("Windows startup leaves index creation to the lazy read path", () => {
+  const originalPlatform = process.platform;
+  const warning = spyOn(console, "warn").mockImplementation(() => {});
+  Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+  try {
+    createUsageFilterIndexIfMissing(home);
+    expect(existsSync(usageFilterIndexPath(home))).toBe(false);
+  } finally {
+    Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
+    warning.mockRestore();
+  }
+});
+
+test.skipIf(process.platform === "win32")("an index creation failure is logged without stopping retention startup", async () => {
   const lifecycle = acquireSpendLedgerServerLifecycle(home);
   writeFileSync(dirname(usageFilterIndexPath(home)), "not a directory");
   const warning = spyOn(console, "warn").mockImplementation(() => {});
