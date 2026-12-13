@@ -1560,75 +1560,70 @@ export async function preparePassthroughExchange(
         )) noteAttemptRecoveryWithheld(logCtx.activeAttempt, "rotation-send-budget");
       }
     }
-    // Same-target 429 wait-and-retry (opt-in `retryOn429`) for key-auth providers on the
-    // passthrough wire. This branch returns before the recovery loop below, so Responses-shaped
-    // key-auth gateways (e.g. the built-in DeepSeek preset) would otherwise surface 429
-    // immediately with no same-key replay. Pre-stream only — nothing has been relayed yet, so
-    // the replay is lossless (same invariant as the recovery loop). Forward/OAuth providers
-    // keep their pool logic below (rateLimitRetryPolicyFor returns null for them).
-   while (
-     upstreamResponse.status === 429
-      && !isNonReplayableResponse(upstreamResponse)
-     && rateLimitPolicy !== null
-      && rateLimitRetries < rateLimitPolicy.attempts
-      // Checked here rather than inside the helper: prepareSameTarget429Wait releases the 429
-      // body, so a refusal discovered after the wait can no longer return the real rate-limit
-      // answer and would surface a synthetic 502 instead.
-      && !sendBudgetExhausted(transientSendAttempts())
-    ) {
-      rateLimitRetries += 1;
-      // Release unread body + deliberate wait via the shared same-target helper.
-      const retryAfterHeader = upstreamResponse.headers.get("retry-after");
+    if (upstreamResponse.status === 429 && rateLimitPolicy !== null) {
       try {
-        for await (const _ of prepareSameTarget429Wait({
-          body: upstreamResponse.body,
-          signal: options.abortSignal,
-          delayMs: rateLimitRetryDelayMs(rateLimitPolicy, retryAfterHeader, Date.now()),
-        })) {
-          // pre-stream: no stall watchdog to feed
+        // Check admission before the wait releases the 429 body, so a refused retry stays readable.
+        while (!isNonReplayableResponse(upstreamResponse) && rateLimitRetries < rateLimitPolicy.attempts
+          && !sendBudgetExhausted(transientSendAttempts())) {
+          rateLimitRetries += 1;
+          // Release unread body + deliberate wait via the shared same-target helper.
+          const retryAfterHeader = upstreamResponse.headers.get("retry-after");
+          try {
+            for await (const _ of prepareSameTarget429Wait({
+              body: upstreamResponse.body,
+              signal: options.abortSignal,
+              delayMs: rateLimitRetryDelayMs(rateLimitPolicy, retryAfterHeader, Date.now()),
+            })) {
+              // pre-stream: no stall watchdog to feed
+            }
+          } catch {
+            upstream.abort();
+            return clientCancelledResponse();
+          }
+          // Client cancellation wins over any stale timer edge: re-check before dispatching the
+          // replay so the wire never starts work for a request the client already abandoned.
+          if (options.abortSignal?.aborted || upstream.signal.aborted) {
+            upstream.abort();
+            return clientCancelledResponse();
+          }
+          const failoverAccounting = nativeSendAccounting();
+          try {
+            upstreamResponse = await fetchWithTransientRetry(
+              recovery => {
+                // The first send of every replay is itself a rate-limit retry; inner transient-5xx
+                // recoveries keep their own label (recovery is provided for those).
+                noteAttemptSend(recovery ?? "rate-limit-429");
+                return fetchWithHeaderTimeout(request.url, passthroughFetchInit(recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
+                  providerFetch(route.provider, options.codexWsRuntimeIdentity, {
+                    httpOnly: streamOnlyBufferedJson,
+                    nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
+                      && responseEffects.plaintextV2AgentMessageToolNames.size === 0
+                      ? options.nativeControl : undefined,
+                    dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
+                    onPhysicalDispatch: recordPhysicalSend(failoverAccounting.onPhysicalDispatch),
+                    providerName: route.providerName,
+                    modelId: route.modelId,
+                    onResponseHeaders,
+                    onContinuationDispatch,
+                    accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
+                    onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
+                    beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
+                      ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
+                  }),
+                  route.provider.authMode === "forward")
+                  .then(adoptObservedResponse);
+              },
+              { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: remainingTransientSendBudget(transientSendAttempts()),
+                onSendsConsumed: failoverAccounting.report, claimAmbiguousResend: claimPreHeaderResend },
+            );
+          } catch (err) {
+            return transportFailureResponse(err);
+          }
+          if (upstreamResponse.status !== 429) break;
         }
-      } catch {
-        upstream.abort();
-        return clientCancelledResponse();
-      }
-      // Client cancellation wins over any stale timer edge: re-check before dispatching the
-      // replay so the wire never starts work for a request the client already abandoned.
-      if (options.abortSignal?.aborted || upstream.signal.aborted) {
-        upstream.abort();
-        return clientCancelledResponse();
-      }
-      const failoverAccounting = nativeSendAccounting();
-      try {
-        upstreamResponse = await fetchWithTransientRetry(
-          recovery => {
-            // The first send of every replay is itself a rate-limit retry; inner transient-5xx
-            // recoveries keep their own label (recovery is provided for those).
-            noteAttemptSend(recovery ?? "rate-limit-429");
-            return fetchWithHeaderTimeout(request.url, passthroughFetchInit(recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-              providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                httpOnly: streamOnlyBufferedJson,
-                nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
-                  && responseEffects.plaintextV2AgentMessageToolNames.size === 0
-                  ? options.nativeControl : undefined,
-                dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
-                onPhysicalDispatch: recordPhysicalSend(failoverAccounting.onPhysicalDispatch),
-                providerName: route.providerName,
-                modelId: route.modelId,
-                onResponseHeaders,
-                onContinuationDispatch,
-                accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
-                onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
-                beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
-                  ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
-              }),
-              route.provider.authMode === "forward")
-              .then(adoptObservedResponse);
-          },
-          { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: remainingTransientSendBudget(transientSendAttempts()),
-            onSendsConsumed: failoverAccounting.report, claimAmbiguousResend: claimPreHeaderResend },
-        );
-      } catch (err) {
-        return transportFailureResponse(err);
+      } finally {
+        // A credential change in the pacing queue can install a fresh observation on this request.
+        request.releaseBodyObservation?.();
       }
     }
     const keyRotation = await rotatePassthroughKeyOn429({ config, route, parsed, response: upstreamResponse, adapterName: transportState.adapter.name, budgetSpent: () => sendBudgetExhausted(transientSendAttempts()), refetch: () => rebuildAndRefetch("key-429"), onResponse: next => { upstreamResponse = next; } }); if (keyRotation) { if ("failed" in keyRotation) return keyRotation.failed; upstreamResponse = keyRotation; continue passthroughRecovery; }

@@ -51,6 +51,7 @@ for an eligible stream. Otherwise it saves those two answers before the adapter 
 including on an alternate-account send that succeeded or whose refusal can be restored to a WebSocket
 event stream. An ordinary HTTP error on the alternate needs no capture. If a queued credential change
 rebuilds the request, release clears the wire object from both the temporary build and the live request.
+A key-auth 429 retry keeps that rebuilt object through its last send, then releases it before response delivery.
 Preflight reuses answers only for the matching serialized body; if only text is available, it parses once.
 The flat SSE error projector preserves a caller-validated 400 rejection identity, including its
 dedicated code or exact verification wording. A successful native replay remains untouched.
