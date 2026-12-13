@@ -678,7 +678,6 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
       packageTreeIntegrity,
       readinessGate,
       deps,
-      port,
       get server() { return server; },
       get boundPort() { return boundPort; },
       get remoteWorkspaceStopping() { return remoteWorkspaceStopping; },

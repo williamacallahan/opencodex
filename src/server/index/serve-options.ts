@@ -287,7 +287,6 @@ export interface ServeOptionsContext {
   readinessGate: ReadinessGate;
 
   deps: StartServerDeps;
-  port: number | undefined;
 }
 
 export function createServeOptions(ctx: ServeOptionsContext) {
@@ -314,9 +313,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
     packageTreeIntegrity,
     readinessGate,
     deps,
-    port,
   } = ctx;
-  void port;
   const requestMetrics = metricsExportEnabled(config)
     ? createRequestMetricsOwner(Date.now() / 1000, createRuntimeMetricsCollector(() => config)) : undefined;
   const requestMetricsLogContext = requestMetrics ? { requestMetricsRecorder: requestMetrics } : {};

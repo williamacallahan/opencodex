@@ -17,7 +17,7 @@ import { getRequestLogEntries, beginRequestAttempt, type RequestLogContext } fro
 import { closeRequestHistoryIndex } from "../../src/routing/history/indexer";
 import { clearResponseStateForTests, flushResponseState } from "../../src/responses/state";
 import { cacheDiagnosticPath, observeInbound, tagCacheDiagnosticValue, type PrefixComparison } from "../../src/usage/cache-diagnostic";
-import type { OcxConfig } from "../../src/types";
+import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { responsesSuccess } from "../helpers/combo-failover-upstream";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
@@ -106,22 +106,22 @@ afterEach(async () => {
   removeTreeWithRetry(home);
 });
 
-function config(): OcxConfig {
+function config(provide: () => Response = () => Response.json(responsesSuccess("synthetic cache answer", "model"))): OcxConfig {
+  const fixture: OcxProviderConfig & { fetch: typeof fetch } = {
+    adapter: "openai-responses", baseUrl: "https://cache-fixture.invalid/v1", authMode: "key",
+    apiKey: PROVIDER_KEY, models: ["model"], liveModels: false,
+    fetch: Object.assign(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      wireHeaders.push(new Headers(init?.headers));
+      wireBodies.push(JSON.parse(String(init?.body)));
+      return provide();
+    }, { preconnect: fetch.preconnect }),
+  };
   return {
     port: 0, hostname: "0.0.0.0", defaultProvider: "fixture",
     apiKeys: [CALLER_A, CALLER_B].map((key, index) => ({
       id: `fixture-caller-${index}`, name: `Fixture caller ${index}`, key, createdAt: "2026-01-01",
     })),
-    providers: { fixture: {
-      adapter: "openai-responses", baseUrl: "https://cache-fixture.invalid/v1", authMode: "key",
-      apiKey: PROVIDER_KEY, models: ["model"], liveModels: false,
-      fetch: (async (_url: RequestInfo | URL, init?: RequestInit) => {
-        const body = JSON.parse(String(init?.body));
-        wireHeaders.push(new Headers(init?.headers));
-        wireBodies.push(body);
-        return Response.json(responsesSuccess("synthetic cache answer", "model"));
-      }) as typeof fetch,
-    } },
+    providers: { fixture },
     claudeCode: { enabled: true },
   };
 }
@@ -228,11 +228,8 @@ describe("cache diagnostic authenticated caller isolation", () => {
   // Only the listener and the provider are fixtures. Authentication, serialization, rewrite,
   // HTTP finalization, attempt selection, usage persistence and prefix logging run normally.
   function nativeHttp(provide: () => Response) {
-    const cfg = config();
+    const cfg = config(provide);
     cfg.providers.fixture!.responsesStreamOnly = true;
-    cfg.providers.fixture!.fetch = Object.assign(async (_url: RequestInfo | URL, init?: RequestInit) => {
-      wireBodies.push(JSON.parse(String(init?.body))); return provide();
-    }, { preconnect: fetch.preconnect });
     const options = createServeOptions({ config: cfg, deps: {}, managementApiDeps: {}, ingressForServer: () => "public",
       packageTreeIntegrity: { status: () => ({ ok: true }) },
       runAdmittedHttpTurn: (_request: Request, _policy: unknown, run: () => Promise<Response>) => run(),
