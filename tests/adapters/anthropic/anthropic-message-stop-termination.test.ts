@@ -100,7 +100,8 @@ describe("Anthropic message_stop termination (#6766)", () => {
       } finally { budget.dispose(); }
     },
   );
-  test.each([["cut JSON", 'event: message_stop\ndata: {"type":'], ["missing data", "event: message_stop"], ["non-object", "data: null\n\n"]])(
+  test.each([["cut JSON", 'event: message_stop\ndata: {"type":'], ["missing data", "event: message_stop"], ["non-object", "data: null\n\n"],
+    ["missing type", "data: {}\n\n"], ["empty type", 'data: {"type":""}\n\n']])(
     "%s after a valid end_turn preserves client EOF but cannot confirm the origin", async (_shape, tail) => {
       const budget = createTranslatorBudget();
       try {

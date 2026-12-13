@@ -1,3 +1,4 @@
+import type { PrefixBodyReader } from "../usage/outbound-prefix";
 import { publicHeaderValue } from "../lib/http-response-semantics";
 import { carryProxyError } from "../lib/client-error-body";
 import type { ResponsesTerminalStatus } from "../bridge";
@@ -516,7 +517,7 @@ export function relaySseWithFailedTail(
   body: ReadableStream<Uint8Array>,
   upstream: AbortController,
   onClientGone?: (reason?: unknown) => void,
-  opts?: { upstreamError?: string; terminalBoundary?: CodexSafetyBufferingFilterOptions; maskCredential?: (text: string) => string; onSyntheticServerStatus?: (status: number) => void; onDeliveredTerminal?: (status: ResponsesTerminalStatus) => void },
+  opts?: { upstreamError?: string; terminalBoundary?: CodexSafetyBufferingFilterOptions; maskCredential?: (text: string) => string; onSyntheticServerStatus?: (status: number) => void; onDeliveredTerminal?: (status: ResponsesTerminalStatus) => void; clientRead?: PrefixBodyReader },
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const encoder = new TextEncoder();
@@ -552,6 +553,8 @@ export function relaySseWithFailedTail(
   };
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
+      let consumed = false;
+      opts?.clientRead?.begin();
       try {
         for (;;) {
           const { done, value } = await reader.read();
@@ -585,7 +588,7 @@ export function relaySseWithFailedTail(
             return;
           }
           const result = relayChunk(controller, value);
-          if (result !== "buffered") return;
+          if (result !== "buffered") { consumed = true; return; }
         }
       } catch (err) {
         let partial: Uint8Array = EMPTY_BYTES;
@@ -616,7 +619,7 @@ export function relaySseWithFailedTail(
           opts?.onDeliveredTerminal?.(terminalBoundary.terminalStatus() ?? "failed");
         } catch { /* client already torn down */ }
         upstream.abort();
-      }
+      } finally { opts?.clientRead?.end(consumed); }
     },
     cancel(reason) {
       terminalBoundary.dispose();

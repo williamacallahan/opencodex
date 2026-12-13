@@ -1040,7 +1040,6 @@ export async function deliverPassthroughResponse(
       // client outcome, including when the finalizer selects a later physical leg.
       const delivery = needsClientRewrite && logCtx.outboundPrefixTranscript ? new OutboundPrefixDelivery() : undefined;
       logCtx.outboundPrefixDelivery = delivery;
-      const onDeliveredTerminal = delivery ? (status: ResponsesTerminalStatus) => delivery.finish(status === "completed") : undefined;
 
       if (streamOnlyBufferedJson) {
         const signal = options.abortSignal ?? req.signal;
@@ -1286,6 +1285,8 @@ export async function deliverPassthroughResponse(
         }));
       }
 
+      const clientRead = delivery?.takeReader(logCtx.activeAttempt);
+      const onDeliveredTerminal = clientRead ? (status: ResponsesTerminalStatus) => clientRead.finish(status === "completed") : undefined;
       const relayPlatform = relayPlatformForTests ?? process.platform;
       // #864: win32 rewrite traffic must never enter the tee()+JS-pull chain
       // (Bun#32111 JS-sink segfault — text frames pass, the terminal block is
@@ -1340,8 +1341,8 @@ export async function deliverPassthroughResponse(
           pinCompletedResponseIdToFirstSeen: githubCopilotRepairEnabled,
         });
         const eagerBody = relaySseEagerBounded(passthroughSseBody, turnAc, {
-          onDeliveredTerminal,
-          onDeliveryAbandoned: delivery ? () => delivery.finish(false) : undefined,
+          clientRead, onDeliveredTerminal,
+          onDeliveryAbandoned: clientRead ? () => clientRead.finish(false) : undefined,
           inspectChunk: chunk => { if (chunk.byteLength) onBodyProgress?.(); inspector.feed(chunk); },
           finishInspection: () => inspector.finish(),
           disposeInspection: () => inspector.dispose(),
@@ -1400,9 +1401,9 @@ export async function deliverPassthroughResponse(
       const clientGoneSignal = options.abortSignal
         ? AbortSignal.any([clientGone.signal, options.abortSignal])
         : clientGone.signal;
-      if (delivery) {
-        if (clientGoneSignal.aborted) delivery.finish(false);
-        else clientGoneSignal.addEventListener("abort", () => delivery.finish(false), { once: true });
+      if (clientRead) {
+        if (clientGoneSignal.aborted) clientRead.finish(false);
+        else clientGoneSignal.addEventListener("abort", () => clientRead.finish(false), { once: true });
       }
       // Pace against raw bytes before rewrites, without detaching terminal ownership.
       const [nativeBody, inspectBody] = teeWithBoundedInspection(passthroughSseBody, { clientGoneSignal });
@@ -1478,7 +1479,7 @@ export async function deliverPassthroughResponse(
           responseEffects.responseCompletionCancelled = true;
           clientGone.abort(reason);
         },
-        { upstreamError: logCtx.upstreamError, terminalBoundary: codexSafetyBufferingOptions, maskCredential, onSyntheticServerStatus, onDeliveredTerminal },
+        { upstreamError: logCtx.upstreamError, terminalBoundary: codexSafetyBufferingOptions, maskCredential, onSyntheticServerStatus, onDeliveredTerminal, clientRead },
       );
       return markNativePassthroughSseResponse(new Response(clientBody, {
         status: upstreamResponse.status,

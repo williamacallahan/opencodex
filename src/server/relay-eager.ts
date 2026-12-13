@@ -1,3 +1,4 @@
+import type { PrefixBodyReader } from "../usage/outbound-prefix";
 import type { ResponsesTerminalStatus } from "../bridge/sse";
 /**
  * Eager bounded single-reader SSE relay (#314 mitigation, WP2).
@@ -64,6 +65,7 @@ export type EagerRelayHooks = {
   rewriteBlocks?: SseBlockRewrite;
   onDeliveredTerminal?: (status: ResponsesTerminalStatus) => void;
   onDeliveryAbandoned?: () => void;
+  clientRead?: PrefixBodyReader;
   /** Flush inspection at upstream end (createSseInspector.finish). */
   finishInspection: () => void;
   /** Drop inspector-owned frame/item state during producer teardown. */
@@ -622,16 +624,20 @@ export function relaySseEagerBounded(
   // This zero-capacity view reads its in-memory queue only on demand, never the upstream twice.
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
+      let consumed = false;
+      hooks.clientRead?.begin();
       try {
         const next = await queue.read();
         if (next.done) { abandon(); controller.close(); return; }
         controller.enqueue(next.value);
+        consumed = next.value.byteLength > 0 && controller.desiredSize === 0;
         if (!delivered && successChunk === next.value) {
           successChunk = undefined;
           if (clientGoneSignal?.aborted || controller.desiredSize !== 0) abandon();
           else { delivered = true; hooks.onDeliveredTerminal!("completed"); }
         }
       } catch (error) { abandon(); controller.error(error); }
+      finally { hooks.clientRead?.end(consumed); }
     },
     cancel(reason) { abandon(); return queue.cancel(reason); },
   }, { highWaterMark: 0 });

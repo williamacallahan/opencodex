@@ -1497,9 +1497,11 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
           continue;
         }
         const data = parsed as Record<string, unknown>;
-        replayCapture?.accept({ ...data, type: record.event || data.type });
+        const type = record.event || data.type;
+        if (pendingStopReason !== undefined && !record.event?.trim() && (typeof data.type !== "string" || !data.type.trim())) malformedAfterStop = true;
+        replayCapture?.accept({ ...data, type });
 
-        switch (record.event || data.type) {
+        switch (type) {
               case "message_start": {
                 const message = data.message as { usage?: unknown; model?: unknown } | undefined;
                 pendingUsage = mergeAnthropicUsage(pendingUsage, message?.usage);

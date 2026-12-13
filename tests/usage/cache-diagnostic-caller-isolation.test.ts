@@ -227,8 +227,9 @@ describe("cache diagnostic authenticated caller isolation", () => {
   });
   // Only the listener and the provider are fixtures. Authentication, serialization, rewrite,
   // HTTP finalization, attempt selection, usage persistence and prefix logging run normally.
-  function nativeHttp(provide: () => Response) {
+  function nativeHttp(provide: () => Response, combo = false) {
     const cfg = config(provide);
+    if (combo) cfg.combos = { prefix: { strategy: "failover", targets: [{ provider: "fixture", model: "model" }] } };
     cfg.providers.fixture!.responsesStreamOnly = true;
     const options = createServeOptions({ config: cfg, deps: {}, managementApiDeps: {}, ingressForServer: () => "public",
       packageTreeIntegrity: { status: () => ({ ok: true }) },
@@ -239,7 +240,7 @@ describe("cache diagnostic authenticated caller isolation", () => {
     return (stream: boolean, tool_choice = "auto") => options.fetch(new Request("http://localhost/v1/responses", {
       method: "POST", headers: { authorization: `Bearer ${CALLER_A}`, "content-type": "application/json",
         "x-opencodex-grok": "1", "x-grok-conv-id": conversation },
-      body: JSON.stringify({ model: "fixture/model", stream, input: [{ role: "user", content: "one" }],
+      body: JSON.stringify({ model: combo ? "combo/prefix" : "fixture/model", stream, input: [{ role: "user", content: "one" }],
         tools: [{ type: "function", name: "lookup", parameters: { type: "object", properties: {} } }], tool_choice }),
     }), listener);
   }
@@ -287,6 +288,60 @@ describe("cache diagnostic authenticated caller isolation", () => {
       expect((await next.json()).status).toBe("completed");
       expect(latestPrefix()).toBe("first");
     } finally { setRelayPlatformForTests(undefined); }
+  });
+
+  test.each(["win32", "darwin"] as const)("%s: a combo preflight cannot confirm the terminal it buffers for the client", async platform => {
+    setRelayPlatformForTests(platform);
+    // A single chunk both commits the route and completes the response during preflight.
+    const request = nativeHttp(() => new Response(event(completed), { headers: streamHeaders }), true);
+    try {
+      const replay = await request(true), id = replay.headers.get("x-opencodex-request-id");
+      const events = () => captured.lines("info").filter(line => line.includes(`request_id=${id}`));
+      expect(rowsFor(replay)).toHaveLength(1);
+      expect(rowsFor(replay)[0]).toMatchObject({ status: 200, usage: { inputTokens: 89, outputTokens: 13 } });
+      expect(events()).toHaveLength(1);
+      expect(events()[0]).toContain("event=prompt_cache.outcome ");
+      await replay.body!.cancel();
+      expect(events()).toHaveLength(2);
+      expect(events()[1]).toContain("outbound_prefix=uncomparable");
+      const read = await request(true), readId = read.headers.get("x-opencodex-request-id");
+      expect(await read.text()).toContain("response.completed");
+      expect(captured.lines("info").filter(line => line.includes(`event=prompt_cache.prefix request_id=${readId} `)))
+        .toEqual([expect.stringContaining("outbound_prefix=first")]);
+      const follow = await request(false);
+      expect((await follow.json()).status).toBe("completed");
+      expect(latestPrefix()).toBe("match");
+    } finally { setRelayPlatformForTests(undefined); }
+  });
+
+  test("HTTP inspection cannot renew an idle tee by reading keepalives ahead of the client", async () => {
+    setRelayPlatformForTests("darwin"); // the native tee, not the forced-eager rewrite
+    let now = performance.now();
+    const clock = spyOn(performance, "now").mockImplementation(() => now);
+    const encoder = new TextEncoder();
+    let source!: ReadableStreamDefaultController<Uint8Array>, first = true;
+    const request = nativeHttp(() => {
+      if (!first) return new Response(event(completed), { headers: streamHeaders });
+      first = false;
+      return new Response(new ReadableStream<Uint8Array>({ start(controller) { source = controller; } }), { headers: streamHeaders });
+    });
+    try {
+      const response = await request(true), reader = response.body!.getReader();
+      source.enqueue(encoder.encode(": initial\n\n"));
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain(": initial");
+      for (const stamp of [1, 2]) {
+        now += 16 * 60_000;
+        source.enqueue(encoder.encode(`: inspector only ${stamp}\n\n`));
+        await Bun.sleep(0); // Let tee inspect these bytes with no outstanding downstream read.
+      }
+      source.enqueue(encoder.encode(event(completed))); source.close();
+      for (let i = 0; i < 100 && !rowsFor(response).length; i++) await Bun.sleep(1);
+      expect(rowsFor(response)[0]).toMatchObject({ status: 200, terminalStatus: "completed" });
+      while (!(await reader.read()).done) { /* A late successful read cannot revive the receipt. */ }
+      const follow = await request(false);
+      expect((await follow.json()).status).toBe("completed");
+      expect(latestPrefix()).toBe("first");
+    } finally { clock.mockRestore(); setRelayPlatformForTests(undefined); }
   });
 
   test.each(["win32", "darwin"] as const)("%s: comment-only physical progress keeps a 32-minute Responses stream comparable", async platform => {

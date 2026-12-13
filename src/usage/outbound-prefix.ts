@@ -9,7 +9,7 @@ export interface OutboundPrefixContext { activeAttempt?: { adapter: string }; ou
 interface Prior { shape: string; items: number; digest: string; truncated: boolean }
 interface Fingerprint extends Prior { checkpoints: ReadonlyMap<number, string> }
 interface Generation { retired?: boolean; live: number; confirmed: number; prior?: Prior; possible: Map<number, number> }
-interface Receipt { transcript?: string; generation?: Generation; sequence: number; fingerprint?: Fingerprint; released?: boolean; truncated?: boolean; inspectedItems?: number; expires?: number; onRelease?: () => void; upstreamCompleted?: boolean; detach?: () => void }
+interface Receipt { transcript?: string; generation?: Generation; sequence: number; fingerprint?: Fingerprint; released?: boolean; truncated?: boolean; inspectedItems?: number; expires?: number; idleUntil?: number; client?: OutboundPrefixDelivery; onRelease?: () => void; upstreamCompleted?: boolean; detach?: () => void }
 export type OrderedField = "input" | "messages" | "contents" | "request.contents";
 
 /** Use the actual adapter recorded at dispatch, not a field that happens to exist in an envelope. */
@@ -40,17 +40,31 @@ const history = new Map<string, Generation>();
 // Pending sends may replace only pending reservations; they do not touch committed recency.
 const active = new Map<string, Generation>();
 const leases = new Map<number, Receipt>(); // insertion order is deadline order (monotonic clock, fixed lifetime)
+// Admission/physical activity and downstream demand have independent deadlines. Each queue is
+// ordered by its own clock; refreshing the inspector must not move an idle client to the back.
+const idleClients = new Map<number, Receipt>();
+const deliveryByAttempt = new WeakMap<object, OutboundPrefixDelivery>();
 const pending = new WeakMap<object, Receipt>();
 export type PrefixObservation = (() => void) & { progress?: () => void; veto?: () => void };
 /** Pacing can replace the Response while keeping the same underlying physical send. */
 export const outboundPrefixResponses = new WeakMap<Response, PrefixObservation>();
 const deadline = (now: number) => Math.ceil(now / 1000) * 1000 + RESERVATION_MS;
 
+function expired(receipt: Receipt, now: number): boolean {
+  return receipt.expires !== undefined && (now >= receipt.expires
+    || (receipt.idleUntil !== undefined && now >= receipt.idleUntil && !receipt.client?.reader?.pending));
+}
+function noteClientActivity(sent: Receipt, now: number): void {
+  const until = deadline(now);
+  if (sent.idleUntil === until) return;
+  sent.idleUntil = until;
+  idleClients.delete(sent.sequence); idleClients.set(sent.sequence, sent);
+}
 function observation(receipt: Receipt): PrefixObservation {
   return Object.assign(() => { receipt.upstreamCompleted = true; }, { veto: () => releaseOutboundPrefix(receipt), progress: () => {
     if (receipt.released || receipt.expires === undefined) return;
     const now = performance.now();
-    if (now >= receipt.expires) { releaseOutboundPrefix(receipt); return; }
+    if (expired(receipt, now)) { releaseOutboundPrefix(receipt); return; }
     const next = deadline(now);
     if (receipt.expires >= next) return;
     receipt.expires = next; // Refresh at most once per second, only on real body/stream progress.
@@ -60,11 +74,17 @@ function observation(receipt: Receipt): PrefixObservation {
 let expiry: ReturnType<typeof setTimeout> | undefined;
 function expire(now: number): void {
   for (const receipt of leases.values()) { if (receipt.expires! > now) break; releaseOutboundPrefix(receipt); }
+  for (const receipt of idleClients.values()) {
+    if (receipt.idleUntil! > now) break;
+    if (receipt.client?.reader?.pending) idleClients.delete(receipt.sequence);
+    else releaseOutboundPrefix(receipt);
+  }
 }
 function scheduleExpiry(now: number): void {
   const next = leases.values().next().value;
   if (expiry || !next) return;
-  expiry = setTimeout(() => { expiry = undefined; const at = performance.now(); expire(at); scheduleExpiry(at); }, Math.max(1, Math.ceil(next.expires! - now)));
+  const due = Math.min(next.expires!, idleClients.values().next().value?.idleUntil ?? Infinity);
+  expiry = setTimeout(() => { expiry = undefined; const at = performance.now(); expire(at); scheduleExpiry(at); }, Math.max(1, Math.ceil(due - now)));
   expiry.unref();
 }
 let sequence = 0;
@@ -203,7 +223,7 @@ export function captureOutboundPrefix(transcript: string | undefined, body: Body
 export function releaseOutboundPrefix(receipt: Receipt): void {
   if (receipt.released) return;
   receipt.released = true;
-  leases.delete(receipt.sequence);
+  leases.delete(receipt.sequence); idleClients.delete(receipt.sequence); receipt.client = undefined;
   const generation = receipt.generation;
   if (generation) {
     generation.possible.delete(receipt.sequence);
@@ -228,6 +248,7 @@ export function bindOutboundPrefix(attempt: object, receipt: Receipt): void {
   if (receipt.released || (previous && previous.sequence > receipt.sequence)) { releaseOutboundPrefix(receipt); return; }
   discardOutboundPrefix(attempt);
   pending.set(attempt, receipt);
+  deliveryByAttempt.get(attempt)?.watch(receipt);
 }
 
 export function transferOutboundPrefix(from: object, to: object): void {
@@ -253,10 +274,62 @@ export function confirmedResponsesEvent(payload: unknown): boolean {
     && (!("status" in response) || response.status === "completed");
 }
 
+/** One consumer of rendered bytes. Only the current outer reader can acknowledge client success. */
+export interface PrefixBodyReader {
+  pending: boolean;
+  completed?: boolean;
+  begin(): void;
+  end(consumed: boolean): void;
+  finish(completed: boolean): void;
+}
+
 /** The client relay and the origin inspector may finish in either order. Only the prefix verdict waits. */
 export class OutboundPrefixDelivery {
+  reader?: PrefixBodyReader;
+  #receipt?: Receipt;
   private delivered?: boolean;
   private waiting?: (completed: boolean) => void;
+
+  watch(sent: Receipt): void {
+    if (!sent.generation || sent.released) return;
+    const now = performance.now();
+    if (expired(sent, now)) { releaseOutboundPrefix(sent); return; }
+    this.#receipt = sent; sent.client = this;
+    if (sent.idleUntil === undefined) noteClientActivity(sent, now);
+  }
+
+  takeReader(attempt?: object): PrefixBodyReader {
+    const owner: PrefixBodyReader = {
+      pending: false,
+      begin: () => {
+        if (this.reader !== owner) return; // A preflight read is not downstream demand.
+        const sent = this.#receipt;
+        if (sent && !sent.released && expired(sent, performance.now())) releaseOutboundPrefix(sent);
+        owner.pending = true;
+      },
+      end: consumed => {
+        owner.pending = false;
+        const sent = this.#receipt;
+        if (this.reader !== owner || !sent || sent.released) return;
+        const now = performance.now();
+        // The read was outstanding until this point. Consuming bytes refreshes only client
+        // activity; even a real client read cannot extend the physical deadline.
+        if (consumed && sent.expires! > now) noteClientActivity(sent, now);
+        if (expired(sent, now)) releaseOutboundPrefix(sent);
+      },
+      finish: completed => {
+        if (owner.completed !== undefined) return;
+        owner.completed = completed;
+        if (!completed || this.reader === owner) this.finish(completed);
+      },
+    };
+    this.reader = owner;
+    if (attempt) {
+      deliveryByAttempt.set(attempt, this);
+      const sent = pending.get(attempt); if (sent) this.watch(sent);
+    }
+    return owner;
+  }
 
   finish(completed: boolean): void {
     if (this.delivered !== undefined) return;
@@ -290,7 +363,7 @@ export function settleOutboundPrefix(attempt: object, delivery?: OutboundPrefixD
 /** Only a comparable, confirmed physical winner installs or refreshes committed history. */
 function settleReceipt(sent: Receipt, delivered: boolean): OutboundPrefixResult {
   const { transcript, generation, fingerprint } = sent;
-  const valid = delivered && sent.upstreamCompleted && !sent.released && !generation?.retired && sent.expires !== undefined && performance.now() < sent.expires;
+  const valid = delivered && sent.upstreamCompleted && !sent.released && !generation?.retired && sent.expires !== undefined && !expired(sent, performance.now());
   releaseOutboundPrefix(sent);
   if (sent.truncated) return { ...(sent.inspectedItems === undefined ? {} : { items: sent.inspectedItems }), verdict: "truncated" };
   if (!valid || !generation || !transcript || !fingerprint || sent.sequence <= generation.confirmed) {
