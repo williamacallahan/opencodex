@@ -147,11 +147,11 @@ test("the pool fixtures' real setup refuses before it removes a directory or rep
   }
 });
 
-test.each(["server-live", "server-live-existing-call", "server-search", "server-images"])("%s starts every case through that setup", name => {
+test.each(["server-live", "server-live-existing-call", "server-search", "server-images", "server-combo-failover-e2e"])("%s starts every case through that setup", name => {
   const source = readFileSync(join(import.meta.dir, "..", "server", `${name}.test.ts`), "utf8");
-  const setup = source.indexOf("installFixtureHome(TEST_DIR");
+  const setup = source.search(/installFixtureHome\(/);
   expect(setup).toBeGreaterThan(-1);
-  // Nothing before the setup in the file's beforeEach removes the directory or sets the home itself.
+  // Nothing before the setup in the file's beforeEach removes the directory, sets the home or replaces fetch.
   const hook = source.slice(source.lastIndexOf("beforeEach(", setup), setup);
-  expect(hook).not.toMatch(/removeTreeWithRetry|mkdirSync|process\.env\.OPENCODEX_HOME =/);
+  expect(hook).not.toMatch(/removeTreeWithRetry|mkdirSync|process\.env\.OPENCODEX_HOME =|globalThis\.fetch =/);
 });

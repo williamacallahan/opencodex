@@ -9,7 +9,6 @@ import { INTERNAL_DEADLINE_MS } from "../helpers/test-budget";
 import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { logsFromApiBody } from "../helpers/logs-api";
 import { managementFetch as fetch, ManagementRequest as Request } from "../helpers/management-auth";
-import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -24,7 +23,7 @@ import { saveCredential } from "../../src/oauth/store";
 import { XAI_OAUTH_DISCOVERY_URL } from "../../src/oauth/xai";
 import { XAI_GROK_CLI_BASE_URL } from "../../src/providers/xai-transport";
 import type { AdapterEvent, OcxConfig, OcxProviderConfig, OcxProviderContinuationState } from "../../src/types";
-import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
+import type { IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { clearRequestLogsForTests, hydrateRequestLogsFromDisk, httpStatusForRequestLogTerminal, inspectResponseLogSsePayload, type RequestLogContext } from "../../src/server/request-log";
 import { responseWithDeferredRequestLog } from "../../src/server/relay";
 import { readUsageEntries } from "../../src/usage/log";
@@ -43,7 +42,7 @@ import { catalogConvergenceFactory } from "../helpers/catalog-convergence";
 import { chatErrorStream, chatStream, chatSuccess, chatTruncatedZeroOutputStream, responsesSuccess } from "../helpers/combo-failover-upstream";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { guardExternalFetch, takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
-import { QUOTA_TEARDOWN_HOOK_MS, teardownQuotaFixture } from "../helpers/quota-settlement";
+import { QUOTA_TEARDOWN_HOOK_MS, installFixtureHome, teardownQuotaFixture } from "../helpers/quota-settlement";
 import { heldResponse } from "../helpers/held-response";
 import {
   clearResponseStateForTests,
@@ -182,16 +181,15 @@ const OPERATOR_LINES = [
 ];
 
 beforeEach(() => {
+  // The undrained check comes before anything is replaced: the home, the Codex home and then fetch.
+  previousHome = process.env.OPENCODEX_HOME;
+  isolatedCodexHome = installFixtureHome(testDir = join(tmpdir(), `ocx-combo-030-${crypto.randomUUID()}`), "ocx-combo-030-codex-");
   realFetch = globalThis.fetch;
   originalFetch = guardExternalFetch(realFetch);
   globalThis.fetch = originalFetch;
   originalNow = Date.now;
-  previousHome = process.env.OPENCODEX_HOME;
   previousCursorToken = process.env.OPENCODEX_CURSOR_TEST_TOKEN;
   delete process.env.OPENCODEX_CURSOR_TEST_TOKEN;
-  isolatedCodexHome = installIsolatedCodexHome("ocx-combo-030-codex-");
-  testDir = mkdtempSync(join(tmpdir(), "ocx-combo-030-"));
-  process.env.OPENCODEX_HOME = testDir;
   clearComboSelectionState();
   clearComboRecallForTests();
   clearComboTargetCooldowns();
