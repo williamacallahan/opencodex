@@ -7,6 +7,7 @@ import { resolveAudioClient } from "../../src/server/audio-client";
 import { handleExternalLive } from "../../src/server/audio-live";
 import { LiveCallBindings } from "../../src/server/live-call-bindings";
 import { tryAdmitTurn } from "../../src/server/lifecycle";
+import { ServerShutdownError } from "../../src/lib/abort";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
 import { callerId, clientKey, install, installationLiveFixture, liveConfig, metadata, turn, turnMetadataBytes } from "../helpers/codex-installation-live";
 
@@ -102,3 +103,53 @@ for (const multipart of [false, true]) {
     } finally { hook?.mockRestore(); }
   });
 }
+
+// Live-call creation hands one POST to the provider. A cut after that POST and before its headers may
+// already have created the call, so it is the no-retry refusal; a cut before it sends nothing.
+test("a restart after the live-call POST and before its headers is the no-retry refusal", async () => {
+  let posts = 0;
+  globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+    posts += 1;
+    const signal = init?.signal as AbortSignal;
+    return new Promise<Response>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  }) as typeof fetch;
+  const req = request(false);
+  const config = liveConfig("main");
+  const client = resolveAudioClient(req, config, true);
+  if (!client || client instanceof Response) throw new Error("fixture admission failed");
+  const lease = tryAdmitTurn()!;
+  const pending = handleExternalLive(req, config, { model: "", provider: "" }, { client, lease, bindings: new LiveCallBindings() })
+    .then(async response => ({ response, text: await response.text() }));
+  void pending.catch(() => {});
+  try {
+    const deadline = Date.now() + 3_000;
+    while (posts === 0) {
+      if (Date.now() > deadline) throw new Error("the live POST was never sent");
+      await Bun.sleep(5);
+    }
+    lease.cancel(new ServerShutdownError());
+    const { response, text } = await Promise.race([pending, Bun.sleep(3_000).then(() => { throw new Error("the live call outlived the cut"); })]);
+    expect(posts).toBe(1);
+    expect(response.status).toBe(429);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.has("retry-after")).toBe(false);
+    expect(text).toContain("upstream_reset_replay_refused");
+  } finally { lease.release(); await pending.catch(() => undefined); }
+});
+test("a restart before the live-call POST sends nothing and is the retryable shutdown answer", async () => {
+  let posts = 0;
+  globalThis.fetch = (async () => { posts += 1; return new Response("v=0", { status: 201 }); }) as unknown as typeof fetch;
+  const req = request(false);
+  const config = liveConfig("main");
+  const client = resolveAudioClient(req, config, true);
+  if (!client || client instanceof Response) throw new Error("fixture admission failed");
+  const lease = tryAdmitTurn()!;
+  lease.cancel(new ServerShutdownError());
+  try {
+    const response = await handleExternalLive(req, config, { model: "", provider: "" }, { client, lease, bindings: new LiveCallBindings() });
+    await response.text();
+    expect(posts).toBe(0);
+    expect(response.status).toBe(503);
+    expect(response.headers.get("retry-after")).toBe("5");
+  } finally { lease.release(); }
+});
