@@ -126,7 +126,7 @@ bounded by the table's 16 Mi-unit cap. `tests/usage/request-json-offload.test.ts
 accounting, the compressed and retained-wire hand-offs, error parity, the empty-body fallback, the small-body inline path, a
 worker stopped mid-job, abort of a job in flight, and abort of a queued job that is never posted.
 
-The runtime exporter aggregates completed body phases without request, model, or user labels: wire receive includes stream wait, content decode includes compressed-body queueing and decompression (identity bodies have no sample), and JSON preparation includes UTF-8 decoding, parsing, sizing, worker queueing and IPC. Aborted or failed unfinished phases produce no sample. These are wall-clock durations, not CPU attribution.
+The runtime exporter aggregates completed JSON body phases for admitted HTTP inference requests without request, model, or user labels. Each transport request can contribute only once; synthetic policy retries and WebSocket turns do not count as HTTP uploads. Wire receive includes stream wait, content decode includes compressed-body queueing and decompression (identity bodies have no sample), and JSON preparation includes UTF-8 decoding, parsing, sizing, worker queueing and IPC. Aborted or failed unfinished phases produce no sample. These are wall-clock durations, not CPU attribution.
 
 `tests/usage/request-decompress.test.ts` covers exact accounting across codecs and Unicode/numeric
 normalization, UTF-8 counting without encoded copies, release after malformed or optional empty input,

@@ -21,6 +21,7 @@ import {
   type RequestLogEntry,
 } from "../../src/server/request-log";
 import {
+  BODY_PHASES,
   EVENT_LOOP_DELAY_BUCKETS_SECONDS,
   MEMORY_SEGMENTS,
   POOL_ACCOUNT_STATES,
@@ -507,6 +508,7 @@ describe("request metrics aggregation", () => {
       + runtimeScalars
       + MEMORY_SEGMENTS.length
       + perHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS)
+      + BODY_PHASES.length * perHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS)
       + RESPONSE_STATE_LOCATIONS.length * 2
       + RESPONSE_SPILL_OUTCOMES.length
       + STORAGE_WRITE_STORES.length * perHistogram(STORAGE_WRITE_DURATION_BUCKETS_SECONDS)
@@ -727,10 +729,13 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
     saveConfig(runtimeConfig("openai-chat"));
     const server = startMetricsServer();
     try {
+      const phaseCount = "opencodex_body_wire_receive_seconds_count";
+      const before = sampleValue(await scrapeServer(server), phaseCount);
       const response = await sendChatRequest(server);
       expect(response.status).toBe(200);
       await response.text();
       const metrics = await scrapeServer(server);
+      expect(sampleValue(metrics, phaseCount)).toBe(before + 1);
       expect(sends()).toBe(2);
       expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="chat",result="completed"}')).toBe(1);
       expect(sampleValue(metrics, 'opencodex_physical_sends_total{protocol="chat"}')).toBe(2);
@@ -835,8 +840,11 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
     saveConfig(runtimeConfig("openai-responses"));
     const server = startMetricsServer();
     try {
+      const phaseCount = "opencodex_body_wire_receive_seconds_count";
+      const before = sampleValue(await scrapeServer(server), phaseCount);
       await runWebSocketTurn(server);
       const metrics = await scrapeServer(server);
+      expect(sampleValue(metrics, phaseCount)).toBe(before);
       expect(sends()).toBe(1);
       expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="responses",result="completed"}')).toBe(1);
       expect(sampleValue(metrics, 'opencodex_physical_sends_total{protocol="responses"}')).toBe(1);

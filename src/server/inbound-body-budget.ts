@@ -117,6 +117,17 @@ export function createInboundBodyBudget(capacity: number, maxQueued = MAX_QUEUED
 export type InboundBodyBudget = ReturnType<typeof createInboundBodyBudget>;
 export const inboundBodyBudget = createInboundBodyBudget(DEFAULT_CONCURRENT_INBOUND_BODY_BYTES);
 const requestLeases = new WeakMap<Request, InboundBodyLease>();
+const admittedHttpBodies = new WeakSet<Request>();
+
+/** Mark the original body immediately before its admitted HTTP handler runs. */
+export function markAdmittedHttpBody(req: Request): void {
+  if (req.body) admittedHttpBodies.add(req);
+}
+
+/** A rewritten or in-memory body is not another upload, even inside the same turn. */
+export function takeAdmittedHttpBody(req: Request): boolean {
+  return admittedHttpBodies.delete(req);
+}
 
 /** Adopt one startup policy for every listener without resetting live accounting. */
 export function configureInboundBodyBudget(configured?: number): void {

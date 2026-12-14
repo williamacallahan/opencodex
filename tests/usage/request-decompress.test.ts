@@ -18,6 +18,7 @@ import {
   resolveInboundBodyLimitBytes,
   UnsupportedContentEncodingError,
 } from "../../src/server/request-decompress";
+import { markAdmittedHttpBody } from "../../src/server/inbound-body-budget";
 import { MANAGEMENT_JSON_BODY_MAX_BYTES } from "../../src/server/management/body";
 import { occupyEveryDecodeSlot } from "../helpers/decode-slots";
 import { handleManagementAPI } from "../../src/server/management-api";
@@ -98,7 +99,9 @@ describe("body phase telemetry", () => {
       const body = new ReadableStream<Uint8Array>({
         start(controller) { finish = () => { controller.enqueue(PAYLOAD_BYTES); controller.close(); }; },
       });
-      const pending = readBoundedJsonRequestBody(new Request("http://localhost/", { method: "POST", body }), 1024);
+      const incoming = new Request("http://localhost/", { method: "POST", body });
+      markAdmittedHttpBody(incoming);
+      const pending = readBoundedJsonRequestBody(incoming, 1024);
       now = 3000;
       finish();
       expect(await pending).toEqual(PAYLOAD);
@@ -111,13 +114,21 @@ describe("body phase telemetry", () => {
 
       const abort = new AbortController();
       const stalled = new ReadableStream<Uint8Array>({ start() {} });
-      const aborted = readBoundedJsonRequestBody(new Request("http://localhost/", { method: "POST", body: stalled }), 1024, undefined, { signal: abort.signal });
+      const stalledUpload = new Request("http://localhost/", { method: "POST", body: stalled });
+      markAdmittedHttpBody(stalledUpload);
+      const aborted = readBoundedJsonRequestBody(stalledUpload, 1024, undefined, { signal: abort.signal });
       abort.abort(new Error("cancelled"));
       await expect(aborted).rejects.toThrow("cancelled");
       expect(snapshotRuntimeTelemetryCounters().bodyPhaseDuration).toEqual(success);
 
-      const compressed = gzipSync(PAYLOAD_BYTES);
-      expect(await readBoundedJsonRequestBody(new Request("http://localhost/", { method: "POST", headers: { "content-encoding": "gzip" }, body: compressed }), 1024)).toEqual(PAYLOAD);
+      const syntheticRetry = new Request("http://localhost/", { method: "POST", body: PAYLOAD_BYTES });
+      expect(await readBoundedJsonRequestBody(syntheticRetry, 1024)).toEqual(PAYLOAD);
+      expect(snapshotRuntimeTelemetryCounters().bodyPhaseDuration).toEqual(success);
+
+      const compressed = new Uint8Array(gzipSync(PAYLOAD_BYTES));
+      const compressedUpload = new Request("http://localhost/", { method: "POST", headers: { "content-encoding": "gzip" }, body: compressed });
+      markAdmittedHttpBody(compressedUpload);
+      expect(await readBoundedJsonRequestBody(compressedUpload, 1024)).toEqual(PAYLOAD);
       expect(snapshotRuntimeTelemetryCounters().bodyPhaseDuration.content_decode.count).toBe(1);
     } finally {
       clock.mockRestore();

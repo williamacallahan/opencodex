@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { recordBodyPhase } from "../lib/runtime-telemetry-store";
 import type { TranslatorBudget } from "../lib/translator-budget";
 import type { TurnStringSizes } from "../lib/turn-string-sizes";
-import { updateInboundBodyReservation } from "./inbound-body-budget";
+import { takeAdmittedHttpBody, updateInboundBodyReservation } from "./inbound-body-budget";
 import { assertNoDuplicateTopLevelKey, DuplicateJsonKeyError } from "./json-body-parse";
 import { serializedJsonByteLength } from "./json-serialized-bytes";
 import { OFF_THREAD_PARSE_MIN_BYTES, parseJsonBodyOffThread } from "./request-json-offload";
@@ -478,11 +478,12 @@ export async function readBoundedJsonRequestBody(
   const releaseReservation = budget && declaredLength !== null && declaredLength > 0
     ? budget.observeAcceptedRequestCopy(declaredLength)
     : undefined;
+  const measureBodyPhases = takeAdmittedHttpBody(req);
   let raw: Uint8Array | undefined;
   try {
-    const receiveStarted = performance.now();
+    const receiveStarted = measureBodyPhases ? performance.now() : 0;
     raw = await readRequestBodyBytesCapped(req.body, maxBytes, readSignal);
-    recordBodyPhase("wire_receive", performance.now() - receiveStarted);
+    if (measureBodyPhases) recordBodyPhase("wire_receive", performance.now() - receiveStarted);
   } finally {
     releaseReservation?.();
   }
@@ -494,12 +495,12 @@ export async function readBoundedJsonRequestBody(
   let decoded: Uint8Array | undefined;
   let text: string | undefined;
   try {
-    const decodeStarted = performance.now();
+    const decodeStarted = measureBodyPhases ? performance.now() : 0;
     decoded = await decodeRequestBody(raw, encoding, maxBytes, readSignal);
     // The wire read honors the signal only while reading; a request cancelled during the decode
     // must not go on to be parsed and admitted.
     if (readSignal?.aborted) throw readSignal.reason;
-    if (decoded !== raw) recordBodyPhase("content_decode", performance.now() - decodeStarted);
+    if (measureBodyPhases && decoded !== raw) recordBodyPhase("content_decode", performance.now() - decodeStarted);
     const decodedBytes = decoded.byteLength;
     releaseDecoded = decoded === raw ? undefined : budget?.observeAcceptedRequestCopy(decodedBytes);
     if (decoded !== raw && !options?.retainWire) {
@@ -508,7 +509,7 @@ export async function readBoundedJsonRequestBody(
     }
     let parsed: unknown;
     let parsedBytes: number;
-    const jsonStarted = performance.now();
+    const jsonStarted = measureBodyPhases ? performance.now() : 0;
     const offloaded = options?.offThread && decoded.byteLength >= OFF_THREAD_PARSE_MIN_BYTES
       ? await parseJsonBodyOffThread(decoded, {
         allowEmpty: !!options && "emptyBodyFallback" in options,
@@ -526,7 +527,7 @@ export async function readBoundedJsonRequestBody(
         raw = undefined;
       }
       if (offloaded.empty) {
-        recordBodyPhase("json_prepare", performance.now() - jsonStarted);
+        if (measureBodyPhases) recordBodyPhase("json_prepare", performance.now() - jsonStarted);
         updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes));
         options?.onRead?.(rawBytes);
         return options?.emptyBodyFallback;
@@ -547,7 +548,7 @@ export async function readBoundedJsonRequestBody(
         raw = undefined;
       }
       if (options && "emptyBodyFallback" in options && text.trim() === "") {
-        recordBodyPhase("json_prepare", performance.now() - jsonStarted);
+        if (measureBodyPhases) recordBodyPhase("json_prepare", performance.now() - jsonStarted);
         updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes));
         options.onRead?.(rawBytes);
         return options.emptyBodyFallback;
@@ -560,7 +561,7 @@ export async function readBoundedJsonRequestBody(
       // measurement walks iteratively, so a deeply nested valid body cannot overflow the stack.
       parsedBytes = serializedJsonByteLength(parsed, options?.sizes);
     }
-    recordBodyPhase("json_prepare", performance.now() - jsonStarted);
+    if (measureBodyPhases) recordBodyPhase("json_prepare", performance.now() - jsonStarted);
     budget?.observeAcceptedRequestCopy(parsedBytes);
     updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes, parsedBytes));
     if (options?.retainWire && raw !== undefined) options.retainWire(raw);
