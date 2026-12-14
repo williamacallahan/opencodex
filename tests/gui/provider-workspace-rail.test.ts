@@ -41,23 +41,30 @@ describe("the rendered provider rail", () => {
   ];
   const markup = renderRail(rows);
 
-  test("shows the status text of every provider that is not ready", () => {
-    const text = visibleText(markup);
-    expect(text).toContain(en["pws.status.needsSetup"]!);
-    expect(text).toContain(en["prov.disabledBadge"]!);
-    expect(text).toContain(en["pws.status.needsAttention"]!);
+  // Each option's own text, keyed by the provider name it shows, so a status printed on the wrong row fails.
+  const optionTexts = () => [...markup.matchAll(/<button\b[^>]*role="option"[^>]*>([\s\S]*?)<\/button>/g)].map(match => visibleText(match[1]!));
+  const optionFor = (name: string) => optionTexts().find(text => text.includes(name))!;
+
+  test("shows each non-ready status inside that provider's own option", () => {
+    expect(optionFor("Bravo")).toContain(en["pws.status.needsSetup"]!);
+    expect(optionFor("Charlie")).toContain(en["prov.disabledBadge"]!);
+    expect(optionFor("Delta")).toContain(en["pws.status.needsAttention"]!);
+    for (const [name, other] of [["Bravo", en["prov.disabledBadge"]!], ["Charlie", en["pws.status.needsSetup"]!], ["Delta", en["pws.status.needsSetup"]!]] as const) {
+      expect(optionFor(name)).not.toContain(other);
+    }
   });
 
   test("shows no visible Ready label for a ready provider", () => {
-    const ready = renderRail([item({ name: "alpha" })]);
-    expect(visibleText(ready)).not.toContain(en["pws.status.ready"]!);
-    expect(visibleText(markup).split(en["pws.status.ready"]!).length - 1).toBe(0);
+    expect(optionFor("Alpha")).not.toContain(en["pws.status.ready"]!);
+    expect(visibleText(markup)).not.toContain(en["pws.status.ready"]!);
   });
 
   test("is one flat list of options, with no group headings or status dots", () => {
     expect(markup.match(/role="listbox"/g)).toHaveLength(1);
     expect(markup.match(/role="option"/g)).toHaveLength(rows.length);
+    expect(markup).not.toMatch(/<h[1-6]\b/);
     expect(markup).not.toContain('role="group"');
+    expect(markup).not.toContain('role="heading"');
     expect(markup).not.toContain("group-label");
     expect(markup).not.toContain("rail-status");
   });
