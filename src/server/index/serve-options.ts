@@ -26,12 +26,8 @@ import { markActivity } from "../../lib/sidecar-tracker";
 import { knownModelIdsForProvider, previewRouteModel, routeConcreteModel } from "../../router";
 import { claudeCodeAlias, claudeCodeNativeAlias } from "../../claude/alias";
 import {
-  buildWsErrorFrame,
   selectForwardHeaders,
-  sendJsonFrame,
   buildResponsesWsData,
-  sendResponseToWebSocket,
-  sendTextFrame,
   type WsData,
 } from "../ws-bridge";
 import { websocketsEnabled } from "../../config";
@@ -50,21 +46,13 @@ import {
 } from "../../codex/model-entitlements";
 import { resolveAdmittedCodexModelEntitlements } from "../../codex/model-entitlement-admission";
 import { CatalogGatherBusyError } from "../../codex/catalog/provider-fetch";
-import {
-  registerCodexWebSocket,
-  tryReserveCodexWebSocket,
-  unregisterCodexWebSocket,
-  updateCodexWebSocketAuthContext,
-} from "../../codex/websocket-registry";
+import { tryReserveCodexWebSocket } from "../../codex/websocket-registry";
 import {
   rootFallbackPayload,
   serveGuiFile,
   serveSessionBootstrap,
 } from "../gui-static";
-import {
-  formatErrorResponse,
-  type ResponsesTerminalStatus,
-} from "../../bridge";
+import { formatErrorResponse } from "../../bridge";
 import {
   isDraining, inferenceRefused, inferenceGateStatus,
   registerTurn,
@@ -75,7 +63,6 @@ import {
 import {
   addFinalRequestLog, markLocalRequestLogRefusal,
   httpStatusForRequestLogTerminal,
-  inspectResponseLogSsePayload,
   nextRequestLogId,
   recordFirstOutput,
   type RequestLogContext,
@@ -127,7 +114,6 @@ import { buildDesktopDiscoveryInputs } from "../../claude/desktop-discovery-inpu
 import { handleImages } from "../images";
 import {
   handleLive,
-  logLiveSidebandFrame,
   parseLiveSidebandTarget,
   resolveLiveSidebandUpgrade,
 } from "../live";
