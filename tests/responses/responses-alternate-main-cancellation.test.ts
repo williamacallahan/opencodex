@@ -169,7 +169,7 @@ async function retryOnMain(controller: AbortController, turn: Turn, budget: Tran
     route: { providerName: "openai", modelId: "gpt-5.5", provider: config.providers.openai! },
     parsed: parseRequest({ model: "gpt-5.5", input: "hello", stream: false }),
     logCtx: { model: "", provider: "" },
-    options: { abortSignal: controller.signal, translatorBudget: budget, turnAdmissionLease: turn },
+    options: { abortSignal: controller.signal, translatorBudget: budget, turnAdmissionLease: turn, dispatchReceipt: turn.dispatchReceipt },
     upstream: controller, connectMs: 10_000, stream: false, httpOnly: true, captureReleasedWireFlags: capture,
   });
 }
@@ -317,7 +317,7 @@ test.each([false, true])("caller-owned retry from Pool to main scrubs continuati
       callerAuthHeaders: headers, config, firstAuthCtx: first, firstResponse: quotaRefusal(), outcomeStatus: 429,
       route: { providerName: "openai", modelId: "gpt-5.5", provider: config.providers.openai! },
       parsed, logCtx: { model: "", provider: "" },
-      options: { abortSignal: controller.signal, translatorBudget: createTranslatorBudget(), turnAdmissionLease: turn! },
+      options: { abortSignal: controller.signal, translatorBudget: createTranslatorBudget(), turnAdmissionLease: turn!, dispatchReceipt: turn!.dispatchReceipt },
       upstream: controller, connectMs: 10_000, stream: false, httpOnly: true,
     });
     expect(result.kind).toBe("retried");

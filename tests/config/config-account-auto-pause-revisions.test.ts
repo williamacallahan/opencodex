@@ -4,8 +4,9 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getDefaultConfig, initializePersistedConfigIfMissing, loadConfig, saveConfig } from "../../src/config";
+import type { OcxConfig } from "../../src/types";
 import { configSchema } from "../../src/config/schema/config-schema";
-import { captureAccountAutoPauseFence, accountAutoPauseFenceIsLocal, observeAccountAutoPauseRevisions, accountAutoPauseObservedSizeForTests } from "../../src/config/account-auto-pause-revisions";
+import { captureAccountAutoPauseFence, accountAutoPauseFenceIsLocal, normalizeAccountAutoPauseRevisions, observeAccountAutoPauseRevisions, snapshotAutoPauseFingerprints, accountAutoPauseObservedSizeForTests } from "../../src/config/account-auto-pause-revisions";
 import { armClaudeCodeBaseline, reconcileLiveConfigFromDisk, saveConfigPreservingClaudeCode } from "../../src/config/live-reconcile";
 import { captureAccountAutoPauseAttempt, wasAccountAutoPaused } from "../../src/oauth/account-auto-pause";
 import { routedProviderConfig } from "../../src/router";
@@ -204,23 +205,54 @@ test("an observed external policy change and restore invalidates an older attemp
   expect(accountAutoPauseFenceIsLocal("fixture", fence!)).toBe(false);
 });
 
-test("50 provider create/delete cycles retain only live disk revisions and observed entries", () => {
+test("one real provider create/delete round trip retains only live disk revisions and observed entries", () => {
   const config = fixture();
   saveConfig(config);
   const survivor = revision();
+  config.providers.temporary = structuredClone(config.providers.fixture!);
+  saveConfig(config);
+  expect(Object.keys(raw().accountAutoPausePolicyRevisions).sort()).toEqual(["fixture", "temporary"]);
+  expect(accountAutoPauseObservedSizeForTests()).toBe(2);
+  delete config.providers.temporary;
+  saveConfig(config);
+  expect(Object.keys(raw().providers)).toEqual(["fixture"]);
+  expect(Object.keys(raw().accountAutoPausePolicyRevisions)).toEqual(["fixture"]);
+  expect(bytes()).not.toContain('"temporary"');
+  expect(accountAutoPauseObservedSizeForTests()).toBe(1);
+  expect(revision()).toBe(survivor);
+});
+
+// The bookkeeping owner is the revision map and the observed table; `persistConfigUnlocked` calls it as
+// normalize-then-observe around one atomic write. The 50 cycles run that sequence against an in-memory disk so the case
+// costs no fsync (each real save is two SQLite and file syncs, about 75 ms on a loaded disk), while every per-cycle
+// assertion stays; the real write path is covered by the round trip above.
+test("50 provider create/delete cycles retain only live disk revisions and observed entries", () => {
+  const config = fixture();
+  let disk: OcxConfig | undefined;
+  const diskBytes = () => JSON.stringify(disk);
+  const save = () => {
+    const persisted = structuredClone(config);
+    const before = disk;
+    normalizeAccountAutoPauseRevisions(before, persisted);
+    const beforeFingerprints = snapshotAutoPauseFingerprints(before ?? {});
+    observeAccountAutoPauseRevisions(persisted, persisted, beforeFingerprints);
+    disk = structuredClone(persisted);
+  };
+  save();
+  const survivor = disk!.accountAutoPausePolicyRevisions!.fixture;
   for (let cycle = 0; cycle < 50; cycle++) {
     const name = `temporary-${cycle}`;
     config.providers[name] = structuredClone(config.providers.fixture!);
-    saveConfig(config);
-    expect(Object.keys(raw().accountAutoPausePolicyRevisions).sort()).toEqual(["fixture", name]);
+    save();
+    expect(Object.keys(disk!.accountAutoPausePolicyRevisions!).sort()).toEqual(["fixture", name]);
     expect(accountAutoPauseObservedSizeForTests()).toBe(2);
     delete config.providers[name];
-    saveConfig(config);
-    expect(Object.keys(raw().providers)).toEqual(["fixture"]);
-    expect(Object.keys(raw().accountAutoPausePolicyRevisions)).toEqual(["fixture"]);
-    expect(bytes()).not.toContain(`"${name}"`);
+    save();
+    expect(Object.keys(disk!.providers)).toEqual(["fixture"]);
+    expect(Object.keys(disk!.accountAutoPausePolicyRevisions!)).toEqual(["fixture"]);
+    expect(diskBytes()).not.toContain(`"${name}"`);
     expect(accountAutoPauseObservedSizeForTests()).toBe(1);
-    expect(revision()).toBe(survivor);
+    expect(disk!.accountAutoPausePolicyRevisions!.fixture).toBe(survivor);
   }
 });
 

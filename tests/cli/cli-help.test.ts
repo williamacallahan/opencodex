@@ -12,6 +12,9 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 const repoRoot = dirname(fileURLToPath(new URL("../../package.json", import.meta.url)));
 const cliPath = join(repoRoot, "src", "cli", "index.ts");
 const binPath = join(repoRoot, "bin", "ocx.mjs");
+// A container or a host without a user systemd answers "unsupported" in `ocx status`; the preload gives the child a
+// Linux host whose service manager is present. Service usage is asserted without it: help must not need a manager.
+const serviceManagerPreload = join(repoRoot, "tests", "helpers", "linux-service-manager-present-preload.ts");
 
 // Every case below spawns the real CLI. A hung child without a spawnSync timeout can
 // pin the whole shard for the full 15-minute CI budget (observed on Linux test 3/4
@@ -180,7 +183,7 @@ describe("CLI subcommand help", () => {
         codexAutoStart: false,
       }), "utf8");
 
-      const result = spawnSync(process.execPath, [cliPath, "status"], {
+      const result = spawnSync(process.execPath, ["--preload", serviceManagerPreload, cliPath, "status"], {
         cwd: repoRoot,
         env: { ...process.env, OPENCODEX_HOME: opencodexHome },
         encoding: "utf8",

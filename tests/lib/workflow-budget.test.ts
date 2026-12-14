@@ -54,6 +54,41 @@ beforeEach(() => {
   resetWorkflowBudgetsForTest();
 });
 
+/**
+ * Every `runAdmittedHttpTurn(...)` call in `source`, as its top-level arguments. Comments and string bodies are
+ * blanked first and brackets balanced, so a callback body that mentions the log context cannot stand in for the
+ * argument, and a call written as `await ...` or `deps....` is found like a `return ...` one.
+ */
+function admittedHttpTurnCalls(source: string): string[][] {
+  let code = "";
+  for (let at = 0; at < source.length;) {
+    const rest = source.slice(at, at + 2);
+    if (rest === "//") { const end = source.indexOf("\n", at); const stop = end === -1 ? source.length : end; code += " ".repeat(stop - at); at = stop; continue; }
+    if (rest === "/*") { const end = source.indexOf("*/", at + 2); const stop = end === -1 ? source.length : end + 2; code += source.slice(at, stop).replace(/[^\n]/g, " "); at = stop; continue; }
+    const quote = source[at]!;
+    if (quote === '"' || quote === "'" || quote === "`") {
+      let end = at + 1;
+      while (end < source.length && source[end] !== quote) end += source[end] === "\\" ? 2 : 1;
+      code += quote + " ".repeat(Math.max(0, end - at - 1)) + quote; at = end + 1; continue;
+    }
+    code += source[at]; at += 1;
+  }
+  const calls: string[][] = [];
+  for (const match of code.matchAll(/(?<!function\s)(?<![\w])runAdmittedHttpTurn\(/g)) {
+    const open = match.index + match[0].length;
+    const args: string[] = [];
+    let depth = 1, from = open, at = open;
+    for (; at < code.length && depth > 0; at++) {
+      const ch = code[at]!;
+      if ("([{".includes(ch)) depth++;
+      else if (")]}".includes(ch)) depth--;
+      if (depth === 1 && ch === "," || depth === 0) { args.push(source.slice(from, at).trim()); from = at + 1; }
+    }
+    calls.push(args);
+  }
+  return calls;
+}
+
 describe("workflow count caps", () => {
   test("the physical-send ceiling refuses before dispatch", () => {
     admitWorkflowTurn("r1", "interactive", smallPolicy);
@@ -572,14 +607,16 @@ describe("a refusal an operator can read, name and clear (#4546)", () => {
     const source = [
       await Bun.file(repoPath("src/server/index.ts")).text(),
       await Bun.file(repoPath("src/server/index/serve-options.ts")).text(),
+      await Bun.file(repoPath("src/server/index/ollama-routes.ts")).text(),
       await Bun.file(repoPath("src/server/admitted-http-turn.ts")).text(),
     ].join("\n");
-    const callSites = source.match(/return runAdmittedHttpTurn\(/g) ?? [];
-    const threaded = source.match(/, \{ requestId, start, logCtx \}\);/g) ?? [];
-    expect(callSites.length).toBeGreaterThan(1);
-    // Every surface threads its log context, /v1/messages/count_tokens included since 13b6ab8ad
-    // (its refusals and completions feed the runtime metrics recorder), or a refusal leaves no trace.
-    expect(callSites.length - threaded.length).toBe(0);
+    const calls = admittedHttpTurnCalls(source);
+    expect(calls.length).toBeGreaterThan(1);
+    // Every call, `return`, `await` or through `deps.`, hands its fourth argument (the refusal log) the request's
+    // id, start and log context, or a refusal leaves no trace. /v1/messages/count_tokens included since 13b6ab8ad
+    // (its refusals and completions feed the runtime metrics recorder). Trailing options may follow it.
+    const unthreaded = calls.filter(call => !/^\{\s*requestId,\s*start,\s*logCtx\b/.test(call[3] ?? ""));
+    expect(unthreaded.map(call => call[2]?.slice(0, 60))).toEqual([]);
     // The admission refusal goes through the decision-carrying wrapper, which forwards the
     // denial's own scope and ceiling. Forwarding `reason` alone would answer a token-ceiling
     // refusal with a 429 that names no ceiling. A native ingress may reshape it (map) but not drop it.

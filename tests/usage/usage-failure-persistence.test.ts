@@ -129,13 +129,16 @@ test.each([false, true])("shutdown persists a local failure, never caller cancel
   registerTurn(controller, lease);
   controller.signal.addEventListener("abort", () => {
     expect(controller.signal.reason).toBeInstanceOf(ServerShutdownError);
-    addFinalRequestLog("shutdown", Date.now(), logCtx, 499, { closeReason: "client_cancel" });
+    // The caller is still connected, so the owner answers the cut with a 503 and no client close. A caller that
+    // left after the cut keeps its own 499 client_cancel (df53135ac); the request-log and escaped-route tests own it.
+    addFinalRequestLog("shutdown", Date.now(), logCtx, 503);
   }, { once: true });
   abortAndReleaseAllTurns();
   const restored = requestLogEntryFromPersistedUsage(readUsageEntries().at(-1)!);
   expect(restored.status).toBe(503);
+  expect(restored.closeReason).toBeUndefined();
   expect(restored.errorCode).toBe("server_shutdown");
-  expect(restored.failureCause).toBe("transport-ambiguous");
+  expect(restored.failureCause).toBe("server-restart");
   expect(restored.attempts?.[0]?.streamAborted).toBe(true);
   expect(restored.attempts?.[0]?.sendCount).toBe(1);
   expect(classifyRequestOutcome(restored)).toBe("failed");

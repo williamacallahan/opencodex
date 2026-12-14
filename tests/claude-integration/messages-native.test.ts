@@ -209,7 +209,7 @@ async function drain(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<s
 
 async function settledRowFor(requestId: string) {
   for (let i = 0; i < 100 && !getRequestLogEntries().some(entry => entry.requestId === requestId); i++) {
-    await Bun.sleep(10);
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
   }
   return rowFor(requestId);
 }
@@ -1386,11 +1386,18 @@ describe("native messages payload release once upstream SSE commits", () => {
     'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
   );
 
-  async function collectUntilDerefed(refs: WeakRef<object>[], timeoutMs = 1500): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (refs.some(ref => ref.deref() !== undefined) && Date.now() < deadline) {
+  const nextTask = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+
+  // Bounded by collections, never by the clock: a loaded host makes each collection slower but gives the release the
+  // same number of them. `deref()` (like constructing a WeakRef) keeps its target alive until the current job ends, so
+  // a collection that follows a `deref()` in the same job can never free a still-reachable payload. Each pass therefore
+  // opens with a task boundary, collects, and only then dereferences, in a job of its own.
+  async function collectUntilDerefed(refs: WeakRef<object>[], maxCollections = 25): Promise<void> {
+    for (let collection = 0; collection < maxCollections; collection++) {
+      await nextTask();
       Bun.gc(true);
-      await Bun.sleep(10);
+      await nextTask();
+      if (refs.every(ref => ref.deref() === undefined)) return;
     }
     for (const ref of refs) expect(ref.deref()).toBeUndefined();
   }

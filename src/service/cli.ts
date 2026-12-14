@@ -226,6 +226,18 @@ export function removeServiceTokenAfterUninstall(
   }
 }
 
+/** Verbs `execute` runs against a service manager; `claim` is answered before planning. */
+const SERVICE_MANAGER_VERBS: ReadonlySet<string> = new Set(["install", "repair", "restart", "start", "stop", "status", "uninstall", "remove"]);
+
+/** Usage for an unknown verb, printed before any service manager is discovered so a container still gets help. */
+function printServiceUsage(): void {
+  console.error("Usage: ocx service [install|repair|restart|start|stop|status|uninstall|remove|claim] [--native|--scheduler]");
+  console.error("       With no subcommand, installs when absent or repairs/restarts an existing service.");
+  console.error("       repair: refresh the installed backend, reloading it only when the definition changed; stale Windows tasks may request admin approval.");
+  console.error("       restart: the same refresh, but always restarts the service — on macOS a healthy job is kickstarted in place.");
+  console.error("       --native (Windows only): register a real SCM service via WinSW instead of Task Scheduler.");
+}
+
 /** Execute a service verb while preserving client-owned credentials during uninstall. */
 export async function serviceCommand(...args: (string | undefined)[]): Promise<void> {
   const filteredArgs = args.filter((a): a is string => Boolean(a));
@@ -498,13 +510,6 @@ export async function serviceCommand(...args: (string | undefined)[]): Promise<v
       else if (tokenCleanup === "unverified") console.warn("⚠️  Service token cleanup could not be verified; inspect client state before deleting it.");
       console.log("✅ service uninstalled.");
       break;
-    default:
-      console.error("Usage: ocx service [install|repair|restart|start|stop|status|uninstall|remove|claim] [--native|--scheduler]");
-      console.error("       With no subcommand, installs when absent or repairs/restarts an existing service.");
-      console.error("       repair: refresh the installed backend, reloading it only when the definition changed; stale Windows tasks may request admin approval.");
-      console.error("       restart: the same refresh, but always restarts the service — on macOS a healthy job is kickstarted in place.");
-      console.error("       --native (Windows only): register a real SCM service via WinSW instead of Task Scheduler.");
-      process.exit(1);
   }
   };
 
@@ -513,6 +518,13 @@ export async function serviceCommand(...args: (string | undefined)[]): Promise<v
   // and the Windows mutation lock, so a misplaced --json never reaches either.
   if (preliminary.json && preliminary.sub !== "status" && preliminary.sub !== "claim") {
     console.error(SERVICE_JSON_STATUS_ONLY);
+    process.exitCode = 1;
+    return;
+  }
+  // An unknown verb is refused before the Desktop check and the Windows mutation lock, so a typo neither waits on a
+  // held lock nor creates lock files. A bare `ocx service` parses as `install`; its install-or-repair plan runs in the lock.
+  if (preliminary.invalid.length === 0 && preliminary.sub !== "claim" && !SERVICE_MANAGER_VERBS.has(preliminary.sub)) {
+    printServiceUsage();
     process.exitCode = 1;
     return;
   }

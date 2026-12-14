@@ -201,7 +201,8 @@ const CAUSE_SEND_CLASS = {
   "empty-output": "transient",
   "client-cancelled": null,
   "local-refusal": null,
-  "server-restart": null,
+  // Names the funding class so the table stays total; request-resend-gate refuses a restart before any allowance, since the caller retries on the successor process.
+  "server-restart": "transient",
 } as const satisfies Record<RequestFailureCause, SendClass | null>;
 
 export function resendSendClass(cause: RequestFailureCause): SendClass | null {

@@ -19,6 +19,7 @@ import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src
 import type { OcxConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { repoRoot } from "../helpers/repo-root";
+import { presentLinuxServiceManager } from "../helpers/linux-service-manager-present";
 
 const TEST_WINDOWS_TASK_SID = "S-1-5-21-111-222-333-1001";
 // The synthetic SID above exists nowhere. On a real Windows host every saveConfig() in this
@@ -2696,9 +2697,18 @@ describe("service diagnostics", () => {
   });
 
   test("status summary exposes the service log path", () => {
-    const summary = serviceStatusSummary();
-
-    expectTextToContainPath(summary, serviceLogPath());
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+    const runtimeDir = process.env.XDG_RUNTIME_DIR;
+    const restoreManager = presentLinuxServiceManager();
+    try {
+      expectTextToContainPath(serviceStatusSummary(), serviceLogPath());
+    } finally {
+      restoreManager();
+      Object.defineProperty(process, "platform", platform);
+    }
+    // isSystemd() seeds XDG_RUNTIME_DIR from the fake probe; the fixture must hand it back.
+    expect(process.env.XDG_RUNTIME_DIR).toBe(runtimeDir);
   });
 
   test("flags stale baked service paths recorded at install time", () => {

@@ -2,7 +2,7 @@ import { confirmedResponsesEvent } from "../responses/completion";
 import type { EncodedPrefixBody } from "../usage/outbound-prefix";
 import type { UpstreamConditionEvidence } from "../lib/upstream-condition";
 import { ownedAnthropicErrorPayload, messagesOverflowPresentation } from "../lib/messages-error-body";
-import { proxyMessagePresentation, markProxyError, hasProxyErrorMessage, hasProxyIncomplete } from "../lib/client-error-body";
+import { proxyMessagePresentation, markProxyError, hasProxyErrorMessage, hasProxyIncomplete, hasRestartRefusalDelivered } from "../lib/client-error-body";
 import { admitMessagesFailure, collectMessagesFailure, type MessagesFailureVerdictSink } from "./failure-verdict";
 import { anthropicProgressEnvelope, isAnthropicProgressMirror } from "../responses/anthropic-progress";
 import { ADVISOR_SERVER_TOOL_NAME, isAdvisorCallInput, isAdvisorResultContent } from "../adapters/anthropic/advisor-tool";
@@ -1004,8 +1004,10 @@ export function responsesSseToAnthropicSse(
             // overloaded_error by design.
             // The undeclared-tool refusal is deterministic and proxy-owned, not an upstream
             // condition: keep its api_error type and code instead of a retryable overload.
-            // A restart that cut a turn after it may have run is final too: never the retryable overload below.
-            const deterministic = code === UNDECLARED_TOOL_CALL_ERROR_CODE || code === REASONING_LOOP_ERROR_CODE || code === UPSTREAM_RESET_REPLAY_REFUSED_CODE;
+            // A restart that cut a turn after it may have run is final too: never the retryable overload below. Only the
+            // refusal this proxy delivered counts; a provider event that merely carries the code is an ordinary upstream error.
+            const deterministic = code === UNDECLARED_TOOL_CALL_ERROR_CODE || code === REASONING_LOOP_ERROR_CODE
+              || (code === UPSTREAM_RESET_REPLAY_REFUSED_CODE && hasRestartRefusalDelivered(opts.proxyErrorContext));
             fail(
               status,
               message,

@@ -1,14 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { railStatusCls, statusLabel } from "../../gui/src/provider-workspace/rail-labels";
+import { loadCatalogFixtures } from "../../gui/tests/helpers/locale-catalogs";
+import { createElement } from "../../gui/node_modules/react";
+import { renderToStaticMarkup } from "../../gui/node_modules/react-dom/server";
+import { I18nContext } from "../../gui/src/i18n/shared";
+import ProviderRailList from "../../gui/src/components/provider-workspace/ProviderRailList";
 import type { WorkspaceItem } from "../../gui/src/provider-workspace/catalog";
 import type { TFn } from "../../gui/src/i18n";
 
-const t = ((key: string) => ({
-  "prov.disabledBadge": "Disabled",
-  "pws.status.ready": "Ready",
-  "pws.status.needsSetup": "Needs setup",
-  "pws.status.needsAttention": "Needs attention",
-}[key] ?? key)) as TFn;
+const en = (await loadCatalogFixtures("en")).en;
+const t: TFn = (key, vars) => Object.entries(vars ?? {}).reduce((text, [name, value]) => text.replace(`{${name}}`, String(value)), en[key]);
 
 function item(overrides: Partial<WorkspaceItem> = {}): WorkspaceItem {
   return {
@@ -21,21 +21,52 @@ function item(overrides: Partial<WorkspaceItem> = {}): WorkspaceItem {
   };
 }
 
-describe("provider rail status semantics", () => {
-  test("maps visible labels and reinforcing dot classes from the same status", () => {
-    expect(statusLabel(item(), t)).toBe("Ready");
-    expect(railStatusCls(item())).toContain("--active");
-    expect(statusLabel(item({ hasApiKey: false }), t)).toBe("Needs setup");
-    expect(railStatusCls(item({ hasApiKey: false }))).toContain("--warning");
-    expect(statusLabel(item({ disabled: true }), t)).toBe("Disabled");
-    expect(railStatusCls(item({ disabled: true }))).toContain("--inactive");
+function renderRail(providers: WorkspaceItem[]): string {
+  return renderToStaticMarkup(createElement(I18nContext.Provider, { value: { locale: "en", setLocale: () => {}, t } },
+    createElement(ProviderRailList, {
+      providers, emptyMessage: null, selectedName: null, railTabbableName: null, modelCounts: {}, modelCountsReady: false,
+      defaultProvider: "", duplicateDisplayNames: new Set<string>(), onSelect: () => {}, onFocusName: () => {},
+    })));
+}
+const visibleText = (markup: string) => markup.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+
+// 16587f74a dropped the rail's status dot and group headings: a row names its status in its second line only when the
+// provider is not ready, and the rows form one flat list of options.
+describe("the rendered provider rail", () => {
+  const rows = [
+    item({ name: "alpha" }),
+    item({ name: "bravo", hasApiKey: false }),
+    item({ name: "charlie", disabled: true }),
+    item({ name: "delta", authMode: "oauth", activeNeedsReauth: true }),
+  ];
+  const markup = renderRail(rows);
+
+  // Each option's own text, keyed by the provider name it shows, so a status printed on the wrong row fails.
+  const optionTexts = () => [...markup.matchAll(/<button\b[^>]*role="option"[^>]*>([\s\S]*?)<\/button>/g)].map(match => visibleText(match[1]!));
+  const optionFor = (name: string) => optionTexts().find(text => text.includes(name))!;
+
+  test("shows each non-ready status inside that provider's own option", () => {
+    expect(optionFor("Bravo")).toContain(en["pws.status.needsSetup"]!);
+    expect(optionFor("Charlie")).toContain(en["prov.disabledBadge"]!);
+    expect(optionFor("Delta")).toContain(en["pws.status.needsAttention"]!);
+    for (const [name, other] of [["Bravo", en["prov.disabledBadge"]!], ["Charlie", en["pws.status.needsSetup"]!], ["Delta", en["pws.status.needsSetup"]!]] as const) {
+      expect(optionFor(name)).not.toContain(other);
+    }
   });
 
-  test("oauth config-ready with activeNeedsReauth shows amber needs-attention rail status", () => {
-    const reauth = item({ authMode: "oauth", activeNeedsReauth: true });
-    expect(statusLabel(reauth, t)).toBe("Needs attention");
-    expect(railStatusCls(reauth)).toContain("--warning");
-    expect(railStatusCls(reauth)).not.toContain("--active");
+  test("shows no visible Ready label for a ready provider", () => {
+    expect(optionFor("Alpha")).not.toContain(en["pws.status.ready"]!);
+    expect(visibleText(markup)).not.toContain(en["pws.status.ready"]!);
+  });
+
+  test("is one flat list of options, with no group headings or status dots", () => {
+    expect(markup.match(/role="listbox"/g)).toHaveLength(1);
+    expect(markup.match(/role="option"/g)).toHaveLength(rows.length);
+    expect(markup).not.toMatch(/<h[1-6]\b/);
+    expect(markup).not.toContain('role="group"');
+    expect(markup).not.toContain('role="heading"');
+    expect(markup).not.toContain("group-label");
+    expect(markup).not.toContain("rail-status");
   });
 });
 
@@ -48,8 +79,6 @@ describe("provider rail source contract", () => {
     expect(shell).not.toContain('className="pws-rail-title"');
     expect(shell).not.toMatch(/className="pws-rail-list"[\s\S]{0,160}tabIndex=\{0\}/);
     expect(shell).toContain('className="pws-shell-container"');
-    expect(shell).toContain('className="pws-rail-group-label"');
-    expect(shell).toContain('className="pws-rail-group-count"');
     expect(shell).toContain("railTabbableName");
     expect(shell).toContain("onFocus={() => onFocusName(item.name)}");
     expect(shell).toContain("onFocusName={setRailFocusName}");
