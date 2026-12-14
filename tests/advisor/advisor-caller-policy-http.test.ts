@@ -65,12 +65,13 @@ for (const wire of ["responses", "chat/completions", "messages", "responses/comp
       try {
         const requestServer = { timeout() {}, requestIP: () => null } as unknown as Parameters<typeof serve.fetch>[1];
         const pending = serve.fetch(request, requestServer);
-        if (raised) expect(inboundBodyBudget.snapshot().queuedRequests).toBe(1);
+        const queuedRequests = inboundBodyBudget.snapshot().queuedRequests;
         cfg.apiKeys![0]!.allowMeteredComboTargets = true;
         cfg.fallback = {};
         holder?.release();
         const response = await pending;
         await response.text();
+        if (raised) expect(queuedRequests).toBe(1);
         expect(response.status).toBe(200);
         expect(inputs).toHaveLength(1);
         const captured = inputs[0]!.admissionPolicy!;
