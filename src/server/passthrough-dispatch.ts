@@ -88,49 +88,45 @@ export async function dispatchPublicPassthroughOptions(
 }
 
 /** Dispatch `/agy/*`, `/devin/*`, `/vibe/*`, `/muse/*`, and native Muse product routes on public ingress. */
-export async function dispatchPublicPassthrough(
+export function dispatchPublicPassthrough(
   req: Request,
   ctx: PublicPassthroughDispatchContext,
-): Promise<Response | undefined> {
+): Promise<Response> | undefined {
   if (ctx.ingress !== "public") return undefined;
   const rawPathname = rawPathnameOf(req.url);
   if (rawPathname.startsWith("/agy/")) {
-    const { handleAgyPassthrough } = await import("./agy-passthrough");
-    return handleAgyPassthrough(req, {
+    return import("./agy-passthrough").then(({ handleAgyPassthrough }) => handleAgyPassthrough(req, {
       config: ctx.config,
       draining: ctx.draining,
       server: ctx.server,
       ...(ctx.requestMetrics ? { requestMetrics: ctx.requestMetrics } : {}),
-    });
+    }));
   }
   if (rawPathname.startsWith("/devin/")) {
-    const { handleDevinPassthrough } = await import("./devin-passthrough");
-    return handleDevinPassthrough(req, {
+    return import("./devin-passthrough").then(({ handleDevinPassthrough }) => handleDevinPassthrough(req, {
       config: ctx.config,
       draining: ctx.draining,
       server: ctx.server,
       ...(ctx.requestMetrics ? { requestMetrics: ctx.requestMetrics } : {}),
-    });
+    }));
   }
   if (rawPathname.startsWith("/vibe/")) {
-    const { handleVibePassthrough } = await import("./vibe-passthrough");
-    return handleVibePassthrough(req, {
+    return import("./vibe-passthrough").then(({ handleVibePassthrough }) => handleVibePassthrough(req, {
       config: ctx.config,
       policy: ctx.policy,
       draining: ctx.draining,
       server: ctx.server,
       ...(ctx.requestMetrics ? { requestMetrics: ctx.requestMetrics } : {}),
-    });
+    }));
   }
   if (isMusePassthroughTarget(req, rawPathname, ctx.config, ctx.policy)) {
-    const { handleMusePassthrough } = await import("./muse-passthrough");
-    return handleMusePassthrough(req, {
+    return import("./muse-passthrough").then(({ handleMusePassthrough }) => handleMusePassthrough(req, {
       config: ctx.config,
       policy: ctx.policy,
       draining: ctx.draining,
       server: ctx.server,
       ...(ctx.requestMetrics ? { requestMetrics: ctx.requestMetrics } : {}),
-    });
+    }));
   }
   return undefined;
 }

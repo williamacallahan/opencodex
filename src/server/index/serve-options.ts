@@ -1,6 +1,6 @@
 import { messagesUnknownEndpointMessage } from "../../lib/messages-error-body";
 import { isHubPublicBlockedManagementPath, isHubPublicDataOnly, isUnmatchedDataPlaneNamespace, rawUrlTraversalError, safeCompatiblePathname } from "./public-ingress-guard";
-import type { Server, ServerWebSocket } from "bun";
+import type { Server } from "bun";
 import { modelAliasIdPromoter } from "./model-alias-id";
 import type { StartServerDeps } from "./startup-warnings";
 import { isLinkManagementPath } from "../../link/management-routes";
@@ -12,16 +12,8 @@ import {
 } from "./bounded-request";
 import {
   LIVE_SIDEBAND_UPSTREAM_OPEN_TIMEOUT_MS,
-  MAX_WS_FRAME_BYTES,
-  WEBSOCKET_IDLE_TIMEOUT_SECONDS,
-  attachLiveSidebandUpstream,
-  closeLiveSideband,
   closeLiveSidebandBeforeUpgrade,
-  enqueueLiveSidebandPendingFrame,
-  exceedsLiveSidebandFrameByteLimit,
   openLiveSidebandUpstream,
-  sendUpstreamFrame,
-  webSocketFrameBytes,
 } from "./live-sideband";
 import {
   withRequestLogId,
@@ -34,13 +26,8 @@ import { markActivity } from "../../lib/sidecar-tracker";
 import { knownModelIdsForProvider, previewRouteModel, routeConcreteModel } from "../../router";
 import { claudeCodeAlias, claudeCodeNativeAlias } from "../../claude/alias";
 import {
-  buildWarmupCompletionFrames,
-  buildWsErrorFrame,
   selectForwardHeaders,
-  sendJsonFrame,
   buildResponsesWsData,
-  sendResponseToWebSocket,
-  sendTextFrame,
   type WsData,
 } from "../ws-bridge";
 import { websocketsEnabled } from "../../config";
@@ -59,21 +46,13 @@ import {
 } from "../../codex/model-entitlements";
 import { resolveAdmittedCodexModelEntitlements } from "../../codex/model-entitlement-admission";
 import { CatalogGatherBusyError } from "../../codex/catalog/provider-fetch";
-import {
-  registerCodexWebSocket,
-  tryReserveCodexWebSocket,
-  unregisterCodexWebSocket,
-  updateCodexWebSocketAuthContext,
-} from "../../codex/websocket-registry";
+import { tryReserveCodexWebSocket } from "../../codex/websocket-registry";
 import {
   rootFallbackPayload,
   serveGuiFile,
   serveSessionBootstrap,
 } from "../gui-static";
-import {
-  formatErrorResponse,
-  type ResponsesTerminalStatus,
-} from "../../bridge";
+import { formatErrorResponse } from "../../bridge";
 import {
   isDraining, inferenceRefused, inferenceGateStatus,
   registerTurn,
@@ -84,7 +63,6 @@ import {
 import {
   addFinalRequestLog, markLocalRequestLogRefusal,
   httpStatusForRequestLogTerminal,
-  inspectResponseLogSsePayload,
   nextRequestLogId,
   recordFirstOutput,
   type RequestLogContext,
@@ -136,7 +114,6 @@ import { buildDesktopDiscoveryInputs } from "../../claude/desktop-discovery-inpu
 import { handleImages } from "../images";
 import {
   handleLive,
-  logLiveSidebandFrame,
   parseLiveSidebandTarget,
   resolveLiveSidebandUpgrade,
 } from "../live";
@@ -845,7 +822,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         );
       }
 
-      const passthroughResponse = await dispatchPublicPassthrough(req, { ingress, config, policy, draining: isDraining(), server: requestServer, ...(requestMetrics ? { requestMetrics } : {}) }); if (passthroughResponse) return passthroughResponse;
+      const passthroughResponse = dispatchPublicPassthrough(req, { ingress, config, policy, draining: isDraining(), server: requestServer, ...(requestMetrics ? { requestMetrics } : {}) }); if (passthroughResponse) return await passthroughResponse;
       if (url.pathname === "/v1/usage" && req.method === "GET") {
         const { handleHubUsage } = await import("../hub-usage");
         return handleHubUsage(req, config, policy);
