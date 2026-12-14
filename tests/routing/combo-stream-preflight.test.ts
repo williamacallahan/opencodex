@@ -6,6 +6,7 @@ import {
   deferProtocolSafeResetRecovery,
   preflightComboStreamResponse,
 } from "../../src/server/responses/combo-stream-preflight";
+import { rememberProxySynthesizedTerminal } from "../../src/lib/client-error-body";
 import { stageCommitment, type RequestFailureStage } from "../../src/lib/request-failure-model";
 import type { RequestLogContext } from "../../src/server/request-log";
 import type { ConsumedComboFailure } from "../../src/server/responses/core-options";
@@ -467,13 +468,14 @@ describe("combo stream preflight", () => {
 
   test("default preflight retries zero-output bare errors without structured status", async () => {
     expect(comboStreamPayloadCommitsOutput({ type: "error" })).toBe(true);
-    for (const [payload, status] of [
+    const cases: ReadonlyArray<readonly [unknown, number]> = [
       [{ type: "error", message: "An error occurred while processing your request. Please include request ID r1." }, 502],
       [{ type: "error", error: { message: "unknown upstream failure" } }, 502],
       [{ type: "error", error: { type: "server_error", message: "busy" } }, 502],
       [{ type: "error", error: { status: "429", message: "slow down" } }, 429],
       [{ type: "error", error: { http_status: 503, message: "unavailable" } }, 503],
-    ]) {
+    ];
+    for (const [payload, status] of cases) {
       const source = sse(
         { type: "response.created", response: { id: "r1", status: "in_progress" } },
         payload,
@@ -482,6 +484,24 @@ describe("combo stream preflight", () => {
       expect(result.kind).toBe("failed");
       expect(result.response.status).toBe(status);
     }
+  });
+
+  // The combo only treats a preflight failure as the provider's own terminal when a validated terminal event or an
+  // authoritative refusal frame ended it. A provisional bare error that settled at EOF, or a tail the proxy wrote,
+  // is a failure preflight settled without proof of what the provider did.
+  test("a failed preflight is flagged as a provider terminal only on validated evidence", async () => {
+    const created = { type: "response.created", response: { id: "r1", status: "in_progress" } };
+    const bare = await preflightComboStreamResponse(sse(created, { type: "error", error: { type: "server_error", message: "busy" } }), { model: "m1", provider: "a" });
+    expect(bare.kind).toBe("failed");
+    expect(bare.kind === "failed" && bare.providerTerminal).toBe(false);
+    const provider = await preflightComboStreamResponse(sse(created, { type: "response.failed", response: { id: "r1", status: "failed", error: { code: "server_error", message: "boom" } } }), { model: "m1", provider: "a" });
+    expect(provider.kind).toBe("failed");
+    expect(provider.kind === "failed" && provider.providerTerminal).toBe(true);
+    const logCtx: RequestLogContext = { model: "m1", provider: "a" };
+    rememberProxySynthesizedTerminal(logCtx);
+    const proxyWritten = await preflightComboStreamResponse(sse(created, { type: "response.incomplete", response: { id: "r1", status: "incomplete", incomplete_details: { reason: "adapter_eof" } } }), logCtx);
+    expect(proxyWritten.kind).toBe("failed");
+    expect(proxyWritten.kind === "failed" && proxyWritten.providerTerminal).toBe(false);
   });
 
   test("does not retry explicit zero-output client errors", async () => {

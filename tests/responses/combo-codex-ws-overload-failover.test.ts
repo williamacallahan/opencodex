@@ -36,6 +36,7 @@ const OPERATOR_LINES = [
   /^\[opencodex\] level=warn upstream failure .* status=(403|429|503) /,
   /^\[codex\] pool refresh \w+: reauth status=400 code=invalid_grant$/,
   /^\[upstream-retry\] transient 503 \(chatgpt\.com\) — retrying \([23]\/3\)$/,
+  /^\[upstream-retry\] ambiguous reset not replaced \(chatgpt\.com, protocol-prelude\): ambiguous-no-policy$/,
 ];
 afterEach(() => {
   const printed = (["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level));
@@ -60,7 +61,7 @@ const reasoning = { type: "reasoning", id: "rs_inspected", encrypted_content: "f
 type TokenCounts = { input_tokens: number; output_tokens: number };
 type FirstFrame = { afterCreated?: boolean; beforeError?: () => void; usage?: TokenCounts; response?: { id: string; usage?: TokenCounts }; status: number; code?: string | number; request?: { innererror: { code: string } }; detail?: string; error?: string | { code?: string; type?: string; message: string; innererror?: { code: string } } };
 type Step = FirstFrame | { frames: readonly unknown[] } | "generic-hard-failure" | "held-hard-failure" | "issue-reasoning" | "first-quota" | "first-conflict" | "quota-then-refuse" | "quota-output-then-refuse" | "reserve-started-then-refuse"
-  | "first-model-missing" | "first-model-missing-underscore" | "wrapped-quota" | "conflicting-wrapper" | "foreign-wrapper" | "missing-status" | "unknown-status";
+  | "first-model-missing" | "first-model-missing-underscore" | "socket-dies-before-response" | "wrapped-quota" | "conflicting-wrapper" | "foreign-wrapper" | "missing-status" | "unknown-status";
 
 class FakeWebSocket {
   static instances: FakeWebSocket[] = [];
@@ -92,6 +93,12 @@ class FakeWebSocket {
       if (afterCreated) this.frame({ type: "response.created", response: { id, status: "in_progress", output: [] } });
       beforeError?.();
       this.frame({ type: "error", ...error });
+      return;
+    }
+    if (step === "socket-dies-before-response") {
+      // Only metadata arrived, then the transport died: the proxy answers with its own 502, not a provider refusal.
+      this.frame({ type: "codex.rate_limits", rate_limits: { primary: { used_percent: 10, window_minutes: 10080 } } });
+      this.emit("close", { code: 1006 });
       return;
     }
     if (step === "held-hard-failure" || step === "generic-hard-failure") {
@@ -473,6 +480,31 @@ describe("a failover combo moves past a native Codex overload that preceded any 
     projected.mockRestore();
     expect(response.status).toBe(429);
     expect(logCtx.attempts?.map(attempt => attempt.status)).toEqual([429]);
+  });
+
+  // A locally generated WebSocket failure (the socket died before any response) is the proxy's own 502, not a provider
+  // terminal: a cut right after it leaves the attempt at 499, never at the 502 the proxy wrote itself.
+  test("a cut right after a locally generated WebSocket 502 logs the attempt as 499", async () => {
+    FakeWebSocket.plan = ["socket-dies-before-response"];
+    const lease = tryAdmitTurn(undefined, undefined, undefined)!;
+    const controller = new AbortController();
+    const consume = comboFailure.consumeComboFailure;
+    const consumed = spyOn(comboFailure, "consumeComboFailure").mockImplementation(async (...args) => {
+      const failure = await consume(...args);
+      controller.abort(new ServerShutdownError());
+      return failure;
+    });
+    const logCtx: RequestLogContext = { model: "", provider: "" };
+    const request = new Request("http://localhost/v1/responses", { method: "POST",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "chain/overload", input: "hello", stream: true, store: false }) });
+    const response = await handleResponses(request, comboConfig(), logCtx, {
+      admission: { kind: "loopback", source: "loopback" }, codexWsRuntimeIdentity: BOUNDED_WS_RUNTIME,
+      sendBudget: createRequestExecutionBudget(), abortSignal: controller.signal, turnAdmissionLease: lease,
+    });
+    await response.text().catch(() => "");
+    lease.release();
+    consumed.mockRestore();
+    expect(logCtx.attempts?.map(attempt => attempt.status)).toEqual([499]);
   });
 
   test("non-strict Reserve stops before an ordinary fallback on a hard first frame", async () => {
