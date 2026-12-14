@@ -845,7 +845,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         );
       }
 
-      const passthroughResponse = await dispatchPublicPassthrough(req, { ingress, config, policy, draining: isDraining(), server: requestServer, ...(requestMetrics ? { requestMetrics } : {}) }); if (passthroughResponse) return passthroughResponse;
+      const passthroughResponse = dispatchPublicPassthrough(req, { ingress, config, policy, draining: isDraining(), server: requestServer, ...(requestMetrics ? { requestMetrics } : {}) }); if (passthroughResponse) return await passthroughResponse;
       if (url.pathname === "/v1/usage" && req.method === "GET") {
         const { handleHubUsage } = await import("../hub-usage");
         return handleHubUsage(req, config, policy);
