@@ -115,7 +115,7 @@ import {
 } from "../request-log-conversation";
 import type { CodexAuthContext } from "../../codex/auth-context";
 import type { ResponsesTerminalStatus } from "../../bridge";
-import { isCodexWsPreOutputRefusal, isCodexWsPreludeProjection } from "./codex-ws-wire";
+import { codexWsPreludeVerdict, isCodexWsPreOutputRefusal } from "./codex-ws-wire";
 import { beginRequestAttempt, sealRequestAttemptIdentity, finishRequestAttempt, httpStatusForRequestLogTerminal, transferUpstreamResponseContext } from "../request-log";
 import { canRecordComboLaneTarget, recallComboOwnerForLane, rememberComboForLane, rememberComboReasoningForLane } from "./combo-session-recall";
 import { COMBO_CONVERSATION_PIN_REASON, conversationPinnedPick } from "./combo-conversation-pin";
@@ -1295,15 +1295,19 @@ export async function executeComboResponses(
     let attemptRetained = false;
     // A WebSocket pre-output refusal is the provider's own terminal, projected to JSON: record it as the outcome and as
     // observed, so a cut right after keeps its status on the attempt.
-    const recordProviderRefusal = (status: ResponsesTerminalStatus, httpStatus: number, record = true): void => {
+    // `providerTerminal` is false when the refusal is only a failure preflight settled (a provisional bare error at EOF or
+    // the buffer limit, a proxy-written adapter_eof): the outcome is recorded, but no provider terminal was validated.
+    const recordProviderRefusal = (status: ResponsesTerminalStatus, httpStatus: number, record = true, providerTerminal = true): void => {
       if (record) terminalRecorder?.(status, httpStatus);
+      if (!providerTerminal) return;
       rememberProviderTerminalObserved(childLog);
       childLog.observedTerminalStatus ??= status;
     };
     const retainCancelledAttempt = (projected?: Response): void => {
       if (attemptRetained) return;
-      // A WebSocket pre-output refusal projected to JSON is the provider's own terminal, recorded apart from any inspection.
-      if (consumedChildFailure?.wsPreludeVerdict !== undefined || (projected && (isCodexWsPreludeProjection(projected) || isCodexWsPreOutputRefusal(projected)))) {
+      // A WebSocket refusal frame the provider sent (it carries a verdict; a locally generated 502/504 does not) is the
+      // provider's own terminal, recorded apart from any inspection.
+      if (consumedChildFailure?.wsPreludeVerdict !== undefined || (projected && (codexWsPreludeVerdict(projected) !== undefined || isCodexWsPreOutputRefusal(projected)))) {
         rememberProviderTerminalObserved(childLog);
         childLog.observedTerminalStatus ??= "failed";
         childLog.terminalHttpStatus ??= projected?.status ?? consumedChildFailure?.response.status;
@@ -1524,7 +1528,7 @@ export async function executeComboResponses(
       attemptEvidence.preflight = preflight.kind === "accepted" && preflight.skipped ? "not-applicable" : preflight.kind;
       if (preflight.kind === "failed") {
         callbackGate.discard();
-        recordProviderRefusal(preflight.terminalStatus ?? "failed", preflight.response.status);
+        recordProviderRefusal(preflight.terminalStatus ?? "failed", preflight.response.status, true, preflight.providerTerminal);
         response = preflight.response;
         preflightModelRefusal = preflight.codexModelRefusal;
       } else {

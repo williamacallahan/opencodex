@@ -25,7 +25,7 @@ import { sseDataPayload } from "../sse-payload-rewrite";
 import { MAX_CLIENT_SSE_FRAME_BYTES } from "../sse-frame-buffer";
 import { REQUIRED_TOOL_CONTRACT_CODE } from "../../lib/errors";
 import {
-  attachComboFailureEvidence, isPausedTurn,
+  attachComboFailureEvidence, hasProxySynthesizedTerminal, isPausedTurn,
 } from "../../lib/client-error-body";
 import { recordUpstreamProviderErrorDetail } from "../request-log-failure-detail";
 import { requiredToolReasoningPrelude } from "./combo-required-tool-stream";
@@ -536,7 +536,9 @@ export function preflightReserveFirstResponse(
 export type ComboStreamPreflightResult =
   | { kind: "accepted"; response: Response; skipped?: true }
   | { kind: "hard-stop"; response: Response; status: number }
-  | { kind: "failed"; response: Response; terminalStatus?: "failed" | "incomplete"; codexModelRefusal?: CodexAccountModelRefusal }
+  | { kind: "failed"; response: Response; terminalStatus?: "failed" | "incomplete"; codexModelRefusal?: CodexAccountModelRefusal;
+    /** A validated provider terminal or refusal frame ended it, not a provisional bare error at EOF or a proxy-written tail. */
+    providerTerminal?: boolean }
   /**
    * The body errored mid-stream and `replayReadErrors` asked for the prefix back rather than
    * a rethrow. `stage` is how far the inspection actually got; whether that permits a
@@ -831,6 +833,8 @@ export async function preflightComboStreamResponse(
           kind: "failed",
           response: failed,
           terminalStatus: terminalStatus === "incomplete" ? "incomplete" : "failed",
+          providerTerminal: (terminalStatus === "failed" || terminalStatus === "incomplete" || quotaStatus !== undefined)
+            && !hasProxySynthesizedTerminal(logCtx),
           ...(failed.status === 400
             ? { codexModelRefusal: terminalModelRefusal(failed.status, retryableTerminalPayload) } : {}),
         };
