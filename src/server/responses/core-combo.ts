@@ -1301,8 +1301,11 @@ export async function executeComboResponses(
         childLog.accountLogLabel,
       );
       // A cut that lands after the child already read a genuine terminal keeps that terminal's status and usage on the
-      // physical attempt; only a cut with nothing observed is the attempt's 499.
-      const observed = childLog.observedTerminalStatus;
+      // physical attempt; only a cut with nothing observed is the attempt's 499. `observedTerminalStatus` alone is not
+      // proof: it also reads a nested status off any event (a snapshot saying "completed"), so require the inspector's
+      // own mark of an actual terminal event (upstream source, terminal_sse phase).
+      const observed = childLog.terminalSource === "upstream" && childLog.transportPhase === "terminal_sse"
+        ? childLog.observedTerminalStatus : undefined;
       finishRequestAttempt(attempt, observed === undefined ? 499 : httpStatusForRequestLogTerminal(observed, childLog), Date.now() - started, childLog.usage);
       attemptRetained = true;
     };
