@@ -2,7 +2,7 @@ import { isOutputLimitOrFilter } from "../responses/truncated-stop-reason";
 import { confirmedResponsesEvent, namedResponsesTerminal } from "../responses/completion";
 import type { PrefixBodyReader } from "../usage/outbound-prefix";
 import { publicHeaderValue } from "../lib/http-response-semantics";
-import { carryProxyError, rememberProviderTerminalObserved, rememberProxySynthesizedTerminal } from "../lib/client-error-body";
+import { carryProxyError, hasProxySynthesizedTerminal, rememberProviderTerminalObserved, rememberProxySynthesizedTerminal } from "../lib/client-error-body";
 import type { ResponsesTerminalStatus } from "../bridge";
 import {
   cyberPolicyErrorType,
@@ -1506,7 +1506,8 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
       && cyberPolicyTerminalError(parsed) !== undefined;
     if (status && !sawTerminal && handlers.logCtx) {
       handlers.logCtx.observedTerminalStatus = status;
-      rememberProviderTerminalObserved(handlers.logCtx);
+      // A tail the relay wrote itself (adapter_eof, a failed tail) is the proxy's outcome, not evidence of the provider's.
+      if (!hasProxySynthesizedTerminal(handlers.logCtx)) rememberProviderTerminalObserved(handlers.logCtx);
       handlers.logCtx.transportPhase = "terminal_sse";
       handlers.logCtx.terminalSource = "upstream";
     }
