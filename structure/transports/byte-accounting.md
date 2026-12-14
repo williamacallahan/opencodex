@@ -501,6 +501,10 @@ caller refuses it as a `spill-failed` tombstone. An impossible publication there
 unrelated continuation, and neither does one whose envelope exceeds the replay ceiling: admission
 skips reclaim for it because it would end in `EFBIG` anyway.
 
+The state store checks the per-spill replay ceiling once before keeping a fresh continuation resident
+or queueing it for a direct spill. It decodes the newly compressed history to measure the exact spill
+envelope only when the recorded logical size does not already settle the decision.
+
 `deleteResponseSpill` in `src/responses/spill-store.ts` reports a failed unlink (anything but a
 missing file) to the spill queue, which charges that path in its unreclaimable ledger until the path
 is gone. Every later accounting read sees the file, so admission never counts space that was never
