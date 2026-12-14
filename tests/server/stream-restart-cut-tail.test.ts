@@ -153,3 +153,33 @@ test("the pump answers a buffered undelimited terminal that a cut ended with the
   expect(frames[0]!.status).toBe(429);
   expect(frames[0]!.error?.code).toBe("upstream_reset_replay_refused");
 });
+
+// The provider sends a delta and then a bare error event, and the body closes cleanly as the cut lands. The saved
+// provider error (rate_limit_exceeded) is a terminal Codex retries; the cut decides the answer, by the receipt.
+const savedErrorBody = () => new TextEncoder().encode(
+  'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"x"}\n\n'
+  + 'event: error\ndata: {"type":"error","error":{"code":"rate_limit_exceeded","message":"Rate limit reached"}}\n\n');
+for (const sent of [true, false]) {
+  test(`the native tee relay answers a clean close during a cut by the receipt, not the saved provider error (${sent ? "sent" : "unsent"})`, async () => {
+    const receipt = createTurnDispatchReceipt();
+    if (sent) receipt.commit();
+    const upstream = new AbortController();
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(savedErrorBody()); },
+      pull(controller) { upstream.abort(new ServerShutdownError()); controller.close(); },
+    });
+    const text = await new Response(relaySseWithFailedTail(source, upstream, undefined, { restartReceipt: receipt })).text();
+    expect(text).not.toContain("rate_limit_exceeded\",\"message\":\"Rate limit reached\"}},\"last_error");
+    expect(text).toContain(sent ? "upstream_reset_replay_refused" : "server_shutdown");
+    expect(codexRetryVerdict(text)).toBe(sent ? "final" : "retried");
+  });
+}
+
+test("the tee relay keeps translating the saved provider error when no cut was recorded", async () => {
+  const source = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(savedErrorBody()); controller.close(); },
+  });
+  const text = await new Response(relaySseWithFailedTail(source, new AbortController(), undefined, { restartReceipt: createTurnDispatchReceipt() })).text();
+  expect(text).toContain("rate_limit_exceeded");
+  expect(text).not.toContain("upstream_reset_replay_refused");
+});
