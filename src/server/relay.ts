@@ -572,6 +572,11 @@ export function relaySseWithFailedTail(
             if (tail.byteLength > 0) controller.enqueue(tail);
             if (terminalBoundary.terminalSeen()) {
               if (!terminalBoundary.doneSeen()) controller.enqueue(doneFrame(encoder));
+            } else if (upstream.signal.reason instanceof ServerShutdownError && opts?.restartReceipt) {
+              // The body closed cleanly because a forced restart cut it, whatever error the provider sent before:
+              // answer by the receipt, never by a saved provider error Codex would retry.
+              rememberProxySynthesizedTerminal(opts?.proxyErrorContext);
+              controller.enqueue(failedTailFrame(encoder, upstream.signal.reason, opts?.maskCredential, opts?.restartReceipt));
             } else {
               // A clean upstream EOF is still a failed Responses turn when no
               // protocol terminal arrived. Make that state explicit so Codex
