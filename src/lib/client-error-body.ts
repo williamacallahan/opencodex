@@ -53,11 +53,11 @@ const proxyIncompletes = new WeakMap<object, Set<string>>();
  * identical on the wire and must stay so; this process-local fact is the only distinction, read by a
  * consumer that must not take a proxy-written terminal as evidence of what the provider did.
  */
-interface TerminalProvenance { proxyWritten: boolean; restartRefusalDelivered: boolean }
+interface TerminalProvenance { proxyWritten: boolean; restartRefusalDelivered: boolean; providerTerminalObserved: boolean }
 const terminalProvenance = new WeakMap<object, TerminalProvenance>();
 function provenanceOf(context: object): TerminalProvenance {
   let cell = terminalProvenance.get(context);
-  if (!cell) { cell = { proxyWritten: false, restartRefusalDelivered: false }; terminalProvenance.set(context, cell); }
+  if (!cell) { cell = { proxyWritten: false, restartRefusalDelivered: false, providerTerminalObserved: false }; terminalProvenance.set(context, cell); }
   return cell;
 }
 export function rememberProxySynthesizedTerminal(context: object | undefined): void {
@@ -72,6 +72,17 @@ export function rememberRestartRefusalDelivered(context: object | undefined): vo
 }
 export function hasRestartRefusalDelivered(context: object | undefined): boolean {
   return context !== undefined && terminalProvenance.get(context)?.restartRefusalDelivered === true;
+}
+/**
+ * An inspector validated an actual provider terminal: an SSE terminal event, a whole-body JSON response, or a
+ * WebSocket pre-output refusal. A status read off any other event (a snapshot saying "completed") is not this.
+ * Shared by reference like the provenance above, so a combo parent sees what its selected child's inspector saw.
+ */
+export function rememberProviderTerminalObserved(context: object | undefined): void {
+  if (context !== undefined) provenanceOf(context).providerTerminalObserved = true;
+}
+export function hasProviderTerminalObserved(context: object | undefined): boolean {
+  return context !== undefined && terminalProvenance.get(context)?.providerTerminalObserved === true;
 }
 export function hasProxySynthesizedTerminal(context: object | undefined): boolean {
   return context !== undefined && terminalProvenance.get(context)?.proxyWritten === true;

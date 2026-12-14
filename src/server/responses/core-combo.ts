@@ -6,7 +6,7 @@ import { comboLogLabel, comboTargetLogLabel } from "../../combos/resolve";
 import { clientFacingModelLabel, clientFacingModelText } from "../../lib/error-destination";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";
 import { withPhysicalSendAdmission } from "../../lib/provider-admission-wait";
-import { carryProxyErrorContext, hasProxyErrorMessage, isProxyError, markProxyError } from "../../lib/client-error-body";
+import { carryProxyErrorContext, hasProviderTerminalObserved, hasProxyErrorMessage, isProxyError, markProxyError, rememberProviderTerminalObserved } from "../../lib/client-error-body";
 import { effectiveAzureOutputBudget } from "../../adapters/azure";
 import { responsesSpendTarget } from "./request-spend-target";
 import { buildResponsesTransport } from "../../adapters/openai-responses/transport";
@@ -115,6 +115,7 @@ import {
 } from "../request-log-conversation";
 import type { CodexAuthContext } from "../../codex/auth-context";
 import type { ResponsesTerminalStatus } from "../../bridge";
+import { isCodexWsPreOutputRefusal, isCodexWsPreludeProjection } from "./codex-ws-wire";
 import { beginRequestAttempt, sealRequestAttemptIdentity, finishRequestAttempt, httpStatusForRequestLogTerminal, transferUpstreamResponseContext } from "../request-log";
 import { canRecordComboLaneTarget, recallComboOwnerForLane, rememberComboForLane, rememberComboReasoningForLane } from "./combo-session-recall";
 import { COMBO_CONVERSATION_PIN_REASON, conversationPinnedPick } from "./combo-conversation-pin";
@@ -1292,8 +1293,21 @@ export async function executeComboResponses(
     const previousAttemptEvidence = priorAttemptEvidence;
     const attemptEvidence = beginComboAttemptEvidence(attempt);
     let attemptRetained = false;
-    const retainCancelledAttempt = (): void => {
+    // A WebSocket pre-output refusal is the provider's own terminal, projected to JSON: record it as the outcome and as
+    // observed, so a cut right after keeps its status on the attempt.
+    const recordProviderRefusal = (status: ResponsesTerminalStatus, httpStatus: number, record = true): void => {
+      if (record) terminalRecorder?.(status, httpStatus);
+      rememberProviderTerminalObserved(childLog);
+      childLog.observedTerminalStatus ??= status;
+    };
+    const retainCancelledAttempt = (projected?: Response): void => {
       if (attemptRetained) return;
+      // A WebSocket pre-output refusal projected to JSON is the provider's own terminal, recorded apart from any inspection.
+      if (consumedChildFailure?.wsPreludeVerdict !== undefined || (projected && (isCodexWsPreludeProjection(projected) || isCodexWsPreOutputRefusal(projected)))) {
+        rememberProviderTerminalObserved(childLog);
+        childLog.observedTerminalStatus ??= "failed";
+        childLog.terminalHttpStatus ??= projected?.status ?? consumedChildFailure?.response.status;
+      }
       sealRequestAttemptIdentity(
         attempt,
         childLog.provider,
@@ -1302,10 +1316,8 @@ export async function executeComboResponses(
       );
       // A cut that lands after the child already read a genuine terminal keeps that terminal's status and usage on the
       // physical attempt; only a cut with nothing observed is the attempt's 499. `observedTerminalStatus` alone is not
-      // proof: it also reads a nested status off any event (a snapshot saying "completed"), so require the inspector's
-      // own mark of an actual terminal event (upstream source, terminal_sse phase).
-      const observed = childLog.terminalSource === "upstream" && childLog.transportPhase === "terminal_sse"
-        ? childLog.observedTerminalStatus : undefined;
+      // proof (it also reads a nested status off any event), so require the inspectors' own fact of a provider terminal.
+      const observed = hasProviderTerminalObserved(childLog) ? childLog.observedTerminalStatus : undefined;
       finishRequestAttempt(attempt, observed === undefined ? 499 : httpStatusForRequestLogTerminal(observed, childLog), Date.now() - started, childLog.usage);
       attemptRetained = true;
     };
@@ -1471,7 +1483,7 @@ export async function executeComboResponses(
     if (options.abortSignal?.aborted) {
       callbackGate.discard();
       void response.body?.cancel(options.abortSignal.reason).catch(() => undefined);
-      retainCancelledAttempt();
+      retainCancelledAttempt(response);
       return cutAnswer();
     }
 
@@ -1485,7 +1497,7 @@ export async function executeComboResponses(
       // Classify the original refusal, but deliver the restored client stream if the turn stops.
       restoredRefusal = retainedRefusal(response);
       response = consumedChildFailure.response;
-      if (options.recordTerminalOutcomes === false) terminalRecorder?.("failed", response.status);
+      recordProviderRefusal("failed", response.status, options.recordTerminalOutcomes === false);
     }
     // Native Chat and runTurn own pre-stream classification; non-OK children use the failure path below.
     let preflight: ComboStreamPreflightResult | undefined;
@@ -1501,7 +1513,7 @@ export async function executeComboResponses(
         callbackGate.discard();
         if (options.abortSignal?.aborted) {
           attemptEvidence.preflight = "cancelled";
-          retainCancelledAttempt();
+          retainCancelledAttempt(response);
           return cutAnswer();
         }
         attemptEvidence.preflight = "threw";
@@ -1512,7 +1524,7 @@ export async function executeComboResponses(
       attemptEvidence.preflight = preflight.kind === "accepted" && preflight.skipped ? "not-applicable" : preflight.kind;
       if (preflight.kind === "failed") {
         callbackGate.discard();
-        terminalRecorder?.(preflight.terminalStatus ?? "failed", preflight.response.status);
+        recordProviderRefusal(preflight.terminalStatus ?? "failed", preflight.response.status);
         response = preflight.response;
         preflightModelRefusal = preflight.codexModelRefusal;
       } else {
@@ -1523,7 +1535,7 @@ export async function executeComboResponses(
           restoredRefusal = retainedRefusal(response);
           response = new Response(null, { status: preflight.status });
           consumedChildFailure = { response, classificationText: "", wsPreludeVerdict: "hard-stop" };
-          if (options.recordTerminalOutcomes === false) terminalRecorder?.("failed", response.status);
+          recordProviderRefusal("failed", response.status, options.recordTerminalOutcomes === false);
         }
       }
     }
@@ -1531,7 +1543,7 @@ export async function executeComboResponses(
     if (options.abortSignal?.aborted) {
       callbackGate.discard();
       await response.body?.cancel().catch(() => undefined);
-      retainCancelledAttempt();
+      retainCancelledAttempt(response);
       return cutAnswer();
     }
 
@@ -1569,7 +1581,7 @@ export async function executeComboResponses(
 
     if (!restoredRefusal) callbackGate.discard();
     if (response.status === 499) {
-      retainCancelledAttempt();
+      retainCancelledAttempt(response);
       return cutAnswer();
     }
     let failure: ConsumedComboFailure;
@@ -1580,7 +1592,7 @@ export async function executeComboResponses(
       if (preflightModelRefusal !== undefined) failure = { ...failure, codexModelRefusal: preflightModelRefusal };
     } catch (error) {
       if (options.abortSignal?.aborted) {
-        retainCancelledAttempt();
+        retainCancelledAttempt(response);
         return cutAnswer();
       }
       jevPin?.forget();
@@ -1588,7 +1600,7 @@ export async function executeComboResponses(
       throw error;
     }
     if (options.abortSignal?.aborted) {
-      retainCancelledAttempt();
+      retainCancelledAttempt(response);
       return cutAnswer();
     }
     // A member's local late-attribution refusal reaches the client only as the literal constant

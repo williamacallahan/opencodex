@@ -2,7 +2,7 @@ import { isOutputLimitOrFilter } from "../responses/truncated-stop-reason";
 import { confirmedResponsesEvent, namedResponsesTerminal } from "../responses/completion";
 import type { PrefixBodyReader } from "../usage/outbound-prefix";
 import { publicHeaderValue } from "../lib/http-response-semantics";
-import { carryProxyError, rememberProxySynthesizedTerminal } from "../lib/client-error-body";
+import { carryProxyError, rememberProviderTerminalObserved, rememberProxySynthesizedTerminal } from "../lib/client-error-body";
 import type { ResponsesTerminalStatus } from "../bridge";
 import {
   cyberPolicyErrorType,
@@ -1506,6 +1506,7 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
       && cyberPolicyTerminalError(parsed) !== undefined;
     if (status && !sawTerminal && handlers.logCtx) {
       handlers.logCtx.observedTerminalStatus = status;
+      rememberProviderTerminalObserved(handlers.logCtx);
       handlers.logCtx.transportPhase = "terminal_sse";
       handlers.logCtx.terminalSource = "upstream";
     }
