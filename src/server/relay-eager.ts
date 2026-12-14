@@ -89,6 +89,8 @@ export type EagerRelayOptions = {
   proxyErrorContext?: object;
   /** The turn's receipt: a forced-restart tail after a possible send is the no-retry refusal. */
   restartReceipt?: TurnDispatchReceipt;
+  /** Called once the restart refusal was enqueued for the caller. */
+  onRestartRefusal?: () => void;
   /** Caller cancellation, independent of the turn/shutdown controller. */
   clientGoneSignal?: AbortSignal;
   /** Bounded client queue in bytes; producer pauses above it. Default 8 MiB. */
@@ -180,7 +182,12 @@ export function relaySseEagerBounded(
     const payload = sseDataPayload(block);
     if (payload) outputTerminal = terminalStatusFromSsePayload(payload, hooks.clientRead) ?? undefined;
   };
+  // True only once the bytes that complete the terminal were actually enqueued for the caller. The boundary's
+  // terminalSeen() means the terminal was PARSED (including from a tail finish() returned that a cut then kept
+  // from being enqueued), so it can not stand in for "the caller received it".
+  let terminalQueued = false;
   const queuedOutput = (chunk: Uint8Array): void => {
+    if (terminalBoundary.terminalSeen()) terminalQueued = true;
     if (!hooks.onDeliveredTerminal || delivered || successChunk) return;
     const status = outputTerminal ?? (!activeRewrite ? terminalBoundary.terminalStatus() : undefined);
     if (status === "completed") successChunk = chunk;
@@ -576,13 +583,13 @@ export function relaySseEagerBounded(
     } finally {
       // A forced restart that cut the relay before a terminal reached the caller, who is still connected: end the
       // body with the final refusal Codex never retries, not a bare EOF it would resend (restart-refusal-tail.ts).
-      // What gates it is the terminal QUEUED to the caller (the boundary), not the one inspection saw: a settled
-      // chunk holding the provider's terminal is inspected for accounting and then dropped by the abort check.
+      // What gates it is the terminal ENQUEUED to the caller, not one that inspection saw or the boundary parsed: a
+      // settled chunk, or an undelimited tail finish() parsed, can hold the terminal and still be dropped by the cut.
       if (opts?.restartReceipt?.mayHaveSent && upstream.signal.reason instanceof ServerShutdownError
-        && !consumerGone && !(clientGoneSignal?.aborted && !(clientGoneSignal.reason instanceof ServerShutdownError)) && !terminalBoundary.terminalSeen()
+        && !consumerGone && !(clientGoneSignal?.aborted && !(clientGoneSignal.reason instanceof ServerShutdownError)) && !terminalQueued
         && !deliveryFallbackSent && syntheticKind === null) {
         rememberProxySynthesizedTerminal(opts?.proxyErrorContext);
-        try { controllerRef?.enqueue(restartRefusalFrame(terminalEncoder, "responses")); } catch { /* client already gone */ }
+        try { controllerRef?.enqueue(restartRefusalFrame(terminalEncoder, "responses")); opts?.onRestartRefusal?.(); } catch { /* client already gone */ }
       }
       upstream.signal.removeEventListener("abort", wakeUp);
       upstream.signal.removeEventListener("abort", wakeParkedRead);

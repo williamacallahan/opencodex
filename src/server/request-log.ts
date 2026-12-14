@@ -95,6 +95,7 @@ import { getConfigDir } from "../config/paths";
 import { currentLedgerPublication, type LedgerPublication } from "../usage/ledger-publication";
 import type { RequestExecutionBudget } from "../lib/request-execution-budget";
 import type { WorkflowSpendDenialDetail } from "../lib/workflow-budget";
+import { restartCutOf } from "./request-log-restart-cut";
 import { attributeFinalRequest, attributePhysicalAttempt, attributeSealedAttempt } from "./request-log-failure-attribution";
 import { debugAttemptDeliverySummary } from "../lib/debug";
 import {
@@ -339,6 +340,8 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   terminalSource?: "upstream" | "synthetic";
   /** Closed failure evidence supplied by the transport, never inferred from provider text. */
   causeHint?: RequestFailureCause;
+  /** The eager relay gave the caller the restart refusal in place of a terminal it had parsed but not delivered. */
+  restartRefusalDelivered?: boolean;
   /** Bounded route-decision trace (RI-01); never contains secrets. */
   routeDecision?: RouteDecisionTraceV1;
   /** Full eligible provider/model membership from a policy route; never logged. */
@@ -1518,8 +1521,8 @@ function writeFinalRequestLog(
   if (!written) { written = new Set(); finalLogged.set(logCtx, written); }
   written.add(requestId);
   // A genuine terminal already read from the origin wins a simultaneous shutdown abort.
-  const shutdown = logCtx.cancellationReason instanceof ServerShutdownError
-    && !(meta?.terminalStatus && logCtx.terminalSource === "upstream");
+  const { shutdown, splitAttempt } = restartCutOf(logCtx, meta);
+  if (splitAttempt) attemptStatus ??= status; // The attempt keeps the provider's outcome; the request ends in the refusal.
   // Precedence when both happened: a caller that left after the cut never saw an answer, so the request-level
   // outcome stays the caller's own 499 and client_cancel; a cut the caller was still connected for is a 503.
   // Either way the row records the cut itself (error code, cause, synthetic terminal).
@@ -1532,7 +1535,7 @@ function writeFinalRequestLog(
     logCtx.errorCode = "server_shutdown";
     logCtx.causeHint = "transport-ambiguous"; // Shutdown does not prove the origin never processed it.
     logCtx.terminalSource = "synthetic";
-    if (logCtx.activeAttempt) logCtx.activeAttempt.streamAborted = true;
+    if (logCtx.activeAttempt && !splitAttempt) logCtx.activeAttempt.streamAborted = true;
   }
   // Mid-stream web-search aborts used to emit response.failed and land as 502/upstream_server_error.
   // Prefer the client-close classification whenever the captured reason says so.

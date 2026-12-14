@@ -20,6 +20,12 @@ describe("codexRetryVerdict mirrors the Codex terminal retry rule", () => {
   test("server_is_overloaded is final without a retry-after header and retried with one", () => {
     expect(codexRetryVerdict(failed({ code: "server_is_overloaded" }))).toBe("final");
     expect(codexRetryVerdict(failed({ code: "server_is_overloaded", headers: { "Retry-After": "5" } }))).toBe("retried");
+    // Codex validates the value (http-client/src/retry_after.rs:19), not just its presence.
+    expect(codexRetryVerdict(failed({ code: "server_is_overloaded", headers: { "Retry-After": "junk" } }))).toBe("final");
+    expect(codexRetryVerdict(failed({ code: "server_is_overloaded", headers: { "Retry-After": "-5" } }))).toBe("final");
+    expect(codexRetryVerdict(failed({ code: "server_is_overloaded", headers: { "retry-after": 5 } }))).toBe("retried");
+    expect(codexRetryVerdict(failed({ code: "server_is_overloaded", headers: { "Retry-After": "Sun, 06 Nov 1994 08:49:37 GMT" } }))).toBe("retried");
+    expect(codexRetryVerdict(failed({ code: "server_is_overloaded", headers: { "Retry-After": null } }))).toBe("final");
   });
   test("an error object that does not decode, or a missing one, is retried", () => {
     expect(codexRetryVerdict(failed({ code: 42 }))).toBe("retried");
