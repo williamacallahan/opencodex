@@ -1039,15 +1039,14 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       await awaitBounded(fallbackReceived.promise, "WS EOF fallback did not arrive");
       expect(upstreamObserved).toBe(true);
       expect(wire.some(payload => payload.includes(terminalType))).toBe(false);
-      expect(row.status).toBe(outcome === "quota" ? 429 : 200);
-      expect(row.terminalStatus).toBe(outcome === "quota" ? "failed" : "completed");
-      expect(row.terminalSource).toBe("upstream");
-      expect(row.errorCode).not.toBe("server_shutdown");
+      // The caller got the restart refusal (the WebSocket 429 frame), so the request ended with the restart; the
+      // attempt kept the provider's result and usage.
+      expect(row.status).toBe(503);
+      expect(row.errorCode).toBe("server_shutdown");
+      expect(row.failureCause).toBe("server-restart");
+      expect(row.attempts![0]!.status).toBe(outcome === "quota" ? 429 : 200);
+      expect(row.attempts![0]!.usage).toMatchObject({ inputTokens: 3, outputTokens: 2 });
       expect(row.usage).toMatchObject({ inputTokens: 3, outputTokens: 2 });
-      if (outcome === "quota") {
-        expect(row.upstreamErrorCode).toBe("rate_limit_exceeded");
-        expect(row.failureCause).toBe("rate-limit");
-      }
       expect(row.spend).toMatchObject({ sends: 1, settled: 1, unresolved: 0 });
       expect(rows).toHaveLength(1);
       expect(readUsageEntries().filter(entry => entry.requestId === row.requestId)).toHaveLength(1);
@@ -1112,16 +1111,74 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       expect(wire).not.toContain(terminalType);
       expect(wire).toContain('"code":"upstream_reset_replay_refused"');
       expect(codexRetryVerdict(wire)).toBe("final");
-      // Accounting keeps the genuine terminal.
-      expect(row.terminalSource).toBe("upstream");
-      expect(row.terminalStatus).toBe(outcome === "quota" ? "failed" : "completed");
-      expect(row.usage).toMatchObject({ inputTokens: 3, outputTokens: 2 });
+      // One row, two outcomes. The logical request ended with the restart refusal the caller got; the physical
+      // attempt kept the provider's own result and usage.
       expect(rows).toHaveLength(1);
+      expect(row.status).toBe(503);
+      expect(row.errorCode).toBe("server_shutdown");
+      expect(row.failureCause).toBe("server-restart");
+      expect(row.attempts).toHaveLength(1);
+      expect(row.attempts![0]!.status).toBe(outcome === "quota" ? 429 : 200);
+      expect(row.attempts![0]!.usage).toMatchObject({ inputTokens: 3, outputTokens: 2 });
+      expect(row.usage).toMatchObject({ inputTokens: 3, outputTokens: 2 });
+      // The logical request counter agrees with what the caller saw: failed, not completed.
+      const metrics = await scrapeServer(server);
+      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="responses",result="failed"}')).toBe(1);
+      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="responses",result="completed"}')).toBe(0);
       expect(sends).toBe(1);
       expect(getActiveTurnCount()).toBe(0);
     } finally {
       inspection.mockRestore();
       finalized.dispose(); disposeRows();
+      if (server) await stopMetricsServer(server);
+      await upstream.stop(true);
+      setRelayPlatformForTests(undefined);
+    }
+  });
+
+  // The provider's terminal JSON arrives with no closing blank line and the read rejects as the cut lands. The relay's
+  // end-of-read flush parses that buffered frame, but the cut keeps its bytes from being enqueued: a parsed terminal
+  // is not a delivered one, so the caller must still end on the refusal Codex will not retry, not a bare EOF.
+  test("eager HTTP answers an undelimited terminal that a cut kept from the caller with the no-retry refusal", async () => {
+    let sends = 0;
+    const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+      if (req.method !== "POST") return new Response(null, { status: 404 });
+      sends += 1;
+      return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+        controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({
+          type: "response.completed",
+          response: { id: "resp_undelimited", status: "completed", output: [], usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 } },
+        })}`));
+      } }), { headers: { "content-type": "text/event-stream" } });
+    } });
+    const config = runtimeConfig("openai-responses");
+    config.streamMode = "eager-relay";
+    config.providers.fixture = { adapter: "openai-responses", baseUrl: new URL("/v1", upstream.url).href,
+      apiKey: "sk-metrics-fixture", allowPrivateNetwork: true, liveModels: false,
+      models: ["metrics-model"], defaultModel: "metrics-model" };
+    setRelayPlatformForTests("darwin");
+    saveConfig(config);
+    const finalized = nextFinalRequestLog(entry => entry.model === "metrics-model");
+    let server: ReturnType<typeof startServer> | undefined;
+    try {
+      server = startMetricsServer();
+      const before = getActiveTurnCount();
+      // Nothing is enqueued before the cut (the frame has no delimiter), so the response head is not sent yet either.
+      const pending = sendResponsesRequest(server, true);
+      const deadline = Date.now() + 5_000;
+      while (sends === 0 && Date.now() < deadline) await Bun.sleep(10);
+      // The chunk is read and buffered (no delimiter, so nothing is delivered); the next read is pending.
+      while (getActiveTurnCount() <= before && Date.now() < deadline) await Bun.sleep(10);
+      await Bun.sleep(150);
+      abortAndReleaseAllTurns();
+      const wire = await awaitBounded((async () => (await pending).text())(), "eager HTTP body did not end");
+      await awaitBounded(finalized.promise, "eager HTTP undelimited cut was not finalized");
+      expect(sends).toBe(1);
+      expect(wire).not.toContain("response.completed");
+      expect(wire).toContain('"code":"upstream_reset_replay_refused"');
+      expect(codexRetryVerdict(wire)).toBe("final");
+    } finally {
+      finalized.dispose();
       if (server) await stopMetricsServer(server);
       await upstream.stop(true);
       setRelayPlatformForTests(undefined);

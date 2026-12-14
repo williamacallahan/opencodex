@@ -36,10 +36,37 @@ const isRec = (value: unknown): value is Rec => value !== null && typeof value =
 const isInt = (value: unknown): boolean => typeof value === "number" && Number.isInteger(value);
 const optionalString = (value: unknown): boolean => value === undefined || value === null || typeof value === "string";
 
+const DAY = "(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)";
+const LONG_DAY = "(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)";
+const MONTH = "(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)";
+const HTTP_DATES = [
+  new RegExp(`^${DAY}, \\d{2} ${MONTH} \\d{4} \\d{2}:\\d{2}:\\d{2} GMT$`), // IMF-fixdate
+  new RegExp(`^${LONG_DAY}, \\d{2}-${MONTH}-\\d{2} \\d{2}:\\d{2}:\\d{2} GMT$`), // RFC 850
+  new RegExp(`^${DAY} ${MONTH} (?:\\d{2}| \\d) \\d{2}:\\d{2}:\\d{2} \\d{4}$`), // asctime
+];
+
+/**
+ * `json_headers_to_http_headers` (codex-api/src/responses_headers.rs:10-32) keeps a string, number or boolean
+ * header value whose name and value are valid HTTP, and `RetryAfter::from_header`
+ * (codex-rs/http-client/src/retry_after.rs:19-35) then accepts only whole seconds (digits that fit a u64) or an HTTP
+ * date. Anything else, such as `junk`, is no retry advice at all.
+ */
+function validRetryAfterHeader(headers: unknown): boolean {
+  if (!isRec(headers)) return false;
+  for (const [name, raw] of Object.entries(headers)) {
+    if (name.toLowerCase() !== "retry-after" || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) continue;
+    if (typeof raw !== "string" && typeof raw !== "number" && typeof raw !== "boolean") continue;
+    const text = String(raw);
+    if (!/^[\t\x20-\x7e]*$/.test(text)) continue;
+    const value = text.trim();
+    if (value !== "" && /^[0-9]+$/.test(value) ? BigInt(value) <= 18446744073709551615n : HTTP_DATES.some(pattern => pattern.test(value))) return true;
+  }
+  return false;
+}
+
 function failedVerdict(response: unknown): CodexRetryVerdict {
   const error = isRec(response) ? response.error : undefined;
-  const hasRetryAfter = isRec(error) && isRec(error.headers)
-    && Object.keys(error.headers).some(name => name.toLowerCase() === "retry-after");
+  const hasRetryAfter = isRec(error) && validRetryAfterHeader(error.headers);
   if (!isRec(error) || !optionalString(error.type) || !optionalString(error.code) || !optionalString(error.message)) return "retried";
   if (error.code === "server_is_overloaded") return hasRetryAfter ? "retried" : "final";
   return typeof error.code === "string" && FATAL_FAILED_CODES.has(error.code) ? "final" : "retried";
