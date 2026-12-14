@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
-import { existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { existsSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { writeArchiveTotals, writeSegment } from "../helpers/usage-archive-rows";
 import { archiveSegmentFileName, catalogTotalsFileName, identityOf, syncDirectory } from "../../src/usage/archive-binding";
@@ -15,8 +16,11 @@ import { publishSegment } from "../helpers/published-segment";
 import { TrimHome, row, trimDescribe } from "../helpers/trim-home";
 import { FIRST_AT, HOUR, archiveGet, attachTotals, catalogRows, rowsGet } from "../helpers/usage-catalog-http";
 
-const fixture = new TrimHome();
-beforeEach(() => fixture.setup());
+// The ordering case below publishes five segments and retires four; each commit is several fsyncs, so it opts into a
+// RAM-backed home. Every other case, and the durability case, keep the real disk.
+let memoryBacked = false;
+let fixture = new TrimHome();
+beforeEach(() => { fixture = new TrimHome({ memoryBacked }); fixture.setup(); });
 afterEach(async () => {
   setSystemTime();
   closeArchiveCatalogViews();
@@ -68,6 +72,8 @@ function removeObjects(segmentId: string): void {
 const candidateOf = (owner: ArchiveCatalog, segment: PublishedSegment) => owner.archiveExpiryCandidate(segment.segmentId)!;
 
 trimDescribe("when a prefix may expire", () => {
+  beforeAll(() => { memoryBacked = true; });
+  afterAll(() => { memoryBacked = false; });
   test("the youngest raw row and the seal time both protect the prefix", () => {
     const owner = fixture.ownerCatalog(fixture.bound());
     // Every row is far older than the seal: the seal time starts the 31 days.
@@ -102,6 +108,25 @@ trimDescribe("when a prefix may expire", () => {
     const forged = { raw: { ...unknown, revision: unknown.revision! }, totals: null };
     expect(refusedAs(() => owner.retireExpiredSegment(forged, T0 + 1000 * DAY))).toBe("not-expired");
     expect(owner.publishedSegments().map(published => published.segmentId)).toEqual([unknown.segmentId]);
+  });
+});
+
+trimDescribe("the catalog's durable commit on the real disk", () => {
+  test("the owner connection commits with synchronous EXTRA and a publication leaves no journal, WAL or shared-memory sidecar", () => {
+    expect(fixture.home.startsWith("/dev/shm")).toBe(false);
+    const statements: string[] = [];
+    const realExec = Database.prototype.exec;
+    const exec = spyOn(Database.prototype, "exec").mockImplementation(function (this: Database, ...args: Parameters<Database["exec"]>) {
+      statements.push(String(args[0]));
+      return realExec.apply(this, args);
+    } as never);
+    try {
+      const owner = fixture.ownerCatalog(fixture.bound());
+      publishSealedAt(owner, T0, T0 - 5 * DAY);
+    } finally { exec.mockRestore(); }
+    // In rollback-journal mode only EXTRA syncs the directory after the journal is deleted, so a committed phase cannot return after power loss.
+    expect(statements).toContain("PRAGMA synchronous = EXTRA");
+    expect(readdirSync(fixture.storeDir).filter(name => /^catalog\.sqlite-(journal|wal|shm)$/.test(name))).toEqual([]);
   });
 });
 

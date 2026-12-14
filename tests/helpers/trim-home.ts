@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireSpendLedgerOwner, mintSpendLedgerStorage, type SpendLedgerOwnerLease } from "../../src/lib/spend-ledger-owner";
@@ -33,6 +33,13 @@ export const sha = (bytes: Buffer): string => createHash("sha256").update(bytes)
 
 /** A fresh config home on a temp directory with the spend lease held and the storage probe replaced; never the real home. */
 export class TrimHome {
+  /**
+   * `memoryBacked` puts the home on `/dev/shm` where it exists (the temp directory otherwise). The catalog commits with
+   * journal DELETE and `synchronous = EXTRA`, several fsyncs per commit, so a case that publishes many segments spends its
+   * whole budget on storage latency under load. A case that asserts ordering or expiry logic, not durability, may opt in;
+   * the durability of the real-disk commit is asserted by its own case.
+   */
+  constructor(private readonly options: { memoryBacked?: boolean } = {}) {}
   home = "";
   lease: SpendLedgerOwnerLease | undefined;
   private previous: string | undefined;
@@ -41,7 +48,8 @@ export class TrimHome {
   setup(): void {
     if (!archiveHostCapable) throw new ArchiveHostUnsupportedError();
     this.previous = process.env.OPENCODEX_HOME;
-    this.home = realpathSync(mkdtempSync(join(tmpdir(), "ocx-trim-")));
+    const root = this.options.memoryBacked && process.platform === "linux" && existsSync("/dev/shm") ? "/dev/shm" : tmpdir();
+    this.home = realpathSync(mkdtempSync(join(root, "ocx-trim-")));
     process.env.OPENCODEX_HOME = this.home;
     mkdirSync(join(this.home, "usage-archive"), { mode: 0o700 });
     this.lease = acquireSpendLedgerOwner(this.home);
