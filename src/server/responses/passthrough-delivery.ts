@@ -1334,6 +1334,14 @@ export async function deliverPassthroughResponse(
         linkAbortSignal(upstream, turnAc.signal);
         const unlinkChatDone = linkAbortSignal(turnAc, options.chatProjectionDone);
         registerTurn(turnAc, options.turnAdmissionLease);
+        // The final row is written once the relay has stopped, not when inspection parses the terminal: a restart
+        // can cut the relay between the two, and the row must then say the caller got the refusal, not the terminal.
+        let relayStopped = false;
+        let heldFinalRow: (() => void) | undefined;
+        const reportFinalRow = (status: ResponsesTerminalStatus) => {
+          if (relayStopped) options.onNativePassthroughTerminal?.(status);
+          else heldFinalRow ??= () => options.onNativePassthroughTerminal?.(status);
+        };
         const reportNativeTerminal = recordTerminalOutcomes
           ? (status: ResponsesTerminalStatus, httpStatusOverride?: number) => {
             terminalRecorder?.(status, httpStatusOverride);
@@ -1350,7 +1358,7 @@ export async function deliverPassthroughResponse(
                 );
               }
             }
-            options.onNativePassthroughTerminal?.(status);
+            reportFinalRow(status);
           }
           : undefined;
         const inspector = (requiredStreamInspector?.inspectorFactory ?? createSseInspector)({
@@ -1397,10 +1405,11 @@ export async function deliverPassthroughResponse(
                 responseEffects.responseCompletionCancelled = true;
                 options.onNativePassthroughCancel?.();
               }
-            } finally { unlinkChatDone(); unregisterTurn(turnAc); }
+            } finally { unlinkChatDone(); unregisterTurn(turnAc); relayStopped = true; heldFinalRow?.(); heldFinalRow = undefined; }
           },
         }, {
           clientGoneSignal: options.abortSignal,
+          onRestartRefusal: () => { logCtx.restartRefusalDelivered = true; },
           onSyntheticServerStatus, terminalBoundary: codexSafetyBufferingOptions,
           maskCredential, proxyErrorContext: logCtx, restartReceipt: dispatchReceiptOf(options.turnAdmissionLease),
           ...(inlineEagerRewrite ? { rewriteBudget: translatorBudget } : {}),
