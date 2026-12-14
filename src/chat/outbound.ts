@@ -29,7 +29,7 @@ import {
   UNDECLARED_TOOL_CALL_ERROR_CODE,
 } from "../lib/errors";
 import { redactSecretString } from "../lib/redact";
-import { applyReplayRefusalClientHeaders, REASONING_LOOP_ERROR_CODE, REPLAY_REFUSAL_CLIENT_HEADERS } from "../lib/upstream-retry";
+import { applyReplayRefusalClientHeaders, REASONING_LOOP_ERROR_CODE, REPLAY_REFUSAL_CLIENT_HEADERS, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../lib/upstream-retry";
 import { truncationReasonFor } from "../responses/truncated-stop-reason";
 import { createSseBlockBuffer, sseDataPayload } from "../server/sse-payload-rewrite";
 import { reasoningDetailEntriesForItem } from "./reasoning-details";
@@ -852,6 +852,12 @@ export function responsesSseToChatCompletionsSse(
           case "response.incomplete": {
             const response = isRec(data.response) ? data.response : {};
             const details = isRec(response.incomplete_details) ? response.incomplete_details : {};
+            if (details.reason === UPSTREAM_RESET_REPLAY_REFUSED_CODE) {
+              // The proxy's restart refusal tail: a final error, the same one the failed form carries.
+              const failure = chatCompletionsFailedResponse(isRec(response.error) ? response.error : {});
+              fail(failure.message, { ...failure.details, proxyAuthored: hasProxyErrorMessage(opts.proxyErrorContext, failure.message, failure.details) });
+              break;
+            }
             const outcome = chatCompletionsIncompleteOutcome(details.reason, details.message);
             if ("finishReason" in outcome) {
               // Truthful OpenAI-compatible finish reasons: the turn ended, just early.

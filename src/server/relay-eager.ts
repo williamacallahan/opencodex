@@ -1,6 +1,8 @@
 import type { PrefixBodyReader } from "../usage/outbound-prefix";
 import type { TurnDispatchReceipt } from "../lib/provider-admission-wait";
 import { rememberProxySynthesizedTerminal } from "../lib/client-error-body";
+import { ServerShutdownError } from "../lib/abort";
+import { restartRefusalFrame } from "./restart-refusal-tail";
 import type { ResponsesTerminalStatus } from "../bridge/sse";
 /**
  * Eager bounded single-reader SSE relay (#314 mitigation, WP2).
@@ -348,6 +350,8 @@ export function relaySseEagerBounded(
     return !cancelled && !upstream.signal.aborted;
   };
 
+  // The consumer closed the body itself; a restart also aborts the caller-gone signal, so only this tells them apart.
+  let consumerGone = false;
   const producer = async () => {
     let syntheticKind: "incomplete" | "failed" | null = null;
     let syntheticReason: "upstream_error" | undefined;
@@ -570,6 +574,14 @@ export function relaySseEagerBounded(
         }
       }
     } finally {
+      // A forced restart that cut the relay before any genuine terminal, with the caller still connected: end the
+      // body with the final refusal Codex never retries, not a bare EOF it would resend (restart-refusal-tail.ts).
+      if (opts?.restartReceipt?.mayHaveSent && upstream.signal.reason instanceof ServerShutdownError
+        && !consumerGone && !(clientGoneSignal?.aborted && !(clientGoneSignal.reason instanceof ServerShutdownError)) && !hooks.sawTerminal() && !terminalBoundary.terminalSeen()
+        && !deliveryFallbackSent && syntheticKind === null) {
+        rememberProxySynthesizedTerminal(opts?.proxyErrorContext);
+        try { controllerRef?.enqueue(restartRefusalFrame(terminalEncoder, "responses")); } catch { /* client already gone */ }
+      }
       upstream.signal.removeEventListener("abort", wakeUp);
       upstream.signal.removeEventListener("abort", wakeParkedRead);
       // Release any retained rewrite-buffer bytes on every teardown path
@@ -620,6 +632,7 @@ export function relaySseEagerBounded(
       wakeUp();
     },
     cancel() {
+      consumerGone = true;
       markClientGone();
     },
   });

@@ -978,6 +978,13 @@ export function responsesSseToAnthropicSse(
           case "response.incomplete": {
             const response = isRec(data.response) ? data.response : {};
             const details = isRec(response.incomplete_details) ? response.incomplete_details : {};
+            if (details.reason === UPSTREAM_RESET_REPLAY_REFUSED_CODE) {
+              // The proxy's restart refusal tail: a final error carrying its code, never the retryable overload.
+              const error = isRec(response.error) ? response.error : {};
+              const message = typeof error.message === "string" ? error.message : "upstream request failed";
+              fail(anthropicFailedStatus(error, message), message, false, UPSTREAM_RESET_REPLAY_REFUSED_CODE, hasProxyErrorMessage(opts.proxyErrorContext, message, { type: typeof error.type === "string" ? error.type : undefined, code: UPSTREAM_RESET_REPLAY_REFUSED_CODE }), undefined, { status: anthropicFailedStatus(error, message), message, type: typeof error.type === "string" ? error.type : undefined, code: UPSTREAM_RESET_REPLAY_REFUSED_CODE });
+              break;
+            }
             const outcome = anthropicIncompleteOutcome(details.reason, details.message);
             if ("stopReason" in outcome) finish(outcome.stopReason, response.usage, false);
             else fail(529, outcome.failMessage, true, undefined, hasProxyIncomplete(opts.proxyErrorContext ?? upstream, details.reason, details.message), "stream_incomplete");

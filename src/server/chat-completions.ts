@@ -843,7 +843,7 @@ async function handleChatCompletionsWithBudget(
   if (isEventStream && response.body) {
     const failureVerdictSink: FailureVerdictSink = {};
     const encoding = EncodedPrefixBody.forStream(logCtx, !stream);
-    const chatSse = responsesSseToChatCompletionsSse(withRestartCutTail(response.body, { cutSignal: turnCut.signal, receipt: dispatchReceiptOf(logIds?.turnAdmissionLease), callerSignal: req.signal }), requestedModel, {
+    const chatSse = responsesSseToChatCompletionsSse(withRestartCutTail(response.body, { cutSignal: turnCut.signal, receipt: dispatchReceiptOf(logIds?.turnAdmissionLease), callerSignal: req.signal, wire: "converter" }), requestedModel, {
       translatorBudget, failureVerdictSink, proxyErrorContext: logCtx, encoding,
       ...(isNativePassthroughSseResponse(upstream) ? { onNamedTerminal: event => {
         namedOutcome = chatTerminalRow(event);

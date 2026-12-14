@@ -1382,7 +1382,7 @@ async function handleClaudeMessagesWithBudget(
 
   if (hasResponseMediaType(response.headers, "text/event-stream") && response.body) {
     const failureVerdictSink: MessagesFailureVerdictSink = {};
-    const anthropicSse = responsesSseToAnthropicSse(withRestartCutTail(response.body, { cutSignal: turnCut.signal, receipt: dispatchReceiptOf(logIds?.turnAdmissionLease), callerSignal: req.signal }), clientFacingModelText(clientModelLabel), {
+    const anthropicSse = responsesSseToAnthropicSse(withRestartCutTail(response.body, { cutSignal: turnCut.signal, receipt: dispatchReceiptOf(logIds?.turnAdmissionLease), callerSignal: req.signal, wire: "converter" }), clientFacingModelText(clientModelLabel), {
       translatorBudget, encoding: EncodedPrefixBody.forStream(logCtx, !stream),
       nativeReasoningSelector,
       nativeReasoningTagFor: blob => nativeReasoningTag(nativeReasoningMint.owner, blob),

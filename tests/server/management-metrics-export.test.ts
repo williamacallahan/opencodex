@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { codexRetryVerdict } from "../helpers/codex-sse-retry-rule";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -805,15 +806,12 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       expect(readUsageEntries().filter(entry => entry.requestId === row.requestId)).toHaveLength(1);
       expect(getActiveTurnCount()).toBe(before);
       expect(sends).toBe(1);
-      if (streamMode === "legacy-tee") {
-        // A delta already reached the caller, so the cut ends in the no-retry refusal rather than a retryable server_shutdown.
-        expect(wire).toContain('"code":"upstream_reset_replay_refused"');
-        expect(wire).not.toContain('"code":"server_shutdown"');
-        expect(wire).not.toContain('"code":"upstream_reset"');
-      } else {
-        expect(wire).not.toContain("response.failed");
-      }
-      expect(wire).not.toContain("response.incomplete");
+      // A delta already reached the caller in both modes, so the cut ends in the refusal Codex never retries:
+      // not a retryable server_shutdown, and not a bare EOF (which Codex resends).
+      expect(wire).toContain('"code":"upstream_reset_replay_refused"');
+      expect(wire).not.toContain('"code":"server_shutdown"');
+      expect(wire).not.toContain('"code":"upstream_reset"');
+      expect(codexRetryVerdict(wire)).toBe("final");
       const metrics = await scrapeServer(server);
       expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="responses",result="failed"}')).toBe(1);
       expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="responses",result="aborted"}')).toBe(0);
