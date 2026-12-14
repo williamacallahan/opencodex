@@ -260,6 +260,14 @@ test("every caller of the shared auth teardown gives its hook the settlement bud
   ]));
 });
 
+test("the native OAuth Messages fixture writes its provider quota snapshot before it removes its home", () => {
+  const source = readFileSync(join(import.meta.dir, "..", "claude-integration", "messages-native-oauth.test.ts"), "utf8");
+  const hook = source.slice(source.indexOf("afterEach(async () => {"));
+  // A late debounced write into a removed home fails the next case with an unlisted operator log.
+  expect(hook.indexOf("await flushAccountQuotaPersistence()")).toBeGreaterThan(-1);
+  expect(hook.indexOf("await flushAccountQuotaPersistence()")).toBeLessThan(hook.indexOf("removeTreeWithRetry(home)"));
+});
+
 test("the scoped-quota fixture does not clear quota again after its home was restored", () => {
   const source = readFileSync(join(import.meta.dir, "..", "server", "server-auth-scoped-quota.test.ts"), "utf8");
   // The settlement clears while the fixture home owns the globals; a second clear would hit the restored home.
