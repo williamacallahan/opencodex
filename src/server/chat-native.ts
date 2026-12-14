@@ -914,6 +914,7 @@ export async function runNativeChatAttempt(
       requestedModel,
       translatorBudget,
       signal: upstream.signal,
+      restartCut: restartCutOf,
       stallTimeoutSec: config.stallTimeoutSec,
       localUpstream,
       clientDeclaredEmptyToolCatalog,

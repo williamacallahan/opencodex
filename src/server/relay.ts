@@ -18,7 +18,9 @@ import {
 import { redactSecretString } from "../lib/redact";
 import { ServerShutdownError } from "../lib/abort";
 import { isTranslatorBudgetExceededError } from "../lib/translator-budget";
-import { carryReplayRefusal, isReplayRefusalResponse } from "../lib/upstream-retry";
+import { carryReplayRefusal, isReplayRefusalResponse, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../lib/upstream-retry";
+import type { TurnDispatchReceipt } from "../lib/provider-admission-wait";
+import { CLIENT_ERROR_CONTRACTS } from "../lib/client-error-body";
 import { isUsageDebugEnabled } from "../usage/debug";
 import { failureDetailFor } from "../usage/error-detail";
 import {
@@ -139,8 +141,13 @@ export function relayWithAbort(
   });
 }
 
-export function buildFailedTailPayload(err: unknown, maskCredential?: (text: string) => string): string {
+export function buildFailedTailPayload(err: unknown, maskCredential?: (text: string) => string, receipt?: TurnDispatchReceipt): string {
   const shutdown = err instanceof ServerShutdownError;
+  if (shutdown && receipt?.mayHaveSent) {
+    // Deltas may already have reached the caller and the request may have run: say so, and never invite a resend.
+    const refusal = { type: "server_error", code: UPSTREAM_RESET_REPLAY_REFUSED_CODE, message: CLIENT_ERROR_CONTRACTS.shutdown_interrupted };
+    return JSON.stringify({ type: "response.failed", response: { status: "failed", error: refusal, last_error: refusal, retryable: false } });
+  }
   const translatorOverflow = isTranslatorBudgetExceededError(err);
   const diagnostic = shutdown ? "Proxy shutdown interrupted this response" : redactSecretString((translatorOverflow
     ? "upstream translation buffer exceeded the safe limit"
@@ -159,9 +166,9 @@ export function buildFailedTailPayload(err: unknown, maskCredential?: (text: str
   });
 }
 
-function buildFailedTailPayloadOrFallback(err: unknown, maskCredential?: (text: string) => string): string {
+function buildFailedTailPayloadOrFallback(err: unknown, maskCredential?: (text: string) => string, receipt?: TurnDispatchReceipt): string {
   try {
-    return buildFailedTailPayload(err, maskCredential);
+    return buildFailedTailPayload(err, maskCredential, receipt);
   } catch {
     // Error.message and String(error) may execute hostile accessors. Preserve a
     // bounded protocol terminal even when diagnostic serialization is unsafe.
@@ -169,8 +176,8 @@ function buildFailedTailPayloadOrFallback(err: unknown, maskCredential?: (text: 
   }
 }
 
-export function failedTailFrame(encoder: TextEncoder, err: unknown, maskCredential?: (text: string) => string): Uint8Array {
-  const payload = buildFailedTailPayloadOrFallback(err, maskCredential);
+export function failedTailFrame(encoder: TextEncoder, err: unknown, maskCredential?: (text: string) => string, receipt?: TurnDispatchReceipt): Uint8Array {
+  const payload = buildFailedTailPayloadOrFallback(err, maskCredential, receipt);
   return encoder.encode(`\n\nevent: response.failed\ndata: ${payload}\n\n${DONE_SSE_FRAME_TEXT}`);
 }
 
@@ -522,7 +529,7 @@ export function relaySseWithFailedTail(
   body: ReadableStream<Uint8Array>,
   upstream: AbortController,
   onClientGone?: (reason?: unknown) => void,
-  opts?: { upstreamError?: string; terminalBoundary?: CodexSafetyBufferingFilterOptions; maskCredential?: (text: string) => string; onSyntheticServerStatus?: (status: number) => void; onDeliveredTerminal?: (status: ResponsesTerminalStatus) => void; clientRead?: PrefixBodyReader; proxyErrorContext?: object },
+  opts?: { upstreamError?: string; terminalBoundary?: CodexSafetyBufferingFilterOptions; maskCredential?: (text: string) => string; onSyntheticServerStatus?: (status: number) => void; onDeliveredTerminal?: (status: ResponsesTerminalStatus) => void; clientRead?: PrefixBodyReader; proxyErrorContext?: object; restartReceipt?: TurnDispatchReceipt },
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const encoder = new TextEncoder();
@@ -621,7 +628,7 @@ export function relaySseWithFailedTail(
             rememberProxySynthesizedTerminal(opts?.proxyErrorContext);
             controller.enqueue(refusalCode !== undefined && refusalMessage !== undefined
               ? refusalFailedTailFrame(encoder, refusalMessage, refusalCode, opts?.maskCredential)
-              : failedTailFrame(encoder, err, opts?.maskCredential));
+              : failedTailFrame(encoder, err, opts?.maskCredential, opts?.restartReceipt));
           }
           controller.close();
           opts?.onDeliveredTerminal?.(terminalBoundary.terminalStatus() ?? "failed");
@@ -1931,4 +1938,55 @@ export function sanitizePassthroughHeaders(upstream: Headers, options?: Passthro
     if (safe !== undefined) out.set(key, safe);
   });
   return out;
+}
+
+/**
+ * A Responses SSE body the lease tracks rejects when a forced restart cuts it, and every consumer that reads it
+ * (the Chat and Messages converters, the Responses route itself) would otherwise turn that rejection into a
+ * reset, a silent end, or a "could not reach the provider" transport error: all of which read as retryable.
+ * This ends the body with a `response.failed` terminal that carries the receipt's answer instead (the replay
+ * refusal once a send may have happened, the retryable shutdown error before one). Any other failure, and a
+ * caller disconnect, pass through unchanged.
+ */
+export function withRestartCutTail(body: ReadableStream<Uint8Array>, input: {
+  cutSignal: AbortSignal;
+  receipt: TurnDispatchReceipt;
+  callerSignal?: AbortSignal;
+}): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  const encoder = new TextEncoder();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) controller.close();
+        else controller.enqueue(value);
+      } catch (error) {
+        const reason = input.cutSignal.reason;
+        if (input.callerSignal?.aborted || !(reason instanceof ServerShutdownError)) { controller.error(error); return; }
+        controller.enqueue(failedTailFrame(encoder, reason, undefined, input.receipt));
+        controller.close();
+      }
+    },
+    cancel(reason) { return reader.cancel(reason); },
+  });
+}
+
+/**
+ * The Responses route's own answer to a translated stream a forced restart cut: the same tail, with the cut read
+ * from a controller the turn's lease aborts. Native passthrough bodies already end in their relay's tail.
+ */
+export function responseWithRestartCutTail(
+  response: Response,
+  lease: { linkCancellation?: (ac: AbortController) => () => void; dispatchReceipt?: TurnDispatchReceipt } | undefined,
+  callerSignal: AbortSignal,
+): Response {
+  if (!response.ok || !response.body || !lease?.linkCancellation || !lease.dispatchReceipt) return response;
+  if (!(response.headers.get("content-type")?.toLowerCase().includes("text/event-stream"))) return response;
+  if (isNativePassthroughSseResponse(response)) return response;
+  const cut = new AbortController();
+  lease.linkCancellation(cut);
+  return new Response(withRestartCutTail(response.body, { cutSignal: cut.signal, receipt: lease.dispatchReceipt, callerSignal }), {
+    status: response.status, statusText: response.statusText, headers: response.headers,
+  });
 }

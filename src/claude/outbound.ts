@@ -21,7 +21,7 @@ import { ADVISOR_SERVER_TOOL_NAME, isAdvisorCallInput, isAdvisorResultContent } 
 import { createHash } from "node:crypto";
 import { httpStatusFromTerminalError, isThroughputLimitText, UNDECLARED_TOOL_CALL_ERROR_CODE } from "../lib/errors";
 export { isThroughputLimitText } from "../lib/errors";
-import { isTransientUpstreamStatus, REASONING_LOOP_ERROR_CODE } from "../lib/upstream-retry";
+import { isTransientUpstreamStatus, REASONING_LOOP_ERROR_CODE, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../lib/upstream-retry";
 import {
   isTranslatorBudgetExceededError,
   TRANSLATOR_MAX_TURN_BYTES,
@@ -997,7 +997,8 @@ export function responsesSseToAnthropicSse(
             // overloaded_error by design.
             // The undeclared-tool refusal is deterministic and proxy-owned, not an upstream
             // condition: keep its api_error type and code instead of a retryable overload.
-            const deterministic = code === UNDECLARED_TOOL_CALL_ERROR_CODE || code === REASONING_LOOP_ERROR_CODE;
+            // A restart that cut a turn after it may have run is final too: never the retryable overload below.
+            const deterministic = code === UNDECLARED_TOOL_CALL_ERROR_CODE || code === REASONING_LOOP_ERROR_CODE || code === UPSTREAM_RESET_REPLAY_REFUSED_CODE;
             fail(
               status,
               message,
