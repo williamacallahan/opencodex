@@ -1392,7 +1392,7 @@ export const en = {
   "logs.detail.cause.emptyOutput": "No usable output",
   "logs.detail.cause.clientCancelled": "Cancelled by the client",
   "logs.detail.cause.localRefusal": "Refused by this proxy",
-  "logs.detail.cause.serverRestart": "Cut by a proxy restart",
+  "logs.detail.cause.serverRestart": "Interrupted by a proxy restart",
   "logs.detail.stage.preHeader": "no response head",
   "logs.detail.stage.headersOnly": "headers only",
   "logs.detail.stage.protocolPrelude": "protocol prelude",
