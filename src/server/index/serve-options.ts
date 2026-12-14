@@ -1,6 +1,6 @@
 import { messagesUnknownEndpointMessage } from "../../lib/messages-error-body";
 import { isHubPublicBlockedManagementPath, isHubPublicDataOnly, isUnmatchedDataPlaneNamespace, rawUrlTraversalError, safeCompatiblePathname } from "./public-ingress-guard";
-import type { Server, ServerWebSocket } from "bun";
+import type { Server } from "bun";
 import { modelAliasIdPromoter } from "./model-alias-id";
 import type { StartServerDeps } from "./startup-warnings";
 import { isLinkManagementPath } from "../../link/management-routes";
@@ -12,16 +12,8 @@ import {
 } from "./bounded-request";
 import {
   LIVE_SIDEBAND_UPSTREAM_OPEN_TIMEOUT_MS,
-  MAX_WS_FRAME_BYTES,
-  WEBSOCKET_IDLE_TIMEOUT_SECONDS,
-  attachLiveSidebandUpstream,
-  closeLiveSideband,
   closeLiveSidebandBeforeUpgrade,
-  enqueueLiveSidebandPendingFrame,
-  exceedsLiveSidebandFrameByteLimit,
   openLiveSidebandUpstream,
-  sendUpstreamFrame,
-  webSocketFrameBytes,
 } from "./live-sideband";
 import {
   withRequestLogId,
@@ -34,7 +26,6 @@ import { markActivity } from "../../lib/sidecar-tracker";
 import { knownModelIdsForProvider, previewRouteModel, routeConcreteModel } from "../../router";
 import { claudeCodeAlias, claudeCodeNativeAlias } from "../../claude/alias";
 import {
-  buildWarmupCompletionFrames,
   buildWsErrorFrame,
   selectForwardHeaders,
   sendJsonFrame,
