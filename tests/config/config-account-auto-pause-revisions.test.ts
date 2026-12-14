@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,7 +14,12 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const previousHome = process.env.OPENCODEX_HOME;
 let home: string;
-beforeEach(() => { home = mkdtempSync(join(tmpdir(), "ocx-policy-config-")); process.env.OPENCODEX_HOME = home; });
+// Every save commits a SQLite lock transaction and an atomic file write, each with several fsyncs: about 75 ms per
+// save on a loaded disk (38 ms per fsync measured on the shared build host), so the 100 saves of the 50-cycle case
+// outgrow its 5 s budget on storage latency alone. These cases pin revision bookkeeping, not durability, so their
+// home is RAM-backed where the platform offers one.
+const homeRoot = process.platform === "linux" && existsSync("/dev/shm") ? "/dev/shm" : tmpdir();
+beforeEach(() => { home = mkdtempSync(join(homeRoot, "ocx-policy-config-")); process.env.OPENCODEX_HOME = home; });
 afterEach(() => {
   if (previousHome === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = previousHome;
   removeTreeWithRetry(home);
