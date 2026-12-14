@@ -48,3 +48,5 @@ resend verdict is `refused-futile`. The refusal is never retried, never rotates 
 account, never reaches the account auto-pause roster, and never impersonates the Muse Code
 client. `tests/providers/meta-muse-plan-refusal.test.ts` covers the bounded match, the
 classification, the diagnostic code, the client sentence and the registry/docs wording.
+Native Muse Code CLI traffic through `/muse/*` and origin-root `/muse-code/*` is governed by
+the [Meta Muse Code CLI Pass-through contract](../transports/muse-passthrough.md).

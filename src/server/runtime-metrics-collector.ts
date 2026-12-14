@@ -3,7 +3,7 @@ import { isAccountNeedsReauth } from "../codex/account-runtime-state";
 import { listCodexAccountIds } from "../codex/account-store";
 import { isCodexAccountInCooldown } from "../codex/routing/health-store";
 import { appOwnedBytesSnapshot } from "../lib/app-owned-memory";
-import { VIBE_PROVIDER_ID } from "../lib/native-harness";
+import { MUSE_PROVIDER_ID, VIBE_PROVIDER_ID } from "../lib/native-harness";
 import {
   POOL_METRIC_NAMES,
   snapshotRuntimeTelemetryCounters,
@@ -21,6 +21,7 @@ import { spillCounters } from "../responses/state/spill-failure";
 import type { OcxConfig } from "../types";
 import { usageLedgerUnderPressure } from "../usage/ledger-admission";
 import { remainingAgyHoldSeconds } from "./agy-passthrough-accounts";
+import { isMuseAccountInCooldown } from "./muse-passthrough-keys";
 import { inboundBodyBudget } from "./inbound-body-budget";
 import {
   getActiveTurnCount,
@@ -97,6 +98,15 @@ function collectPoolAccounts(config: OcxConfig, now: number): PoolCounts {
       const keyId = apiKeyPoolEntryId(vibeProvider.apiKey);
       if (isKeyInCooldown(VIBE_PROVIDER_ID, keyId, now)) counts.vibe.cooling += 1;
       else counts.vibe.healthy += 1;
+    }
+  } catch { /* passive metrics snapshot never throws */ }
+
+  try {
+    for (const account of listAccounts(MUSE_PROVIDER_ID)) {
+      if (account.paused === true) counts.muse.paused += 1;
+      else if (accountNeedsReauthForStatus(MUSE_PROVIDER_ID, account, now)) counts.muse.reauth_required += 1;
+      else if (isMuseAccountInCooldown(account.id, now, account.credential.access?.trim())) counts.muse.cooling += 1;
+      else counts.muse.healthy += 1;
     }
   } catch { /* passive metrics snapshot never throws */ }
 

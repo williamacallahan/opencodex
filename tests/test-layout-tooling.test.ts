@@ -358,6 +358,8 @@ describe("membership oracle", () => {
       // Both start the hub or its management handler (`startServer`, `handleManagementAPI`), so they
       // live in server/; the providers- and codex-integration- seeds name the subject, not the domain.
       "muse-code-models.test.ts",
+      "muse-passthrough.test.ts",
+      "muse-passthrough-resilience.test.ts",
       "selected-models-hub-named.test.ts",
     ]);
     const mismatches: string[] = [];

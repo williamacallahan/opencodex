@@ -5,6 +5,7 @@ const RESERVED_DATA_AND_CONTROL_NAMESPACES = [
   "/v1",
   "/hybrid",
   "/strict",
+  "/muse",
   "/muse-code",
   "/agy",
   "/devin",

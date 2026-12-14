@@ -85,7 +85,7 @@ test("a Mistral queue commits only at its handoff: the queued turn stays unsent 
     return new Response("{}", { headers: { "content-type": "application/json" } });
   }) as unknown as typeof fetch;
   const resolved = resolveMistralTransport({
-    adapter: "openai-chat", baseUrl: "https://api.mistral.ai/v1", authMode: "key", apiKey: "fixture-mistral-boundary", fetch: base, retryOn429: { attempts: 0, intervalMs: 1, maxIntervalMs: 5_000 },
+    adapter: "openai-chat", baseUrl: "https://api.mistral.ai/v1", authMode: "key", apiKey: "mistral-boundary", fetch: base, retryOn429: { attempts: 0, intervalMs: 1, maxIntervalMs: 5_000 },
   } as OcxProviderConfig & { fetch: typeof fetch });
   const send = (lease: ReturnType<typeof tryAdmitTurn>) => {
     // The turn's upstream controller is what a real dispatch hands the executor as its signal.
@@ -93,7 +93,7 @@ test("a Mistral queue commits only at its handoff: the queued turn stays unsent 
     linkTurnCancellation(upstream, lease!);
     return providerFetch(resolved as OcxProviderConfig, undefined, { dispatchReceipt: lease!.dispatchReceipt })(
       "https://api.mistral.ai/v1/chat/completions",
-      { method: "POST", signal: upstream.signal, headers: { authorization: "Bearer fixture-mistral-boundary" }, body: JSON.stringify({ model: "mistral-boundary", messages: [] }) },
+      { method: "POST", signal: upstream.signal, headers: { authorization: "Bearer mistral-boundary" }, body: JSON.stringify({ model: "mistral-boundary", messages: [] }) },
     );
   };
   const priming = tryAdmitTurn()!, sent = tryAdmitTurn()!, queued = tryAdmitTurn()!;

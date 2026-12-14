@@ -74,6 +74,7 @@ The wire surfaces a client actually talks to.
 | [`transports/strict-messages.md`](transports/strict-messages.md) | Opt-in byte-preserving managed Messages transport, final dispatch integrity, and account lifecycle boundaries. |
 | [`transports/agy-passthrough.md`](transports/agy-passthrough.md) | The /agy byte-preserving Cloud Code lane, its pooled account choice, and the nativeHarnessOnly subscription-account boundary. |
 | [`transports/vibe-passthrough.md`](transports/vibe-passthrough.md) | The /vibe byte-preserving Mistral Vibe CLI lane, pooled CHAT-plan key rotation with affinity/cooldowns/monthly 402 parks, and nativeHarnessOnly enforcement. |
+| [`transports/muse-passthrough.md`](transports/muse-passthrough.md) | The /muse and origin-root /muse-code byte-preserving Meta Muse CLI lane, pooled meta-muse OAuth account selection/failover, passive quota capture, and nativeHarnessOnly reservation. |
 | [`transports/devin-passthrough.md`](transports/devin-passthrough.md) | The /devin Connect-RPC lane for the native Devin CLI: header-only data-plane key admission, the allowed RPC set, and the pooled-account credential swap. |
 | [`providers/codex-installation-identity.md`](providers/codex-installation-identity.md) | Per-account Pool wire installation identity, private secret, existence gates and fail-closed delivery. |
 | [`providers/codex-request-owned-affinity.md`](providers/codex-request-owned-affinity.md) | Opt-in conversation affinity for a caller's own ChatGPT bearer in Pool mode, honest selection-time affinity labels, and the persistence exclusion contract. |
@@ -381,7 +382,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/lib/messages-error-body.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/lib/messages-sse-error-presentation.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/lib/model-identity.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
-| `src/lib/native-harness.ts` | [`transports/agy-passthrough.md`](transports/agy-passthrough.md)<br>[`transports/vibe-passthrough.md`](transports/vibe-passthrough.md) |
+| `src/lib/native-harness.ts` | [`transports/agy-passthrough.md`](transports/agy-passthrough.md)<br>[`transports/vibe-passthrough.md`](transports/vibe-passthrough.md)<br>[`transports/muse-passthrough.md`](transports/muse-passthrough.md) |
 | `src/lib/response-service-tier.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/lib/tool-argument-integers.ts` | [`providers-and-adapters.md`](providers-and-adapters.md) |
 | `src/lib/turn-string-sizes.ts` | [`transports/byte-accounting.md`](transports/byte-accounting.md) |
@@ -499,10 +500,13 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/server/messages-response-headers.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/server/messages-shared.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/server/messages-sse-error-filter.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
+| `src/server/muse-passthrough-keys.ts` | [`transports/muse-passthrough.md`](transports/muse-passthrough.md) |
+| `src/server/muse-passthrough.ts` | [`transports/muse-passthrough.md`](transports/muse-passthrough.md) |
 | `src/server/native-final-log.ts` | [`data-planes/ollama-inbound.md`](data-planes/ollama-inbound.md) |
 | `src/server/ollama-inbound.ts` | [`data-planes/ollama-inbound.md`](data-planes/ollama-inbound.md) |
 | `src/server/ollama-native-paths.ts` | [`data-planes/ollama-inbound.md`](data-planes/ollama-inbound.md) |
 | `src/server/ollama-route-policy.ts` | [`data-planes/ollama-inbound.md`](data-planes/ollama-inbound.md) |
+| `src/server/passthrough-dispatch.ts` | [`transports/muse-passthrough.md`](transports/muse-passthrough.md) |
 | `src/server/request-log-attempt-usage.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |
 | `src/server/request-log-failure-detail.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/server/request-log.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |

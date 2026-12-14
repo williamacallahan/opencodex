@@ -315,7 +315,7 @@ test("prefix history follows Mistral physical dispatch order when one model wait
       return new Response("ok");
     }, { preconnect: fetch.preconnect }) }, pacer);
   const url = "https://api.mistral.ai/v1/chat/completions", transcript = crypto.randomUUID();
-  const request = (model: string, messages: string[]): RequestInit => ({ method: "POST", headers: { authorization: "Bearer synthetic-prefix-fixture" }, body: JSON.stringify({ model, messages }) });
+  const request = (model: string, messages: string[]): RequestInit => ({ method: "POST", headers: { authorization: "Bearer prefix-fixture" }, body: JSON.stringify({ model, messages }) });
   await row.fetch!(url, request("held", []));
   const send = async (model: string, messages: string[]) => {
     const attempt = beginRequestAttempt(1, provider, model, "openai-chat");
