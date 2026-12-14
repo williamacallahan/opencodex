@@ -9,6 +9,7 @@ import { metricsExportEnabled } from "../../src/config/feature-flags";
 import { getDefaultConfig } from "../../src/config/proxy-env";
 import * as audioUpstream from "../../src/server/audio-upstream";
 import * as requestLog from "../../src/server/request-log";
+import * as comboPreflight from "../../src/server/responses/combo-stream-preflight";
 import { abortAndReleaseAllTurns, getActiveTurnCount, MAX_ACTIVE_SESSION_LANES, tryAdmitTurn } from "../../src/server/lifecycle";
 import { setRelayPlatformForTests } from "../../src/server/responses/passthrough-delivery";
 import { handleManagementAPI } from "../../src/server/management-api";
@@ -1066,7 +1067,7 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
   // then the abort check drops the chunk before it reaches the caller, who must still end on a terminal Codex will not
   // retry, not a bare EOF (which it resends). `route` is where the cut lands: straight through the eager relay, after a
   // combo committed the child (a delta came first), or while the combo preflight still reads the first chunk.
-  type TerminalCutRoute = "direct" | "combo-committed" | "combo-preflight" | "combo-snapshot" | "combo-json";
+  type TerminalCutRoute = "direct" | "combo-committed" | "combo-preflight" | "combo-snapshot" | "combo-json" | "combo-adapter-eof";
   /** A non-terminal event whose nested status says "completed": not a provider terminal. */
   const SNAPSHOT_FRAME = `data: ${JSON.stringify({ type: "response.created", response: { id: "resp_snapshot", status: "completed" } })}\n\n`;
   async function runTerminalCutRace(outcome: "completed" | "quota", route: TerminalCutRoute): Promise<void> {
@@ -1087,6 +1088,12 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       return new Response(new ReadableStream<Uint8Array>({ start(controller) {
         // Negative control: only a snapshot whose nested status says "completed", and no terminal ever follows.
         if (route === "combo-snapshot") { controller.enqueue(new TextEncoder().encode(SNAPSHOT_FRAME)); return; }
+        // Negative control: only response.created, then a clean close; the tee relay writes the adapter_eof tail itself.
+        if (route === "combo-adapter-eof") {
+          controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: "response.created", response: { id: "resp_eof", status: "in_progress" } })}\n\n`));
+          controller.close();
+          return;
+        }
         if (route !== "combo-committed") { controller.enqueue(terminalFrame()); return; }
         // A delta first, so the combo commits the child; the terminal follows once the caller is streaming.
         controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "x" })}\n\n`));
@@ -1094,7 +1101,7 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       } }), { headers: { "content-type": "text/event-stream" } });
     } });
     const config = runtimeConfig("openai-responses");
-    config.streamMode = "eager-relay";
+    config.streamMode = route === "combo-adapter-eof" ? "legacy-tee" : "eager-relay";
     if (route !== "direct") config.combos = { race: { strategy: "failover", targets: [{ provider: "fixture", model: "metrics-model" }] } };
     config.providers.fixture = { adapter: "openai-responses", baseUrl: new URL("/v1", upstream.url).href,
       apiKey: "sk-metrics-fixture", allowPrivateNetwork: true, liveModels: false,
@@ -1114,6 +1121,13 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
         upstreamObserved = true;
         abortAndReleaseAllTurns();
       }
+    });
+    // The cut latches on the real preflight handing back its failed result, before the combo handles it.
+    const preflight = comboPreflight.preflightComboStreamResponse;
+    const preflightSpy = route !== "combo-adapter-eof" ? undefined : spyOn(comboPreflight, "preflightComboStreamResponse").mockImplementation(async (...args) => {
+      const result = await preflight(...args);
+      if (result.kind === "failed" && result.providerTerminal === false && !upstreamObserved) { upstreamObserved = true; abortAndReleaseAllTurns(); }
+      return result;
     });
     // The JSON inspector's boundary: the cut lands right after the whole body was parsed and recorded.
     const inspectJson = requestLog.inspectResponseLogJson;
@@ -1142,9 +1156,11 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
         expect(row.attempts![0]!.usage).toMatchObject({ inputTokens: 3, outputTokens: 2 });
         return;
       }
-      if (route === "combo-snapshot") {
-        // No provider terminal was ever parsed, so the attempt is the cut's 499 whatever the snapshot's nested status said.
+      if (route === "combo-snapshot" || route === "combo-adapter-eof") {
+        // No provider terminal was ever validated (a snapshot, or the proxy's own adapter_eof tail), so the attempt is the cut's 499 whatever the snapshot's nested status said.
         expect(response.status).toBe(429);
+        expect(response.headers.get("x-should-retry")).toBe("false");
+        expect(sends).toBe(1);
         expect(rows).toHaveLength(1);
         expect(row.status).toBe(503);
         expect(row.errorCode).toBe("server_shutdown");
@@ -1177,7 +1193,7 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       expect(sends).toBe(1);
       expect(getActiveTurnCount()).toBe(0);
     } finally {
-      inspection.mockRestore(); jsonInspection?.mockRestore();
+      inspection.mockRestore(); jsonInspection?.mockRestore(); preflightSpy?.mockRestore();
       finalized.dispose(); disposeRows();
       if (server) await stopMetricsServer(server);
       await upstream.stop(true);
@@ -1187,6 +1203,7 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
   test.each(["completed", "quota"] as const)("eager HTTP keeps the %s terminal for accounting and answers the caller with the no-retry refusal when a cut wins the race", outcome => runTerminalCutRace(outcome, "direct"));
   test.each(["completed", "quota"] as const)("after combo selection, the request ends in the restart while the attempt keeps the %s terminal when a cut wins the race", outcome => runTerminalCutRace(outcome, "combo-committed"));
   test("a cut after a whole-body JSON response was parsed keeps the provider's 200 and usage on the attempt", () => runTerminalCutRace("completed", "combo-json"));
+  test("a cut right after preflight failed on the tee relay's own adapter_eof tail logs the attempt as 499", () => runTerminalCutRace("completed", "combo-adapter-eof"));
   test("a cut during combo preflight after a non-terminal snapshot saying completed logs the attempt as 499", () => runTerminalCutRace("completed", "combo-snapshot"));
   test.each(["completed", "quota"] as const)("a cut during combo preflight with the %s terminal in the first chunk ends the request in the restart and keeps the terminal on the attempt", outcome => runTerminalCutRace(outcome, "combo-preflight"));
 

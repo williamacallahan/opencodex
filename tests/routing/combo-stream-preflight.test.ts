@@ -6,7 +6,7 @@ import {
   deferProtocolSafeResetRecovery,
   preflightComboStreamResponse,
 } from "../../src/server/responses/combo-stream-preflight";
-import { rememberProxySynthesizedTerminal } from "../../src/lib/client-error-body";
+import { hasProviderTerminalObserved, rememberProxySynthesizedTerminal } from "../../src/lib/client-error-body";
 import { stageCommitment, type RequestFailureStage } from "../../src/lib/request-failure-model";
 import type { RequestLogContext } from "../../src/server/request-log";
 import type { ConsumedComboFailure } from "../../src/server/responses/core-options";
@@ -491,17 +491,24 @@ describe("combo stream preflight", () => {
   // is a failure preflight settled without proof of what the provider did.
   test("a failed preflight is flagged as a provider terminal only on validated evidence", async () => {
     const created = { type: "response.created", response: { id: "r1", status: "in_progress" } };
-    const bare = await preflightComboStreamResponse(sse(created, { type: "error", error: { type: "server_error", message: "busy" } }), { model: "m1", provider: "a" });
+    // The context the inspector writes to must stay unmarked too, not only the returned flag.
+    const bareCtx: RequestLogContext = { model: "m1", provider: "a" };
+    const bare = await preflightComboStreamResponse(sse(created, { type: "error", error: { type: "server_error", message: "busy" } }), bareCtx);
     expect(bare.kind).toBe("failed");
     expect(bare.kind === "failed" && bare.providerTerminal).toBe(false);
-    const provider = await preflightComboStreamResponse(sse(created, { type: "response.failed", response: { id: "r1", status: "failed", error: { code: "server_error", message: "boom" } } }), { model: "m1", provider: "a" });
+    expect(hasProviderTerminalObserved(bareCtx)).toBe(false);
+    const providerCtx: RequestLogContext = { model: "m1", provider: "a" };
+    const provider = await preflightComboStreamResponse(sse(created, { type: "response.failed", response: { id: "r1", status: "failed", error: { code: "server_error", message: "boom" } } }), providerCtx);
     expect(provider.kind).toBe("failed");
     expect(provider.kind === "failed" && provider.providerTerminal).toBe(true);
-    const logCtx: RequestLogContext = { model: "m1", provider: "a" };
-    rememberProxySynthesizedTerminal(logCtx);
-    const proxyWritten = await preflightComboStreamResponse(sse(created, { type: "response.incomplete", response: { id: "r1", status: "incomplete", incomplete_details: { reason: "adapter_eof" } } }), logCtx);
+    expect(hasProviderTerminalObserved(providerCtx)).toBe(true);
+    // The proxy wrote this tail: the relay marked the context as it enqueued it, before preflight reads it.
+    const proxyCtx: RequestLogContext = { model: "m1", provider: "a" };
+    rememberProxySynthesizedTerminal(proxyCtx);
+    const proxyWritten = await preflightComboStreamResponse(sse(created, { type: "response.incomplete", response: { id: "r1", status: "incomplete", incomplete_details: { reason: "adapter_eof" } } }), proxyCtx);
     expect(proxyWritten.kind).toBe("failed");
     expect(proxyWritten.kind === "failed" && proxyWritten.providerTerminal).toBe(false);
+    expect(hasProviderTerminalObserved(proxyCtx)).toBe(false);
   });
 
   test("does not retry explicit zero-output client errors", async () => {
