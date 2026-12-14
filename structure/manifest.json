@@ -622,6 +622,13 @@
       "documents": ["src/server/vibe-passthrough.ts", "src/server/vibe-passthrough-keys.ts", "src/lib/native-harness.ts"]
     },
     {
+      "path": "transports/muse-passthrough.md",
+      "tier": 3,
+      "title": "Meta Muse Code CLI Pass-through",
+      "scope": "The /muse and origin-root /muse-code byte-preserving Meta Muse CLI lane, pooled meta-muse OAuth account selection/failover, passive quota capture, and nativeHarnessOnly reservation.",
+      "documents": ["src/server/muse-passthrough.ts", "src/server/muse-passthrough-keys.ts", "src/server/passthrough-dispatch.ts", "src/lib/native-harness.ts"]
+    },
+    {
       "path": "transports/devin-passthrough.md",
       "tier": 3,
       "title": "Devin CLI Pass-through",

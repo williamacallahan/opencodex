@@ -119,11 +119,13 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
     recordStorageWrite("config", 5, false);
     recordStorageWrite("spend_journal", 2, true);
     recordUpstreamFailure("google-antigravity", 502, "upstream-fault");
+    recordUpstreamFailure("meta-muse", 503, "upstream-fault");
     recordUpstreamFailure("private-canary-provider", 429, "rate-limit");
 
     const metrics = createRequestMetricsOwner(123, createRuntimeMetricsCollector(() => getDefaultConfig()));
     metrics.recordFinalRequest({ protocol: "agy_rpc", status: 200, durationMs: 45_000, firstOutputMs: 12_000 });
     metrics.recordFinalRequest({ protocol: "vibe", status: 503, durationMs: 500, failureCause: "local-refusal" });
+    metrics.recordFinalRequest({ protocol: "muse", status: 200, durationMs: 3_000, firstOutputMs: 1_000 });
     metrics.recordFinalRequest({ protocol: "devin", status: 200, durationMs: 120_000, firstOutputMs: 5_000 });
 
     const output = metrics.snapshot();
@@ -152,10 +154,12 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
     }
 
     expect(sampleValue(output, 'opencodex_upstream_failures_total{provider="antigravity",status_class="5xx",cause="upstream-fault"}')).toBe(1);
+    expect(sampleValue(output, 'opencodex_upstream_failures_total{provider="meta-muse",status_class="5xx",cause="upstream-fault"}')).toBe(1);
     expect(sampleValue(output, 'opencodex_upstream_failures_total{provider="other",status_class="429",cause="rate-limit"}')).toBe(1);
     expect(sampleValue(output, "opencodex_event_loop_stalls_total")).toBe(1);
     expect(sampleValue(output, 'opencodex_storage_write_failures_total{store="spend_journal"}')).toBe(1);
     expect(sampleValue(output, 'opencodex_request_duration_seconds_bucket{protocol="devin",result="completed",le="1800"}')).toBe(1);
+    expect(sampleValue(output, 'opencodex_request_duration_seconds_bucket{protocol="muse",result="completed",le="1800"}')).toBe(1);
     expect(sampleValue(output, 'opencodex_ttft_seconds_bucket{protocol="agy_rpc",result="completed",le="600"}')).toBe(1);
     expect(sampleValue(output, 'opencodex_request_failures_total{protocol="vibe",cause="local-refusal"}')).toBe(1);
   });
@@ -438,6 +442,8 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
     expect(normalizeUpstreamFailureProvider("kimi")).toBe("kimi");
     expect(normalizeUpstreamFailureProvider("mistral")).toBe("mistral");
     expect(normalizeUpstreamFailureProvider("mistral-vibe")).toBe("mistral-vibe");
+    expect(normalizeUpstreamFailureProvider("meta-muse")).toBe("meta-muse");
+    expect(normalizeUpstreamFailureProvider("muse")).toBe("meta-muse");
 
     expect(classifyAtomicWriteStore("/var/lib/ocx/codex-accounts.json")).toBe("auth");
     expect(classifyAtomicWriteStore("/var/lib/ocx/thought-signature-replay.json")).toBe("response_spill");

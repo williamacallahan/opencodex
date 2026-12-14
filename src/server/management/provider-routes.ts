@@ -31,7 +31,7 @@ import { replaceProviderAccountSet } from "../../oauth/store";
 import { captureModelsOAuthTarget, mayResolveModelsOAuth, modelsOAuthTargetMatches } from "../../oauth/model-discovery-auth";
 import { providerAllowsPrivateNetwork, providerDestinationResolvedError } from "../../lib/destination-policy";
 import { providerProxyForDisplay } from "../../lib/provider-egress";
-import { nativeHarnessFor, nativeHarnessOnly, VIBE_PROVIDER_ID } from "../../lib/native-harness";
+import { nativeHarnessFor, nativeHarnessOnly, nativeHarnessVendorForName } from "../../lib/native-harness";
 import { reconcileLiveStateStores } from "../../lib/state-store-registrations";
 import { ProviderOutboundPolicyError, providerOutboundGet, providerOutboundPost, providerRedirectError } from "../../lib/provider-outbound";
 import { fetchCursorUsableModels } from "../../adapters/cursor/live-models";
@@ -1665,8 +1665,8 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       return jsonResponse({ applicable: false, reason: "static_catalog", latencyMs: 0 });
     }
     const antigravity = effectiveGoogleMode(name, prov) === "cloud-code-assist";
-    if ((antigravity || name === VIBE_PROVIDER_ID) && nativeHarnessOnly()) {
-      // Cloud Code and Mistral Vibe discovery/tests would present native harness identities.
+    if ((antigravity || nativeHarnessVendorForName(name) !== undefined) && nativeHarnessOnly()) {
+      // Cloud Code, Mistral Vibe, and Meta Muse discovery/tests would present native harness identities.
       return jsonResponse({ applicable: false, reason: "native_harness_only", latencyMs: 0 });
     }
     const { buildModelsRequest, getModelsOAuthAccessSnapshot, resolveModelsAuthToken } = await import("../../oauth");

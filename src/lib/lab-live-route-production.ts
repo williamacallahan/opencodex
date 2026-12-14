@@ -15,7 +15,7 @@ import {
   UnsupportedOAuthProviderError,
 } from "../oauth";
 import type { OcxConfig } from "../types";
-import { nativeHarnessOnly, VIBE_PROVIDER_ID } from "./native-harness";
+import { nativeHarnessOnly, nativeHarnessVendorForName } from "./native-harness";
 import { configuredAnthropicInstance, isAnthropicOAuthInstance } from "../providers/anthropic-instance";
 import { createCredentialLease } from "../lab/live/credential-lease";
 import {
@@ -55,7 +55,7 @@ export async function buildLabProviderAuthHeaders(
   // Subscription accounts serve only their vendor's own harness; a Lab probe would be hub-built.
   if (nativeHarnessOnly() && (
     routeContext.providerId === "google-antigravity"
-    || routeContext.providerId === VIBE_PROVIDER_ID
+    || nativeHarnessVendorForName(routeContext.providerId) !== undefined
     || provider.adapter === "anthropic"
   )) {
     throw new TransportError("auth_blocked", "native harness only: subscription accounts are not probed");

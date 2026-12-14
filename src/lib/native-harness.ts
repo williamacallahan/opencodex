@@ -41,8 +41,9 @@ export function nativeHarnessOnly(): boolean {
 }
 
 export const VIBE_PROVIDER_ID = "mistral-vibe";
+export const MUSE_PROVIDER_ID = "meta-muse";
 
-export type NativeHarnessVendor = "antigravity" | "anthropic" | "mistral-vibe";
+export type NativeHarnessVendor = "antigravity" | "anthropic" | "mistral-vibe" | "meta-muse";
 
 export class NativeHarnessRefusal extends Error {
   constructor(readonly vendor: NativeHarnessVendor) {
@@ -50,7 +51,9 @@ export class NativeHarnessRefusal extends Error {
       ? "Antigravity accounts serve only the agy harness through /agy (nativeHarnessOnly is on)"
       : vendor === "mistral-vibe"
         ? "Mistral Vibe accounts serve only the native Vibe harness through /vibe (nativeHarnessOnly is on)"
-        : "Anthropic subscription accounts serve only Claude Code through the strict Messages lane (nativeHarnessOnly is on)");
+        : vendor === "meta-muse"
+          ? "Meta Muse accounts serve only the native Muse Code harness through /muse (nativeHarnessOnly is on)"
+          : "Anthropic subscription accounts serve only Claude Code through the strict Messages lane (nativeHarnessOnly is on)");
     this.name = "NativeHarnessRefusal";
     // The sentence is the proxy's own, so every client protocol may show it verbatim.
     markProxyError(this);
@@ -58,7 +61,7 @@ export class NativeHarnessRefusal extends Error {
 }
 
 /** The only client a provider's subscription accounts serve while the switch is on. */
-export type NativeHarness = "agy" | "claude-code" | "vibe";
+export type NativeHarness = "agy" | "claude-code" | "vibe" | "muse";
 
 /**
  * Which client a provider is reserved to, or undefined when it is not (switch off, or not a
@@ -72,9 +75,17 @@ export function nativeHarnessFor(
 ): NativeHarness | undefined {
   if (!nativeHarnessOnly()) return undefined;
   if (providerName === VIBE_PROVIDER_ID) return "vibe";
+  if (providerName === MUSE_PROVIDER_ID) return "muse";
   if (provider.authMode !== "oauth") return undefined;
   if (googleMode === "cloud-code-assist") return "agy";
   return provider.adapter === "anthropic" ? "claude-code" : undefined;
+}
+
+/** Map a reserved provider id to its native-harness vendor, or undefined for other providers. */
+export function nativeHarnessVendorForName(providerName: string | undefined): NativeHarnessVendor | undefined {
+  if (providerName === VIBE_PROVIDER_ID) return "mistral-vibe";
+  if (providerName === MUSE_PROVIDER_ID) return "meta-muse";
+  return undefined;
 }
 
 /** Refuse a hub-built send that would present `vendor`'s harness identity on a subscription account. */

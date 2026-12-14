@@ -213,7 +213,7 @@ import type { WorkflowRefusalLog } from "../workflow-refusal";
 import type { AdmittedHttpTurnOptions } from "../admitted-http-turn";
 import { isOllamaNativePath } from "../ollama-native-paths";
 import { ollamaError } from "../ollama-inbound";
-import { dispatchOllamaRoute } from "./ollama-routes";
+import { dispatchOllamaRoute } from "./ollama-routes"; import { dispatchPublicPassthrough, dispatchPublicPassthroughOptions } from "../passthrough-dispatch";
 
 import { readyProtocolMetadata } from "../../remote/protocol";
 import { homeInstanceId, stampServedBy } from "../../remote/served-by";
@@ -414,7 +414,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       }
       const url = requestUrl;
       const admissionOptions = { linkIngress: policy.linkIngress?.allowedKeyIds };
-      markActivity(`${req.method} ${url.pathname.replace(/^\/(agy|devin)\/.*/, "/$1/<redacted>")}`);
+      markActivity(`${req.method} ${url.pathname.replace(/^\/(agy|devin|vibe|muse)\/.*/, "/$1/<redacted>")}`);
 
       // Readiness is exact-GET on the literal /readyz path. Compare the DECODED
       // pathname so an encoded variant like /readyz%2F (which decodes to
@@ -473,7 +473,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         // path) must answer the deterministic JSON 404, never the generic 204
         // preflight response that the SPA fallback would otherwise allow.
         if (readyzPath !== undefined) return withCors(formatErrorResponse(404, "not_found", messagesUnknownEndpointMessage(req)), req, policy);
-        if (ingress === "public" && url.pathname.startsWith("/vibe/")) return (await import("../vibe-passthrough")).handleVibePassthrough(req, { config, policy, draining: isDraining(), server: requestServer, ...(requestMetrics ? { requestMetrics } : {}) });
+        const passthroughOptions = await dispatchPublicPassthroughOptions(req, { ingress, config, policy, draining: isDraining(), server: requestServer, ...(requestMetrics ? { requestMetrics } : {}) }); if (passthroughOptions) return passthroughOptions;
         // The exact Ollama-compatible paths are data-plane routes and take data-plane CORS.
         const managementPreflight = url.pathname.startsWith("/api/") && !isOllamaNativePath(url.pathname);
         const allowed = managementPreflight
@@ -848,7 +848,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         );
       }
 
-      if (ingress === "public" && (url.pathname.startsWith("/agy/") || url.pathname.startsWith("/devin/") || url.pathname.startsWith("/vibe/"))) return url.pathname.startsWith("/agy/") ? (await import("../agy-passthrough")).handleAgyPassthrough(req, { config, draining: isDraining(), server: requestServer, ...(requestMetrics ? { requestMetrics } : {}) }) : url.pathname.startsWith("/devin/") ? (await import("../devin-passthrough")).handleDevinPassthrough(req, { config, draining: isDraining(), server: requestServer, ...(requestMetrics ? { requestMetrics } : {}) }) : (await import("../vibe-passthrough")).handleVibePassthrough(req, { config, policy, draining: isDraining(), server: requestServer, ...(requestMetrics ? { requestMetrics } : {}) });
+      const passthroughResponse = await dispatchPublicPassthrough(req, { ingress, config, policy, draining: isDraining(), server: requestServer, ...(requestMetrics ? { requestMetrics } : {}) }); if (passthroughResponse) return passthroughResponse;
       if (url.pathname === "/v1/usage" && req.method === "GET") {
         const { handleHubUsage } = await import("../hub-usage");
         return handleHubUsage(req, config, policy);

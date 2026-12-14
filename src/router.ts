@@ -254,7 +254,7 @@ function activeProviderEntries(config: OcxConfig): [string, OcxProviderConfig][]
       // request another provider used to serve. Anthropic rows stay: the strict lane routes bare `claude-*`.
       && (() => {
         const harness = nativeHarnessFor(provider, effectiveGoogleMode(name, provider), name);
-        return harness !== "agy" && harness !== "vibe";
+        return harness !== "agy" && harness !== "vibe" && harness !== "muse";
       })());
 }
 

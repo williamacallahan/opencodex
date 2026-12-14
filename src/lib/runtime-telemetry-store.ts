@@ -9,6 +9,7 @@ export const UPSTREAM_FAILURE_PROVIDERS = Object.freeze([
   "google",
   "antigravity",
   "mistral-vibe",
+  "meta-muse",
   "mistral",
   "devin",
   "cursor",
@@ -64,7 +65,7 @@ export const MEMORY_SEGMENTS = Object.freeze([
 
 export const RESPONSE_STATE_LOCATIONS = Object.freeze(["hot", "spilled"] as const);
 export const RESPONSE_SPILL_OUTCOMES = Object.freeze(["spilled", "reloaded", "evicted", "failed"] as const);
-export const POOL_METRIC_NAMES = Object.freeze(["codex", "anthropic", "antigravity", "vibe", "devin"] as const);
+export const POOL_METRIC_NAMES = Object.freeze(["codex", "anthropic", "antigravity", "vibe", "devin", "muse"] as const);
 export const POOL_ACCOUNT_STATES = Object.freeze(["healthy", "cooling", "reauth_required", "paused"] as const);
 
 export type UpstreamFailureProvider = typeof UPSTREAM_FAILURE_PROVIDERS[number];
@@ -172,6 +173,7 @@ export function normalizeUpstreamFailureProvider(raw: string | undefined): Upstr
     return "antigravity";
   }
   if (lower.startsWith("mistral-vibe") || lower === "vibe") return "mistral-vibe";
+  if (lower.startsWith("meta-muse") || lower === "muse") return "meta-muse";
   if (lower.startsWith("mistral")) return "mistral";
   if (lower.startsWith("openai") || lower.startsWith("chatgpt")) return "openai";
   if (lower === "codex-lb" || lower.startsWith("codex-lb-")) return "codex-lb";

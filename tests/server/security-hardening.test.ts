@@ -19,6 +19,8 @@ import { extractTopLevelJsonStringField, extractUniqueTopLevelJsonStringField, h
 import { resetAgyAccountState } from "../../src/server/agy-passthrough-accounts";
 import { browserSecurityHeaders, ForwardAdmissionCredentialError, isProxyAdmissionSecret, resolveDataPlaneAdmissionSecret, validateForwardAdmissionCredential } from "../../src/server/auth-cors";
 import { handleDevinPassthrough, resetDevinAccountState } from "../../src/server/devin-passthrough";
+import { handleMusePassthrough } from "../../src/server/muse-passthrough";
+import { resetMusePassthroughKeyStateForTests } from "../../src/server/muse-passthrough-keys";
 import { isHubPublicBlockedManagementPath, isHubPublicDataOnly, isUnmatchedDataPlaneNamespace, rawUrlTraversalError, safeCompatiblePathname } from "../../src/server/index/public-ingress-guard";
 import { resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
 import { handleLive, hasDuplicateLiveQueryModel } from "../../src/server/live";
@@ -62,6 +64,7 @@ describe("security hardening regression contracts", () => {
     resetAgyAccountState();
     resetDevinAccountState();
     resetVibePassthroughKeyStateForTests();
+    resetMusePassthroughKeyStateForTests();
     clearAccountQuotaCache();
     resetLifecycleDrainStateForTests();
   });
@@ -75,6 +78,7 @@ describe("security hardening regression contracts", () => {
     resetAgyAccountState();
     resetDevinAccountState();
     resetVibePassthroughKeyStateForTests();
+    resetMusePassthroughKeyStateForTests();
     clearAccountQuotaCache();
     resetLifecycleDrainStateForTests();
     releaseSpend?.();
@@ -305,6 +309,7 @@ describe("security hardening regression contracts", () => {
       providers: {
         devin: { adapter: "devin", authMode: "oauth", baseUrl: "https://server.codeium.com" },
         [VIBE_PROVIDER_ID]: { adapter: "openai-chat", authMode: "key", apiKey: VIBE_SECRET, baseUrl: "https://api.mistral.ai/v1" },
+        "meta-muse": { adapter: "openai-responses", authMode: "oauth", baseUrl: "https://api.meta.ai/v1" },
       },
     } as unknown as OcxConfig;
     bindNativeHarnessConfig(config);
@@ -358,6 +363,36 @@ describe("security hardening regression contracts", () => {
       { config, policy: config, draining: false },
     );
     expect(dupVibe.status).toBe(400);
+
+    const scopedMuse = await handleMusePassthrough(
+      new Request("https://proxy.example.test/muse/v1/responses", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${SCOPED_KEY}`,
+          "x-opencodex-api-key": SCOPED_KEY,
+          "content-type": "application/json",
+          "user-agent": "muse-build/1.4.28",
+        },
+        body: JSON.stringify({ model: "muse-spark-1.3", input: "hi" }),
+      }),
+      { config, policy: config, draining: false },
+    );
+    expect(scopedMuse.status).toBe(403);
+
+    const dupMuse = await handleMusePassthrough(
+      new Request("https://proxy.example.test/muse/v1/responses", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${DATA_KEY}`,
+          "x-opencodex-api-key": DATA_KEY,
+          "content-type": "application/json",
+          "user-agent": "muse-build/1.4.28",
+        },
+        body: '{"model":"muse-spark-1.3","model":"forbidden-model","input":"hi"}',
+      }),
+      { config, policy: config, draining: false },
+    );
+    expect(dupMuse.status === 400 || dupMuse.status === 503).toBe(true);
   });
 
   test("public-ingress-guard blocks path traversal, separates public data vs management namespaces, and keeps /v1 unmatched probes", () => {
@@ -375,6 +410,7 @@ describe("security hardening regression contracts", () => {
 
     expect(isUnmatchedDataPlaneNamespace("/v1/gate-open-probe")).toBe(true);
     expect(isUnmatchedDataPlaneNamespace("/agy/unknown")).toBe(true);
+    expect(isUnmatchedDataPlaneNamespace("/muse/unknown")).toBe(true);
     expect(isUnmatchedDataPlaneNamespace("/favicon.ico")).toBe(false);
     expect(safeCompatiblePathname("not a url")).toBe("");
   });
