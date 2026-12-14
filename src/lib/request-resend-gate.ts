@@ -43,6 +43,8 @@ export const RESEND_REFUSALS = Object.freeze([
   "committed",
   /** Identical bytes would get the identical answer. */
   "futile",
+  /** This proxy's own shutdown cut the turn: the process that would resend is the one ending, and its successor serves the retry. */
+  "restart",
   /** The origin's execution state is unknown and no operator policy overrides that. */
   "ambiguous-no-policy",
   /** An operator policy exists, but this request's second send could do more than re-infer. */
@@ -112,6 +114,9 @@ export function authorizeResend(
   }
   if (permission === "refused-committed") return { ...base, allowed: false, refusal: "committed" };
   if (permission === "refused-futile") return { ...base, allowed: false, refusal: "futile" };
+  // The permission stays "ambiguous" so the logs say the origin's state is unknown, but no allowance can buy a
+  // replacement here: the interrupted proxy is exiting, and the caller's retry is a new request on its successor.
+  if (cause === "server-restart") return { ...base, allowed: false, refusal: "restart" };
   if (!allowance) return { ...base, allowed: false, refusal: "ambiguous-no-policy" };
   if (!allowance.selfContained) {
     return { ...base, allowed: false, refusal: "ambiguous-request-not-replayable" };

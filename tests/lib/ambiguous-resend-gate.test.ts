@@ -105,6 +105,22 @@ describe("authorizeResend over the whole stage-by-cause cross product", () => {
   });
 });
 
+describe("a restart cut", () => {
+  test("never claims the operator allowance or funds a send, whatever stage it was cut at", () => {
+    for (const stage of REQUEST_FAILURE_STAGES) {
+      const grant = allowance({ limit: 3 });
+      const decision = authorizeResend(stage, "server-restart", grant);
+      expect(decision.allowed).toBe(false);
+      expect(grant.claims()).toBe(0);
+      if (stageCommitment(stage) === "nothing-observed" && !decision.allowed) expect(decision.refusal).toBe("restart");
+    }
+  });
+
+  test("keeps the unknown-state verdict the logs page reads", () => {
+    expect(resendPermission("pre-header", "server-restart")).toBe("refused-ambiguous");
+  });
+});
+
 describe("the ambiguous override", () => {
   const ambiguous = REQUEST_FAILURE_STAGES.filter(stage => stageCommitment(stage) === "nothing-observed");
 
