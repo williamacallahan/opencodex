@@ -2699,6 +2699,7 @@ describe("service diagnostics", () => {
   test("status summary exposes the service log path", () => {
     const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
     Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+    const runtimeDir = process.env.XDG_RUNTIME_DIR;
     const restoreManager = presentLinuxServiceManager();
     try {
       expectTextToContainPath(serviceStatusSummary(), serviceLogPath());
@@ -2706,6 +2707,8 @@ describe("service diagnostics", () => {
       restoreManager();
       Object.defineProperty(process, "platform", platform);
     }
+    // isSystemd() seeds XDG_RUNTIME_DIR from the fake probe; the fixture must hand it back.
+    expect(process.env.XDG_RUNTIME_DIR).toBe(runtimeDir);
   });
 
   test("flags stale baked service paths recorded at install time", () => {

@@ -12,8 +12,8 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 const repoRoot = dirname(fileURLToPath(new URL("../../package.json", import.meta.url)));
 const cliPath = join(repoRoot, "src", "cli", "index.ts");
 const binPath = join(repoRoot, "bin", "ocx.mjs");
-// A container or a host without a user systemd answers "unsupported" before status or service
-// usage can speak; the preload gives the child a Linux host whose service manager is present.
+// A container or a host without a user systemd answers "unsupported" in `ocx status`; the preload gives the child a
+// Linux host whose service manager is present. Service usage is asserted without it: help must not need a manager.
 const serviceManagerPreload = join(repoRoot, "tests", "helpers", "linux-service-manager-present-preload.ts");
 
 // Every case below spawns the real CLI. A hung child without a spawnSync timeout can
@@ -23,8 +23,8 @@ const serviceManagerPreload = join(repoRoot, "tests", "helpers", "linux-service-
 setDefaultTimeout(SPAWN_BUDGET_MS);
 const SPAWN_TIMEOUT_MS = SPAWN_BUDGET_MS - 5_000;
 
-function runCli(args: string[], env: NodeJS.ProcessEnv = {}, withServiceManager = false) {
-  return spawnSync(process.execPath, [...(withServiceManager ? ["--preload", serviceManagerPreload] : []), cliPath, ...args], {
+function runCli(args: string[], env: NodeJS.ProcessEnv = {}) {
+  return spawnSync(process.execPath, [cliPath, ...args], {
     cwd: repoRoot,
     env: { ...process.env, ...env },
     encoding: "utf8",
@@ -423,7 +423,7 @@ describe("CLI subcommand help", () => {
     ];
 
     for (const testCase of cases) {
-      const result = runCli(testCase.args, {}, true);
+      const result = runCli(testCase.args);
       expectSpawnFinished(result, `ocx ${testCase.args.join(" ")}`);
       expect(result.status).toBe(1);
       expect(result.stderr).toContain(testCase.expected);
