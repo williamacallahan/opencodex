@@ -1,4 +1,5 @@
 import { ServerShutdownError } from "../lib/abort";
+import { hasRestartRefusalDelivered } from "../lib/client-error-body";
 import type { RequestLogContext, FinalRequestLogMeta } from "./request-log";
 
 /**
@@ -13,6 +14,6 @@ export function restartCutOf(logCtx: RequestLogContext, meta: FinalRequestLogMet
   if (!(logCtx.cancellationReason instanceof ServerShutdownError)) return { shutdown: false, splitAttempt: false };
   const genuineTerminal = Boolean(meta?.terminalStatus) && logCtx.terminalSource === "upstream";
   if (!genuineTerminal) return { shutdown: true, splitAttempt: false };
-  const refused = logCtx.restartRefusalDelivered === true;
+  const refused = hasRestartRefusalDelivered(logCtx);
   return { shutdown: refused, splitAttempt: refused };
 }

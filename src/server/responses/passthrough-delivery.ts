@@ -4,7 +4,7 @@ import { clientFacingModelText } from "../../lib/error-destination";
 import { resolveAdmissionModelScope } from "../admission-model-scope";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";
 import { carryPolicyCandidateRefusal } from "./policy-request-scope";
-import { markProxyError, rememberProxyErrorMessage, carryProxyError, OPENAI_ERROR_TYPES, OPENAI_ERROR_CODES } from "../../lib/client-error-body";
+import { markProxyError, rememberProxyErrorMessage, rememberRestartRefusalDelivered, carryProxyError, OPENAI_ERROR_TYPES, OPENAI_ERROR_CODES } from "../../lib/client-error-body";
 import { releaseRequestOwnedMainOnOutcome, isKeyedRequestOwnedMain } from "../../codex/request-owned-affinity";
 import { wasPermanentAccountRefusal } from "../../oauth/account-auto-pause";
 import { hasResponseMediaType } from "../../lib/http-response-semantics";
@@ -1409,7 +1409,7 @@ export async function deliverPassthroughResponse(
           },
         }, {
           clientGoneSignal: options.abortSignal,
-          onRestartRefusal: () => { logCtx.restartRefusalDelivered = true; },
+          onRestartRefusal: () => rememberRestartRefusalDelivered(logCtx),
           onSyntheticServerStatus, terminalBoundary: codexSafetyBufferingOptions,
           maskCredential, proxyErrorContext: logCtx, restartReceipt: dispatchReceiptOf(options.turnAdmissionLease),
           ...(inlineEagerRewrite ? { rewriteBudget: translatorBudget } : {}),

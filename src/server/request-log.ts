@@ -340,8 +340,6 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   terminalSource?: "upstream" | "synthetic";
   /** Closed failure evidence supplied by the transport, never inferred from provider text. */
   causeHint?: RequestFailureCause;
-  /** The eager relay gave the caller the restart refusal in place of a terminal it had parsed but not delivered. */
-  restartRefusalDelivered?: boolean;
   /** Bounded route-decision trace (RI-01); never contains secrets. */
   routeDecision?: RouteDecisionTraceV1;
   /** Full eligible provider/model membership from a policy route; never logged. */

@@ -53,15 +53,25 @@ const proxyIncompletes = new WeakMap<object, Set<string>>();
  * identical on the wire and must stay so; this process-local fact is the only distinction, read by a
  * consumer that must not take a proxy-written terminal as evidence of what the provider did.
  */
-interface TerminalProvenance { proxyWritten: boolean }
+interface TerminalProvenance { proxyWritten: boolean; restartRefusalDelivered: boolean }
 const terminalProvenance = new WeakMap<object, TerminalProvenance>();
 function provenanceOf(context: object): TerminalProvenance {
   let cell = terminalProvenance.get(context);
-  if (!cell) { cell = { proxyWritten: false }; terminalProvenance.set(context, cell); }
+  if (!cell) { cell = { proxyWritten: false, restartRefusalDelivered: false }; terminalProvenance.set(context, cell); }
   return cell;
 }
 export function rememberProxySynthesizedTerminal(context: object | undefined): void {
   if (context !== undefined) provenanceOf(context).proxyWritten = true;
+}
+/**
+ * The relay handed the caller the restart refusal in place of a terminal it had only parsed. Shared by reference with
+ * the cell, like the provenance above, so a combo parent sees what its selected child's relay did, whenever it does it.
+ */
+export function rememberRestartRefusalDelivered(context: object | undefined): void {
+  if (context !== undefined) provenanceOf(context).restartRefusalDelivered = true;
+}
+export function hasRestartRefusalDelivered(context: object | undefined): boolean {
+  return context !== undefined && terminalProvenance.get(context)?.restartRefusalDelivered === true;
 }
 export function hasProxySynthesizedTerminal(context: object | undefined): boolean {
   return context !== undefined && terminalProvenance.get(context)?.proxyWritten === true;
