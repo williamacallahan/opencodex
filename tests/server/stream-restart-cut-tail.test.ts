@@ -7,7 +7,12 @@ import { startServer } from "../../src/server";
 import { abortAndReleaseAllTurns, resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
 import { ServerShutdownError } from "../../src/lib/abort";
 import { createTurnDispatchReceipt } from "../../src/lib/provider-admission-wait";
+import type { ServerWebSocket } from "bun";
 import { relaySseWithFailedTail } from "../../src/server/relay";
+import { restartRefusalFrame } from "../../src/server/restart-refusal-tail";
+import { turnCutResponse } from "../../src/server/responses/core-errors";
+import { pumpResponsesSseToWebSocket, type WsData } from "../../src/server/ws-bridge";
+import { codexRetryVerdict } from "../helpers/codex-sse-retry-rule";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 const hubKey = `ocx_data_${"e".repeat(40)}`;
 let home: string, saved: string | undefined, rel: (() => void) | undefined, proxy: ReturnType<typeof startServer> | undefined;
@@ -67,6 +72,8 @@ for (const [path, body] of routes) for (const closeOnAbort of [false, true]) {
       expect(text).not.toContain("overloaded_error");
       expect(text).not.toContain("could not reach");
       expect(text).not.toContain("server_shutdown");
+      // The Responses route speaks to Codex, which resends anything it does not recognize as final.
+      if (path === "/v1/responses") expect(codexRetryVerdict(text)).toBe("final");
     } finally { globalThis.fetch = realFetch; for (const spy of quiet) spy.mockRestore(); }
   });
 }
@@ -85,6 +92,29 @@ for (const sent of [true, false]) {
     });
     const text = await new Response(relaySseWithFailedTail(source, new AbortController(), undefined, { restartReceipt: receipt })).text();
     expect(text).toContain(sent ? "upstream_reset_replay_refused" : "server_shutdown");
+    expect(codexRetryVerdict(text)).toBe(sent ? "final" : "retried");
     expect(text).not.toContain(sent ? "server_shutdown" : "upstream_reset_replay_refused");
   });
 }
+
+// A native stream a restart cut ends in the proxy's refusal tail. On a Responses WebSocket that tail is not forwarded
+// as an event: it becomes the same top-level 429 error frame every other WebSocket cut answers with.
+test("the pump turns the proxy's restart refusal tail into the top-level 429 error frame", async () => {
+  const receipt = createTurnDispatchReceipt();
+  receipt.commit();
+  const frames: Array<{ type: string; status?: number; error?: { code?: string }; headers?: Record<string, string> }> = [];
+  const ws = { readyState: 1, data: {} as WsData, send(message: string) { frames.push(JSON.parse(message)); return 1; } } as unknown as ServerWebSocket<WsData>;
+  const encoder = new TextEncoder();
+  const source = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"x"}\n\n'));
+      controller.enqueue(restartRefusalFrame(encoder, "responses"));
+      controller.close();
+    },
+  });
+  await pumpResponsesSseToWebSocket(ws, source, { restartCut: () => turnCutResponse(new ServerShutdownError(), receipt) });
+  expect(frames.map(frame => frame.type)).toEqual(["response.output_text.delta", "error"]);
+  expect(frames[1]!.status).toBe(429);
+  expect(frames[1]!.error?.code).toBe("upstream_reset_replay_refused");
+  expect(frames[1]!.headers?.["retry-after"]).toBeUndefined();
+});

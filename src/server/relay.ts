@@ -18,9 +18,9 @@ import {
 import { redactSecretString } from "../lib/redact";
 import { ServerShutdownError } from "../lib/abort";
 import { isTranslatorBudgetExceededError } from "../lib/translator-budget";
-import { carryReplayRefusal, isReplayRefusalResponse, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../lib/upstream-retry";
+import { carryReplayRefusal, isReplayRefusalResponse } from "../lib/upstream-retry";
+import { restartRefusalFrame, restartRefusalPayload } from "./restart-refusal-tail";
 import type { TurnDispatchReceipt } from "../lib/provider-admission-wait";
-import { CLIENT_ERROR_CONTRACTS } from "../lib/client-error-body";
 import { isUsageDebugEnabled } from "../usage/debug";
 import { failureDetailFor } from "../usage/error-detail";
 import {
@@ -143,11 +143,8 @@ export function relayWithAbort(
 
 export function buildFailedTailPayload(err: unknown, maskCredential?: (text: string) => string, receipt?: TurnDispatchReceipt): string {
   const shutdown = err instanceof ServerShutdownError;
-  if (shutdown && receipt?.mayHaveSent) {
-    // Deltas may already have reached the caller and the request may have run: say so, and never invite a resend.
-    const refusal = { type: "server_error", code: UPSTREAM_RESET_REPLAY_REFUSED_CODE, message: CLIENT_ERROR_CONTRACTS.shutdown_interrupted };
-    return JSON.stringify({ type: "response.failed", response: { status: "failed", error: refusal, last_error: refusal, retryable: false } });
-  }
+  // The request may have run: end in the one shape Codex never retries (restart-refusal-tail.ts).
+  if (shutdown && receipt?.mayHaveSent) return restartRefusalPayload("responses");
   const translatorOverflow = isTranslatorBudgetExceededError(err);
   const diagnostic = shutdown ? "Proxy shutdown interrupted this response" : redactSecretString((translatorOverflow
     ? "upstream translation buffer exceeded the safe limit"
@@ -178,7 +175,7 @@ function buildFailedTailPayloadOrFallback(err: unknown, maskCredential?: (text: 
 
 export function failedTailFrame(encoder: TextEncoder, err: unknown, maskCredential?: (text: string) => string, receipt?: TurnDispatchReceipt): Uint8Array {
   const payload = buildFailedTailPayloadOrFallback(err, maskCredential, receipt);
-  return encoder.encode(`\n\nevent: response.failed\ndata: ${payload}\n\n${DONE_SSE_FRAME_TEXT}`);
+  return encoder.encode(`\n\nevent: ${payload.startsWith('{"type":"response.incomplete"') ? "response.incomplete" : "response.failed"}\ndata: ${payload}\n\n${DONE_SSE_FRAME_TEXT}`);
 }
 
 /**
@@ -1952,6 +1949,8 @@ export function withRestartCutTail(body: ReadableStream<Uint8Array>, input: {
   cutSignal: AbortSignal;
   receipt: TurnDispatchReceipt;
   callerSignal?: AbortSignal;
+  /** `converter` for the Chat and Messages converters in this proxy; `responses` (default) for a Responses client. */
+  wire?: "responses" | "converter";
 }): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const encoder = new TextEncoder();
@@ -1964,7 +1963,7 @@ export function withRestartCutTail(body: ReadableStream<Uint8Array>, input: {
       } catch (error) {
         const reason = input.cutSignal.reason;
         if (input.callerSignal?.aborted || !(reason instanceof ServerShutdownError)) { controller.error(error); return; }
-        controller.enqueue(failedTailFrame(encoder, reason, undefined, input.receipt));
+        controller.enqueue(input.receipt.mayHaveSent ? restartRefusalFrame(encoder, input.wire ?? "responses") : failedTailFrame(encoder, reason, undefined, input.receipt));
         controller.close();
       }
     },

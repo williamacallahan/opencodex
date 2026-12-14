@@ -1,4 +1,5 @@
 import { confirmedResponsesEvent, confirmedResponsesJson } from "../responses/completion";
+import { isRestartRefusalIncomplete } from "./restart-refusal-tail";
 import { isolateCodexPoolAccountHeaders } from "../codex/forward-transport-headers";
 import type { NativeResponseControl } from "./responses/native-response-control";
 import type { ServerWebSocket } from "bun";
@@ -315,6 +316,7 @@ export async function pumpResponsesSseToWebSocket(
   let terminalSeen = false;
   let lastTerminal: ResponsesTerminalStatus | undefined;
   let lastFlush: Promise<boolean> | false | undefined;
+  let restartAnswer: Response | undefined;
 
   const handlePayload = (payload: string): boolean => {
     if (!isCurrent()) return true;
@@ -334,6 +336,14 @@ export async function pumpResponsesSseToWebSocket(
       return true;
     }
     if (terminalSeen) return true;
+    // A restart-refusal tail the proxy wrote at shutdown is answered as the top-level 429 error frame, not forwarded.
+    const cut = isRestartRefusalIncomplete(parsed) ? options.restartCut?.() : undefined;
+    if (cut) {
+      restartAnswer = cut; reportTerminal("incomplete", "synthetic");
+      terminalSeen = true;
+      void reader.cancel().catch(() => {});
+      return true;
+    }
     const sent = sendTextFrame(ws, payload);
     if (options.untilEof && type === "response.created") {
       lastTerminal = undefined; lastFlush = undefined; ws.data.finishTerminalDrain?.(false);
@@ -360,6 +370,7 @@ export async function pumpResponsesSseToWebSocket(
         if (payload && handlePayload(payload)) break;
       }
     }
+    if (restartAnswer && isCurrent() && !clientCancelled) await sendResponseToWebSocket(ws, restartAnswer, isCurrent);
     const tail = framer.finish();
     if (!terminalSeen && tail.byteLength > 0) {
       const payload = parseSseBlock(decoder.decode(tail));
