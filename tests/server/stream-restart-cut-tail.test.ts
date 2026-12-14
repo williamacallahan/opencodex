@@ -183,3 +183,35 @@ test("the tee relay keeps translating the saved provider error when no cut was r
   expect(text).toContain("rate_limit_exceeded");
   expect(text).not.toContain("upstream_reset_replay_refused");
 });
+
+// After a delta, the lease records the cut and a transport reset rejects the next read with an ordinary Error (not a
+// ServerShutdownError). The reset is the cut's consequence, so the answer is the receipt's, not a retryable upstream_reset.
+for (const sent of [true, false]) {
+  test(`the native tee relay answers a read rejection that follows a cut by the receipt (${sent ? "sent" : "unsent"})`, async () => {
+    const receipt = createTurnDispatchReceipt();
+    if (sent) receipt.commit();
+    const upstream = new AbortController();
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"x"}\n\n'));
+      },
+      pull() { upstream.abort(new ServerShutdownError()); throw new Error("socket reset"); },
+    });
+    const text = await new Response(relaySseWithFailedTail(source, upstream, undefined, { restartReceipt: receipt })).text();
+    expect(text).not.toContain("upstream_reset\"");
+    expect(text).toContain(sent ? "upstream_reset_replay_refused" : "server_shutdown");
+    expect(codexRetryVerdict(text)).toBe(sent ? "final" : "retried");
+  });
+}
+
+test("the tee relay keeps the transport tail for a read rejection when no cut was recorded", async () => {
+  const source = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"x"}\n\n'));
+    },
+    pull() { throw new Error("socket reset"); },
+  });
+  const text = await new Response(relaySseWithFailedTail(source, new AbortController(), undefined, { restartReceipt: createTurnDispatchReceipt() })).text();
+  expect(text).toContain("upstream_reset");
+  expect(text).not.toContain("upstream_reset_replay_refused");
+});

@@ -1063,116 +1063,42 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
   });
 
   // The provider's terminal and the restart race in one settled read: inspection records the terminal for accounting,
-  // then the abort check drops the chunk before it reaches the caller. The caller must still end on a terminal Codex
-  // will not retry, not a bare EOF (which it resends).
-  test.each(["completed", "quota"] as const)("eager HTTP keeps the %s terminal for accounting and answers the caller with the no-retry refusal when a cut wins the race", async outcome => {
+  // then the abort check drops the chunk before it reaches the caller, who must still end on a terminal Codex will not
+  // retry, not a bare EOF (which it resends). `route` is where the cut lands: straight through the eager relay, after a
+  // combo committed the child (a delta came first), or while the combo preflight still reads the first chunk.
+  type TerminalCutRoute = "direct" | "combo-committed" | "combo-preflight";
+  async function runTerminalCutRace(outcome: "completed" | "quota", route: TerminalCutRoute): Promise<void> {
     let sends = 0;
     const terminalType = outcome === "quota" ? "response.failed" : "response.completed";
+    const terminalFrame = () => new TextEncoder().encode(`data: ${JSON.stringify({
+      type: terminalType,
+      response: { id: "resp_cut_race", status: outcome === "quota" ? "failed" : "completed", output: [],
+        usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
+        ...(outcome === "quota" ? { error: { type: "rate_limit_error", code: "rate_limit_exceeded", message: "fixture quota refusal" } } : {}),
+      },
+    })}\n\n`);
     const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
       if (req.method !== "POST") return new Response(null, { status: 404 });
       sends += 1;
       return new Response(new ReadableStream<Uint8Array>({ start(controller) {
-        controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({
-          type: terminalType,
-          response: { id: "resp_eager_race", status: outcome === "quota" ? "failed" : "completed", output: [],
-            usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
-            ...(outcome === "quota" ? { error: { type: "rate_limit_error", code: "rate_limit_exceeded", message: "fixture quota refusal" } } : {}),
-          },
-        })}\n\n`));
-      } }), { headers: { "content-type": "text/event-stream" } });
-    } });
-    const config = runtimeConfig("openai-responses");
-    config.streamMode = "eager-relay";
-    config.providers.fixture = { adapter: "openai-responses", baseUrl: new URL("/v1", upstream.url).href,
-      apiKey: "sk-metrics-fixture", allowPrivateNetwork: true, liveModels: false,
-      models: ["metrics-model"], defaultModel: "metrics-model" };
-    setRelayPlatformForTests("darwin");
-    saveConfig(config);
-    const rows: RequestLogEntry[] = [];
-    const disposeRows = observeRequestLogsForTests(entry => { if (entry.model === "metrics-model") rows.push(entry); });
-    const finalized = nextFinalRequestLog(entry => entry.model === "metrics-model");
-    const inspectParsed = requestLog.inspectResponseLogSsePayloadParsed;
-    let upstreamObserved = false;
-    // The eager producer's raw inspection boundary: the cut lands right after the settled read is inspected.
-    const inspection = spyOn(requestLog, "inspectResponseLogSsePayloadParsed").mockImplementation((logCtx, payload, parsed) => {
-      inspectParsed(logCtx, payload, parsed);
-      if (!upstreamObserved && parsed && typeof parsed === "object" && "type" in parsed && parsed.type === terminalType) {
-        upstreamObserved = true;
-        abortAndReleaseAllTurns();
-      }
-    });
-    let server: ReturnType<typeof startServer> | undefined;
-    try {
-      server = startMetricsServer();
-      const response = await awaitBounded(sendResponsesRequest(server, true), "eager HTTP stream did not open");
-      const wire = await awaitBounded(response.text(), "eager HTTP body did not end");
-      const row = await awaitBounded(finalized.promise, "eager HTTP race was not finalized");
-      expect(upstreamObserved).toBe(true);
-      // The provider's terminal never reached the caller; the refusal did.
-      expect(wire).not.toContain(terminalType);
-      expect(wire).toContain('"code":"upstream_reset_replay_refused"');
-      expect(codexRetryVerdict(wire)).toBe("final");
-      // One row, two outcomes. The logical request ended with the restart refusal the caller got; the physical
-      // attempt kept the provider's own result and usage.
-      expect(rows).toHaveLength(1);
-      expect(row.status).toBe(503);
-      expect(row.errorCode).toBe("server_shutdown");
-      expect(row.failureCause).toBe("server-restart");
-      expect(row.attempts).toHaveLength(1);
-      expect(row.attempts![0]!.status).toBe(outcome === "quota" ? 429 : 200);
-      expect(row.attempts![0]!.usage).toMatchObject({ inputTokens: 3, outputTokens: 2 });
-      expect(row.usage).toMatchObject({ inputTokens: 3, outputTokens: 2 });
-      // The logical request counter agrees with what the caller saw: failed, not completed.
-      const metrics = await scrapeServer(server);
-      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="responses",result="failed"}')).toBe(1);
-      expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="responses",result="completed"}')).toBe(0);
-      expect(sends).toBe(1);
-      expect(getActiveTurnCount()).toBe(0);
-    } finally {
-      inspection.mockRestore();
-      finalized.dispose(); disposeRows();
-      if (server) await stopMetricsServer(server);
-      await upstream.stop(true);
-      setRelayPlatformForTests(undefined);
-    }
-  });
-
-  // The provider's terminal and the restart race in one settled read: inspection records the terminal for accounting,
-  // then the abort check drops the chunk before it reaches the caller. The caller must still end on a terminal Codex
-  // will not retry, not a bare EOF (which it resends).
-  test.each(["completed", "quota"] as const)("after combo selection, eager HTTP ends the logical request in the restart while the attempt keeps the %s terminal when a cut wins the race", async outcome => {
-    let sends = 0;
-    const terminalType = outcome === "quota" ? "response.failed" : "response.completed";
-    const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
-      if (req.method !== "POST") return new Response(null, { status: 404 });
-      sends += 1;
-      return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+        if (route !== "combo-committed") { controller.enqueue(terminalFrame()); return; }
         // A delta first, so the combo commits the child; the terminal follows once the caller is streaming.
         controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "x" })}\n\n`));
-        setTimeout(() => {
-          try {
-            controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({
-              type: terminalType,
-              response: { id: "resp_combo_race", status: outcome === "quota" ? "failed" : "completed", output: [],
-                usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
-                ...(outcome === "quota" ? { error: { type: "rate_limit_error", code: "rate_limit_exceeded", message: "fixture quota refusal" } } : {}),
-              },
-            })}\n\n`));
-          } catch { /* the cut closed the body */ }
-        }, 250);
+        setTimeout(() => { try { controller.enqueue(terminalFrame()); } catch { /* the cut closed the body */ } }, 250);
       } }), { headers: { "content-type": "text/event-stream" } });
     } });
     const config = runtimeConfig("openai-responses");
     config.streamMode = "eager-relay";
-    config.combos = { race: { strategy: "failover", targets: [{ provider: "fixture", model: "metrics-model" }] } };
+    if (route !== "direct") config.combos = { race: { strategy: "failover", targets: [{ provider: "fixture", model: "metrics-model" }] } };
     config.providers.fixture = { adapter: "openai-responses", baseUrl: new URL("/v1", upstream.url).href,
       apiKey: "sk-metrics-fixture", allowPrivateNetwork: true, liveModels: false,
       models: ["metrics-model"], defaultModel: "metrics-model" };
     setRelayPlatformForTests("darwin");
     saveConfig(config);
+    const mine = (entry: RequestLogEntry) => route === "direct" ? entry.model === "metrics-model" : entry.provider === "combo";
     const rows: RequestLogEntry[] = [];
-    const disposeRows = observeRequestLogsForTests(entry => { if (entry.provider === "combo") rows.push(entry); });
-    const finalized = nextFinalRequestLog(entry => entry.provider === "combo");
+    const disposeRows = observeRequestLogsForTests(entry => { if (mine(entry)) rows.push(entry); });
+    const finalized = nextFinalRequestLog(mine);
     const inspectParsed = requestLog.inspectResponseLogSsePayloadParsed;
     let upstreamObserved = false;
     // The eager producer's raw inspection boundary: the cut lands right after the settled read is inspected.
@@ -1186,17 +1112,23 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
     let server: ReturnType<typeof startServer> | undefined;
     try {
       server = startMetricsServer();
-      const response = await awaitBounded(sendResponsesRequest(server, true, undefined, "combo/race"), "combo HTTP request did not answer");
-      const wire = await awaitBounded(response.text(), "combo HTTP body did not end");
-      const row = await awaitBounded(finalized.promise, "combo race was not finalized");
+      const response = await awaitBounded(sendResponsesRequest(server, true, undefined, route === "direct" ? undefined : "combo/race"), "request did not answer");
+      const wire = await awaitBounded(response.text(), "body did not end");
+      const row = await awaitBounded(finalized.promise, "race was not finalized");
       expect(upstreamObserved).toBe(true);
-      // The child was committed before the cut, so the caller's stream ends in the refusal Codex never retries.
-      expect(response.status).toBe(200);
+      // The provider's terminal never reached the caller; the refusal did, in the shape Codex never retries.
       expect(wire).not.toContain(terminalType);
       expect(wire).toContain('"code":"upstream_reset_replay_refused"');
-      expect(codexRetryVerdict(wire)).toBe("final");
-      // One row, two outcomes. The logical request ended with the restart refusal the caller got; the physical
-      // attempt kept the provider's own result and usage.
+      if (route === "combo-preflight") {
+        // Still inside the combo's first read, so its own HTTP refusal answers instead of a stream.
+        expect(response.status).toBe(429);
+        expect(response.headers.get("x-should-retry")).toBe("false");
+      } else {
+        expect(response.status).toBe(200);
+        expect(codexRetryVerdict(wire)).toBe("final");
+      }
+      // One row, two outcomes: the request ended with the restart refusal the caller got; the attempt kept the
+      // provider's own result and usage, not a 499.
       expect(rows).toHaveLength(1);
       expect(row.status).toBe(503);
       expect(row.errorCode).toBe("server_shutdown");
@@ -1218,7 +1150,10 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       await upstream.stop(true);
       setRelayPlatformForTests(undefined);
     }
-  });
+  }
+  test.each(["completed", "quota"] as const)("eager HTTP keeps the %s terminal for accounting and answers the caller with the no-retry refusal when a cut wins the race", outcome => runTerminalCutRace(outcome, "direct"));
+  test.each(["completed", "quota"] as const)("after combo selection, the request ends in the restart while the attempt keeps the %s terminal when a cut wins the race", outcome => runTerminalCutRace(outcome, "combo-committed"));
+  test.each(["completed", "quota"] as const)("a cut during combo preflight with the %s terminal in the first chunk ends the request in the restart and keeps the terminal on the attempt", outcome => runTerminalCutRace(outcome, "combo-preflight"));
 
   // The provider's terminal JSON arrives with no closing blank line and the read rejects as the cut lands. The relay's
   // end-of-read flush parses that buffered frame, but the cut keeps its bytes from being enqueued: a parsed terminal
@@ -1269,9 +1204,7 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
     }
   });
 
-  // The provider's terminal JSON arrives with no closing blank line and the read rejects as the cut lands. The relay's
-  // end-of-read flush parses that buffered frame, but the cut keeps its bytes from being enqueued: a parsed terminal
-  // is not a delivered one, so the caller must still end on the refusal Codex will not retry, not a bare EOF.
+  // A provider error event follows a delta, and the cut lands before any terminal: the saved error must not decide.
   test("eager HTTP answers a saved provider error event that a cut interrupted with the no-retry refusal", async () => {
     let sends = 0;
     const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
