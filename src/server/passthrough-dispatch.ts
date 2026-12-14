@@ -11,6 +11,7 @@ import { resolveApiAuth, type RequestPolicyView } from "./auth-cors";
 import type { disableResponsesRequestTimeout } from "./responses/fetch-helpers";
 import type { RequestMetricsRecorder } from "./request-metrics";
 import type { ServerIngress } from "./index/serve-options";
+import { hasUnsafeMusePathSequence, isMuseCodeProductPath } from "./muse-passthrough";
 
 export interface PublicPassthroughDispatchContext {
   readonly ingress: ServerIngress;
@@ -27,11 +28,12 @@ function rawPathnameOf(rawUrl: string): string {
   return queryIdx === -1 ? withoutOrigin : withoutOrigin.slice(0, queryIdx);
 }
 
-/** True only when an admission scope explicitly narrows providers strictly to `meta-muse`. */
+/** True only when an admission scope explicitly narrows providers strictly to `meta-muse` without model narrowing. */
 export function isDedicatedMetaMuseScope(scope: AdmissionModelScope | undefined): boolean {
   if (!scope || scope.denyAll) return false;
   return scope.providers.length === 1
     && scope.providers[0] === MUSE_PROVIDER_ID
+    && scope.models.length === 0
     && (scope.allOf === undefined || scope.allOf.every(isDedicatedMetaMuseScope));
 }
 
@@ -41,7 +43,10 @@ function isMusePassthroughTarget(
   config: OcxConfig,
   policy: RequestPolicyView,
 ): boolean {
-  if (rawPathname.startsWith("/muse/") || rawPathname === "/muse-code/search" || rawPathname === "/muse-code/browser_open") {
+  if (rawPathname.startsWith("/muse/") || isMuseCodeProductPath(rawPathname)) {
+    return true;
+  }
+  if (rawPathname.startsWith("/muse-code/") && hasUnsafeMusePathSequence(rawPathname)) {
     return true;
   }
   if (rawPathname === MUSE_CODE_MODELS_PATH) {

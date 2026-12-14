@@ -7,14 +7,17 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { saveConfig } from "../../src/config";
 import { captureGatherFlight } from "../../src/codex/catalog/gather-capture";
 import { bindNativeHarnessConfig, MUSE_PROVIDER_ID } from "../../src/lib/native-harness";
 import { clearAccountQuotaCache, getCachedProviderAccountQuota } from "../../src/providers/quota";
 import { getAccountSet, saveCredential } from "../../src/oauth/store";
 import { routeModel } from "../../src/router";
+import { abortAndReleaseAllTurns, resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
 import { runProviderCompletionTest } from "../../src/server/management/provider-completion-test";
 import { resetMusePassthroughKeyStateForTests } from "../../src/server/muse-passthrough-keys";
+import { dispatchPublicPassthrough } from "../../src/server/passthrough-dispatch";
 import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
 import type { OcxConfig } from "../../src/types";
 import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
@@ -44,6 +47,8 @@ afterEach(() => {
 
 const hubKey = `ocx_data_${"m".repeat(40)}`;
 const museScopedKey = `ocx_data_${"s".repeat(40)}`;
+const museModelScopedKey = `ocx_data_${"a".repeat(40)}`;
+const modelOnlyKey = `ocx_data_${"b".repeat(40)}`;
 const otherKey = `ocx_data_${"o".repeat(40)}`;
 const meteredKey = "meta-metered-key-1";
 const museTokenOne = `LLM|${"1".repeat(8)}|syntheticMuseTokenOne`;
@@ -160,6 +165,7 @@ describe("muse pass-through public HTTP lane", () => {
       proxy = undefined;
       await upstream?.stop(true);
       upstream = undefined;
+      resetLifecycleDrainStateForTests();
       await drainAndRemoveFixtureRoots({ roots: [], restoreEnvironment() {} });
       expect(unexpected).toBe(0);
     } finally {
@@ -219,6 +225,21 @@ describe("muse pass-through public HTTP lane", () => {
           allowedProviders: [MUSE_PROVIDER_ID],
         },
         {
+          id: "muse-model-scoped",
+          name: "fixture-muse-model-scoped",
+          key: museModelScopedKey,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          allowedProviders: [MUSE_PROVIDER_ID],
+          allowedModels: ["muse-spark-1.3"],
+        },
+        {
+          id: "model-only",
+          name: "fixture-model-only",
+          key: modelOnlyKey,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          allowedModels: ["muse-spark-1.3"],
+        },
+        {
           id: "other-key",
           name: "other",
           key: otherKey,
@@ -253,7 +274,7 @@ describe("muse pass-through public HTTP lane", () => {
     return config;
   }
 
-  function rawRequest(method: string, path: string, headers: Record<string, string> = {}, body?: string): Promise<RawReply> {
+  function rawRequest(method: string, path: string, headers: Record<string, string> = {}, body?: string | Uint8Array): Promise<RawReply> {
     return new Promise((resolve, reject) => {
       const req = request({
         hostname: "127.0.0.1",
@@ -310,6 +331,42 @@ describe("muse pass-through public HTTP lane", () => {
     });
     expect(dedicatedModels.status).toBe(503);
     expect(calls).toHaveLength(0);
+  });
+
+  test("accepts resolveApiAuth headers on /muse-code/models consistently with dispatch while requiring Bearer elsewhere", async () => {
+    await launch({ enrollTokens: [museTokenOne] });
+
+    const dedicatedHeaderModels = await rawRequest("GET", "/muse-code/models", {
+      "x-opencodex-api-key": museScopedKey,
+      "user-agent": museUa,
+    });
+    expect(dedicatedHeaderModels.status).toBe(200);
+    expect(JSON.parse(dedicatedHeaderModels.text).data.map((row: { id: string }) => row.id)).toEqual(["muse-spark-1.3"]);
+
+    const dedicatedApiKeyModels = await rawRequest("GET", "/muse-code/models", {
+      "x-api-key": museScopedKey,
+      "user-agent": museUa,
+    });
+    expect(dedicatedApiKeyModels.status).toBe(200);
+    expect(JSON.parse(dedicatedApiKeyModels.text).data.map((row: { id: string }) => row.id)).toEqual(["muse-spark-1.3"]);
+
+    const postOriginModels405 = await rawRequest("POST", "/muse-code/models", {
+      "x-opencodex-api-key": museScopedKey,
+      "user-agent": museUa,
+    }, "{}");
+    expect(postOriginModels405.status).toBe(405);
+    expect(postOriginModels405.headers.allow).toBe("GET");
+
+    expect((await rawRequest("GET", "/muse/v1/models", {
+      "x-opencodex-api-key": museScopedKey,
+      "user-agent": museUa,
+    })).status).toBe(401);
+    expect((await rawRequest("POST", "/muse-code/search", {
+      "x-opencodex-api-key": museScopedKey,
+      "user-agent": museUa,
+      "content-type": "application/json",
+    }, "{}")).status).toBe(401);
+    expect(calls).toHaveLength(2);
   });
 
   test("forwards Muse Responses/Chat/models/search/browser_open byte-for-byte, swaps Authorization, records usage and passive quota", async () => {
@@ -462,13 +519,35 @@ describe("muse pass-through public HTTP lane", () => {
   });
 
   test("rejects unknown paths, wrong methods, traversal, bad auth, browser origins, non-Muse UAs, disabled provider, and disabled nativeHarnessOnly", async () => {
-    await launch({ enrollTokens: [museTokenOne] });
+    const config = await launch({ enrollTokens: [museTokenOne] });
 
     expect((await rawRequest("GET", "/muse/v1/unknown")).status).toBe(404);
     expect((await rawRequest("GET", "/muse/muse-code/key")).status).toBe(404);
     expect((await rawRequest("GET", "/muse-code/key")).status).toBe(404);
     expect((await rawRequest("GET", "/muse/v1/models/%2e%2e")).status).toBe(404);
+    expect((await rawRequest("GET", "/muse/v1/models/.", { authorization: `Bearer ${hubKey}`, "user-agent": museUa })).status).toBe(404);
+    expect((await rawRequest("GET", "/muse-code/models/.", { authorization: `Bearer ${hubKey}`, "user-agent": museUa })).status).toBe(404);
+    expect((await rawRequest("GET", "/muse-code/models/.", { authorization: `Bearer ${museScopedKey}`, "user-agent": museUa })).status).toBe(404);
+    expect((await rawRequest("POST", "/muse-code/search/.", { authorization: `Bearer ${hubKey}`, "user-agent": museUa, "content-type": "application/json" }, "{}")).status).toBe(404);
     expect((await rawRequest("GET", "/muse/v1/models/%00")).status).toBe(400);
+
+    // Unnormalized single-dot /muse-code/ paths are caught before codexCompatibleUrl rewrites to /v1/models.
+    for (const rawTarget of ["/muse-code/./models", "/muse-code/%2e/models"]) {
+      for (const key of [hubKey, museScopedKey]) {
+        const unnormalizedReq = new Request("http://127.0.0.1/placeholder", {
+          method: "GET",
+          headers: { authorization: `Bearer ${key}`, "user-agent": museUa },
+        });
+        Object.defineProperty(unnormalizedReq, "url", { value: `http://127.0.0.1${rawTarget}` });
+        const dotResp = await dispatchPublicPassthrough(unnormalizedReq, {
+          ingress: "public",
+          config,
+          policy: config,
+          draining: false,
+        });
+        expect(dotResp?.status).toBe(404);
+      }
+    }
 
     // Wrong method on authenticated valid path -> 405 with Allow header; unauthenticated -> 401.
     expect((await rawRequest("GET", "/muse/v1/responses", { "user-agent": museUa })).status).toBe(401);
@@ -524,6 +603,42 @@ describe("muse pass-through public HTTP lane", () => {
       "user-agent": museUa,
     })).status).toBe(403);
     expect(calls).toHaveLength(0);
+  });
+
+  test("accepts resolveApiAuth headers on /muse-code/models consistently with dispatch while requiring Bearer elsewhere", async () => {
+    await launch({ enrollTokens: [museTokenOne] });
+
+    const dedicatedHeaderModels = await rawRequest("GET", "/muse-code/models", {
+      "x-opencodex-api-key": museScopedKey,
+      "user-agent": museUa,
+    });
+    expect(dedicatedHeaderModels.status).toBe(200);
+    expect(JSON.parse(dedicatedHeaderModels.text).data.map((row: { id: string }) => row.id)).toEqual(["muse-spark-1.3"]);
+
+    const dedicatedApiKeyModels = await rawRequest("GET", "/muse-code/models", {
+      "x-api-key": museScopedKey,
+      "user-agent": museUa,
+    });
+    expect(dedicatedApiKeyModels.status).toBe(200);
+    expect(JSON.parse(dedicatedApiKeyModels.text).data.map((row: { id: string }) => row.id)).toEqual(["muse-spark-1.3"]);
+
+    const postOriginModels405 = await rawRequest("POST", "/muse-code/models", {
+      "x-opencodex-api-key": museScopedKey,
+      "user-agent": museUa,
+    }, "{}");
+    expect(postOriginModels405.status).toBe(405);
+    expect(postOriginModels405.headers.allow).toBe("GET");
+
+    expect((await rawRequest("GET", "/muse/v1/models", {
+      "x-opencodex-api-key": museScopedKey,
+      "user-agent": museUa,
+    })).status).toBe(401);
+    expect((await rawRequest("POST", "/muse-code/search", {
+      "x-opencodex-api-key": museScopedKey,
+      "user-agent": museUa,
+      "content-type": "application/json",
+    }, "{}")).status).toBe(401);
+    expect(calls).toHaveLength(2);
   });
 
   test("reserves meta-muse under nativeHarnessOnly while keeping metered meta-model active", async () => {
@@ -588,5 +703,121 @@ describe("muse pass-through public HTTP lane", () => {
     expect(gather.providers.some(entry => entry.name === MUSE_PROVIDER_ID)).toBe(false);
     expect(gather.providers.some(entry => entry.name === "meta-model")).toBe(true);
     expect(calls).toHaveLength(0);
+  });
+
+  test("enforces allowedModels scope across non-inference routes, unnamed payloads, and /muse-code/models", async () => {
+    await launch({ enrollTokens: [museTokenOne] });
+
+    // allowedProviders: ["meta-muse"] + allowedModels stays on filtered /v1/models, never unfiltered /muse-code/models passthrough.
+    const scopedOriginModels = await rawRequest("GET", "/muse-code/models", {
+      authorization: `Bearer ${museModelScopedKey}`,
+      "user-agent": museUa,
+    });
+    expect(scopedOriginModels.status).toBe(200);
+    expect(JSON.parse(scopedOriginModels.text).data).toEqual([]);
+    expect(calls).toHaveLength(0);
+
+    for (const key of [museModelScopedKey, modelOnlyKey]) {
+      const searchDenial = await rawRequest("POST", "/muse-code/search", {
+        authorization: `Bearer ${key}`,
+        "content-type": "application/json",
+        "user-agent": museUa,
+      }, JSON.stringify({ query: "test" }));
+      expect(searchDenial.status).toBe(403);
+      expect(JSON.parse(searchDenial.text).error).toMatchObject({
+        type: "model_not_allowed_for_key",
+        model: "(unnamed)",
+      });
+
+      const browserOpenDenial = await rawRequest("POST", "/muse-code/browser_open", {
+        authorization: `Bearer ${key}`,
+        "content-type": "application/json",
+        "user-agent": museUa,
+      }, JSON.stringify({ url: "https://example.com" }));
+      expect(browserOpenDenial.status).toBe(403);
+      expect(JSON.parse(browserOpenDenial.text).error.model).toBe("(unnamed)");
+
+      const modelsDenial = await rawRequest("GET", "/muse/v1/models", {
+        authorization: `Bearer ${key}`,
+        "user-agent": museUa,
+      });
+      expect(modelsDenial.status).toBe(403);
+      expect(JSON.parse(modelsDenial.text).error.model).toBe("(unnamed)");
+
+      const omittedEmbeddings = await rawRequest("POST", "/muse/v1/embeddings", {
+        authorization: `Bearer ${key}`,
+        "content-type": "application/json",
+        "user-agent": museUa,
+      }, JSON.stringify({ input: "hello" }));
+      expect(omittedEmbeddings.status).toBe(403);
+      expect(JSON.parse(omittedEmbeddings.text).error.model).toBe("(unnamed)");
+
+      const nonStringEmbeddings = await rawRequest("POST", "/muse/v1/embeddings", {
+        authorization: `Bearer ${key}`,
+        "content-type": "application/json",
+        "user-agent": museUa,
+      }, JSON.stringify({ model: 123, input: "hello" }));
+      expect(nonStringEmbeddings.status).toBe(403);
+      expect(JSON.parse(nonStringEmbeddings.text).error.model).toBe("(unnamed)");
+
+      const oversizedDecoded = gzipSync(Buffer.from(JSON.stringify({ model: "muse-spark-1.3", input: "x".repeat(4_500_000) })));
+      const largeCompressedEmbeddings = await rawRequest("POST", "/muse/v1/embeddings", {
+        authorization: `Bearer ${key}`,
+        "content-type": "application/json",
+        "content-encoding": "gzip",
+        "user-agent": museUa,
+      }, oversizedDecoded);
+      expect(largeCompressedEmbeddings.status).toBe(403);
+      expect(JSON.parse(largeCompressedEmbeddings.text).error.model).toBe("(unnamed)");
+    }
+    expect(calls).toHaveLength(0);
+
+    // Naming an allowed model explicitly still reaches upstream.
+    const allowedEmbeddings = await rawRequest("POST", "/muse/v1/embeddings", {
+      authorization: `Bearer ${museModelScopedKey}`,
+      "content-type": "application/json",
+      "user-agent": museUa,
+    }, JSON.stringify({ model: "muse-spark-1.3", input: "hello" }));
+    expect(allowedEmbeddings.status).toBe(200);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.path).toBe("/v1/embeddings");
+  });
+
+  test("forced restart after dispatch returns 429 with x-should-retry: false before headers and during compressed error body stall", async () => {
+    await launch({ enrollTokens: [museTokenOne] });
+
+    reply = () => new Promise<Response>(() => {}) as unknown as Response;
+    const preHeaderPending = rawRequest("POST", "/muse/v1/responses", {
+      authorization: `Bearer ${museScopedKey}`,
+      "content-type": "application/json",
+      "user-agent": museUa,
+    }, '{"model":"muse-spark-1.3","input":"hi","stream":true}');
+    while (calls.length === 0) await Bun.sleep(5);
+    abortAndReleaseAllTurns();
+    const preHeaderRes = await preHeaderPending;
+    expect(preHeaderRes.status).toBe(429);
+    expect(preHeaderRes.headers["x-should-retry"]).toBe("false");
+    expect(preHeaderRes.headers["retry-after"]).toBeUndefined();
+    expect(calls).toHaveLength(1);
+
+    resetLifecycleDrainStateForTests();
+    calls = [];
+    reply = () => new Response(
+      new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array([0x1f, 0x8b])); } }),
+      { status: 400, headers: { "content-type": "application/json", "content-encoding": "gzip" } },
+    );
+    const bodyStallPending = rawRequest("POST", "/muse/v1/responses", {
+      authorization: `Bearer ${museScopedKey}`,
+      "content-type": "application/json",
+      "user-agent": museUa,
+    }, '{"model":"muse-spark-1.3","input":"hi","stream":true}');
+    while (calls.length === 0) await Bun.sleep(5);
+    await Bun.sleep(100);
+    abortAndReleaseAllTurns();
+    const bodyStallRes = await bodyStallPending;
+    expect(bodyStallRes.status).toBe(429);
+    expect(bodyStallRes.headers["x-should-retry"]).toBe("false");
+    expect(bodyStallRes.headers["retry-after"]).toBeUndefined();
+    expect(calls).toHaveLength(1);
   });
 });

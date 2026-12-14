@@ -19,9 +19,11 @@ origin-root `/muse-code/*` product routing for the native Meta Muse Code CLI (`m
    `/v1/embeddings`, `/v1/audio/transcriptions`) forward to `https://api.meta.ai` (or a loopback
    `baseUrl` when `allowPrivateNetwork: true`). Origin-root `POST /muse-code/search` and
    `POST /muse-code/browser_open` (plus `/muse/muse-code/*`) route to the same pass-through, while
-   `GET /muse-code/models` preserves `/v1/models` compatibility for unscoped `muse-oc` callers and
-   forwards to `api.meta.ai/muse-code/models` when authenticated with a dedicated `meta-muse`-scoped
-   key. Key-minting and logout endpoints (`/muse-code/key`, `/muse-code/logout`) are never exposed.
+   `GET /muse-code/models` preserves `/v1/models` compatibility for unscoped or model-filtered
+   `muse-oc` callers and forwards to `api.meta.ai/muse-code/models` when authenticated with a
+   dedicated, model-unrestricted `meta-muse`-scoped key (accepting `resolveApiAuth` headers).
+   Dot segments under `/muse-code/` are rejected before URL normalization rewrites `/muse-code/models`,
+   and key-minting or logout endpoints (`/muse-code/key`, `/muse-code/logout`) are never exposed.
 3. **OAuth pool selection, failover, and passive quota**: `chooseMuseAccount` selects enabled,
    non-paused, non-reauth `meta-muse` OAuth accounts from `auth.json` (`listAccounts` /
    `getAccountSet`), returns clean HTTP `503` when zero accounts are enrolled, pins sessions via

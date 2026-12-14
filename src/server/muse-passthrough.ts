@@ -6,6 +6,8 @@
  * explicit path/method allowlist while reserving `meta-muse` subscription accounts away from
  * hub-built translated routes (`nativeHarnessOnly`).
  */
+import { MUSE_CODE_MODELS_PATH } from "../codex/context-compat";
+import { ServerShutdownError } from "../lib/abort";
 import {
   admissionFields,
   isApiAuthRequired,
@@ -39,7 +41,8 @@ import {
   createSettledPassthroughBody,
   createPassthroughPayloadObserver,
   logPassthroughUpstreamFailure,
-  sendExactly,
+  PassthroughEgressPolicyError,
+  resolveAndSendExactly,
   type ExactResponse,
 } from "./agy-passthrough-send";
 import { decodeBoundedPayload, extractUniqueTopLevelJsonStringField } from "./agy-passthrough";
@@ -129,6 +132,7 @@ export interface MusePassthroughContext {
 interface MuseRouteMatch {
   readonly method: "GET" | "POST";
   readonly subPath: string;
+  readonly originRootModels: boolean;
   readonly targetUrl: URL;
   readonly logModel: string;
   readonly isInference: boolean;
@@ -187,7 +191,8 @@ export function isMuseCodeProductPath(pathname: string): boolean {
   return pathname === "/muse-code/search" || pathname === "/muse-code/browser_open";
 }
 
-function hasUnsafePathSequence(rawPathname: string): boolean {
+/** Reject dot segments, double slashes, backslashes, control bytes, or encoded traversal inside `/muse` or `/muse-code`. */
+export function hasUnsafeMusePathSequence(rawPathname: string): boolean {
   if (!rawPathname.startsWith("/muse/") && !rawPathname.startsWith("/muse-code/")) return true;
   if (rawPathname.includes("//") || rawPathname.includes("\\")) return true;
   if (/(?:^|\/)\.\.?(?:\/|$)/.test(rawPathname)) return true;
@@ -196,25 +201,29 @@ function hasUnsafePathSequence(rawPathname: string): boolean {
   return false;
 }
 
-function classifyMuseRoute(req: Request, config: OcxConfig): MuseRouteMatch | { kind: "not-found" } | { kind: "method-not-allowed"; allow: string } {
+function classifyMuseRoute(
+  req: Request,
+  config: OcxConfig,
+): MuseRouteMatch | { kind: "not-found" } | { kind: "method-not-allowed"; allow: string; originRootModels: boolean } {
   const rawPathname = rawRequestPathname(req.url);
-  if (hasUnsafePathSequence(rawPathname)) return { kind: "not-found" };
+  if (hasUnsafeMusePathSequence(rawPathname)) return { kind: "not-found" };
   const url = new URL(req.url);
-  if (hasUnsafePathSequence(url.pathname)) return { kind: "not-found" };
+  if (hasUnsafeMusePathSequence(url.pathname)) return { kind: "not-found" };
 
   const apiOrigin = resolveMuseOrigin(config);
 
   const expectMethod = (
     allowed: "GET" | "POST",
     subPath: string,
+    originRootModels: boolean,
     targetUrl: URL,
     logModel: string,
     isInference: boolean,
     expectsModelJson: boolean,
     adapter: "openai-responses" | "openai-chat",
-  ): MuseRouteMatch | { kind: "method-not-allowed"; allow: string } => {
-    if (req.method !== allowed) return { kind: "method-not-allowed", allow: allowed };
-    return { method: allowed, subPath, targetUrl, logModel, isInference, expectsModelJson, adapter };
+  ): MuseRouteMatch | { kind: "method-not-allowed"; allow: string; originRootModels: boolean } => {
+    if (req.method !== allowed) return { kind: "method-not-allowed", allow: allowed, originRootModels };
+    return { method: allowed, subPath, originRootModels, targetUrl, logModel, isInference, expectsModelJson, adapter };
   };
 
   if (url.pathname.startsWith("/muse-code/")) {
@@ -223,6 +232,7 @@ function classifyMuseRoute(req: Request, config: OcxConfig): MuseRouteMatch | { 
     return expectMethod(
       product.method,
       url.pathname,
+      url.pathname === MUSE_CODE_MODELS_PATH,
       new URL(`${apiOrigin}${url.pathname}`),
       product.logModel,
       false,
@@ -237,6 +247,7 @@ function classifyMuseRoute(req: Request, config: OcxConfig): MuseRouteMatch | { 
     return expectMethod(
       subRoute.method,
       subPath,
+      false,
       new URL(`${apiOrigin}${subRoute.upstreamPath}`),
       subRoute.logModel,
       subRoute.isInference,
@@ -250,6 +261,7 @@ function classifyMuseRoute(req: Request, config: OcxConfig): MuseRouteMatch | { 
     return expectMethod(
       product.method,
       subPath,
+      false,
       new URL(`${apiOrigin}${subPath}`),
       product.logModel,
       false,
@@ -371,7 +383,10 @@ export async function handleMusePassthrough(req: Request, ctx: MusePassthroughCo
       return refuseLocal(403, "the Meta Muse pool serves only native Muse Code CLI requests");
     }
     const authorization = req.headers.get("authorization") ?? "";
-    if (isApiAuthRequired(policy) && (!/^Bearer \S+$/i.test(authorization) || !resolveApiAuth(req, policy))) {
+    if (
+      isApiAuthRequired(policy)
+      && ((!route.originRootModels && !/^Bearer \S+$/i.test(authorization)) || !resolveApiAuth(req, policy))
+    ) {
       return refuseLocal(401, "opencodex API key required for /muse pass-through");
     }
     if (!isApiAuthRequired(policy) && !isLoopbackRequestHost(req.headers.get("Host"))) {
@@ -382,7 +397,7 @@ export async function handleMusePassthrough(req: Request, ctx: MusePassthroughCo
   if (ctx.draining) return refuseLocal(503, "hub is restarting");
 
   const authorization = req.headers.get("authorization") ?? "";
-  if (isApiAuthRequired(policy) && !/^Bearer \S+$/i.test(authorization)) {
+  if (isApiAuthRequired(policy) && !route.originRootModels && !/^Bearer \S+$/i.test(authorization)) {
     return refuseLocal(401, "opencodex Bearer API key required in Authorization header");
   }
   const admission: DataPlaneAdmission | null = resolveApiAuth(req, policy);
@@ -496,20 +511,18 @@ export async function handleMusePassthrough(req: Request, ctx: MusePassthroughCo
       return refuseLocal(400, "request body must not contain duplicate top-level model fields");
     }
     const extractedModel = modelCheck?.model;
-    if (route.isInference || extractedModel !== undefined) {
-      const denial = admissionScopeDenial(config, admission, extractedModel, {
-        providerName: MUSE_PROVIDER_ID,
-        modelId: extractedModel,
+    const denial = admissionScopeDenial(config, admission, extractedModel, {
+      providerName: MUSE_PROVIDER_ID,
+      modelId: extractedModel,
+    });
+    if (denial) {
+      ctx.requestMetrics?.recordFinalRequest({
+        protocol: "muse",
+        status: denial.status,
+        durationMs: Math.max(0, Date.now() - arrivedAt),
+        failureCause: "local-refusal",
       });
-      if (denial) {
-        ctx.requestMetrics?.recordFinalRequest({
-          protocol: "muse",
-          status: denial.status,
-          durationMs: Math.max(0, Date.now() - arrivedAt),
-          failureCause: "local-refusal",
-        });
-        return denial;
-      }
+      return denial;
     }
     const inferredModel = extractedModel ?? route.logModel;
 
@@ -549,11 +562,12 @@ export async function handleMusePassthrough(req: Request, ctx: MusePassthroughCo
     }, error);
 
     const responseFor = (response: Response) => route.isInference ? withRequestLogId(response, requestId) : response;
-    let pinnedAddresses: readonly { address: string; family: number }[] | undefined;
+    const allowPrivateNetwork = providerRow?.allowPrivateNetwork === true;
+    let pinnedAddresses: readonly { address: string; family: number }[] = [];
     try {
       const resolved = await resolvePublicAddresses(route.targetUrl.toString(), {
         context: "Meta Muse upstream",
-        allowPrivateNetwork: providerRow?.allowPrivateNetwork === true,
+        allowPrivateNetwork,
         cacheTtlMs: 60_000,
       });
       pinnedAddresses = resolved.addresses;
@@ -611,6 +625,10 @@ export async function handleMusePassthrough(req: Request, ctx: MusePassthroughCo
           logCtx.terminalSource = "synthetic";
         }
         settle(isDraining() ? 503 : cancelled ? 499 : 502);
+        // A forced restart after the request was handed to the origin may already have run it.
+        if (lease.dispatchReceipt.mayHaveSent && controller.signal.reason instanceof ServerShutdownError) {
+          return responseFor(refuse(429, "the hub restarted after the request was sent; it was not retried", { "x-should-retry": "false" }));
+        }
         return responseFor(isDraining()
           ? refuse(503, "hub is restarting")
           : cancelled
@@ -621,18 +639,31 @@ export async function handleMusePassthrough(req: Request, ctx: MusePassthroughCo
       };
 
       try {
-        upstream = await sendExactly(
+        // The last hub-controlled handoff of this turn, after every local check above.
+        lease.dispatchReceipt.commit();
+        const sent = await resolveAndSendExactly(
           route.targetUrl,
           outgoingHeaders,
           requestBytes,
           controller.signal,
-          undefined,
-          undefined,
-          route.method,
-          () => noteAttemptSend(inferenceAttempt?.attempt, undefined),
-          pinnedAddresses,
+          {
+            context: "Meta Muse upstream",
+            allowPrivateNetwork,
+            cacheTtlMs: 60_000,
+            initialAddresses: pinnedAddresses,
+            method: route.method,
+            onSend: () => noteAttemptSend(inferenceAttempt?.attempt, undefined),
+            onAddressesRefreshed: next => { pinnedAddresses = next; },
+          },
         );
+        upstream = sent.response;
+        pinnedAddresses = sent.addresses;
       } catch (error) {
+        if (error instanceof PassthroughEgressPolicyError) {
+          failLog("unknown", error);
+          settle(502);
+          return responseFor(refuse(502, "Meta Muse upstream destination blocked by policy"));
+        }
         const response = retryAfterFailure(error, "unknown");
         if (response) return response;
         continue;
@@ -726,6 +757,10 @@ export async function handleMusePassthrough(req: Request, ctx: MusePassthroughCo
       failLog("body", error, upstream?.reusedSocket);
       void streamToCancel?.cancel().catch(() => {});
       settle(isDraining() ? 503 : cancelled ? 499 : 502);
+      // The same no-retry decision as before the headers: the origin already has the request.
+      if (lease.dispatchReceipt.mayHaveSent && controller.signal.reason instanceof ServerShutdownError) {
+        return responseFor(refuse(429, "the hub restarted after the request was sent; it was not retried", { "x-should-retry": "false" }));
+      }
       return responseFor(isDraining()
         ? refuse(503, "hub is restarting")
         : cancelled

@@ -2,7 +2,7 @@
  * Resilience, OAuth pool rotation, LRU session affinity, 429/401/403 plan-refusal cooldowns,
  * monthly 402 parks, bounded upload limits, credential scrubbing, and metrics on /muse.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { request } from "node:http";
 import { createServer as createNetServer } from "node:net";
@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { saveConfig } from "../../src/config";
+import * as destinationPolicy from "../../src/lib/destination-policy";
 import { bindNativeHarnessConfig, MUSE_PROVIDER_ID } from "../../src/lib/native-harness";
 import { getAccountSet, saveCredential, setAccountPaused } from "../../src/oauth/store";
 import { clearKeyCooldowns } from "../../src/providers/api-key-cooldowns";
@@ -42,6 +43,7 @@ afterEach(() => {
   expect(consoleLogs.lines("log")).toEqual([]);
   expect(unexpectedLines(consoleLogs.lines("info"), [
     /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+    /^\[openai-provider-migration\] Preserved rollback snapshot at /,
   ])).toEqual([]);
   expect(unexpectedLines(consoleLogs.lines("warn"), [
     /^\[muse-passthrough\] upstream failure \{/,
@@ -404,5 +406,36 @@ describe("muse pass-through OAuth account pool resilience", () => {
     expect(concurrentSecond.status).toBe(503);
     releaseFirstUpload();
     await firstUpload;
+  });
+
+  test("returns 502 without sibling retry when egress policy blocks DNS refresh", async () => {
+    await enrollAccounts(2);
+    const deadSocket = createNetServer();
+    await new Promise<void>(resolve => deadSocket.listen(0, "127.0.0.1", resolve));
+    const deadPort = (deadSocket.address() as { port: number }).port;
+    await new Promise<void>(resolve => deadSocket.close(() => resolve()));
+
+    saveConfig(makeConfig(`http://localhost:${deadPort}`));
+    proxy = (await import("../../src/server")).startServer(0);
+    let resolveCalls = 0;
+    const dnsSpy = spyOn(destinationPolicy, "resolvePublicAddresses").mockImplementation((async () => {
+      resolveCalls += 1;
+      if (resolveCalls === 1) {
+        return { url: new URL(`http://localhost:${deadPort}/v1/responses`), addresses: [{ address: "127.0.0.1", family: 4 }] };
+      }
+      throw new Error("blocked by test egress policy");
+    }) as typeof destinationPolicy.resolvePublicAddresses);
+    try {
+      const egressBlocked = await fetch(`http://127.0.0.1:${proxy.port}/muse/v1/responses`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${hubKey}`, "content-type": "application/json", "user-agent": museUa },
+        body: JSON.stringify({ model: "muse-spark-1.3", input: "hi" }),
+      });
+      expect(egressBlocked.status).toBe(502);
+      expect(await egressBlocked.text()).toContain("Meta Muse upstream destination blocked by policy");
+      expect(resolveCalls).toBe(2);
+    } finally {
+      dnsSpy.mockRestore();
+    }
   });
 });
