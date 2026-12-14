@@ -19,7 +19,7 @@ import { redactSecretString } from "../lib/redact";
 import { ServerShutdownError } from "../lib/abort";
 import { isTranslatorBudgetExceededError } from "../lib/translator-budget";
 import { carryReplayRefusal, isReplayRefusalResponse } from "../lib/upstream-retry";
-import { restartRefusalFrame, restartRefusalPayload } from "./restart-refusal-tail";
+import { restartCutTail, restartRefusalFrame, restartRefusalPayload } from "./restart-refusal-tail";
 import type { TurnDispatchReceipt } from "../lib/provider-admission-wait";
 import { isUsageDebugEnabled } from "../usage/debug";
 import { failureDetailFor } from "../usage/error-detail";
@@ -532,6 +532,9 @@ export function relaySseWithFailedTail(
   const encoder = new TextEncoder();
   const terminalBoundary = createSseTerminalOutputBoundary(opts?.terminalBoundary, opts?.clientRead);
   let closed = false;
+  // Shared by the clean-EOF and read-rejection exits so a transport error after a cut is never a retryable reset.
+  const cutTail = () => restartCutTail(upstream, opts?.restartReceipt, opts?.proxyErrorContext,
+    reason => failedTailFrame(encoder, reason, opts?.maskCredential, opts?.restartReceipt));
   const relayChunk = (
     controller: ReadableStreamDefaultController<Uint8Array>,
     value: Uint8Array,
@@ -572,11 +575,8 @@ export function relaySseWithFailedTail(
             if (tail.byteLength > 0) controller.enqueue(tail);
             if (terminalBoundary.terminalSeen()) {
               if (!terminalBoundary.doneSeen()) controller.enqueue(doneFrame(encoder));
-            } else if (upstream.signal.reason instanceof ServerShutdownError && opts?.restartReceipt) {
-              // The body closed cleanly because a forced restart cut it, whatever error the provider sent before:
-              // answer by the receipt, never by a saved provider error Codex would retry.
-              rememberProxySynthesizedTerminal(opts?.proxyErrorContext);
-              controller.enqueue(failedTailFrame(encoder, upstream.signal.reason, opts?.maskCredential, opts?.restartReceipt));
+            } else if (cutTail()) {
+              controller.enqueue(cutTail()!); // The cut decides, never a saved provider error Codex retries.
             } else {
               // A clean upstream EOF is still a failed Responses turn when no
               // protocol terminal arrived. Make that state explicit so Codex
@@ -628,9 +628,10 @@ export function relaySseWithFailedTail(
             const refusalCode = terminalBoundary.upstreamRefusalCode();
             const refusalMessage = terminalBoundary.upstreamError();
             rememberProxySynthesizedTerminal(opts?.proxyErrorContext);
+            // A captured provider verdict stays the outcome; then a recorded cut (as at clean EOF), then the error.
             controller.enqueue(refusalCode !== undefined && refusalMessage !== undefined
               ? refusalFailedTailFrame(encoder, refusalMessage, refusalCode, opts?.maskCredential)
-              : failedTailFrame(encoder, err, opts?.maskCredential, opts?.restartReceipt));
+              : cutTail() ?? failedTailFrame(encoder, err, opts?.maskCredential, opts?.restartReceipt));
           }
           controller.close();
           opts?.onDeliveredTerminal?.(terminalBoundary.terminalStatus() ?? "failed");

@@ -1,4 +1,6 @@
-import { CLIENT_ERROR_CONTRACTS } from "../lib/client-error-body";
+import { ServerShutdownError } from "../lib/abort";
+import { CLIENT_ERROR_CONTRACTS, rememberProxySynthesizedTerminal } from "../lib/client-error-body";
+import type { TurnDispatchReceipt } from "../lib/provider-admission-wait";
 import { UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../lib/upstream-retry";
 
 /**
@@ -35,4 +37,21 @@ export function restartRefusalFrame(encoder: TextEncoder, wire: RestartRefusalWi
 export function isRestartRefusalIncomplete(parsed: unknown): boolean {
   const response = (parsed as { type?: unknown; response?: { incomplete_details?: { reason?: unknown } } } | null);
   return response?.type === "response.incomplete" && response.response?.incomplete_details?.reason === UPSTREAM_RESET_REPLAY_REFUSED_CODE;
+}
+
+/**
+ * The tail for a body a forced restart cut, or nothing when the lease recorded none. A relay's clean-EOF exit and its
+ * read-rejection exit both ask this first, so a transport error that follows the cut (an ordinary Error, not a
+ * ServerShutdownError) is answered by the receipt, never formatted as a retryable reset.
+ */
+export function restartCutTail(
+  upstream: AbortController,
+  receipt: TurnDispatchReceipt | undefined,
+  proxyErrorContext: object | undefined,
+  frame: (reason: ServerShutdownError) => Uint8Array,
+): Uint8Array | undefined {
+  const reason = upstream.signal.reason;
+  if (!(reason instanceof ServerShutdownError) || !receipt) return undefined;
+  rememberProxySynthesizedTerminal(proxyErrorContext);
+  return frame(reason);
 }
