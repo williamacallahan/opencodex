@@ -115,7 +115,7 @@ import {
 } from "../request-log-conversation";
 import type { CodexAuthContext } from "../../codex/auth-context";
 import type { ResponsesTerminalStatus } from "../../bridge";
-import { beginRequestAttempt, sealRequestAttemptIdentity, finishRequestAttempt, transferUpstreamResponseContext } from "../request-log";
+import { beginRequestAttempt, sealRequestAttemptIdentity, finishRequestAttempt, httpStatusForRequestLogTerminal, transferUpstreamResponseContext } from "../request-log";
 import { canRecordComboLaneTarget, recallComboOwnerForLane, rememberComboForLane, rememberComboReasoningForLane } from "./combo-session-recall";
 import { COMBO_CONVERSATION_PIN_REASON, conversationPinnedPick } from "./combo-conversation-pin";
 import { JEV_SESSION_PIN_ROUTE_REASON, jevSessionPinScope } from "./jev-session-pin";
@@ -1300,7 +1300,10 @@ export async function executeComboResponses(
         childLog.providerAdapter ?? attempt.adapter,
         childLog.accountLogLabel,
       );
-      finishRequestAttempt(attempt, 499, Date.now() - started, childLog.usage);
+      // A cut that lands after the child already read a genuine terminal keeps that terminal's status and usage on the
+      // physical attempt; only a cut with nothing observed is the attempt's 499.
+      const observed = childLog.observedTerminalStatus;
+      finishRequestAttempt(attempt, observed === undefined ? 499 : httpStatusForRequestLogTerminal(observed, childLog), Date.now() - started, childLog.usage);
       attemptRetained = true;
     };
     // The row is written from `logCtx`, which copies `childLog` only when the child commits. A
