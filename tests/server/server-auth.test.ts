@@ -29,7 +29,7 @@ import {
 } from "../../src/codex/routing";
 import { loadConfig, saveConfig } from "../../src/config";
 import { spendLedgerOwnerSnapshot } from "../../src/lib/spend-ledger-owner";
-import { currentServerFixtureConfig, settleServerAuthFixture, managementHeaders, startManagementServerFixture, type ManagementServerFixture } from "../helpers/server-auth-fixture";
+import { currentServerFixtureConfig, teardownServerAuthFixture, managementHeaders, startManagementServerFixture, type ManagementServerFixture } from "../helpers/server-auth-fixture";
 import { clearUpstreamHostHealth, getUpstreamHostHealth, recordUpstreamHostFailure, upstreamHostHealthKey } from "../../src/codex/upstream-host-health";
 import { deriveProviderPresets } from "../../src/providers/derive";
 import { MAIN_CODEX_ACCOUNT_ID } from "../../src/codex/main-account";
@@ -68,9 +68,13 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { deferredResetSseUpstream } from "../helpers/deferred-reset-sse-upstream";
 import { serverAuthConfig as config } from "../helpers/server-auth-config";
 import { POOL_RETRY_TEST_DIR, redirectCanonicalCodexTo } from "../helpers/pool-retry-harness";
+import { guardExternalFetch, takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
+import { QUOTA_TEARDOWN_HOOK_MS } from "../helpers/quota-settlement";
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
 const originalGlobalFetch = globalThis.fetch;
+// Whatever a case leaves installed mid-test is this one, never the raw fetch: a late quota probe is answered locally.
+const guardedGlobalFetch = guardExternalFetch(originalGlobalFetch);
 const originalGlobalWebSocket = globalThis.WebSocket;
 // A per-run directory, not a fixed path. This used to be
 // join(import.meta.dir, ".tmp-server-auth-test"), the exact same literal that
@@ -137,22 +141,30 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  if (managementFixture) {
-    await managementFixture.close();
-    managementFixture = null;
+  try {
+    if (managementFixture) {
+      await managementFixture.close();
+      managementFixture = null;
+    }
+  } finally {
+    // Whatever the stop or the quota settlement does, the globals are restored; the homes go only once no writer can reach them.
+    await teardownServerAuthFixture({
+      configDir: TEST_DIR,
+      codexHome: isolatedCodexHome,
+      realFetch: originalGlobalFetch,
+      removeDirs: [TEST_DIR, POOL_RETRY_TEST_DIR],
+      restore: () => {
+        globalThis.WebSocket = originalGlobalWebSocket;
+        if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
+        else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
+        if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
+        else process.env.OPENCODEX_HOME = previousOpencodexHome;
+        isolatedCodexHome = null;
+      },
+    });
   }
-  globalThis.fetch = originalGlobalFetch;
-  globalThis.WebSocket = originalGlobalWebSocket;
-  if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
-  else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
-  await settleServerAuthFixture(TEST_DIR, isolatedCodexHome?.path);
-  if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
-  else process.env.OPENCODEX_HOME = previousOpencodexHome;
-  isolatedCodexHome?.restore();
-  isolatedCodexHome = null;
-  if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-  if (existsSync(POOL_RETRY_TEST_DIR)) removeTreeWithRetry(POOL_RETRY_TEST_DIR);
-});
+  expect(takeUnexpectedExternalFetches()).toEqual([]);
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 // Every operator log line a test provokes is captured; only these templates may appear.
 const logs = captureConsoleEachTest(["log", "info", "warn", "error"]);
@@ -1505,9 +1517,9 @@ describe("server local API auth", () => {
         const headers = new Headers(init?.headers);
         headers.set("x-test-original-host", url.hostname);
         const prefix = url.hostname === "chatgpt.com" ? "/backend-api/codex" : "";
-        return originalGlobalFetch(new URL(`${url.pathname.slice(prefix.length)}${url.search}`, upstream.url), { ...init, headers });
+        return guardedGlobalFetch(new URL(`${url.pathname.slice(prefix.length)}${url.search}`, upstream.url), { ...init, headers });
       }
-      return originalGlobalFetch(input, init);
+      return guardedGlobalFetch(input, init);
     }) as typeof fetch;
     globalThis.fetch = matrixFetch;
     const wham = () => whamRequests;
@@ -1566,9 +1578,8 @@ describe("server local API auth", () => {
     return {
       seen, wham, request, compact, wsTurn, mainOnlyConfig, writeMainToken,
       close: async () => {
-        // Only clear our mock if a later/timeout race has not already replaced it.
-        // afterEach always restores originalGlobalFetch once this test settles.
-        if (globalThis.fetch === matrixFetch) globalThis.fetch = originalGlobalFetch;
+        // The matrix stub stays installed: the case's startup prime can still reach WHAM and is answered by it
+        // (its intended successful reply). The shared teardown restores fetch once the producers have settled.
         await upstream.stop(true);
       },
     };
@@ -1996,7 +2007,7 @@ describe("server local API auth", () => {
       expect(outbound.every(row => row.url.startsWith("https://routed.example/"))).toBe(true);
       expect(outbound.every(row => row.authorization === "Bearer routed-key")).toBe(true);
     } finally {
-      globalThis.fetch = originalGlobalFetch;
+      globalThis.fetch = guardedGlobalFetch;
       await server.stop(true);
     }
   });
@@ -2067,7 +2078,7 @@ describe("server local API auth", () => {
       expect(chatgptCalls.every(row => row.authorization === `Bearer ${token}`)).toBe(true);
       expect(chatgptCalls.every(row => row.accountId === "acct-direct")).toBe(true);
     } finally {
-      globalThis.fetch = originalGlobalFetch;
+      globalThis.fetch = guardedGlobalFetch;
       await server.stop(true);
     }
   });

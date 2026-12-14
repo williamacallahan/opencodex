@@ -7,7 +7,7 @@ import {
 } from "../../src/clients/config-export";
 import { saveConfig } from "../../src/config";
 import { startServer } from "../../src/server";
-import { drainAndShutdown } from "../../src/server/lifecycle";
+import { drainAndShutdown, resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -123,6 +123,7 @@ describe("omo Responses export: stateless reasoning/tool continuity over loopbac
   afterAll(async () => {
     try {
       if (proxy) await drainAndShutdown(proxy, 5_000);
+      resetLifecycleDrainStateForTests();
     } finally {
       if (upstream) await upstream.stop(true);
       if (codexHome) { codexHome.restoreEnvironment(); codexHome.removeAfterDrain(); }

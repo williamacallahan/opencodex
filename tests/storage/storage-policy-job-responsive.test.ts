@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveConfig } from "../../src/config";
 import { startServer } from "../../src/server";
-import { drainAndShutdown } from "../../src/server/lifecycle";
+import { drainAndShutdown, resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import {
@@ -152,6 +152,7 @@ describe("storage cleanup policy job responsiveness", () => {
       expect(settled).toBe(true);
     } finally {
       await drainAndShutdown(server, 5_000);
+      resetLifecycleDrainStateForTests(); // the drain is terminal for that listener; later work in this process starts a new serving life
       await resetStorageCleanupPolicyJobForTestsAsync();
     }
   }, { timeout: 30_000 });

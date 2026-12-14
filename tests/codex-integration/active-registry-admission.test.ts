@@ -23,11 +23,15 @@ import {
   clearAnthropicAccountPoolState,
 } from "../../src/oauth/anthropic-routing";
 import type { OcxConfig } from "../../src/types";
+import { QUOTA_TEARDOWN_HOOK_MS } from "../helpers/quota-settlement";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
-import { currentServerFixtureConfig, settleServerAuthFixture, startManagementServerFixture, type ManagementServerFixture } from "../helpers/server-auth-fixture";
+import { currentServerFixtureConfig, teardownServerAuthFixture, startManagementServerFixture, type ManagementServerFixture } from "../helpers/server-auth-fixture";
 import { SERVER_BUDGET_MS } from "../helpers/test-budget";
 import { getAccountSet, saveCredential } from "../../src/oauth/store";
 import { flushAnthropicSessionAffinity } from "../../src/oauth/anthropic-session-affinity-store";
+
+// Both hooks can end in the guarded teardown, which may wait for its settlement deadline.
+const HOOK_BUDGET_MS = Math.max(SERVER_BUDGET_MS, QUOTA_TEARDOWN_HOOK_MS);
 
 describe("active registry admission", () => {
   describe("real HTTP boundaries", () => {
@@ -49,14 +53,19 @@ describe("active registry admission", () => {
       // Cancel and join the test body before restoring its homes. A Bun test timeout
       // does not itself cancel fetch or wait for the body's finally to release leases.
       await Promise.all([fixture?.close(), upstream?.stop(true)]);
-      await settleServerAuthFixture(home, codexHome);
       fixture = undefined;
       upstream = undefined;
-      if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
-      else process.env.OPENCODEX_HOME = previousHome;
-      if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
-      else process.env.CODEX_HOME = previousCodexHome;
-      removeTreeWithRetry(root);
+      await teardownServerAuthFixture({
+        configDir: home,
+        codexHomePath: codexHome,
+        removeDirs: [root],
+        restore: () => {
+          if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+          else process.env.OPENCODEX_HOME = previousHome;
+          if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+          else process.env.CODEX_HOME = previousCodexHome;
+        },
+      });
       phase("cleanup:end");
     }
 
@@ -101,11 +110,11 @@ describe("active registry admission", () => {
         await closeFixture();
         throw error;
       }
-    }, SERVER_BUDGET_MS);
+    }, HOOK_BUDGET_MS);
 
     afterEach(async () => {
       if (fixture || upstream) await closeFixture();
-    }, SERVER_BUDGET_MS);
+    }, HOOK_BUDGET_MS);
 
     test("active turn beyond MAX_ACTIVE_TURNS returns structured server_busy before handler work", async () => {
       await fixture!.run(async () => {

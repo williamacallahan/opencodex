@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
-import { clearAccountNeedsReauth, clearAccountQuota } from "../../src/codex/auth-api";
+import { clearAccountNeedsReauth } from "../../src/codex/auth-api";
 import { resetCodexModelEntitlementCacheForTests } from "../../src/codex/model-entitlements";
 import { clearCodexUpstreamHealth, clearThreadAccountMap, getCodexUpstreamHealth } from "../../src/codex/routing";
 import { resetDebugLogBufferForTests } from "../../src/lib/debug-log-buffer";
@@ -14,7 +13,8 @@ import {
   canonicalDirect,
   redirectCanonicalCodexTo,
 } from "../helpers/pool-retry-harness";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
+import { QUOTA_TEARDOWN_HOOK_MS, teardownQuotaFixture } from "../helpers/quota-settlement";
 import { SERVER_BUDGET_MS } from "../helpers/test-budget";
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
@@ -31,25 +31,33 @@ beforeEach(() => {
   isolatedCodexHome = installIsolatedCodexHome("ocx-server-auth-codex-");
 });
 
-afterEach(() => {
-  globalThis.fetch = originalGlobalFetch;
-  globalThis.WebSocket = originalGlobalWebSocket;
-  if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
-  else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
-  if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
-  else process.env.OPENCODEX_HOME = previousOpencodexHome;
-  isolatedCodexHome?.restore();
-  isolatedCodexHome = null;
-  clearCodexUpstreamHealth();
-  clearThreadAccountMap();
-  clearAccountNeedsReauth("pool-a");
-  clearAccountNeedsReauth("pool-b");
-  clearAccountQuota();
-  resetCodexModelEntitlementCacheForTests();
-  resetDebugSettingsForTests();
-  resetDebugLogBufferForTests();
-  if (existsSync(POOL_RETRY_TEST_DIR)) removeTreeWithRetry(POOL_RETRY_TEST_DIR);
-});
+afterEach(async () => {
+  // The harness stop already joined the quota producers under the guard; this tail settles anything else, restores the globals whatever that does, and removes the home only once nothing can write to it.
+  try {
+    await teardownQuotaFixture({
+      removeDirs: [POOL_RETRY_TEST_DIR],
+      codexHome: isolatedCodexHome,
+      realFetch: originalGlobalFetch,
+      restore: () => {
+        globalThis.WebSocket = originalGlobalWebSocket;
+        if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
+        else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
+        if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
+        else process.env.OPENCODEX_HOME = previousOpencodexHome;
+        isolatedCodexHome = null;
+      },
+    });
+  } finally {
+    clearCodexUpstreamHealth();
+    clearThreadAccountMap();
+    clearAccountNeedsReauth("pool-a");
+    clearAccountNeedsReauth("pool-b");
+    resetCodexModelEntitlementCacheForTests();
+    resetDebugSettingsForTests();
+    resetDebugLogBufferForTests();
+  }
+  expect(takeUnexpectedExternalFetches()).toEqual([]);
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 describe("server local API auth", () => {
   test.each([429, 402] as const)(
