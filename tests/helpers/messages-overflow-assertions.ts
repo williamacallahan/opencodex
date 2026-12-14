@@ -4,7 +4,6 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ANTHROPIC_ERROR_TYPES, ANTHROPIC_ERROR_CODES } from "../../src/lib/client-error-body";
-import { UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../../src/lib/upstream-retry";
 import { fixturePath, helperPath, repoRoot } from "./repo-root";
 import { collectOverflowChild, finishOverflowScratch, overflowScratchBase } from "./messages-overflow-child";
 import { applicableMessagesOverflowFixtures, messagesOverflowLanes, messagesOverflowCaseId, messagesOverflowCaseTableHash, type MessagesOverflowFixture } from "./messages-overflow-cases";
@@ -66,18 +65,7 @@ function assertRow(base: Pick<Row, "lane" | "input">, current: Row) {
   }
   // fc9668d0b made an explicit model_not_found a 404, so the direct writers now name it not_found_error.
   const modelNotFound = base.input.id.startsWith("sweep-code-model_not_found-") && (base.lane === "direct-stream" || base.lane === "direct-fold");
-  // 5b46d7dd6 made the restart refusal final on the translated path: the converter keeps its code instead of the
-  // retryable overload, and the fold answers it like the other proxy-owned deterministic codes (502 beside
-  // undeclared_tool_call), where the baseline dropped the code and answered the fixture's 400.
-  const keptReplayRefusal = base.input.id.startsWith("sweep-code-upstream_reset_replay_refused-")
-    && (base.lane === "converter" || base.lane === "translated-fold");
-  if (keptReplayRefusal) {
-    expect(before.code).toBeUndefined();
-    expect(before.status).toBe(base.lane === "translated-fold" ? 400 : 200);
-  }
-  const expected = keptReplayRefusal
-    ? { ...before, status: base.lane === "translated-fold" ? 502 : before.status, code: UPSTREAM_RESET_REPLAY_REFUSED_CODE }
-    : modelNotFound ? { ...before, type: "not_found_error" } : correctedOverflow || correctedGeneric ? {
+  const expected = modelNotFound ? { ...before, type: "not_found_error" } : correctedOverflow || correctedGeneric ? {
     ...before,
     status: ["direct-fold", "translated-http", "translated-fold", "translated-json"].includes(base.lane) ? 400 : 200,
     clientRecognizes: true,

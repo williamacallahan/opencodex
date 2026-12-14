@@ -1959,6 +1959,8 @@ export function withRestartCutTail(body: ReadableStream<Uint8Array>, input: {
   callerSignal?: AbortSignal;
   /** `converter` for the Chat and Messages converters in this proxy; `responses` (default) for a Responses client. */
   wire?: "responses" | "converter";
+  /** Called just before the restart refusal frame is enqueued, so the converter reading it can tell it from a provider event. */
+  onRestartRefusal?: () => void;
 }): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const encoder = new TextEncoder();
@@ -1971,6 +1973,7 @@ export function withRestartCutTail(body: ReadableStream<Uint8Array>, input: {
       } catch (error) {
         const reason = input.cutSignal.reason;
         if (input.callerSignal?.aborted || !(reason instanceof ServerShutdownError)) { controller.error(error); return; }
+        if (input.receipt.mayHaveSent) input.onRestartRefusal?.();
         controller.enqueue(input.receipt.mayHaveSent ? restartRefusalFrame(encoder, input.wire ?? "responses") : failedTailFrame(encoder, reason, undefined, input.receipt));
         controller.close();
       }
