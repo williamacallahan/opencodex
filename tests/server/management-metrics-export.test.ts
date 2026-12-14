@@ -1066,7 +1066,7 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
   // then the abort check drops the chunk before it reaches the caller, who must still end on a terminal Codex will not
   // retry, not a bare EOF (which it resends). `route` is where the cut lands: straight through the eager relay, after a
   // combo committed the child (a delta came first), or while the combo preflight still reads the first chunk.
-  type TerminalCutRoute = "direct" | "combo-committed" | "combo-preflight" | "combo-snapshot";
+  type TerminalCutRoute = "direct" | "combo-committed" | "combo-preflight" | "combo-snapshot" | "combo-json";
   /** A non-terminal event whose nested status says "completed": not a provider terminal. */
   const SNAPSHOT_FRAME = `data: ${JSON.stringify({ type: "response.created", response: { id: "resp_snapshot", status: "completed" } })}\n\n`;
   async function runTerminalCutRace(outcome: "completed" | "quota", route: TerminalCutRoute): Promise<void> {
@@ -1082,6 +1082,8 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
     const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
       if (req.method !== "POST") return new Response(null, { status: 404 });
       sends += 1;
+      // A whole-body JSON response: the inspector validates it in one piece, before any stream exists.
+      if (route === "combo-json") return Response.json({ id: "resp_json_cut", object: "response", status: "completed", output: [], usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 } });
       return new Response(new ReadableStream<Uint8Array>({ start(controller) {
         // Negative control: only a snapshot whose nested status says "completed", and no terminal ever follows.
         if (route === "combo-snapshot") { controller.enqueue(new TextEncoder().encode(SNAPSHOT_FRAME)); return; }
@@ -1113,16 +1115,33 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
         abortAndReleaseAllTurns();
       }
     });
+    // The JSON inspector's boundary: the cut lands right after the whole body was parsed and recorded.
+    const inspectJson = requestLog.inspectResponseLogJson;
+    const jsonInspection = route !== "combo-json" ? undefined : spyOn(requestLog, "inspectResponseLogJson").mockImplementation((...args) => {
+      inspectJson(...args);
+      if (!upstreamObserved) { upstreamObserved = true; abortAndReleaseAllTurns(); }
+    });
     let server: ReturnType<typeof startServer> | undefined;
     try {
       server = startMetricsServer();
-      const response = await awaitBounded(sendResponsesRequest(server, true, undefined, route === "direct" ? undefined : "combo/race"), "request did not answer");
+      const response = await awaitBounded(sendResponsesRequest(server, route !== "combo-json", undefined, route === "direct" ? undefined : "combo/race"), "request did not answer");
       const wire = await awaitBounded(response.text(), "body did not end");
       const row = await awaitBounded(finalized.promise, "race was not finalized");
       expect(upstreamObserved).toBe(true);
       // The provider's terminal never reached the caller; the refusal did, in the shape Codex never retries.
       expect(wire).not.toContain(terminalType);
       expect(wire).toContain('"code":"upstream_reset_replay_refused"');
+      if (route === "combo-json") {
+        // The cut landed after the whole body was parsed and before the combo committed the child: the caller got the
+        // combo's refusal; the attempt keeps the provider's 200 and usage, and the request is the restart.
+        expect(response.status).toBe(429);
+        expect(row.status).toBe(503);
+        expect(row.errorCode).toBe("server_shutdown");
+        expect(row.attempts).toHaveLength(1);
+        expect(row.attempts![0]!.status).toBe(200);
+        expect(row.attempts![0]!.usage).toMatchObject({ inputTokens: 3, outputTokens: 2 });
+        return;
+      }
       if (route === "combo-snapshot") {
         // No provider terminal was ever parsed, so the attempt is the cut's 499 whatever the snapshot's nested status said.
         expect(response.status).toBe(429);
@@ -1158,7 +1177,7 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       expect(sends).toBe(1);
       expect(getActiveTurnCount()).toBe(0);
     } finally {
-      inspection.mockRestore();
+      inspection.mockRestore(); jsonInspection?.mockRestore();
       finalized.dispose(); disposeRows();
       if (server) await stopMetricsServer(server);
       await upstream.stop(true);
@@ -1167,6 +1186,7 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
   }
   test.each(["completed", "quota"] as const)("eager HTTP keeps the %s terminal for accounting and answers the caller with the no-retry refusal when a cut wins the race", outcome => runTerminalCutRace(outcome, "direct"));
   test.each(["completed", "quota"] as const)("after combo selection, the request ends in the restart while the attempt keeps the %s terminal when a cut wins the race", outcome => runTerminalCutRace(outcome, "combo-committed"));
+  test("a cut after a whole-body JSON response was parsed keeps the provider's 200 and usage on the attempt", () => runTerminalCutRace("completed", "combo-json"));
   test("a cut during combo preflight after a non-terminal snapshot saying completed logs the attempt as 499", () => runTerminalCutRace("completed", "combo-snapshot"));
   test.each(["completed", "quota"] as const)("a cut during combo preflight with the %s terminal in the first chunk ends the request in the restart and keeps the terminal on the attempt", outcome => runTerminalCutRace(outcome, "combo-preflight"));
 

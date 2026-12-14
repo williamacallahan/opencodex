@@ -10,6 +10,9 @@ import { clearAccountQuota, setAccountQuotaFromParsed } from "../../src/codex/qu
 import { clearCodexUpstreamHealth, clearThreadAccountMap, getCodexQuotaHealthSnapshot } from "../../src/codex/routing";
 import { clearComboSelectionState, clearComboTargetCooldowns, coolComboTarget, isComboTargetInCooldown } from "../../src/combos";
 import { handleResponses } from "../../src/server/responses";
+import { ServerShutdownError } from "../../src/lib/abort";
+import * as comboFailure from "../../src/server/responses/core-combo-failure";
+import { tryAdmitTurn } from "../../src/server/lifecycle";
 import { clearComboRecallForTests } from "../../src/server/responses/combo-session-recall";
 import { codexWsPool } from "../../src/server/responses/codex-ws-pool";
 import { createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
@@ -430,6 +433,34 @@ describe("a failover combo moves past a native Codex overload that preceded any 
     expect(body).toContain("response.failed");
     expect(body).not.toContain("resp_fallback");
     expect(isComboTargetInCooldown("overload", target)).toBe(true);
+  });
+
+  // The WebSocket exchange projects an authoritative pre-output refusal straight to JSON, and the provider's terminal
+  // is recorded separately from any SSE inspection. A forced restart cutting the combo right after must keep that
+  // refusal's status on the attempt (429), not log it as the cut's 499.
+  test("a cut right after a WebSocket pre-output refusal keeps the refusal's status on the attempt", async () => {
+    FakeWebSocket.plan = [{ status: 429, error: { code: "usage_limit_reached", message: "Limit reached" } }];
+    const lease = tryAdmitTurn(undefined, undefined, undefined)!;
+    const controller = new AbortController();
+    // The cut lands the moment the child's refusal has been consumed, before the combo looks at the child's answer.
+    const consume = comboFailure.consumeComboFailure;
+    const projected = spyOn(comboFailure, "consumeComboFailure").mockImplementation(async (...args) => {
+      const failure = await consume(...args);
+      controller.abort(new ServerShutdownError());
+      return failure;
+    });
+    const logCtx: RequestLogContext = { model: "", provider: "" };
+    const request = new Request("http://localhost/v1/responses", { method: "POST",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "chain/overload", input: "hello", stream: true, store: false }) });
+    const response = await handleResponses(request, comboConfig(), logCtx, {
+      admission: { kind: "loopback", source: "loopback" }, codexWsRuntimeIdentity: BOUNDED_WS_RUNTIME,
+      sendBudget: createRequestExecutionBudget(), abortSignal: controller.signal, turnAdmissionLease: lease,
+    });
+    await response.text().catch(() => "");
+    lease.release();
+    projected.mockRestore();
+    expect(response.status).toBe(429);
+    expect(logCtx.attempts?.map(attempt => attempt.status)).toEqual([429]);
   });
 
   test("non-strict Reserve stops before an ordinary fallback on a hard first frame", async () => {
