@@ -923,7 +923,7 @@
   "eventstream-decoder.test.ts": "responses", "eventstream-fragmentation.test.ts": "responses", "exa-web-search.test.ts": "providers",
   "exec-tool-result-normalize.test.ts": "adapters", "execution-budget-permits.test.ts": "lib",
   "exhaustive-deps-suppression.test.ts": "ci-workflows", "expand-user-path.test.ts": "config",
-  "failure-attribution.test.ts": "lib", "failure-stage-model.test.ts": "lib",
+  "failure-attribution.test.ts": "lib", "failure-stage-model.test.ts": "lib", "heap-retaining-path.test.ts": "lib",
   "fast-row-ingress.test.ts": "providers", "fast-row-listing.test.ts": "codex-integration",
   "fast-row.test.ts": "codex-integration", "fastwire-characterization-routing.test.ts": "routing",
   "fastwire-characterization-wire.test.ts": "routing", "fastwire-observability.test.ts": "routing",

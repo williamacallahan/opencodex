@@ -1391,13 +1391,24 @@ describe("native messages payload release once upstream SSE commits", () => {
   // cannot show that native backing storage held through another view was released, so "no recorded path" is not
   // universal proof that the bytes are freeable. It replaces a collection race, whose outcome depended on host load.
   const ANCHOR = "__payloadReleaseAnchor";
+  // A closure over one value only: a closure written inline in the dispatch function shares that function's scope, which
+  // would keep every other payload variable in it alive too and blur which retention a control stands for.
+  const holdOnly = (value: object) => () => value;
   const TARGETS = { strict: ["body", "wire", "outbound"], managed: ["body", "outbound"] } as const;
 
-  const cases = [
-    ...(["strict", "managed"] as const).map(lane => ({ lane, control: undefined })),
+  // The controls retain one target through a closure on the live response and must
+  // be found with their path, so the detector is shown to fail on a real retention rather than pass vacuously.
+  type Control = "body" | "wire";
+  const cases: Array<{ lane: "strict" | "managed"; control?: Control }> = [
+    { lane: "strict" }, { lane: "managed" },
+    { lane: "strict", control: "body" }, { lane: "strict", control: "wire" }, { lane: "managed", control: "body" },
   ];
   for (const { lane, control } of cases) {
-    test(`${lane} passthrough releases retained request body and wire buffer before streaming completes`, async () => {
+    const retained = control === "wire" ? "wire" : "body";
+    const title = control
+      ? `control: ${lane} passthrough with only the ${retained} retained by the live response is reported with its path`
+      : `${lane} passthrough releases retained request body and wire buffer before streaming completes`;
+    test(title, async () => {
       const upstreamHold = Promise.withResolvers<void>();
       let server: ReturnType<typeof Bun.serve> | undefined;
       try {
@@ -1446,8 +1457,8 @@ describe("native messages payload release once upstream SSE commits", () => {
           const wire = new TextEncoder().encode(jsonText);
           witness.body = body;
           const retain = (response: Response): Response => {
-            if (control === "body") Object.defineProperty(response, "retainedByControl", { value: () => body });
-            if (control === "wire") Object.defineProperty(response, "retainedByControl", { value: () => wire });
+            if (control === "body") Object.defineProperty(response, "retainedByControl", { value: holdOnly(body) });
+            if (control === "wire") Object.defineProperty(response, "retainedByControl", { value: holdOnly(wire) });
             return response;
           };
           const translatorBudget = createTranslatorBudget();
@@ -1476,19 +1487,25 @@ describe("native messages payload release once upstream SSE commits", () => {
         };
 
         const outboundFetch = globalThis.fetch;
+        const origin = `http://127.0.0.1:${server.port}`;
         globalThis.fetch = Object.assign((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-          // Only the outbound payload is kept, in the witness (never expanded by the walk), not init or a call history.
-          if (init?.body !== undefined && init.body !== null) witness.outbound = init.body;
+          // Only the fixture server's outbound payload is kept, in the witness (never expanded by the walk), not init or a call history.
+          const url = input instanceof Request ? input.url : String(input);
+          if (url.startsWith(origin) && init?.body !== undefined && init.body !== null) witness.outbound = init.body;
           return outboundFetch(input, init);
         }, { preconnect: outboundFetch.preconnect }) as typeof fetch;
-        const response = await dispatch();
-        globalThis.fetch = outboundFetch;
+        let response: Response;
+        try { response = await dispatch(); } finally { globalThis.fetch = outboundFetch; }
         expect(response.status).toBe(200);
         const reader = response.body!.getReader();
         const firstChunk = await reader.read();
         expect(firstChunk.done).toBe(false);
         (globalThis as Record<string, unknown>)[ANCHOR] = { response, reader, witness };
-        expect(firstRetainingPath(ANCHOR, TARGETS[lane])).toBeUndefined();
+        const path = firstRetainingPath(ANCHOR, TARGETS[lane]);
+        if (control) {
+          expect(path).toContain(`payload ${retained} is still reachable`);
+          expect(path).toContain("retainedByControl");
+        } else expect(path).toBeUndefined();
         upstreamHold.resolve();
         while (!(await reader.read()).done) { /* drain SSE stream */ }
       } finally {

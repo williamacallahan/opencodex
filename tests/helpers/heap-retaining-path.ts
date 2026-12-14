@@ -1,5 +1,5 @@
 /// <reference path="./bun-jsc-debug-snapshot.d.ts" />
-import { generateHeapSnapshotForDebugging } from "bun:jsc";
+import { generateHeapSnapshotForDebugging, type DebugHeapSnapshot } from "bun:jsc";
 
 /**
  * Whether a live strong path still runs from the heap roots to named payload targets, read from one debug heap
@@ -20,9 +20,12 @@ const NODE_STRIDE = 7;
 const EDGE_STRIDE = 4;
 
 /** Returns the first retaining path to any target as printable text, or undefined when none exists. */
-export function firstRetainingPath(anchorGlobal: string, targetNames: readonly string[]): string | undefined {
-  const snapshot = generateHeapSnapshotForDebugging();
-  const { nodes, nodeClassNames, edges, edgeTypes, edgeNames, roots } = snapshot;
+export function firstRetainingPath(
+  anchorGlobal: string,
+  targetNames: readonly string[],
+  snapshot: DebugHeapSnapshot = generateHeapSnapshotForDebugging(),
+): string | undefined {
+  const { nodes, nodeClassNames, edges, edgeTypes, edgeNames, roots, labels } = snapshot;
   const classOf = new Map<number, string>();
   for (let at = 0; at < nodes.length; at += NODE_STRIDE) classOf.set(nodes[at] as number, nodeClassNames[nodes[at + 2] as number] ?? "?");
 
@@ -55,30 +58,44 @@ export function firstRetainingPath(anchorGlobal: string, targetNames: readonly s
     targets.set(node, name);
   }
 
+  // Every root the snapshot lists is a strong one (StrongHandles, StrongReferences, ProtectedValues): the conservative
+  // stack scan is not recorded as a root, so a stale stack word never seeds this walk. A target that is itself a listed
+  // root is therefore retained and is reported at once; targets are checked on every edge and at every seed,
+  // independently of whether the node was already visited.
+  const rootReason = new Map<number, string>();
+  for (let at = 0; at < roots.length; at += 3) rootReason.set(roots[at]!, labels[roots[at + 1]!] ?? "root");
   const parent = new Map<number, { from: number; edge: Edge } | null>();
   const queue: number[] = [];
-  const seed = (id: number) => { if (!parent.has(id)) { parent.set(id, null); queue.push(id); } };
+  let firstHit: string | undefined;
+  const seed = (id: number) => {
+    if (targets.has(id) && rootReason.has(id)) firstHit ??= `payload ${targets.get(id)} is a heap root (${rootReason.get(id)}): ${classOf.get(id)}#${id}`;
+    if (!parent.has(id)) { parent.set(id, null); queue.push(id); }
+  };
   seed(0);
-  for (let at = 0; at < roots.length; at += 3) seed(roots[at]!);
+  for (const id of rootReason.keys()) seed(id);
+  const stepText = (from: number, edge: Edge, to: number) =>
+    `${classOf.get(from)}#${from} -[${edge.kind}${edge.name ? `:${edge.name}` : ""}]-> ${classOf.get(to)}#${to}`;
+  const stepsTo = (node: number): string[] => {
+    const steps: string[] = [];
+    for (let link = parent.get(node); link; link = parent.get(node)) { steps.push(stepText(link.from, link.edge, node)); node = link.from; }
+    return steps.reverse();
+  };
   for (let head = 0; head < queue.length; head++) {
     const current = queue[head]!;
     if (current === witness) continue;
     for (const edge of outgoing.get(current) ?? []) {
+      if (targets.has(edge.to)) {
+        firstHit ??= `payload ${targets.get(edge.to)} is still reachable from the heap roots:\n  ${[...stepsTo(current), stepText(current, edge, edge.to)].join("\n  ")}`;
+      }
       if (parent.has(edge.to)) continue;
       parent.set(edge.to, { from: current, edge });
-      if (targets.has(edge.to)) return describe(edge.to);
       queue.push(edge.to);
     }
   }
-  return undefined;
-
-  function describe(end: number): string {
-    const steps: string[] = [];
-    let node = end;
-    for (let link = parent.get(node); link; link = parent.get(node)) {
-      steps.push(`${classOf.get(link.from)}#${link.from} -[${link.edge.kind}${link.edge.name ? `:${link.edge.name}` : ""}]-> ${classOf.get(node)}#${node}`);
-      node = link.from;
-    }
-    return `payload ${targets.get(end)} is still reachable from the heap roots:\n  ${steps.reverse().join("\n  ")}`;
+  // The anchor only names the response and the reader; the check is that the roots really reach them, or a path
+  // to a target could never exist and the assertion would pass vacuously.
+  for (const name of ["response", "reader"]) {
+    if (!parent.has(propertyTarget(anchor, name)!)) throw new Error(`the ${name} is not reachable from the heap roots`);
   }
+  return firstHit;
 }

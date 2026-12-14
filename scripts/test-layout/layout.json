@@ -705,6 +705,7 @@
     "expand-user-path.test.ts": "config",
     "failure-attribution.test.ts": "lib",
     "failure-stage-model.test.ts": "lib",
+    "heap-retaining-path.test.ts": "lib",
     "fast-row-ingress.test.ts": "providers",
     "fastwire-characterization-routing.test.ts": "routing",
     "fastwire-characterization-wire.test.ts": "routing",
