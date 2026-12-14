@@ -575,7 +575,8 @@ describe("a refusal an operator can read, name and clear (#4546)", () => {
       await Bun.file(repoPath("src/server/admitted-http-turn.ts")).text(),
     ].join("\n");
     const callSites = source.match(/return runAdmittedHttpTurn\(/g) ?? [];
-    const threaded = source.match(/, \{ requestId, start, logCtx \}\);/g) ?? [];
+    // A surface may add the route's restart-cut envelope after the log context (11363617a, /v1/messages).
+    const threaded = source.match(/, \{ requestId, start, logCtx \}(?:, \{ envelope: "(?:openai|anthropic)" \})?\);/g) ?? [];
     expect(callSites.length).toBeGreaterThan(1);
     // Every surface threads its log context, /v1/messages/count_tokens included since 13b6ab8ad
     // (its refusals and completions feed the runtime metrics recorder), or a refusal leaves no trace.
