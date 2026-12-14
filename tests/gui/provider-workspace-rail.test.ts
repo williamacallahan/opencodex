@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { railStatusCls, statusLabel } from "../../gui/src/provider-workspace/rail-labels";
-import type { WorkspaceItem } from "../../gui/src/provider-workspace/catalog";
+import { statusLabel } from "../../gui/src/provider-workspace/rail-labels";
+import { binProviderStatus, type WorkspaceItem } from "../../gui/src/provider-workspace/catalog";
 import type { TFn } from "../../gui/src/i18n";
 
 const t = ((key: string) => ({
@@ -22,20 +22,18 @@ function item(overrides: Partial<WorkspaceItem> = {}): WorkspaceItem {
 }
 
 describe("provider rail status semantics", () => {
-  test("maps visible labels and reinforcing dot classes from the same status", () => {
-    expect(statusLabel(item(), t)).toBe("Ready");
-    expect(railStatusCls(item())).toContain("--active");
-    expect(statusLabel(item({ hasApiKey: false }), t)).toBe("Needs setup");
-    expect(railStatusCls(item({ hasApiKey: false }))).toContain("--warning");
-    expect(statusLabel(item({ disabled: true }), t)).toBe("Disabled");
-    expect(railStatusCls(item({ disabled: true }))).toContain("--inactive");
+  // 16587f74a dropped the rail's status dot: the row names a status in its second line only when the
+  // provider is not ready, so the label and the status bin it is printed from are the whole contract.
+  test("maps each visible label from the same status bin", () => {
+    expect([statusLabel(item(), t), binProviderStatus(item())]).toEqual(["Ready", "ready"]);
+    expect([statusLabel(item({ hasApiKey: false }), t), binProviderStatus(item({ hasApiKey: false }))]).toEqual(["Needs setup", "needs-setup"]);
+    expect([statusLabel(item({ disabled: true }), t), binProviderStatus(item({ disabled: true }))]).toEqual(["Disabled", "disabled"]);
   });
 
-  test("oauth config-ready with activeNeedsReauth shows amber needs-attention rail status", () => {
+  test("oauth config-ready with activeNeedsReauth shows needs-attention instead of ready", () => {
     const reauth = item({ authMode: "oauth", activeNeedsReauth: true });
     expect(statusLabel(reauth, t)).toBe("Needs attention");
-    expect(railStatusCls(reauth)).toContain("--warning");
-    expect(railStatusCls(reauth)).not.toContain("--active");
+    expect(binProviderStatus(reauth)).not.toBe("ready");
   });
 });
 
@@ -48,8 +46,9 @@ describe("provider rail source contract", () => {
     expect(shell).not.toContain('className="pws-rail-title"');
     expect(shell).not.toMatch(/className="pws-rail-list"[\s\S]{0,160}tabIndex=\{0\}/);
     expect(shell).toContain('className="pws-shell-container"');
-    expect(shell).toContain('className="pws-rail-group-label"');
-    expect(shell).toContain('className="pws-rail-group-count"');
+    // 16587f74a made the rail one dense list: no group headings or counts between rows.
+    expect(shell).not.toContain("pws-rail-group-label");
+    expect(shell).not.toContain("pws-rail-group-count");
     expect(shell).toContain("railTabbableName");
     expect(shell).toContain("onFocus={() => onFocusName(item.name)}");
     expect(shell).toContain("onFocusName={setRailFocusName}");
