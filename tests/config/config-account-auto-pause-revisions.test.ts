@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getDefaultConfig, initializePersistedConfigIfMissing, loadConfig, saveConfig } from "../../src/config";
+import type { OcxConfig } from "../../src/types";
 import { configSchema } from "../../src/config/schema/config-schema";
 import { captureAccountAutoPauseFence, accountAutoPauseFenceIsLocal, normalizeAccountAutoPauseRevisions, observeAccountAutoPauseRevisions, snapshotAutoPauseFingerprints, accountAutoPauseObservedSizeForTests } from "../../src/config/account-auto-pause-revisions";
 import { armClaudeCodeBaseline, reconcileLiveConfigFromDisk, saveConfigPreservingClaudeCode } from "../../src/config/live-reconcile";
@@ -227,7 +228,7 @@ test("one real provider create/delete round trip retains only live disk revision
 // assertion stays; the real write path is covered by the round trip above.
 test("50 provider create/delete cycles retain only live disk revisions and observed entries", () => {
   const config = fixture();
-  let disk: Record<string, any> | undefined;
+  let disk: OcxConfig | undefined;
   const diskBytes = () => JSON.stringify(disk);
   const save = () => {
     const persisted = structuredClone(config);
@@ -235,23 +236,23 @@ test("50 provider create/delete cycles retain only live disk revisions and obser
     normalizeAccountAutoPauseRevisions(before, persisted);
     const beforeFingerprints = snapshotAutoPauseFingerprints(before ?? {});
     observeAccountAutoPauseRevisions(persisted, persisted, beforeFingerprints);
-    disk = JSON.parse(JSON.stringify(persisted));
+    disk = structuredClone(persisted);
   };
   save();
-  const survivor = disk!.accountAutoPausePolicyRevisions.fixture;
+  const survivor = disk!.accountAutoPausePolicyRevisions!.fixture;
   for (let cycle = 0; cycle < 50; cycle++) {
     const name = `temporary-${cycle}`;
     config.providers[name] = structuredClone(config.providers.fixture!);
     save();
-    expect(Object.keys(disk!.accountAutoPausePolicyRevisions).sort()).toEqual(["fixture", name]);
+    expect(Object.keys(disk!.accountAutoPausePolicyRevisions!).sort()).toEqual(["fixture", name]);
     expect(accountAutoPauseObservedSizeForTests()).toBe(2);
     delete config.providers[name];
     save();
     expect(Object.keys(disk!.providers)).toEqual(["fixture"]);
-    expect(Object.keys(disk!.accountAutoPausePolicyRevisions)).toEqual(["fixture"]);
+    expect(Object.keys(disk!.accountAutoPausePolicyRevisions!)).toEqual(["fixture"]);
     expect(diskBytes()).not.toContain(`"${name}"`);
     expect(accountAutoPauseObservedSizeForTests()).toBe(1);
-    expect(disk!.accountAutoPausePolicyRevisions.fixture).toBe(survivor);
+    expect(disk!.accountAutoPausePolicyRevisions!.fixture).toBe(survivor);
   }
 });
 
