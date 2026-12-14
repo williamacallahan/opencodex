@@ -112,7 +112,7 @@ export const RESPONSES_CORE_MODULES = [
   "adapter-dispatch.ts",
   // Reached from adapter-dispatch.ts: the non-2xx upstream message this proxy composes (#8352).
   "adapter-failure-message.ts",
-  // Reached from adapter-dispatch.ts: the restart answer for a local adapter terminal.
+  // Reached from adapter-dispatch.ts: the local, zero-send response when an adapter needs no inference.
   "adapter-local-terminal.ts",
   "antigravity-validation-refusal.ts",
   "antigravity-model-denial-recovery.ts",
