@@ -1,0 +1,84 @@
+/// <reference path="./bun-jsc-debug-snapshot.d.ts" />
+import { generateHeapSnapshotForDebugging } from "bun:jsc";
+
+/**
+ * Whether a live strong path still runs from the heap roots to named payload targets, read from one debug heap
+ * snapshot instead of from a garbage-collection race.
+ *
+ * A test anchors one object holding three named properties on a test-only global: `response`, `reader` and
+ * `witness`. The witness holds the payload targets under their own property names, so the snapshot finds them
+ * without depending on collection, size or string identity. The walk starts at the synthetic root and at every
+ * root the snapshot lists, follows every recorded edge, and never expands the witness: `witness -> body` is the
+ * instrumentation, while `response -> callback -> request -> body` is the retention under test.
+ *
+ * Limit: this proves JavaScript ownership. It does not prove that native backing storage held through another view
+ * was released, so "no recorded path" is not universal proof that the bytes are freeable.
+ */
+export interface HeapPathTarget { readonly name: string; readonly nodeId: number }
+
+const NODE_STRIDE = 7;
+const EDGE_STRIDE = 4;
+
+/** Returns the first retaining path to any target as printable text, or undefined when none exists. */
+export function firstRetainingPath(anchorGlobal: string, targetNames: readonly string[]): string | undefined {
+  const snapshot = generateHeapSnapshotForDebugging();
+  const { nodes, nodeClassNames, edges, edgeTypes, edgeNames, roots } = snapshot;
+  const classOf = new Map<number, string>();
+  for (let at = 0; at < nodes.length; at += NODE_STRIDE) classOf.set(nodes[at] as number, nodeClassNames[nodes[at + 2] as number] ?? "?");
+
+  interface Edge { to: number; kind: string; name: string }
+  const outgoing = new Map<number, Edge[]>();
+  for (let at = 0; at < edges.length; at += EDGE_STRIDE) {
+    const [from, to, typeIndex, data] = [edges[at]!, edges[at + 1]!, edges[at + 2]!, edges[at + 3]!];
+    const kind = edgeTypes[typeIndex] ?? "?";
+    const name = kind === "Property" || kind === "Variable" ? (edgeNames[data] ?? "?") : kind === "Index" ? String(data) : "";
+    let list = outgoing.get(from);
+    if (!list) { list = []; outgoing.set(from, list); }
+    list.push({ to, kind, name });
+  }
+  const propertyTarget = (from: number, name: string): number | undefined =>
+    outgoing.get(from)?.find(edge => edge.kind === "Property" && edge.name === name)?.to;
+
+  // The anchor object: the one reachable object that names all three of response, reader and witness.
+  const globalNode = [...outgoing.entries()].find(([, list]) => list.some(edge => edge.kind === "Property" && edge.name === anchorGlobal));
+  if (!globalNode) throw new Error(`the snapshot has no global property ${anchorGlobal}`);
+  const anchor = propertyTarget(globalNode[0], anchorGlobal)!;
+  const witness = propertyTarget(anchor, "witness");
+  if (witness === undefined) throw new Error("the anchor has no witness");
+  for (const name of ["response", "reader"]) {
+    if (propertyTarget(anchor, name) === undefined) throw new Error(`the anchor has no ${name}`);
+  }
+  const targets = new Map<number, string>();
+  for (const name of targetNames) {
+    const node = propertyTarget(witness, name);
+    if (node === undefined) throw new Error(`the witness has no target ${name}`);
+    targets.set(node, name);
+  }
+
+  const parent = new Map<number, { from: number; edge: Edge } | null>();
+  const queue: number[] = [];
+  const seed = (id: number) => { if (!parent.has(id)) { parent.set(id, null); queue.push(id); } };
+  seed(0);
+  for (let at = 0; at < roots.length; at += 3) seed(roots[at]!);
+  for (let head = 0; head < queue.length; head++) {
+    const current = queue[head]!;
+    if (current === witness) continue;
+    for (const edge of outgoing.get(current) ?? []) {
+      if (parent.has(edge.to)) continue;
+      parent.set(edge.to, { from: current, edge });
+      if (targets.has(edge.to)) return describe(edge.to);
+      queue.push(edge.to);
+    }
+  }
+  return undefined;
+
+  function describe(end: number): string {
+    const steps: string[] = [];
+    let node = end;
+    for (let link = parent.get(node); link; link = parent.get(node)) {
+      steps.push(`${classOf.get(link.from)}#${link.from} -[${link.edge.kind}${link.edge.name ? `:${link.edge.name}` : ""}]-> ${classOf.get(node)}#${node}`);
+      node = link.from;
+    }
+    return `payload ${targets.get(end)} is still reachable from the heap roots:\n  ${steps.reverse().join("\n  ")}`;
+  }
+}

@@ -24,6 +24,7 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { startTruncatedSseUpstream } from "../helpers/truncated-sse-upstream";
 import { configureSharedSpendLedger, sharedSpendLedger, spendPolicyFromConfig, waitForSharedSpendReporterDrain } from "../../src/lib/spend-reservation-ledger";
 import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
+import { firstRetainingPath } from "../helpers/heap-retaining-path";
 import { saveMessagesListenerConfig } from "../helpers/messages-listener-config";
 import { registerUpstreamRewriter } from "../../src/plugins/upstream-hooks";
 import { activeRegistryMetrics } from "../../src/server/lifecycle";
@@ -1386,23 +1387,16 @@ describe("native messages payload release once upstream SSE commits", () => {
     'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
   );
 
-  const nextTask = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+  // This proves JavaScript ownership only: a heap snapshot lists every strong path through the proxy's JS objects but
+  // cannot show that native backing storage held through another view was released, so "no recorded path" is not
+  // universal proof that the bytes are freeable. It replaces a collection race, whose outcome depended on host load.
+  const ANCHOR = "__payloadReleaseAnchor";
+  const TARGETS = { strict: ["body", "wire", "outbound"], managed: ["body", "outbound"] } as const;
 
-  // Bounded by collections, never by the clock: a loaded host makes each collection slower but gives the release the
-  // same number of them. `deref()` (like constructing a WeakRef) keeps its target alive until the current job ends, so
-  // a collection that follows a `deref()` in the same job can never free a still-reachable payload. Each pass therefore
-  // opens with a task boundary, collects, and only then dereferences, in a job of its own.
-  async function collectUntilDerefed(refs: WeakRef<object>[], maxCollections = 25): Promise<void> {
-    for (let collection = 0; collection < maxCollections; collection++) {
-      await nextTask();
-      Bun.gc(true);
-      await nextTask();
-      if (refs.every(ref => ref.deref() === undefined)) return;
-    }
-    for (const ref of refs) expect(ref.deref()).toBeUndefined();
-  }
-
-  for (const lane of ["strict", "managed"] as const) {
+  const cases = [
+    ...(["strict", "managed"] as const).map(lane => ({ lane, control: undefined })),
+  ];
+  for (const { lane, control } of cases) {
     test(`${lane} passthrough releases retained request body and wire buffer before streaming completes`, async () => {
       const upstreamHold = Promise.withResolvers<void>();
       let server: ReturnType<typeof Bun.serve> | undefined;
@@ -1439,10 +1433,8 @@ describe("native messages payload release once upstream SSE commits", () => {
         releaseSpendHome ??= acquireOwnedSpendHome();
         saveConfig(config);
 
-        const dispatch = async (): Promise<{
-          response: Response;
-          refs: WeakRef<object>[];
-        }> => {
+        const witness: Record<string, unknown> = {};
+        const dispatch = async (): Promise<Response> => {
           const padding = "x".repeat(64 * 1024);
           const body: Record<string, unknown> = {
             model: "claude-sonnet-4-6",
@@ -1452,11 +1444,16 @@ describe("native messages payload release once upstream SSE commits", () => {
           };
           const jsonText = JSON.stringify(body);
           const wire = new TextEncoder().encode(jsonText);
-          const refs = [new WeakRef(body)];
+          witness.body = body;
+          const retain = (response: Response): Response => {
+            if (control === "body") Object.defineProperty(response, "retainedByControl", { value: () => body });
+            if (control === "wire") Object.defineProperty(response, "retainedByControl", { value: () => wire });
+            return response;
+          };
           const translatorBudget = createTranslatorBudget();
           const logCtx = { model: "claude-sonnet-4-6", provider: "anth" };
           if (lane === "strict") {
-            refs.push(new WeakRef(wire));
+            witness.wire = wire;
             translatorBudget.chargeRetained(wire.byteLength, { kind: "request_copies" });
             const req = new Request("http://localhost/v1/messages", {
               method: "POST",
@@ -1465,7 +1462,7 @@ describe("native messages payload release once upstream SSE commits", () => {
             const response = await handleStrictNativeMessages({
               req, config, logCtx, translatorBudget, preRead: { wire, body },
             });
-            return { response, refs };
+            return retain(response);
           }
           const req = new Request("http://localhost/v1/messages", {
             method: "POST",
@@ -1475,18 +1472,27 @@ describe("native messages payload release once upstream SSE commits", () => {
           const response = await handleNativeMessages({
             req, config, logCtx, route, body, requestedModel: "claude-sonnet-4-6", translatorBudget,
           });
-          return { response, refs };
+          return retain(response);
         };
 
-        const { response, refs } = await dispatch();
+        const outboundFetch = globalThis.fetch;
+        globalThis.fetch = Object.assign((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          // Only the outbound payload is kept, in the witness (never expanded by the walk), not init or a call history.
+          if (init?.body !== undefined && init.body !== null) witness.outbound = init.body;
+          return outboundFetch(input, init);
+        }, { preconnect: outboundFetch.preconnect }) as typeof fetch;
+        const response = await dispatch();
+        globalThis.fetch = outboundFetch;
         expect(response.status).toBe(200);
         const reader = response.body!.getReader();
         const firstChunk = await reader.read();
         expect(firstChunk.done).toBe(false);
-        await collectUntilDerefed(refs);
+        (globalThis as Record<string, unknown>)[ANCHOR] = { response, reader, witness };
+        expect(firstRetainingPath(ANCHOR, TARGETS[lane])).toBeUndefined();
         upstreamHold.resolve();
         while (!(await reader.read()).done) { /* drain SSE stream */ }
       } finally {
+        delete (globalThis as Record<string, unknown>)[ANCHOR];
         upstreamHold.resolve();
         await server?.stop(true);
       }
