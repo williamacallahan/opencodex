@@ -201,7 +201,7 @@ const CAUSE_SEND_CLASS = {
   "empty-output": "transient",
   "client-cancelled": null,
   "local-refusal": null,
-  // A restart cut says nothing about the request, so a retry draws on the ordinary allowance like any transient fault.
+  // Names the funding class so the table stays total; request-resend-gate refuses a restart before any allowance, since the caller retries on the successor process.
   "server-restart": "transient",
 } as const satisfies Record<RequestFailureCause, SendClass | null>;
 
