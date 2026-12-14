@@ -1062,6 +1062,72 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
     }
   });
 
+  // The provider's terminal and the restart race in one settled read: inspection records the terminal for accounting,
+  // then the abort check drops the chunk before it reaches the caller. The caller must still end on a terminal Codex
+  // will not retry, not a bare EOF (which it resends).
+  test.each(["completed", "quota"] as const)("eager HTTP keeps the %s terminal for accounting and answers the caller with the no-retry refusal when a cut wins the race", async outcome => {
+    let sends = 0;
+    const terminalType = outcome === "quota" ? "response.failed" : "response.completed";
+    const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+      if (req.method !== "POST") return new Response(null, { status: 404 });
+      sends += 1;
+      return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+        controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({
+          type: terminalType,
+          response: { id: "resp_eager_race", status: outcome === "quota" ? "failed" : "completed", output: [],
+            usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
+            ...(outcome === "quota" ? { error: { type: "rate_limit_error", code: "rate_limit_exceeded", message: "fixture quota refusal" } } : {}),
+          },
+        })}\n\n`));
+      } }), { headers: { "content-type": "text/event-stream" } });
+    } });
+    const config = runtimeConfig("openai-responses");
+    config.streamMode = "eager-relay";
+    config.providers.fixture = { adapter: "openai-responses", baseUrl: new URL("/v1", upstream.url).href,
+      apiKey: "sk-metrics-fixture", allowPrivateNetwork: true, liveModels: false,
+      models: ["metrics-model"], defaultModel: "metrics-model" };
+    setRelayPlatformForTests("darwin");
+    saveConfig(config);
+    const rows: RequestLogEntry[] = [];
+    const disposeRows = observeRequestLogsForTests(entry => { if (entry.model === "metrics-model") rows.push(entry); });
+    const finalized = nextFinalRequestLog(entry => entry.model === "metrics-model");
+    const inspectParsed = requestLog.inspectResponseLogSsePayloadParsed;
+    let upstreamObserved = false;
+    // The eager producer's raw inspection boundary: the cut lands right after the settled read is inspected.
+    const inspection = spyOn(requestLog, "inspectResponseLogSsePayloadParsed").mockImplementation((logCtx, payload, parsed) => {
+      inspectParsed(logCtx, payload, parsed);
+      if (!upstreamObserved && parsed && typeof parsed === "object" && "type" in parsed && parsed.type === terminalType) {
+        upstreamObserved = true;
+        abortAndReleaseAllTurns();
+      }
+    });
+    let server: ReturnType<typeof startServer> | undefined;
+    try {
+      server = startMetricsServer();
+      const response = await awaitBounded(sendResponsesRequest(server, true), "eager HTTP stream did not open");
+      const wire = await awaitBounded(response.text(), "eager HTTP body did not end");
+      const row = await awaitBounded(finalized.promise, "eager HTTP race was not finalized");
+      expect(upstreamObserved).toBe(true);
+      // The provider's terminal never reached the caller; the refusal did.
+      expect(wire).not.toContain(terminalType);
+      expect(wire).toContain('"code":"upstream_reset_replay_refused"');
+      expect(codexRetryVerdict(wire)).toBe("final");
+      // Accounting keeps the genuine terminal.
+      expect(row.terminalSource).toBe("upstream");
+      expect(row.terminalStatus).toBe(outcome === "quota" ? "failed" : "completed");
+      expect(row.usage).toMatchObject({ inputTokens: 3, outputTokens: 2 });
+      expect(rows).toHaveLength(1);
+      expect(sends).toBe(1);
+      expect(getActiveTurnCount()).toBe(0);
+    } finally {
+      inspection.mockRestore();
+      finalized.dispose(); disposeRows();
+      if (server) await stopMetricsServer(server);
+      await upstream.stop(true);
+      setRelayPlatformForTests(undefined);
+    }
+  });
+
   test("successful live sideband upgrade records HTTP 101 as completed", async () => {
     const upstream = startLiveMetricsUpstream();
     try {

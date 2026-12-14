@@ -574,10 +574,12 @@ export function relaySseEagerBounded(
         }
       }
     } finally {
-      // A forced restart that cut the relay before any genuine terminal, with the caller still connected: end the
+      // A forced restart that cut the relay before a terminal reached the caller, who is still connected: end the
       // body with the final refusal Codex never retries, not a bare EOF it would resend (restart-refusal-tail.ts).
+      // What gates it is the terminal QUEUED to the caller (the boundary), not the one inspection saw: a settled
+      // chunk holding the provider's terminal is inspected for accounting and then dropped by the abort check.
       if (opts?.restartReceipt?.mayHaveSent && upstream.signal.reason instanceof ServerShutdownError
-        && !consumerGone && !(clientGoneSignal?.aborted && !(clientGoneSignal.reason instanceof ServerShutdownError)) && !hooks.sawTerminal() && !terminalBoundary.terminalSeen()
+        && !consumerGone && !(clientGoneSignal?.aborted && !(clientGoneSignal.reason instanceof ServerShutdownError)) && !terminalBoundary.terminalSeen()
         && !deliveryFallbackSent && syntheticKind === null) {
         rememberProxySynthesizedTerminal(opts?.proxyErrorContext);
         try { controllerRef?.enqueue(restartRefusalFrame(terminalEncoder, "responses")); } catch { /* client already gone */ }
