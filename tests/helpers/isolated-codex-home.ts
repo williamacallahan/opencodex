@@ -1,6 +1,7 @@
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { assertQuotaFixtureDrained } from "./quota-fixture-drain";
 import { removeTreeWithRetry } from "./remove-tree";
 
 export interface IsolatedCodexHome {
@@ -13,6 +14,7 @@ export interface IsolatedCodexHome {
 }
 
 export function installIsolatedCodexHome(prefix = "ocx-codex-home-"): IsolatedCodexHome {
+  assertQuotaFixtureDrained();
   const previousCodexHome = process.env.CODEX_HOME;
   const path = mkdtempSync(join(tmpdir(), prefix));
   writeFileSync(join(path, "config.toml"), 'model_catalog_json = "opencodex-catalog.json"\n', "utf8");

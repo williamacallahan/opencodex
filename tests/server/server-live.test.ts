@@ -3,7 +3,7 @@
  * so the proxy must relay it to an OpenAI upstream instead of the /v1/* JSON-404 guard.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountNeedsReauth, clearAccountQuota } from "../../src/codex/auth-api";
@@ -17,16 +17,17 @@ import {
 import { activeRegistryMetrics, beginShutdownDrain, isDraining, resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
 import type { OcxConfig } from "../../src/types";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
-import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
+import type { IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { guardExternalFetch, takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
+import { QUOTA_TEARDOWN_HOOK_MS, installFixtureHome, teardownQuotaFixture } from "../helpers/quota-settlement";
 import { phaseTimer } from "../helpers/phase-timing";
 import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { expectSidebandUpgrade, openSidebandClient, redirectSidebandWebSocket, sidebandRelayUpstream } from "../helpers/sideband-relay-probe";
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
-const originalFetch = globalThis.fetch;
+const realFetch = globalThis.fetch, originalFetch = guardExternalFetch(realFetch); // fallbacks fail on any external host; quota usage is answered locally
 const TEST_DIR = join(import.meta.dir, ".tmp-server-live-test");
 let isolatedCodexHome: IsolatedCodexHome | null = null;
 // A case that starts a server against TEST_DIR hands its teardown here: the afterEach below must
@@ -43,11 +44,7 @@ const OPERATOR_LINES = [/^\[opencodex\] level=info event=prompt_cache\.outcome /
 afterEach(() => expect(unexpectedLines((["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level)), OPERATOR_LINES)).toEqual([]));
 
 beforeEach(() => {
-  if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-  mkdirSync(TEST_DIR, { recursive: true });
-  process.env.OPENCODEX_HOME = TEST_DIR;
-  delete process.env.OPENCODEX_API_AUTH_TOKEN;
-  isolatedCodexHome = installIsolatedCodexHome("ocx-server-live-codex-");
+  isolatedCodexHome = installFixtureHome(TEST_DIR, "ocx-server-live-codex-");
   clearCodexUpstreamHealth();
   clearThreadAccountMap();
   clearAccountNeedsReauth("pool-a");
@@ -66,23 +63,27 @@ afterEach(async () => {
     teardownFailure = err;
   }
   try {
-    globalThis.fetch = originalFetch;
-    if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
-    else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
-    if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
-    else process.env.OPENCODEX_HOME = previousOpencodexHome;
-    isolatedCodexHome?.restore();
-    isolatedCodexHome = null;
-    clearCodexUpstreamHealth();
-    clearThreadAccountMap();
-    clearAccountNeedsReauth("pool-a");
-    clearAccountQuota();
-    if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+    await teardownQuotaFixture({
+      removeDirs: [TEST_DIR],
+      codexHome: isolatedCodexHome,
+      realFetch,
+      restore: () => {
+        if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
+        else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
+        if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
+        else process.env.OPENCODEX_HOME = previousOpencodexHome;
+        isolatedCodexHome = null;
+        clearCodexUpstreamHealth();
+        clearThreadAccountMap();
+        clearAccountNeedsReauth("pool-a");
+      },
+    });
+    expect(takeUnexpectedExternalFetches()).toEqual([]);
   } finally {
     // Reported after the rest ran: a failed shutdown must not also cost this file its cleanup.
     if (teardownFailure) throw teardownFailure;
   }
-});
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 interface CapturedRequest {
   path: string;

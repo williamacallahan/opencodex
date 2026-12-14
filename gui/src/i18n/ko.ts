@@ -1374,6 +1374,7 @@ export const ko: Record<TKey, string> = {
   "logs.detail.cause.emptyOutput": "사용할 수 있는 출력 없음",
   "logs.detail.cause.clientCancelled": "클라이언트가 취소함",
   "logs.detail.cause.localRefusal": "이 프록시가 거부함",
+  "logs.detail.cause.serverRestart": "프록시 재시작으로 중단됨",
   "logs.detail.stage.preHeader": "응답 헤더 없음",
   "logs.detail.stage.headersOnly": "헤더까지",
   "logs.detail.stage.protocolPrelude": "프로토콜 프리앰블",

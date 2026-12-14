@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { getRequestLogEntries } from "../../src/server/request-log";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,6 +16,7 @@ import {
 } from "../../src/server/devin-passthrough";
 import { encodeMessage, encodeString, encodeVarintField, frameConnectStream, iterFields, parseConnectFrames } from "../../src/adapters/devin/cloud-direct/wire";
 import type { OcxConfig } from "../../src/types";
+import { abortAndReleaseAllTurns, resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -140,6 +141,7 @@ describe("devin pass-through public HTTP lane", () => {
       upstream = undefined;
       await drainAndRemoveFixtureRoots({ roots: [], restoreEnvironment() {} });
     } finally {
+      resetLifecycleDrainStateForTests();
       clearGenericFailoverHealth();
       clearPoolRotationState();
       resetDevinAccountState();
@@ -224,6 +226,49 @@ describe("devin pass-through public HTTP lane", () => {
     const row = getRequestLogEntries().find(entry => entry.workload === "claude-oc:session-1");
     expect(row?.workload).toBe("claude-oc:session-1");
     expect(row?.clientHost).toBe("laptop-1");
+  });
+
+  test("a forced restart after the request reached Devin is not a resendable 503", async () => {
+    reply = () => new Promise<Response>(() => {}) as unknown as Response;
+    // The interrupted request logs its own upstream failure line; this case asserts it below.
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const pending = fetch(`http://127.0.0.1:${proxy!.port}/devin/exa.seat_management_pb.SeatManagementService/GetUserStatus`, {
+      method: "POST",
+      headers: { "content-type": "application/proto", "connect-protocol-version": "1", authorization: "Basic synthetic-placeholder-key-synthetic-placeholder-key", ...hubKeyHeader },
+      body: new Uint8Array(buildSampleProto("synthetic-placeholder-key")),
+    });
+    while (calls.length === 0) await Bun.sleep(5);
+    abortAndReleaseAllTurns();
+    const res = await pending;
+    expect(res.status).toBe(429);
+    expect(res.headers.get("x-should-retry")).toBe("false");
+    expect(res.headers.has("retry-after")).toBe(false);
+    expect(calls).toHaveLength(1);
+    expect(warn.mock.calls.map(call => String(call[0])).some(line => line.includes("cause=server-restart final=503"))).toBe(true);
+    warn.mockRestore();
+  });
+
+  test("a forced restart after Devin's compressed error headers, while its body stalls, is the no-retry refusal", async () => {
+    // The error headers are out and the gzip body never completes: the cut rejects the body reader.
+    reply = () => new Response(new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array([0x1f, 0x8b])); } }), {
+      status: 503, headers: { "content-type": "application/json", "content-encoding": "gzip" },
+    });
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const pending = fetch(`http://127.0.0.1:${proxy!.port}/devin/exa.seat_management_pb.SeatManagementService/GetUserStatus`, {
+        method: "POST",
+        headers: { "content-type": "application/proto", "connect-protocol-version": "1", authorization: "Basic synthetic-placeholder-key-synthetic-placeholder-key", ...hubKeyHeader },
+        body: new Uint8Array(buildSampleProto("synthetic-placeholder-key")),
+      });
+      while (calls.length === 0) await Bun.sleep(5);
+      await Bun.sleep(100);
+      abortAndReleaseAllTurns();
+      const res = await pending;
+      expect(res.status).toBe(429);
+      expect(res.headers.get("x-should-retry")).toBe("false");
+      expect(res.headers.has("retry-after")).toBe(false);
+      expect(calls).toHaveLength(1);
+    } finally { warn.mockRestore(); }
   });
 
   test("fails over on HTTP 429 and on HTTP 200 Connect EOS resource_exhausted trailer", async () => {

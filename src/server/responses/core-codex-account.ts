@@ -1,3 +1,4 @@
+import { withPreParsedCodexBody } from "./codex-ws-request";
 import { TURN_STATE_HEADER } from "../turn-state-handles";
 import { isPlainObject } from "../../lib/plain-data";
 import { getThreadAffinity, noteThreadTransientDetour, peekConversationStateIssuer } from "../../codex/routing/thread-affinity";
@@ -107,6 +108,7 @@ import { codexAuthContextLogLabel } from "../../codex/account-label";
 import { reserveWorkflowSend, workflowSendCeilingReached } from "../../lib/workflow-budget";
 import { currentWorkflowBudgetPolicy } from "../../lib/workflow-budget-config";
 import type { ResponsesTerminalStatus } from "../../bridge";
+import { requireDispatchReceipt, type TurnDispatchReceipt } from "../../lib/provider-admission-wait";
 
 export function sidecarOutcomeRecorder(
   config: OcxConfig,
@@ -561,6 +563,7 @@ export interface CodexPoolAccountRetryArgs {
     codexWsRuntimeIdentity?: BunRuntimeGateInput;
     translatorBudget: TranslatorBudget;
     turnAdmissionLease?: AdmissionLease;
+    dispatchReceipt: TurnDispatchReceipt;
     resolveCodexModelEntitlements?: typeof resolveCodexModelEntitlements;
     /** The logical request's execution budget: the account move is its fourth send. */
     sendBudget?: TransientSendBudget;
@@ -1145,12 +1148,13 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
               }
               const response = await fetchWithHeaderTimeout(
                 request.url,
-                { method: request.method, headers: request.headers, body: request.body },
+                withPreParsedCodexBody({ method: request.method, headers: request.headers, body: request.body },
+                  request.body, request.wireBodyObject, request.wireBodyLayout),
                 signal,
                 connectMs,
                 stream,
                 providerFetch(retryProvider, options.codexWsRuntimeIdentity, {
-                  prefixContext: logCtx, httpOnly,
+                  dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, httpOnly,
                   providerName: route.providerName,
                   modelId: route.modelId,
                   onResponseHeaders: headers => notePendingUpstreamResponseHeaders(logCtx, headers),

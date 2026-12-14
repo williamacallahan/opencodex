@@ -144,6 +144,8 @@ export const REQUEST_FAILURE_CAUSES = Object.freeze([
   "client-cancelled",
   /** This proxy refused before dispatch: send budget, route policy, replay refusal. */
   "local-refusal",
+  /** A forced restart of this proxy cut the turn, whether or not the caller was still connected. */
+  "server-restart",
 ] as const);
 
 export type RequestFailureCause = typeof REQUEST_FAILURE_CAUSES[number];

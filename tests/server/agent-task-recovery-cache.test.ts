@@ -18,6 +18,9 @@ import {
   routedConfig,
 } from "../helpers/agent-task-recovery";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { tryAdmitTurn } from "../../src/server/lifecycle";
+import { turnCutResponse } from "../../src/server/responses/core-errors";
 
 const realDateNow = Date.now;
 
@@ -364,5 +367,48 @@ describe("agent task recovery cache", () => {
       return assignment;
     }))?.length).toBe(assignment.length);
     expect(requests).toBe(6);
+  });
+});
+
+describe("agent task recovery turn dispatch receipt", () => {
+  afterEach(() => { globalThis.fetch = originalFetch; resetAgentTaskRecoveryCache(); });
+
+  test("the receipt commits before the recovery request, so a cut after it is not resendable", async () => {
+    const lease = tryAdmitTurn()!;
+    let committedAtFetch: boolean | undefined;
+    globalThis.fetch = (async () => {
+      committedAtFetch = lease.dispatchReceipt.mayHaveSent;
+      lease.cancel(new ServerShutdownError());
+      return new Response(recoverySse("Recovered assignment."));
+    }) as typeof fetch;
+    const req = new Request("http://localhost/v1/responses", { headers: codexHeaders() });
+    try {
+      expect(lease.dispatchReceipt.mayHaveSent).toBe(false);
+      await recoverEncryptedAgentTaskWithResult(req, encryptedInput(), {}, routedConfig(), { dispatchReceipt: lease.dispatchReceipt });
+      expect(committedAtFetch).toBe(true);
+      const refusal = turnCutResponse(new ServerShutdownError(), lease.dispatchReceipt);
+      expect(refusal.status).toBe(429);
+      expect(refusal.headers.get("x-should-retry")).toBe("false");
+      expect(refusal.headers.has("retry-after")).toBe(false);
+    } finally { lease.release(); }
+  });
+
+  test("a recovery answered from the cache sends nothing and leaves the receipt unset", async () => {
+    const first = tryAdmitTurn()!;
+    let fetches = 0;
+    globalThis.fetch = (async () => { fetches += 1; return new Response(recoverySse("Recovered assignment.")); }) as unknown as typeof fetch;
+    const req = new Request("http://localhost/v1/responses", { headers: codexHeaders() });
+    try {
+      await recoverEncryptedAgentTaskWithResult(req, encryptedInput(), {}, routedConfig(), { dispatchReceipt: first.dispatchReceipt });
+      expect(fetches).toBe(1);
+      expect(first.dispatchReceipt.mayHaveSent).toBe(true);
+    } finally { first.release(); }
+    const second = tryAdmitTurn()!;
+    try {
+      const hit = await recoverEncryptedAgentTaskWithResult(req, encryptedInput(), {}, routedConfig(), { dispatchReceipt: second.dispatchReceipt });
+      expect(hit.recovered).toBe(true);
+      expect(fetches).toBe(1);
+      expect(second.dispatchReceipt.mayHaveSent).toBe(false);
+    } finally { second.release(); }
   });
 });

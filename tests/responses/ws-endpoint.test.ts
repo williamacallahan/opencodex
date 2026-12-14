@@ -117,6 +117,17 @@ describe("WS endpoint re-framer (120/132)", () => {
     expect(cancelled).toBe(true);
   });
 
+  test.each([false, true])("a malformed completion keeps its WebSocket bytes and terminal ownership (untilEof=%s)", async untilEof => {
+    const { ws, sent } = mockWs(), observed: string[] = [], terminals: string[] = [];
+    const valid = '{ "type": "response.completed" }', invalid = '{ "type" : "response.completed", "response": null }';
+    await pumpResponsesSseToWebSocket(ws, sseStream([`data: ${invalid}\n\n`, `data: ${valid}\n\n`]), {
+      untilEof, onTerminal: (status, source, delivery) => terminals.push(`${status}:${source}:${delivery !== false}`), onSsePayload: v => observed.push(v),
+    });
+    expect(sent).toEqual(untilEof ? [invalid, valid] : [invalid]);
+    expect(observed).toEqual(sent);
+    expect(terminals).toEqual([`completed:upstream:${untilEof}`]);
+  });
+
   test("reports failed terminal status exactly once while pumping SSE to WebSocket", async () => {
     const { ws } = mockWs();
     const terminals: string[] = [];
@@ -441,6 +452,14 @@ describe("WS endpoint re-framer (120/132)", () => {
     expect(JSON.parse(sent[0]).response.id).toBe("mislabelled");
   });
 
+  test.each(["queued", "in_progress"])("buffered %s JSON synthesizes the terminal without confirming prefix delivery", async status => {
+    const { ws, sent } = mockWs();
+    const source: string[] = [];
+    await sendResponseToWebSocket(ws, Response.json({ id: "r", object: "response", status, output: [] }), () => true,
+      { onTerminal: (terminal, origin, delivery) => { source.push(`${terminal}:${origin}:${delivery !== false}`); } });
+    expect(JSON.parse(sent.at(-1)!).type).toBe("response.completed");
+    expect(source).toEqual(["completed:synthetic:false"]);
+  });
   test("converts application/json 200 responses into event sequence", async () => {
     const { ws, sent } = mockWs();
     const terminals: string[] = [];

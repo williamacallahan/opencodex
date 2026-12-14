@@ -14,6 +14,7 @@ import { clearComboRecallForTests } from "../../src/server/responses/combo-sessi
 import { codexWsPool } from "../../src/server/responses/codex-ws-pool";
 import { createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
 import { clearPoolRecoveryState } from "../../src/routing/probe-lease";
+import { snapshotRuntimeTelemetryCounters } from "../../src/lib/runtime-telemetry-store";
 import { addFinalRequestLog, getRequestLogEntries, type RequestLogContext } from "../../src/server/request-log";
 import { upstreamErrorTailFrame } from "../../src/server/relay";
 import { configureSharedSpendLedger, sharedSpendLedger, spendPolicyFromConfig } from "../../src/lib/spend-reservation-ledger";
@@ -835,6 +836,8 @@ describe("a failover combo moves past a native Codex overload that preceded any 
     incomplete_details: { reason: "max_output_tokens" } } };
   const fixtureSse = (frame: { type: string }): string => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`;
 
+  const failureCount = () => snapshotRuntimeTelemetryCounters().upstreamFailures.reduce((sum, row) => sum + row.count, 0);
+
   function commitWarning(logCtx: RequestLogContext, status: number, terminalStatus: "completed" | "failed" | "incomplete"): string {
     const warnings = spyOn(console, "warn").mockImplementation(() => {});
     try {
@@ -861,12 +864,26 @@ describe("a failover combo moves past a native Codex overload that preceded any 
     expect(response.status).toBe(200);
     expect(FakeWebSocket.instances.flatMap(ws => ws.sent)).toHaveLength(1);
     expect(fallbackSends).toBe(0);
+    const before = failureCount();
     const warning = commitWarning(logCtx, response.status, outcome);
+    expect(failureCount() - before).toBe(outcome === "incomplete" ? 0 : 1);
     expect(warning).toContain("combo_preflight=accepted");
     expect(warning).not.toContain("combo_hop_blocked=");
     expect(warning).toContain(`ws_commit_event=${opener.type} ws_commit_item=${item} ws_commit_reason=${reason} ws_terminal_event=${terminal.type}`);
     expect(warning).not.toContain(commitError.error.message);
     expect(warning).not.toContain(commitResponseId);
+  });
+
+  test("a WS output limit after actual text emits no opener warning or failure count", async () => {
+    const delta = { type: "response.output_text.delta", delta: "visible" };
+    FakeWebSocket.plan = [{ frames: [commitCreated, commitReasoning, delta, commitIncomplete] }];
+    const { response, body, logCtx } = await send();
+    expect(response.status).toBe(200);
+    expect(body).toContain(fixtureSse(delta));
+    expect(body).toContain(fixtureSse(commitIncomplete));
+    const before = failureCount();
+    expect(commitWarning(logCtx, response.status, "incomplete")).toBe("");
+    expect(failureCount()).toBe(before);
   });
 
   test.each([

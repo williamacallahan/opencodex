@@ -175,6 +175,54 @@ test("every HTTP surface answers an ambiguous reset with one send and no client 
   }
 });
 
+test.each(["sse", "json", "json-last-error"] as const)("buffered Chat refuses a resend of a malformed %s completion", async wire => {
+  saveConfig(parityConfig());
+  const snapshot = { id: "r", status: "completed", output: [], usage: { input_tokens: 11, output_tokens: 7 },
+    [wire === "json-last-error" ? "last_error" : "error"]: { message: "private fixture detail" } };
+  const sends = countingUpstream(() => wire === "sse"
+    ? new Response(`data: ${JSON.stringify({ type: "response.completed", response: snapshot })}\n\n`, { headers: { "content-type": "text/event-stream" } })
+    : Response.json(snapshot));
+  const server = startServer(0);
+  try {
+    const { response, attempts, json } = await sendWithClientRetries(new URL("/v1/chat/completions", server.url),
+      { model: "bridged/model", stream: false, ...CHAT_TURN });
+    expect({ status: response.status, requests: attempts, sends: sends() }).toEqual({ status: 502, requests: 1, sends: 1 });
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.get("retry-after")).toBeNull();
+    expect(json.error).toBeDefined(); expect(json).not.toHaveProperty("choices");
+    expect(JSON.stringify(json)).not.toContain("private fixture detail");
+  } finally { await server.stop(true); }
+});
+
+test.each([false, true])("Chat delivers error-free JSON with output and no status (stream=%s)", async stream => {
+  saveConfig(parityConfig());
+  const sends = countingUpstream(() => Response.json({ output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "status is optional" }] }], error: null }));
+  const server = startServer(0);
+  try {
+    const response = await originalFetch(new URL("/v1/chat/completions", server.url), { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...CHAT_TURN, model: "bridged/model", stream }) });
+    expect(response.status).toBe(200);
+    if (stream) {
+      const wire = await response.text();
+      expect(wire).toContain('"content":"status is optional"'); expect(wire).toContain('"finish_reason":"stop"'); expect(wire).toEndWith("data: [DONE]\n\n");
+    } else expect(await response.json()).toMatchObject({ choices: [{ message: { content: "status is optional" }, finish_reason: "stop" }] });
+    expect(sends()).toBe(1);
+  } finally { await server.stop(true); }
+});
+
+test("buffered Chat leaves the client's normal retry policy intact for an actual upstream truncation", async () => {
+  saveConfig(parityConfig());
+  const sends = countingUpstream(() => new Response('data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"adapter_eof"}}}\n\n',
+    { headers: { "content-type": "text/event-stream" } }));
+  const server = startServer(0);
+  try {
+    const { response, attempts } = await sendWithClientRetries(new URL("/v1/chat/completions", server.url),
+      { model: "bridged/model", stream: false, ...CHAT_TURN });
+    expect({ status: response.status, requests: attempts, sends: sends() }).toEqual({ status: 502, requests: 3, sends: 3 });
+    expect(response.headers.get("x-should-retry")).toBeNull();
+  } finally { await server.stop(true); }
+});
+
 /**
  * The control that keeps the assertion above honest. A client double that never resends would
  * pin "one send" for any answer at all, so the same client has to be shown resending a real

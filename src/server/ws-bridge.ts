@@ -1,3 +1,4 @@
+import { confirmedResponsesEvent, confirmedResponsesJson } from "../responses/completion";
 import { isolateCodexPoolAccountHeaders } from "../codex/forward-transport-headers";
 import type { NativeResponseControl } from "./responses/native-response-control";
 import type { ServerWebSocket } from "bun";
@@ -23,7 +24,9 @@ import type { UsageClient } from "../usage/client";
 export { safeResponseHeaders } from "./safe-response-headers";
 
 const OPEN = 1;
-type ResponsesTerminalReporter = (status: ResponsesTerminalStatus, source: NonNullable<RequestLogContext["terminalSource"]>) => void;
+// Status and source describe accounting. Only the optional third argument controls prefix credit:
+// false vetoes it, a promise waits for drain, and undefined needs no further acknowledgement.
+type ResponsesTerminalReporter = (status: ResponsesTerminalStatus, source: NonNullable<RequestLogContext["terminalSource"]>, flushed?: Promise<boolean> | false) => void;
 type ResponsesPayloadObserver = (payload: string) => void;
 
 export interface WsData {
@@ -43,6 +46,8 @@ export interface WsData {
   admission?: DataPlaneAdmission;
   authContext?: CodexAuthContext; // last resolved account decision for observability/registry cleanup
   cancel?: () => void; // cancels the in-flight stream reader/fetch
+  /** Only diagnostic state survives a queued terminal; no frame bytes or turn lease. */
+  finishTerminalDrain?: (drained: boolean) => void;
   turnId?: number; // monotonically increasing per socket; prevents stale frames after replacement turns
   /** Fixed-size logical session lane derived at the HTTP upgrade boundary. */
   sessionLaneId?: string;
@@ -188,11 +193,28 @@ export function buildWarmupCompletionFrames(frame: Record<string, unknown>): str
   ];
 }
 
-export function sendTextFrame(ws: ServerWebSocket<WsData>, payload: string): void {
+export function sendTextFrame(ws: ServerWebSocket<WsData>, payload: string): number {
   if (ws.readyState !== OPEN) throw new WsSendDroppedError();
   const result = ws.send(payload);
   if (result === 0) throw new WsSendDroppedError();
-  // Bun returns -1 when queued with backpressure. That is accepted; a later 0 is the hard failure.
+  return result;
+}
+
+/** One queued success terminal per socket. Bun's -1 is not a write acknowledgement. Only an
+ * empty drain on this turn counts; deadline, replacement and close release the diagnostic. */
+function terminalDrain(ws: ServerWebSocket<WsData>, result: number, timeoutMs?: number): Promise<boolean> | undefined {
+  if (result !== -1 || timeoutMs === undefined) return undefined;
+  ws.data.finishTerminalDrain?.(false);
+  const turn = ws.data.turnId, waitMs = Math.min(timeoutMs, 2_147_483_647), deadline = performance.now() + waitMs;
+  return new Promise(resolve => {
+    const finish = (drained: boolean) => {
+      if (ws.data.finishTerminalDrain !== finish) return;
+      clearTimeout(timer); ws.data.finishTerminalDrain = undefined;
+      resolve(drained && ws.readyState === OPEN && ws.data.turnId === turn && performance.now() < deadline);
+    };
+    const timer = setTimeout(() => finish(false), waitMs);
+    timer.unref(); ws.data.finishTerminalDrain = finish;
+  });
 }
 
 export function sendJsonFrame(ws: ServerWebSocket<WsData>, payload: Record<string, unknown>): void {
@@ -212,13 +234,11 @@ export function buildWsErrorFrame(
   };
 }
 
-function payloadType(payload: string): string | null {
+function parsedWsEvent(payload: string): { type: string } | undefined {
   try {
-    const json = JSON.parse(payload) as { type?: unknown };
-    return typeof json.type === "string" ? json.type : null;
-  } catch {
-    return null;
-  }
+    const event = JSON.parse(payload);
+    return typeof event?.type === "string" ? event : undefined;
+  } catch { return undefined; }
 }
 
 function terminalStatusFromType(type: string): ResponsesTerminalStatus | null {
@@ -269,17 +289,20 @@ export async function pumpResponsesSseToWebSocket(
     isCurrent?: () => boolean;
     untilEof?: boolean;
     onTerminal?: ResponsesTerminalReporter;
+    terminalDrainMs?: number;
     onSsePayload?: ResponsesPayloadObserver;
+    /** The turn's answer when a forced restart ended the stream before a terminal: framed instead of a 502. */
+    restartCut?: () => Response | undefined;
   } = {},
 ): Promise<void> {
   const reader = sseStream.getReader();
   const isCurrent = options.isCurrent ?? (() => true);
   let clientCancelled = false;
   let terminalReported = false;
-  const reportTerminal: ResponsesTerminalReporter = (status, source) => {
+  const reportTerminal: ResponsesTerminalReporter = (status, source, flushed) => {
     if (terminalReported || clientCancelled || !isCurrent()) return;
     terminalReported = true;
-    options.onTerminal?.(status, source);
+    options.onTerminal?.(status, source, flushed);
   };
   const cancel = () => {
     clientCancelled = true;
@@ -291,16 +314,18 @@ export async function pumpResponsesSseToWebSocket(
   const framer = new BoundedSseFrameBuffer();
   let terminalSeen = false;
   let lastTerminal: ResponsesTerminalStatus | undefined;
+  let lastFlush: Promise<boolean> | false | undefined;
 
   const handlePayload = (payload: string): boolean => {
     if (!isCurrent()) return true;
     if (payload === "[DONE]") return false;
+    const parsed = parsedWsEvent(payload);
     try {
       options.onSsePayload?.(payload);
     } catch {
       /* payload observation must not affect WebSocket delivery */
     }
-    const type = payloadType(payload);
+    const type = parsed?.type;
     if (!type) {
       reportTerminal("incomplete", "synthetic");
       sendProtocolError(ws, 502, "Invalid JSON payload in upstream SSE frame");
@@ -309,12 +334,16 @@ export async function pumpResponsesSseToWebSocket(
       return true;
     }
     if (terminalSeen) return true;
-    sendTextFrame(ws, payload);
-    if (options.untilEof && type === "response.created") lastTerminal = undefined;
+    const sent = sendTextFrame(ws, payload);
+    if (options.untilEof && type === "response.created") {
+      lastTerminal = undefined; lastFlush = undefined; ws.data.finishTerminalDrain?.(false);
+    }
     const terminalStatus = type === "error" && options.untilEof ? "failed" : terminalStatusFromType(type);
     if (terminalStatus) {
-      if (options.untilEof) { lastTerminal = terminalStatus; return false; }
-      reportTerminal(terminalStatus, "upstream");
+      const flushed = terminalStatus === "completed"
+        ? confirmedResponsesEvent(parsed) && terminalDrain(ws, sent, options.terminalDrainMs) : undefined;
+      if (options.untilEof) { lastTerminal = terminalStatus; lastFlush = flushed; return false; }
+      reportTerminal(terminalStatus, "upstream", flushed);
       terminalSeen = true;
       void reader.cancel().catch(() => {});
       return true;
@@ -336,13 +365,16 @@ export async function pumpResponsesSseToWebSocket(
       const payload = parseSseBlock(decoder.decode(tail));
       if (payload) handlePayload(payload);
     }
-    if (options.untilEof && lastTerminal && isCurrent() && !clientCancelled) {
-      reportTerminal(lastTerminal, "upstream");
+    if (options.untilEof && !terminalSeen && lastTerminal && isCurrent() && !clientCancelled) {
+      reportTerminal(lastTerminal, "upstream", lastFlush);
       terminalSeen = true;
     }
     if (!terminalSeen && isCurrent() && !clientCancelled) {
       reportTerminal("incomplete", "synthetic");
-      sendProtocolError(ws, 502, "Upstream stream ended before response terminal event");
+      // A clean end the cut caused is the restart, not a protocol fault.
+      const cut = options.restartCut?.();
+      if (cut) await sendResponseToWebSocket(ws, cut, isCurrent);
+      else sendProtocolError(ws, 502, "Upstream stream ended before response terminal event");
     }
   } catch (err) {
     framer.dispose();
@@ -353,7 +385,10 @@ export async function pumpResponsesSseToWebSocket(
       && !(err instanceof WsSendDroppedError)) {
       reportTerminal(err instanceof NativeContinuationRefusalError ? "failed" : "incomplete", "synthetic");
       try {
-        if (err instanceof NativeContinuationRefusalError) await sendResponseToWebSocket(ws, err.response, isCurrent);
+        // The rejection the lease cut raises on a tracked stream is the restart: answer by the receipt.
+        const cut = err instanceof NativeContinuationRefusalError ? undefined : options.restartCut?.();
+        if (cut) await sendResponseToWebSocket(ws, cut, isCurrent);
+        else if (err instanceof NativeContinuationRefusalError) await sendResponseToWebSocket(ws, err.response, isCurrent);
         else sendUpstreamError(ws, 502, err);
       } catch (sendErr) {
         // If delivery is already dropped, there is no useful error frame left
@@ -376,6 +411,7 @@ export function sendResponsesJsonAsEvents(
   response: Record<string, unknown>,
   onTerminal?: ResponsesTerminalReporter,
   onPayload?: ResponsesPayloadObserver,
+  terminalDrainMs?: number,
 ): void {
   const sendObservedFrame = (payload: Record<string, unknown>) => {
     const text = JSON.stringify(payload);
@@ -384,15 +420,18 @@ export function sendResponsesJsonAsEvents(
     } catch {
       /* payload observation must not affect WebSocket delivery */
     }
-    sendTextFrame(ws, text);
+    return sendTextFrame(ws, text);
   };
   const finalStatus = response.status === "failed" || response.status === "incomplete"
     ? response.status
     : "completed";
+  const source = finalStatus === "completed" && !confirmedResponsesJson(response) ? "synthetic" : "upstream";
+  let flushed: Promise<boolean> | false | undefined;
   for (const frame of responsesJsonEventSequence(response)) {
-    sendObservedFrame(frame);
+    const sent = sendObservedFrame(frame);
+    if (frame.type === "response.completed") flushed = source === "upstream" && terminalDrain(ws, sent, terminalDrainMs);
   }
-  onTerminal?.(finalStatus, "upstream");
+  onTerminal?.(finalStatus, source, flushed);
 }
 
 function errorPayloadFromText(text: string): Record<string, unknown> {
@@ -417,7 +456,9 @@ export async function sendResponseToWebSocket(
   options: {
     untilEof?: boolean;
     onTerminal?: ResponsesTerminalReporter;
+    terminalDrainMs?: number;
     onSsePayload?: ResponsesPayloadObserver;
+    restartCut?: () => Response | undefined;
   } = {},
 ): Promise<void> {
   if (!isCurrent()) {
@@ -450,8 +491,10 @@ export async function sendResponseToWebSocket(
     await pumpResponsesSseToWebSocket(ws, response.body, {
       isCurrent,
       untilEof: options.untilEof,
+      terminalDrainMs: options.terminalDrainMs,
       onTerminal: options.onTerminal,
       onSsePayload: options.onSsePayload,
+      restartCut: options.restartCut,
     });
     return;
   }
@@ -460,7 +503,7 @@ export async function sendResponseToWebSocket(
     const text = await response.text();
     if (!isCurrent()) return;
     const json = JSON.parse(text) as Record<string, unknown>;
-    sendResponsesJsonAsEvents(ws, json, options.onTerminal, options.onSsePayload);
+    sendResponsesJsonAsEvents(ws, json, options.onTerminal, options.onSsePayload, options.terminalDrainMs);
     return;
   }
 
@@ -473,8 +516,10 @@ export async function sendResponseToWebSocket(
     await pumpResponsesSseToWebSocket(ws, stream, {
       isCurrent,
       untilEof: options.untilEof,
+      terminalDrainMs: options.terminalDrainMs,
       onTerminal: options.onTerminal,
       onSsePayload: options.onSsePayload,
+      restartCut: options.restartCut,
     });
     return;
   }
@@ -484,7 +529,7 @@ export async function sendResponseToWebSocket(
   const trimmed = text.trim();
   if (trimmed.startsWith("{")) {
     const json = JSON.parse(trimmed) as Record<string, unknown>;
-    sendResponsesJsonAsEvents(ws, json, options.onTerminal, options.onSsePayload);
+    sendResponsesJsonAsEvents(ws, json, options.onTerminal, options.onSsePayload, options.terminalDrainMs);
     return;
   }
 

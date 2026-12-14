@@ -4,6 +4,9 @@ import type { AdapterEvent, OcxParsedRequest, OcxUsage } from "../../src/types";
 import { runWithWebSearch } from "../../src/web-search/loop";
 import { buildWebSearchTool } from "../../src/web-search/synthetic-tool";
 import { createTestTranslatorBudget } from "../helpers/translator-budget";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { tryAdmitTurn } from "../../src/server/lifecycle";
+import { turnCutResponse } from "../../src/server/responses/core-errors";
 
 // Every routed-model iteration re-sends the full context, so the usage ledger (onUsage) must get the
 // sum of all of them. The client-facing terminal keeps the last iteration's usage: Codex and Claude
@@ -103,5 +106,40 @@ describe("web-search loop iteration usage", () => {
     expect(reported[0]).toMatchObject({ inputTokens: 2400, outputTokens: 130 });
     expect(reported[0]?.contextTotalTokens).toBeUndefined();
     expect(reported[0]?.rawUsage).toBeUndefined();
+  });
+});
+
+describe("web-search turn dispatch receipt", () => {
+  test("the receipt commits before a tool search executor is entered, so a cut after it is not resendable", async () => {
+    const lease = tryAdmitTurn()!;
+    let committedAtExecutor: boolean | undefined;
+    spyOn(globalThis, "fetch").mockImplementation((async () => {
+      committedAtExecutor = lease.dispatchReceipt.mayHaveSent;
+      lease.cancel(new ServerShutdownError());
+      return Response.json({ results: [] });
+    }) as unknown as typeof fetch);
+    let events: AdapterEvent[] = [];
+    let iteration = 0;
+    const passes = [search("first", usage(10, 1)), answer(usage(10, 1))];
+    const adapter: ProviderAdapter = {
+      name: "fixture",
+      buildRequest() { events = passes[iteration++]!; return { url: "https://routed.test/v1", method: "POST", headers: {}, body: "{}" }; },
+      fetchResponse: async () => new Response("wire"),
+      async *parseStream() { yield* events; },
+    };
+    const parsed: OcxParsedRequest = { modelId: "fixture", stream: true, options: {}, context: { messages: [], tools: [buildWebSearchTool()] } };
+    try {
+      const response = await runWithWebSearch({
+        parsed, adapter, backend: "exa", exaApiKey: "fixture", hostedTool: { type: "web_search" },
+        settings: { model: "fixture", reasoning: "low", timeoutMs: 1000 }, maxSearches: 1,
+        incomingMeta: { headers: new Headers(), translatorBudget: createTestTranslatorBudget(), dispatchReceipt: lease.dispatchReceipt },
+      });
+      await response.text();
+      expect(committedAtExecutor).toBe(true);
+      const refusal = turnCutResponse(new ServerShutdownError(), lease.dispatchReceipt);
+      expect(refusal.status).toBe(429);
+      expect(refusal.headers.get("x-should-retry")).toBe("false");
+      expect(refusal.headers.has("retry-after")).toBe(false);
+    } finally { lease.release(); }
   });
 });

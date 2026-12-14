@@ -87,7 +87,9 @@ function fixture(options: { incremental?: boolean; withFreelist?: boolean; recla
     return { codexHome, databasePath };
   }
   const fill = db.query("INSERT INTO reclaim_fixture (id, body) VALUES (?, zeroblob(8192))");
-  for (let i = 0; i < 180; i += 1) fill.run(i + 1);
+  db.transaction(() => {
+    for (let i = 0; i < 180; i += 1) fill.run(i + 1);
+  })();
   if (options.withFreelist !== false) {
     db.exec("DELETE FROM reclaim_fixture WHERE id <= 150");
   }
@@ -263,6 +265,7 @@ describe("Codex Log Guard reclaim", () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.error).toBe("integrity_check_failed");
+    if (result.error !== "integrity_check_failed") return;
     expect(result.phase).toBe("after");
   });
 

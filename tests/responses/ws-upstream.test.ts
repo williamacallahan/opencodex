@@ -1,3 +1,4 @@
+import { ResponsesWireBody } from "../../src/codex/responses-wire-body";
 import {
   PLAINTEXT_V2_AGENT_MESSAGE_RESTORE_OVERFLOW_MESSAGE,
   PLAINTEXT_V2_COLLABORATION_NAMESPACE,
@@ -1264,25 +1265,21 @@ describe("codexWsUpstreamFetch", () => {
     }
   });
 
-  test("falls back to the HTTP fetch when the frame send throws", async () => {
+  test.each([true, false])("observe only an accepted WS frame; a rejected write falls back once (reject=%s)", async reject => {
+    const events: string[] = [], sentinel = new Response("sse-after-send-failure");
     installFake(ws => {
-      ws.send = () => { throw new Error("socket write failed"); };
+      ws.send = () => { if (reject) throw new Error("socket write failed"); events.push("sent"); };
       ws.emit("open", {});
+      if (!reject) ws.emit("message", { data: JSON.stringify({ type: "response.completed", response: { id: "r", status: "completed", output: [] } }) });
     });
-    const sentinel = new Response("sse-after-send-failure", { status: 200 });
-    let fallbackCalls = 0;
-    const fallback = (async () => {
-      fallbackCalls += 1;
-      return sentinel;
-    }) as unknown as typeof fetch;
-    // The frame never left the client, so no upstream turn started and the SSE
-    // resend is safe; a synthetic 200 with an errored body would bypass the
-    // pre-stream HTTP error/refresh/failover machinery.
-    const response = await codexWsUpstreamFetch(CODEX_URL, streamingInit(), fallback);
-    expect(response).toBe(sentinel);
-    expect(isCodexWsUpstreamResponse(response)).toBe(false);
-    expect(fallbackCalls).toBe(1);
-    expect(FakeWebSocket.instances[0].closed).toBe(true);
+    const fallback = Object.assign(async () => { events.push("http"); return sentinel; }, { preconnect: RealFetch.preconnect });
+    const response = await rawCodexWsUpstreamFetch(CODEX_URL, streamingInit(), fallback, BOUNDED_WS_RUNTIME,
+      undefined, undefined, undefined, undefined, () => events.push("admit"), undefined, undefined, undefined,
+      () => { events.push("hash"); return () => { events.push("confirmed"); }; });
+    await response.text();
+    expect(isCodexWsUpstreamResponse(response)).toBe(!reject);
+    if (reject) { expect(response).toBe(sentinel); expect(FakeWebSocket.instances[0]!.closed).toBe(true); }
+    expect(events).toEqual(reject ? ["admit", "http"] : ["admit", "sent", "hash", "confirmed"]);
   });
 
   test("errors the stream when the socket drops before a Responses terminal event", async () => {
@@ -1731,13 +1728,15 @@ describe("oversized Codex create frames", () => {
   // sending, so padding sized against the body would sit at a different offset than
   // the bytes actually transmitted. An off-by-one lives exactly here and nowhere else.
   describe("the adjacent-byte transport boundary", () => {
-    // Build padding such that the serialized frame is EXACTLY `target` bytes.
     function initForFrameBytes(target: number): RequestInit {
-      const probe = frameTextFor(0);
-      const padding = "x".repeat(target - Buffer.byteLength(probe, "utf8"));
+      const padding = "x".repeat(target - Buffer.byteLength(frameTextFor(0), "utf8"));
       const init = streamingInit({ padding });
-      const actual = Buffer.byteLength(frameTextFor(padding.length), "utf8");
-      if (actual !== target) throw new Error(`frame sizing is wrong: wanted ${target}, built ${actual}`);
+      const record = JSON.parse(init.body as string), layout = new ResponsesWireBody(record);
+      expect(layout.text === init.body).toBe(true);
+      withPreParsedCodexBody(init, layout.text, record, layout);
+      const prepared = prepareCodexWsRequest(CODEX_URL, init)!;
+      expect(prepared.frameText === frameTextFor(padding.length)).toBe(true);
+      expect(prepared.frameTextBytes).toBe(target);
       return init;
     }
 

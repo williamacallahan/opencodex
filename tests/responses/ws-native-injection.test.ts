@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import {
   installInjectionFixture, beginInjection, injectionClient, injectionConfig, InjectionSocket,
   advertiseInjection, completeInjection, acknowledgeInjection, continuationFrame, savedResult, waitForInjection, fallbackCalls,
@@ -102,6 +102,24 @@ test("public API native injection forwards a declared function call on the guard
   });
   await waitForInjection(() => sent.some(event => event.type === "response.output_item.added"));
   expect(sent.some(event => event.type === "error")).toBe(false);
+});
+
+test("an accepted completion is evidence even when a later injection acknowledgement closes the channel", async () => {
+  const cfg = { ...injectionConfig(true), hostname: "0.0.0.0", apiKeys: [{ id: "prefix-fixture", name: "Prefix", key: "fixture-injection", createdAt: "2026-01-01" }] };
+  const lines: string[] = [], capture = spyOn(console, "info").mockImplementation((message: unknown) => { if (typeof message === "string") lines.push(message); });
+  try {
+    const thread = crypto.randomUUID();
+    for (const verdict of ["first", "match"]) {
+      const { socket, send, ws, id } = await beginInjection({}, cfg, "fixture-injection", { "thread-id": thread });
+      const call = advertiseInjection(socket);
+      send({ type: "response.inject", response_id: id, input: [savedResult()] });
+      completeInjection(socket, { output: [call] });
+      expect(ws.data.nativeControl).toBeDefined();
+      acknowledgeInjection(socket);
+      await waitForInjection(() => !ws.data.nativeControl);
+      expect(lines.filter(line => line.includes("event=prompt_cache.outcome")).at(-1)).toContain(`outbound_prefix=${verdict}`);
+    }
+  } finally { capture.mockRestore(); }
 });
 
 test("terminal before acknowledgement is relayed without dropping the late successful acknowledgement", async () => {

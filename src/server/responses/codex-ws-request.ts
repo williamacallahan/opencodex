@@ -1,3 +1,4 @@
+import type { ResponsesWireBody } from "../../codex/responses-wire-body";
 import {
   applyCodexRoutingHint,
   CODEX_RESPONSES_LITE_HEADER,
@@ -15,6 +16,7 @@ export const CODEX_PRE_PARSED_BODY = Symbol("ocx.codex.preParsedBody");
 interface PreParsedCodexBodyEntry {
   bodyText: string;
   parsed: Record<string, unknown>;
+  layout?: ResponsesWireBody;
 }
 
 /**
@@ -25,16 +27,21 @@ export function withPreParsedCodexBody<T extends RequestInit>(
   init: T,
   bodyText: string,
   parsed: Record<string, unknown> | undefined,
+  layout?: ResponsesWireBody,
 ): T {
-  if (!parsed) return init;
-  return Object.assign(init, { [CODEX_PRE_PARSED_BODY]: { bodyText, parsed } satisfies PreParsedCodexBodyEntry });
+  if (!parsed) { clearPreParsedCodexBody(init); return init; }
+  return Object.assign(init, { [CODEX_PRE_PARSED_BODY]: { bodyText, parsed, layout } satisfies PreParsedCodexBodyEntry });
 }
 
-/** Return the attached parsed wire object only when `init.body` still equals the serialized string it came from. */
-export function getPreParsedCodexBody(init: RequestInit | undefined): Record<string, unknown> | undefined {
+/** The object and the member spans belong to one serialization; neither survives a changed body. */
+function matchingBody(init: RequestInit | undefined): PreParsedCodexBodyEntry | undefined {
   if (!init || typeof init.body !== "string") return undefined;
   const entry = (init as Record<symbol, unknown>)[CODEX_PRE_PARSED_BODY] as PreParsedCodexBodyEntry | undefined;
-  return entry && entry.bodyText === init.body ? entry.parsed : undefined;
+  return entry && entry.bodyText === init.body ? entry : undefined;
+}
+
+export function getPreParsedCodexBody(init: RequestInit | undefined): Record<string, unknown> | undefined {
+  return matchingBody(init)?.parsed;
 }
 
 /** Drop the attached parsed wire object once HTTP serialization/fallback can no longer run. */
@@ -99,7 +106,8 @@ export function prepareCodexHttpInit(url: string, init: RequestInit): RequestIni
 export function prepareCodexWsRequest(url: string, init: RequestInit): PreparedCodexWsRequest | null {
   if (typeof init.body !== "string") return null;
   try {
-    const parsed: unknown = getPreParsedCodexBody(init) ?? JSON.parse(init.body);
+    const entry = matchingBody(init);
+    const parsed: unknown = entry?.parsed ?? JSON.parse(init.body);
     if (!isRecord(parsed)) return null;
     const body: Record<string, unknown> = { ...parsed };
     const canonical = url === CODEX_RESPONSES_HTTP_URL;
@@ -108,11 +116,12 @@ export function prepareCodexWsRequest(url: string, init: RequestInit): PreparedC
       if (!applyLiteMetadata(body, httpHeaders)) return null;
       applyCodexRoutingHint(httpHeaders, body);
     }
-    const httpInit = withPreParsedCodexBody({ ...init, headers: httpHeaders }, init.body, parsed);
+    const layout = entry?.layout?.text === init.body ? entry.layout : undefined;
+    const httpInit = withPreParsedCodexBody({ ...init, headers: httpHeaders }, init.body, parsed, layout);
     // WS is implicitly streaming; retain every other caller field except type.
     delete body.stream;
     body.type = "response.create";
-    const frameText = JSON.stringify(body);
+    const frameText = layout ? layout.createFrame(parsed, body) : JSON.stringify(body);
     const frameTextBytes = Buffer.byteLength(frameText, "utf8");
     const headers: Record<string, string> = {};
     httpHeaders.forEach((value, key) => {

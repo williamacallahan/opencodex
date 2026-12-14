@@ -1,3 +1,4 @@
+import { ResponsesWireBody } from "../../codex/responses-wire-body";
 import { isLegacyResponseExpansion, previousResponseRestoredPrefixLength } from "../../responses/state/body-policy";
 import { projectLunaReasoning } from "./luna-reasoning";
 import { truncationReasonFor } from "../../responses/truncated-stop-reason";
@@ -10,7 +11,7 @@ import { isOpenCodeGoResponsesUrl, isXaiResponsesUrl, promoteResponsesAdditional
 import { isXaiResponsesDestination } from "../../providers/xai-transport";
 import { applyGithubCopilotContextTier } from "../../providers/github-copilot-context";
 import { Buffer } from "node:buffer";
-import type { AdapterRequest, IncomingMeta, ProviderAdapter } from "../base";
+import { providerDone, type AdapterRequest, type IncomingMeta, type ProviderAdapter } from "../base";
 import { namespacedToolName, type AdapterEvent, type OcxParsedRequest, type OcxProviderConfig, type OcxUsage, type TierDecision } from "../../types";
 import { applyCodexRoutingHint, CODEX_RESPONSES_LITE_HEADER, CODEX_RESPONSES_LITE_METADATA_KEY, CODEX_ROUTING_HINT_HEADER, isolateCodexPoolClientMetadata } from "../../codex/forward-transport-headers";
 import { COMPACT_PROMPT, compactionItemToText, decodeCompactionSummary, isCompactionItemType, transferCompactionCiphertextLease } from "../../responses/compaction";
@@ -583,7 +584,10 @@ export function createResponsesPassthroughAdapter(
         const hint = routingHeaders.get(CODEX_ROUTING_HINT_HEADER);
         if (hint !== null) headers[CODEX_ROUTING_HINT_HEADER] = hint;
       }
-      const body = JSON.stringify(wireBody);
+      const layout = isPlainObject(wireBody) && wireBody.stream === true && typeof wireBody.toJSON !== "function"
+        && (provider.upstreamWebsocket ?? isCanonicalOpenAiForwardProvider(provider))
+        ? new ResponsesWireBody(wireBody) : undefined;
+      const body = layout?.text ?? JSON.stringify(wireBody);
       const releaseBodyObservation = translatorBudget.observeExternallyCapped(
         "passthrough_serialization",
         Buffer.byteLength(body, "utf8"),
@@ -594,6 +598,7 @@ export function createResponsesPassthroughAdapter(
         headers,
         body,
         ...(isPlainObject(wireBody) ? { wireBodyObject: wireBody } : {}),
+        ...(layout ? { wireBodyLayout: layout } : {}),
         responsesEffortOmitted: !(isPlainObject(wireBody) && isPlainObject(wireBody.reasoning) && typeof wireBody.reasoning.effort === "string"),
         responsesCappedRung: effortMapping.cappedRung,
         reasoningLog: responsesReasoningLog(wireBody),
@@ -601,6 +606,7 @@ export function createResponsesPassthroughAdapter(
         ...(isPlainObject(wireBody) && typeof wireBody.model === "string" ? { outboundModelId: wireBody.model } : {}),
         releaseBodyObservation: () => {
           builtRequest.wireBodyObject = undefined;
+          builtRequest.wireBodyLayout = undefined;
           releaseBodyObservation();
         },
         ...(convertedRoutedCustomToolNames ? { convertedRoutedCustomToolNames } : {}),
@@ -745,7 +751,7 @@ export function createResponsesPassthroughAdapter(
         // Exact event ownership survives buffered collection without charging a second copy.
         transferCompactionCiphertextLease(done, budget, compactionEncryptedContentBytes);
         ciphertextTransferred = true;
-        yield done;
+        yield providerDone(done, completedSeen);
       } finally {
         budget.releaseRetained(
           deltasBytes + doneTextBytes + snapshotBytes + usageRawBytes
@@ -783,11 +789,11 @@ export function createResponsesPassthroughAdapter(
         // replacement-history item. A ciphertext-only native completion is valid, though.
         return [{ type: "error", message: "upstream compaction returned no summary text" }];
       }
-      return [...(text ? [{ type: "text_delta" as const, text }] : []), {
+      return [...(text ? [{ type: "text_delta" as const, text }] : []), providerDone({
         type: "done",
         ...(usage ? { usage } : {}),
         ...(compactionEncryptedContent ? { compactionEncryptedContent } : {}),
-      }];
+      }, payload.status === "completed" && Array.isArray(payload.output))];
     },
   };
 }

@@ -1,5 +1,8 @@
+import { isOutputLimitOrFilter } from "../responses/truncated-stop-reason";
+import { confirmedResponsesEvent, namedResponsesTerminal } from "../responses/completion";
+import type { PrefixBodyReader } from "../usage/outbound-prefix";
 import { publicHeaderValue } from "../lib/http-response-semantics";
-import { carryProxyError } from "../lib/client-error-body";
+import { carryProxyError, rememberProxySynthesizedTerminal } from "../lib/client-error-body";
 import type { ResponsesTerminalStatus } from "../bridge";
 import {
   cyberPolicyErrorType,
@@ -15,17 +18,21 @@ import {
 import { redactSecretString } from "../lib/redact";
 import { ServerShutdownError } from "../lib/abort";
 import { isTranslatorBudgetExceededError } from "../lib/translator-budget";
-import { carryReplayRefusal, isReplayRefusalResponse } from "../lib/upstream-retry";
+import { carryReplayRefusal, isReplayRefusalResponse, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../lib/upstream-retry";
+import type { TurnDispatchReceipt } from "../lib/provider-admission-wait";
+import { CLIENT_ERROR_CONTRACTS } from "../lib/client-error-body";
 import { isUsageDebugEnabled } from "../usage/debug";
+import { failureDetailFor } from "../usage/error-detail";
 import {
   addRequestLog,
   addFinalRequestLog,
   httpStatusForRequestLogTerminal,
   inspectResponseLogJson,
   inspectResponseLogSsePayloadParsed,
-  recordFirstOutput,
+  recordFirstOutput, requestLogErrorCode, upstreamErrorDetailForLog,
   type RequestLogContext,
   type RequestLogEntry,
+  type RequestLogTerminalFacts,
 } from "./request-log";
 import {
   BoundedSseFrameBuffer,
@@ -41,7 +48,7 @@ import { clientWireLogOf } from "./inference/client-wire";
 import { knownModelIdentity } from "../lib/model-identity";
 import { recordClientWireRequestLog } from "./inference/client-wire-log";
 import { nativeResponseFingerprint } from "./responses/native-response-json";
-import { wrappedServerErrorStatus } from "./request-log-terminal-status";
+import { captureUpstreamTerminalDiagnostics, type UpstreamErrorPayload, wrappedServerErrorStatus } from "./request-log-terminal-status";
 import { nativeResponseOutput } from "./responses/native-response-output";
 
 const nativePassthroughSseResponses = new WeakSet<Response>();
@@ -134,8 +141,13 @@ export function relayWithAbort(
   });
 }
 
-export function buildFailedTailPayload(err: unknown, maskCredential?: (text: string) => string): string {
+export function buildFailedTailPayload(err: unknown, maskCredential?: (text: string) => string, receipt?: TurnDispatchReceipt): string {
   const shutdown = err instanceof ServerShutdownError;
+  if (shutdown && receipt?.mayHaveSent) {
+    // Deltas may already have reached the caller and the request may have run: say so, and never invite a resend.
+    const refusal = { type: "server_error", code: UPSTREAM_RESET_REPLAY_REFUSED_CODE, message: CLIENT_ERROR_CONTRACTS.shutdown_interrupted };
+    return JSON.stringify({ type: "response.failed", response: { status: "failed", error: refusal, last_error: refusal, retryable: false } });
+  }
   const translatorOverflow = isTranslatorBudgetExceededError(err);
   const diagnostic = shutdown ? "Proxy shutdown interrupted this response" : redactSecretString((translatorOverflow
     ? "upstream translation buffer exceeded the safe limit"
@@ -154,9 +166,9 @@ export function buildFailedTailPayload(err: unknown, maskCredential?: (text: str
   });
 }
 
-function buildFailedTailPayloadOrFallback(err: unknown, maskCredential?: (text: string) => string): string {
+function buildFailedTailPayloadOrFallback(err: unknown, maskCredential?: (text: string) => string, receipt?: TurnDispatchReceipt): string {
   try {
-    return buildFailedTailPayload(err, maskCredential);
+    return buildFailedTailPayload(err, maskCredential, receipt);
   } catch {
     // Error.message and String(error) may execute hostile accessors. Preserve a
     // bounded protocol terminal even when diagnostic serialization is unsafe.
@@ -164,8 +176,8 @@ function buildFailedTailPayloadOrFallback(err: unknown, maskCredential?: (text: 
   }
 }
 
-export function failedTailFrame(encoder: TextEncoder, err: unknown, maskCredential?: (text: string) => string): Uint8Array {
-  const payload = buildFailedTailPayloadOrFallback(err, maskCredential);
+export function failedTailFrame(encoder: TextEncoder, err: unknown, maskCredential?: (text: string) => string, receipt?: TurnDispatchReceipt): Uint8Array {
+  const payload = buildFailedTailPayloadOrFallback(err, maskCredential, receipt);
   return encoder.encode(`\n\nevent: response.failed\ndata: ${payload}\n\n${DONE_SSE_FRAME_TEXT}`);
 }
 
@@ -297,6 +309,7 @@ function boundedBareUpstreamError(payload: unknown): {
 }
 
 export type SseTerminalOutputBoundary = {
+  terminalStatus(): ResponsesTerminalStatus | undefined;
   feed(chunk: Uint8Array): Uint8Array;
   finish(): Uint8Array;
   terminalSeen(): boolean;
@@ -337,6 +350,7 @@ export type SseTerminalOutputBoundaryOptions = CodexSafetyBufferingFilterOptions
  */
 export function createSseTerminalOutputBoundary(
   options?: SseTerminalOutputBoundaryOptions,
+  prefixReader?: PrefixBodyReader,
 ): SseTerminalOutputBoundary {
   const dropSafetyBuffering = options?.dropCodexSafetyBuffering === true;
   const maxInputBytes = options?.maxInputBytes;
@@ -356,6 +370,7 @@ export function createSseTerminalOutputBoundary(
   const framer = new BoundedSseFrameBuffer(MAX_INSPECTION_SSE_FRAME_BYTES);
   let terminal = false;
   let done = false;
+  let forwardedStatus: ResponsesTerminalStatus | undefined;
   let pendingDone: { block: Uint8Array; delimiter: Uint8Array } | null = null;
   let disposed = false;
   let upstreamError: string | undefined;
@@ -407,6 +422,7 @@ export function createSseTerminalOutputBoundary(
       const policyError = parsed !== undefined && isPolicyRewriteType(parsed)
         ? cyberPolicyTerminalError(parsed)
         : undefined;
+      const status = !responsesTerminal && payload ? outputTerminalStatus(parsed, prefixReader) : null;
       const policyPayload = policyError ? policyFailurePayload(policyError, parsed) : undefined;
       let outboundBlock = policyPayload !== undefined
         ? encoder.encode(rewritePolicyTerminalBlock(decoder.decode(frame.block), policyPayload))
@@ -432,7 +448,8 @@ export function createSseTerminalOutputBoundary(
       // Preserve every frame through the first Responses terminal. Every
       // later non-DONE frame is dropped.
       if (!responsesTerminal) appendOutput(outboundBlock, frame.delimiter);
-      if (!responsesTerminal && payload && terminalStatusFromParsed(parsed)) {
+      if (status) {
+        forwardedStatus = policyPayload !== undefined ? "failed" : status;
         responsesTerminal = true;
         if (pendingDone) {
           appendOutput(pendingDone.block, pendingDone.delimiter);
@@ -483,6 +500,7 @@ export function createSseTerminalOutputBoundary(
       const delimiter = encoder.encode(tailText.includes("\r\n") ? "\r\n\r\n" : "\n\n");
       return processFrames([{ block: tail, delimiter }]);
     },
+    terminalStatus: () => forwardedStatus,
     terminalSeen: () => terminal,
     doneSeen: () => done,
     upstreamError: () => upstreamError,
@@ -511,11 +529,11 @@ export function relaySseWithFailedTail(
   body: ReadableStream<Uint8Array>,
   upstream: AbortController,
   onClientGone?: (reason?: unknown) => void,
-  opts?: { upstreamError?: string; terminalBoundary?: CodexSafetyBufferingFilterOptions; maskCredential?: (text: string) => string; onSyntheticServerStatus?: (status: number) => void },
+  opts?: { upstreamError?: string; terminalBoundary?: CodexSafetyBufferingFilterOptions; maskCredential?: (text: string) => string; onSyntheticServerStatus?: (status: number) => void; onDeliveredTerminal?: (status: ResponsesTerminalStatus) => void; clientRead?: PrefixBodyReader; proxyErrorContext?: object; restartReceipt?: TurnDispatchReceipt },
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const encoder = new TextEncoder();
-  const terminalBoundary = createSseTerminalOutputBoundary(opts?.terminalBoundary);
+  const terminalBoundary = createSseTerminalOutputBoundary(opts?.terminalBoundary, opts?.clientRead);
   let closed = false;
   const relayChunk = (
     controller: ReadableStreamDefaultController<Uint8Array>,
@@ -535,6 +553,7 @@ export function relaySseWithFailedTail(
     }
     closed = true;
     controller.close();
+    opts?.onDeliveredTerminal?.(terminalBoundary.terminalStatus()!);
     const reason = "Responses terminal event received";
     // Notify the tee inspection branch as well. It has already received the
     // same terminal-bearing upstream chunk, so its bounded drain records the
@@ -546,6 +565,8 @@ export function relaySseWithFailedTail(
   };
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
+      let consumed = false;
+      opts?.clientRead?.begin();
       try {
         for (;;) {
           const { done, value } = await reader.read();
@@ -561,6 +582,8 @@ export function relaySseWithFailedTail(
               const upstreamError = terminalBoundary.upstreamError() ?? opts?.upstreamError;
               const serverStatus = terminalBoundary.upstreamServerStatus();
               if (serverStatus !== undefined && upstreamError !== undefined) opts?.onSyntheticServerStatus?.(serverStatus);
+              // The frame below is the proxy's, not the provider's: record that beside the stream, never in it.
+              rememberProxySynthesizedTerminal(opts?.proxyErrorContext);
               controller.enqueue(upstreamError === undefined
                 ? adapterEofIncompleteFrame(encoder)
                 : upstreamErrorTailFrame(
@@ -575,10 +598,11 @@ export function relaySseWithFailedTail(
             }
             terminalBoundary.dispose();
             controller.close();
+            opts?.onDeliveredTerminal?.(terminalBoundary.terminalStatus() ?? ((terminalBoundary.upstreamError() ?? opts?.upstreamError) !== undefined ? "failed" : "incomplete"));
             return;
           }
           const result = relayChunk(controller, value);
-          if (result !== "buffered") return;
+          if (result !== "buffered") { consumed = true; return; }
         }
       } catch (err) {
         let partial: Uint8Array = EMPTY_BYTES;
@@ -601,14 +625,16 @@ export function relaySseWithFailedTail(
             // Leading blank line terminates a partial SSE block so the failed frame parses cleanly.
             const refusalCode = terminalBoundary.upstreamRefusalCode();
             const refusalMessage = terminalBoundary.upstreamError();
+            rememberProxySynthesizedTerminal(opts?.proxyErrorContext);
             controller.enqueue(refusalCode !== undefined && refusalMessage !== undefined
               ? refusalFailedTailFrame(encoder, refusalMessage, refusalCode, opts?.maskCredential)
-              : failedTailFrame(encoder, err, opts?.maskCredential));
+              : failedTailFrame(encoder, err, opts?.maskCredential, opts?.restartReceipt));
           }
           controller.close();
+          opts?.onDeliveredTerminal?.(terminalBoundary.terminalStatus() ?? "failed");
         } catch { /* client already torn down */ }
         upstream.abort();
-      }
+      } finally { opts?.clientRead?.end(consumed); }
     },
     cancel(reason) {
       terminalBoundary.dispose();
@@ -616,7 +642,7 @@ export function relaySseWithFailedTail(
       else upstream.abort(reason);
       reader.cancel(reason).catch(() => {});
     },
-  });
+  }, opts?.onDeliveredTerminal ? { highWaterMark: 0 } : undefined);
 }
 
 export { nextSseBlock, sseDataPayload } from "./sse-payload-rewrite";
@@ -732,9 +758,16 @@ export function doneFrame(encoder: TextEncoder): Uint8Array {
   return encoder.encode(DONE_SSE_FRAME_TEXT);
 }
 
-export function terminalStatusFromSsePayload(payload: string): ResponsesTerminalStatus | null {
+/** A delivered malformed snapshot vetoes only the prefix receipt, never the reported terminal. */
+function outputTerminalStatus(parsed: unknown, reader?: PrefixBodyReader): ResponsesTerminalStatus | null {
+  const status = terminalStatusFromParsed(parsed);
+  if (reader && status === "completed" && !confirmedResponsesEvent(parsed)) reader.finish(false);
+  return status;
+}
+
+export function terminalStatusFromSsePayload(payload: string, reader?: PrefixBodyReader): ResponsesTerminalStatus | null {
   if (payload === "[DONE]") return null;
-  return terminalStatusFromParsed(parseSsePayload(payload));
+  return outputTerminalStatus(parseSsePayload(payload), reader);
 }
 
 /** True when a native Responses SSE payload carries the FIRST kind of non-empty model output. */
@@ -776,8 +809,51 @@ function createFirstOutputReporter(onFirstOutput?: () => void): {
   };
 }
 
-export function terminalStatusFromParsed(parsed: unknown): ResponsesTerminalStatus | null {
-  const type = asJsonRecord(parsed)?.type;
+// A combo child and its parent share the answering attempt, not their log contexts. This
+// projection belongs only to the Chat row; it cannot change native routing, bytes or health.
+export type ChatRowTerminal = { terminalStatus: ResponsesTerminalStatus; status: number; originStatus?: number; terminalFacts?: RequestLogTerminalFacts; beforeNative?: true };
+const chatRowOverrides = new WeakMap<object, ChatRowTerminal>();
+export function chatRequestLogTerminal(logCtx: RequestLogContext, origin: ResponsesTerminalStatus, originStatus: number): ChatRowTerminal {
+  const first = chatRowOverrides.get(logCtx.activeAttempt ?? logCtx);
+  if (!first) return { terminalStatus: origin, status: originStatus };
+  const observedOrigin = origin === "completed" || logCtx.terminalSource === "upstream";
+  // EOF is synthetic for the native wire, not for a Chat terminal the inspector already saw.
+  if (first.beforeNative && logCtx.terminalSource === "synthetic") logCtx.terminalSource = "upstream";
+  // A later observed native terminal owns the attempt, even if it agrees with the Chat row.
+  return observedOrigin ? { ...first, originStatus } : first;
+}
+
+/** Classify the normalized provider event exactly as the native inspector does. Only Chat's
+ * rejection of an invalid completion changes the logical row, never the origin's status. */
+export function chatTerminalRow(event: UpstreamErrorPayload): ChatRowTerminal {
+  const terminalFacts: RequestLogTerminalFacts = {};
+  captureUpstreamTerminalDiagnostics(terminalFacts, event);
+  // Only a recognized cutoff affects the row; never retain an open-ended provider reason.
+  if (!isOutputLimitOrFilter(terminalFacts.terminalIncompleteReason)) delete terminalFacts.terminalIncompleteReason;
+  const origin = terminalStatusFromParsed(event);
+  const terminalStatus = origin === "completed" && !confirmedResponsesEvent(event) ? "failed" : origin ?? "failed";
+  const status = httpStatusForRequestLogTerminal(terminalStatus, terminalFacts);
+  // Retain the verdict, not the provider's message or text from a later frame.
+  const error = upstreamErrorDetailForLog(event);
+  if (error) terminalFacts.failureDetail = failureDetailFor({ failureDetail: error.detail, upstreamError: error.text });
+  if (status >= 400) terminalFacts.errorCode = requestLogErrorCode(status, error?.text, terminalFacts.terminalErrorCode);
+  return { terminalStatus, terminalFacts, status,
+    ...(origin && origin !== terminalStatus ? { originStatus: httpStatusForRequestLogTerminal(origin, terminalFacts) } : {}) };
+}
+
+/** Reserve only the row projection, never the native inspector's terminal or account-health evidence. */
+function observeChatRowTerminal(logCtx: RequestLogContext, parsed: JsonRecord, name: string | undefined, raw: ResponsesTerminalStatus | null): void {
+  const named = namedResponsesTerminal(parsed, name);
+  if (!named && (raw !== "completed" || confirmedResponsesEvent(parsed, name))) return;
+  const owner = logCtx.activeAttempt ?? logCtx;
+  if (chatRowOverrides.has(owner)) return;
+  // A nonterminal name overriding a typed completion leaves Chat without a terminal.
+  const first = chatTerminalRow(named ?? (name && name !== parsed.type ? { ...parsed, type: name } : parsed));
+  if (raw === null) first.beforeNative = true;
+  chatRowOverrides.set(owner, first);
+}
+
+export function terminalStatusFromParsed(parsed: unknown, type: unknown = asJsonRecord(parsed)?.type): ResponsesTerminalStatus | null {
   switch (type) {
     case "response.completed":
       return "completed";
@@ -808,8 +884,7 @@ export function completedResponseFromSsePayload(payload: string): { id?: unknown
 export function completedResponseFromParsedEvent(
   json: unknown,
 ): { id?: unknown; output?: unknown; status?: unknown } | null {
-  if (!json || typeof json !== "object" || Array.isArray(json)
-    || (json as { type?: unknown }).type !== "response.completed") return null;
+  if (asJsonRecord(json)?.type !== "response.completed") return null;
   const response = (json as { response?: unknown }).response;
   if (!response || typeof response !== "object" || Array.isArray(response)) return null;
   return response as { id?: unknown; output?: unknown; status?: unknown };
@@ -836,6 +911,7 @@ export function trackSseForRequestLog(
   // unterminated upstream frame or parse the same event once per observer.
   const inspector = createSseInspector({
     onTerminal: status => reportTerminal(status),
+    chatCompletion: logCtx?.inboundProtocol === "chat",
     logCtx,
     onFirstOutput,
   });
@@ -949,10 +1025,11 @@ export function responseWithDeferredRequestLog(
     status => {
       if (logged) return;
       logged = true;
-      addFinalRequestLog(requestId, start, logCtx, httpStatusForRequestLogTerminal(status, logCtx), {
-        terminalStatus: status,
-        closeReason: "terminal",
-      }, addLog);
+      const originStatus = httpStatusForRequestLogTerminal(status, logCtx);
+      const row = logCtx.inboundProtocol === "chat" ? chatRequestLogTerminal(logCtx, status, originStatus) : { terminalStatus: status, status: originStatus };
+      addFinalRequestLog(requestId, start, logCtx, row.status, {
+        terminalStatus: row.terminalStatus, terminalFacts: row.terminalFacts, closeReason: "terminal",
+      }, addLog, row.originStatus);
     },
     () => {
       if (logged) return;
@@ -1086,6 +1163,8 @@ export type SseInspector = {
 };
 
 export type SseInspectorHandlers = {
+  /** Only the translated Chat row follows its encoder rather than the native event type. */
+  chatCompletion?: boolean;
   onTerminal?: (status: ResponsesTerminalStatus, httpStatusOverride?: number) => void;
   logCtx?: RequestLogContext;
   onCompletedResponse?: (response: { id?: unknown; output?: unknown; status?: unknown }) => void;
@@ -1298,7 +1377,9 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
     );
   };
 
-  const scanPayload = (payload: string | null, sourceBytes: number): void => {
+  const scanFrame = (frame: string, sourceBytes: number): void => {
+    const named: { event?: string } | undefined = handlers.chatCompletion ? {} : undefined;
+    const payload = sseDataPayload(frame, named);
     if (!payload) return;
     let parsed: unknown | undefined;
     if (payload !== "[DONE]") {
@@ -1323,6 +1404,10 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
     }
     reportFirstOutput.parsed(parsed);
     const status = terminalStatusFromParsed(parsed);
+    if (named && handlers.logCtx && !sawTerminal) {
+      const frame = asJsonRecord(parsed);
+      if (frame) observeChatRowTerminal(handlers.logCtx, frame, named.event, status);
+    }
     type ParsedSseEvent = { type?: unknown; output_index?: unknown; item?: unknown; response?: unknown };
     const parsedEvent = parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? parsed as ParsedSseEvent
@@ -1448,7 +1533,7 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
     if (reported && !handlers.onCompletedResponse && !handlers.onTerminalResponse) return;
     const decoded = decoder!.decode(frame);
     try { handlers.onFrame?.(decoded); } catch { /* inspection must never throw into the pump */ }
-    scanPayload(sseDataPayload(decoded), sourceBytes);
+    scanFrame(decoded, sourceBytes);
   };
 
   const scanChunk = (chunk: Uint8Array): void => {
@@ -1506,7 +1591,7 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
           const sourceBytes = candidateBytes;
           const decoded = decoder!.decode(takeCandidate());
           try { handlers.onFrame?.(decoded); } catch { /* inspection must never throw into the pump */ }
-          scanPayload(decoded.trim() ? sseDataPayload(decoded) : null, sourceBytes);
+          scanFrame(decoded, sourceBytes);
         }
       } finally {
         clearFrameState();
@@ -1522,6 +1607,8 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
 export type InspectionDrainBounds = { ms: number; bytes: number };
 
 export type InspectionConsumerOptions = {
+  chatCompletion?: boolean;
+  onBodyProgress?: () => void;
   clientGoneSignal?: AbortSignal;
   drainBounds?: Partial<InspectionDrainBounds>;
   upstream?: AbortController;
@@ -1632,6 +1719,7 @@ function startBoundedInspectionPump(options: InspectionPumpOptions): void {
           break;
         }
         if (!clientGone) {
+          if (value.byteLength) options.onBodyProgress?.();
           inspector.feed(value);
           continue;
         }
@@ -1686,9 +1774,17 @@ function startBoundedInspectionPump(options: InspectionPumpOptions): void {
   void pump();
 }
 
+/**
+ * Where a terminal reported by `consumeForInspection` came from. A caller that answers the client
+ * from the status must not read a status as proof of what the upstream sent: `observed` is a terminal
+ * event the inspector parsed from the stream, `eof` is a clean end of body with none, and `read_error`
+ * is a read rejection (a reset, or the lease cut that errors a tracked body) reported as a failure.
+ */
+export type InspectionTerminalOrigin = "observed" | "eof" | "read_error";
+
 export function consumeForInspection(
   body: ReadableStream<Uint8Array>,
-  onTerminal: (status: ResponsesTerminalStatus, httpStatusOverride?: number) => void,
+  onTerminal: (status: ResponsesTerminalStatus, httpStatusOverride?: number, origin?: InspectionTerminalOrigin) => void,
   signal?: AbortSignal,
   onDone?: () => void,
   logCtx?: RequestLogContext,
@@ -1700,7 +1796,8 @@ export function consumeForInspection(
   const reader = body.getReader();
   let bareUpstreamError: string | undefined;
   const inspector = (options?.inspectorFactory ?? createSseInspector)({
-    onTerminal,
+    onTerminal: (status, httpStatusOverride) => onTerminal(status, httpStatusOverride, "observed"),
+    chatCompletion: options?.chatCompletion === true,
     logCtx,
     onCompletedResponse,
     onParsedPayload: payload => {
@@ -1722,9 +1819,9 @@ export function consumeForInspection(
       if (!inspector.reported()) {
         if (logCtx) logCtx.terminalSource = "synthetic";
         if (bareUpstreamError !== undefined) {
-          onTerminal("failed", httpStatusForRequestLogTerminal("failed", logCtx));
+          onTerminal("failed", httpStatusForRequestLogTerminal("failed", logCtx), "eof");
         } else {
-          onTerminal("incomplete");
+          onTerminal("incomplete", undefined, "eof");
         }
       }
     },
@@ -1741,7 +1838,7 @@ export function consumeForInspection(
           // (codex-router #139).
           if (logCtx.activeAttempt) logCtx.activeAttempt.streamAborted = true;
         }
-        onTerminal("failed", 502);
+        onTerminal("failed", 502, "read_error");
       }
     },
   });
@@ -1761,6 +1858,7 @@ export function consumeForResponseLogMetadata(
   // reproducing this consumer's unconditional logCtx inspection.
   const inspector = (options?.inspectorFactory ?? createSseInspector)({
     logCtx,
+    chatCompletion: options?.chatCompletion === true,
     onCompletedResponse,
     onParsedPayload: options?.onParsedPayload,
     onFirstOutput,
@@ -1840,4 +1938,55 @@ export function sanitizePassthroughHeaders(upstream: Headers, options?: Passthro
     if (safe !== undefined) out.set(key, safe);
   });
   return out;
+}
+
+/**
+ * A Responses SSE body the lease tracks rejects when a forced restart cuts it, and every consumer that reads it
+ * (the Chat and Messages converters, the Responses route itself) would otherwise turn that rejection into a
+ * reset, a silent end, or a "could not reach the provider" transport error: all of which read as retryable.
+ * This ends the body with a `response.failed` terminal that carries the receipt's answer instead (the replay
+ * refusal once a send may have happened, the retryable shutdown error before one). Any other failure, and a
+ * caller disconnect, pass through unchanged.
+ */
+export function withRestartCutTail(body: ReadableStream<Uint8Array>, input: {
+  cutSignal: AbortSignal;
+  receipt: TurnDispatchReceipt;
+  callerSignal?: AbortSignal;
+}): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  const encoder = new TextEncoder();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) controller.close();
+        else controller.enqueue(value);
+      } catch (error) {
+        const reason = input.cutSignal.reason;
+        if (input.callerSignal?.aborted || !(reason instanceof ServerShutdownError)) { controller.error(error); return; }
+        controller.enqueue(failedTailFrame(encoder, reason, undefined, input.receipt));
+        controller.close();
+      }
+    },
+    cancel(reason) { return reader.cancel(reason); },
+  });
+}
+
+/**
+ * The Responses route's own answer to a translated stream a forced restart cut: the same tail, with the cut read
+ * from a controller the turn's lease aborts. Native passthrough bodies already end in their relay's tail.
+ */
+export function responseWithRestartCutTail(
+  response: Response,
+  lease: { linkCancellation?: (ac: AbortController) => () => void; dispatchReceipt?: TurnDispatchReceipt } | undefined,
+  callerSignal: AbortSignal,
+): Response {
+  if (!response.ok || !response.body || !lease?.linkCancellation || !lease.dispatchReceipt) return response;
+  if (!(response.headers.get("content-type")?.toLowerCase().includes("text/event-stream"))) return response;
+  if (isNativePassthroughSseResponse(response)) return response;
+  const cut = new AbortController();
+  lease.linkCancellation(cut);
+  return new Response(withRestartCutTail(response.body, { cutSignal: cut.signal, receipt: lease.dispatchReceipt, callerSignal }), {
+    status: response.status, statusText: response.statusText, headers: response.headers,
+  });
 }

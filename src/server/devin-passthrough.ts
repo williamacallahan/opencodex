@@ -19,7 +19,8 @@ import type { RequestMetricsRecorder } from "./request-metrics";
 import {
   createSettledPassthroughBody,
   logPassthroughUpstreamFailure,
-  sendExactly,
+  PassthroughEgressPolicyError,
+  resolveAndSendExactly,
   type ExactResponse,
 } from "./agy-passthrough-send";
 import { assessUrlDestination, resolvePublicAddresses } from "../lib/destination-policy";
@@ -39,6 +40,7 @@ import { normalizeDevinSessionToken } from "../adapters/devin/cloud-direct/metad
 import { encodeMessage, encodeString } from "../adapters/devin/cloud-direct/wire";
 import { oauthAccountLogLabel } from "../codex/account-label";
 import type { OcxConfig, OcxProviderConfig } from "../types";
+import { ServerShutdownError } from "../lib/abort";
 
 const DEVIN_PROVIDER = "devin";
 const MAX_DEVIN_REQUEST_BYTES = 32 * 1024 * 1024;
@@ -502,13 +504,14 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
       reusedSocket,
     }, error);
 
+    const allowPrivateNetwork = config.providers[DEVIN_PROVIDER]?.allowPrivateNetwork === true;
     let targetUrl: URL;
-    let pinnedAddresses: readonly { address: string; family: number }[] | undefined;
+    let pinnedAddresses: readonly { address: string; family: number }[] = [];
     try {
       targetUrl = new URL(resolveDevinPassthroughBaseUrl(config, choice.apiBaseUrl) + rpcPath + url.search);
       const resolved = await resolvePublicAddresses(targetUrl.toString(), {
         context: "Devin upstream",
-        allowPrivateNetwork: config.providers[DEVIN_PROVIDER]?.allowPrivateNetwork === true,
+        allowPrivateNetwork,
         cacheTtlMs: 60_000,
       });
       pinnedAddresses = resolved.addresses;
@@ -527,20 +530,31 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
 
     let upstream: ExactResponse;
     try {
-      upstream = await sendExactly(
+      // The last hub-controlled handoff of this turn, after every local check above.
+      lease.dispatchReceipt.commit();
+      const sent = await resolveAndSendExactly(
         targetUrl,
         headers,
         outgoingBody,
         controller.signal,
-        undefined,
-        undefined,
-        "POST",
-        () => noteAttemptSend(inferenceAttempt.attempt, undefined),
-        pinnedAddresses,
+        {
+          context: "Devin upstream",
+          allowPrivateNetwork,
+          cacheTtlMs: 60_000,
+          initialAddresses: pinnedAddresses,
+          method: "POST",
+          onSend: () => noteAttemptSend(inferenceAttempt.attempt, undefined),
+        },
       );
+      upstream = sent.response;
       notePendingUpstreamResponseHeaders(logCtx, upstream.headers, inferenceAttempt.attempt);
     } catch (error) {
       outgoingBody = null;
+      if (error instanceof PassthroughEgressPolicyError) {
+        failLog("unknown", error);
+        settle(502);
+        return refuse(502, "Devin upstream destination blocked by policy");
+      }
       const cancelled = req.signal.aborted || controller.signal.aborted;
       if (inferenceAttempt.attempt.sendCount > 0) {
         inferenceAttempt.attempt.failureCause = "transport-ambiguous";
@@ -549,6 +563,8 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
       }
       failLog("unknown", error);
       settle(isDraining() ? 503 : cancelled ? 499 : 502);
+      // A forced restart after the request was handed to the origin may already have run it.
+      if (lease.dispatchReceipt.mayHaveSent && controller.signal.reason instanceof ServerShutdownError) return refuse(429, "the hub restarted after the request was sent; it was not retried", { "x-should-retry": "false" });
       if (isDraining()) return refuse(503, "hub is restarting");
       return cancelled ? refuse(499, "request cancelled") : refuse(503, "could not reach Devin upstream");
     }
@@ -608,6 +624,8 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
       failLog("body", error, upstream.reusedSocket);
       settle(isDraining() ? 503 : cancelled ? 499 : 502);
       void upstream.body.cancel().catch(() => {});
+      // The same no-retry decision as before the headers: the origin already has the request.
+      if (lease.dispatchReceipt.mayHaveSent && controller.signal.reason instanceof ServerShutdownError) return refuse(429, "the hub restarted after the request was sent; it was not retried", { "x-should-retry": "false" });
       if (isDraining()) return refuse(503, "hub is restarting");
       return cancelled ? refuse(499, "request cancelled") : refuse(502, "failed to relay Devin response");
     }

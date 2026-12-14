@@ -1,3 +1,5 @@
+import { confirmedResponsesEvent } from "../../responses/completion";
+import type { PrefixObservation } from "../../usage/outbound-prefix";
 import { codexAuthRejection } from "../../codex/quota-rejection";
 import type { CodexWsAuthRejection } from "./codex-ws-wire";
 import { NativeSteeringError } from "./native-steering";
@@ -17,6 +19,7 @@ import { CodexWsMetadata, type CodexWsQuotaObserver } from "./codex-ws-metadata"
 import { CODEX_RESPONSES_HTTP_URL, clearPreParsedCodexBody, type PreparedCodexWsRequest } from "./codex-ws-request";
 import { CodexWsCorrelation } from "./codex-ws-correlation";
 import type { CodexWsSession } from "./codex-ws-session";
+import type { TurnDispatchReceipt } from "../../lib/provider-admission-wait";
 import { UPGRADE_DEADLINE_MS, CODEX_WS_LIVENESS_PING_INTERVAL_MS, CODEX_WS_RESPONSE_PRELUDE_TIMEOUT_MS,
   CODEX_WS_COMMITTED_SILENT_INTERVALS, MAX_CODEX_WS_FRAME_BYTES,
   MAX_CODEX_WS_QUEUE_BYTES, markCodexWsResponse, markCodexWsPreludeProjection, normalizeResponsesWsRelayEvent, closedBeforeTerminalMessage,
@@ -36,6 +39,9 @@ interface ExchangeOptions {
   onQuota?: CodexWsQuotaObserver;
   beforeDispatch?: (headers: Headers) => void;
   onPhysicalDispatch?: () => void;
+  /** The turn's receipt: committed immediately before a create frame is written, and refused once the turn is cut. */
+  dispatchReceipt?: TurnDispatchReceipt;
+  onAcceptedFrame?: (text: string, successor: boolean) => PrefixObservation | undefined;
   onContinuationDispatch?: (frame: { body: Record<string, unknown>; text: string }) => void;
   /** Bun version string the caller gated on; stamped onto the stage record. */
   bunVersion?: string;
@@ -148,6 +154,9 @@ interface ResolvedExchangeParams {
   beforeContinuation?: () => Promise<void>;
   preOutputRefusalHold?: CodexWsPreOutputRefusalHold;
   onPhysicalDispatch?: () => void;
+  /** The turn's receipt: committed immediately before a create frame is written, and refused once the turn is cut. */
+  dispatchReceipt?: TurnDispatchReceipt;
+  onAcceptedFrame?: (text: string, successor: boolean) => PrefixObservation | undefined;
   onContinuationDispatch?: (frame: { body: Record<string, unknown>; text: string }) => void;
   metadataContext: ResponseMetadataContext;
 }
@@ -177,6 +186,8 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
     beforeContinuation: options.beforeContinuation,
     preOutputRefusalHold: options.preOutputRefusalHold,
     onPhysicalDispatch: options.onPhysicalDispatch,
+    dispatchReceipt: options.dispatchReceipt,
+    onAcceptedFrame: options.onAcceptedFrame,
     onContinuationDispatch: options.onContinuationDispatch,
     metadataContext: options.metadataContext ?? {},
   });
@@ -197,6 +208,8 @@ function runCodexWsExchange({
   beforeContinuation,
   preOutputRefusalHold,
   onPhysicalDispatch,
+  dispatchReceipt,
+  onAcceptedFrame,
   onContinuationDispatch,
   metadataContext,
 }: ResolvedExchangeParams): Promise<Response> {
@@ -227,6 +240,7 @@ function runCodexWsExchange({
     let pings = 0;
     let pongs = 0;
     let sentAt: number | null = null;
+    let confirmSent: PrefixObservation | undefined;
     let firstFrameAt: number | null = null;
     let firstResponseAt: number | null = null;
     // Numeric close code for the durable stage record; the reason string stays
@@ -624,11 +638,13 @@ function runCodexWsExchange({
                 onContinuationDispatch?.({ body: steeringPrepared.outgoing, text: steeringPrepared.text });
                 continuationBase = steeringPrepared.outgoing;
               }
+              dispatchReceipt?.commit();
               try { ws.send(steeringPrepared.text); } catch {
                 // A send failure has unknown delivery. Never replay or fall back.
                 failStream("Native steering send failed; delivery is unknown");
                 throw new Error("Native steering send failed; delivery is unknown");
               }
+              if (frame.type === "response.create") confirmSent = onAcceptedFrame?.(steeringPrepared.text, true);
             };
             if (frame.type === "response.create") {
               // Explicit tool-result continuations are physical request starts;
@@ -665,6 +681,18 @@ function runCodexWsExchange({
         return;
       }
       const outboundFrame = ephemeral.pendingFrameText!;
+      // The last hub-controlled handoff of a create frame, after the accounting hook above (which is
+      // fallible and shared with the HTTP fallback, so it is not proof of a frame).
+      try { dispatchReceipt?.commit(); } catch (error) {
+        settledPreOpen = true;
+        sent = false;
+        terminal = true;
+        clearFallbackInit();
+        cleanup();
+        session.dispose();
+        reject(error);
+        return;
+      }
       if (!nativeControl || base !== undefined) {
         ephemeral.pendingFrameText = undefined;
       }
@@ -690,6 +718,7 @@ function runCodexWsExchange({
         resolve(sseFallback(url, takeFallbackInit()));
         return;
       }
+      confirmSent = onAcceptedFrame?.(outboundFrame, false);
       if (!metadata) commitResponse();
       else if (!responseCommitted && !terminal) {
         armSilence();
@@ -879,7 +908,11 @@ function runCodexWsExchange({
         failStream("codex websocket response stream closed while enqueueing");
         return;
       }
-      if (!controlFrame) relayedEvents += 1;
+      confirmSent?.progress?.();
+      if (!controlFrame) {
+        relayedEvents += 1;
+        if (confirmSent && confirmedResponsesEvent(normalized.payload)) confirmSent();
+      }
       comboEvidence?.observe(normalized.payload, controlFrame,
         refusalEligible && refusalStatus === undefined && !hardStop && !normalized.ambiguousTerminal
         && upstreamFrames <= MAX_COMBO_WS_OBSERVED_FRAMES && upstreamFrames === relayedEvents + controlFrames

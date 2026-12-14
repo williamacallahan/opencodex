@@ -1,3 +1,4 @@
+import { OutboundPrefixDelivery, type PrefixBodyReader } from "../../usage/outbound-prefix";
 import { nativeSteeringUnavailableReason, nativeResponseControlMode, type NativeResponseControl } from "../responses/native-response-control";
 import { NativeInjectionChannel } from "../responses/native-injection";
 import { NativeSteeringChannel, NativeSteeringError } from "../responses/native-steering";
@@ -5,6 +6,7 @@ import { createNativeSteeringLogObserver } from "../responses/native-steering-lo
 import { reasoningArchiveErrorResponse } from "../responses/reasoning-archive-error";
 import { captureAdmissionPolicy } from "../capture-admission-policy";
 import type { Server, ServerWebSocket } from "bun";
+import { restartCutAnswer, thrownRestartCutAnswer } from "../restart-cut-answer";
 import {
   LIVE_SIDEBAND_UPSTREAM_OPEN_TIMEOUT_MS,
   MAX_WS_FRAME_BYTES,
@@ -266,6 +268,7 @@ export function createWebsocketHandler(
               return;
             }
             if (ws.data.nativeControl?.continue(frame)) {
+              ws.data.finishTerminalDrain?.(false);
               ws.data.responsesActivity?.acceptResults(frame.input);
               return;
             }
@@ -283,9 +286,9 @@ export function createWebsocketHandler(
         markActivity("ws response.create");
 
         let nativeControl: NativeResponseControl | undefined;
+        const idleMs = typeof config.stallTimeoutSec === "number" && Number.isFinite(config.stallTimeoutSec)
+          ? Math.max(1, config.stallTimeoutSec) * 1000 : 300_000;
         try {
-          const idleMs = typeof config.stallTimeoutSec === "number" && Number.isFinite(config.stallTimeoutSec)
-            ? Math.max(1, config.stallTimeoutSec) * 1000 : 300_000;
           const mode = nativeResponseControlMode(frame, config);
           nativeControl = mode === "injection" ? new NativeInjectionChannel(frame, idleMs, config.maxUpstreamBodyBytes)
             : mode === "steering" ? new NativeSteeringChannel(frame, idleMs, config.maxUpstreamBodyBytes) : undefined;
@@ -293,6 +296,7 @@ export function createWebsocketHandler(
           sendJsonFrame(ws, buildWsErrorFrame(400, { type: "invalid_request_error", message: "Invalid native steering request settings" }));
           return;
         }
+        ws.data.finishTerminalDrain?.(false);
         ws.data.cancel?.();
         // A superseded turn must not keep ownership during warmup or refusal.
         ws.data.nativeControl = undefined;
@@ -370,6 +374,7 @@ export function createWebsocketHandler(
             logged = true;
             addFinalRequestLog(requestId, start, logCtx, status, meta);
           };
+          let pumpReader: PrefixBodyReader | undefined;
           const baseHeaders = ws.data.headers ?? new Headers();
           const fwd = new Headers({ "content-type": "application/json" });
           baseHeaders.forEach((value, key) => fwd.set(key, value));
@@ -418,18 +423,32 @@ export function createWebsocketHandler(
               ? createNativeSteeringLogObserver(logCtx, () => recordFirstOutput(logCtx, start))
               : (payload: string) => inspectResponseLogSsePayload(logCtx, payload);
             const providerExecuted = responseToolOwnership(response);
+            if (response.ok && logCtx.outboundPrefixTranscript) {
+              const delivery = logCtx.outboundPrefixDelivery ??= new OutboundPrefixDelivery();
+              pumpReader = delivery.takeReader(logCtx.activeAttempt);
+              delivery.publish(); pumpReader.begin();
+            }
             await sendResponseToWebSocket(ws, response, isCurrent, {
+              restartCut: () => restartCutAnswer({ cutSignal: turnAbort.signal, receipt: turnAdmissionLease.dispatchReceipt, envelope: "openai" }),
               untilEof: nativeControl?.relayActive === true,
+              terminalDrainMs: pumpReader ? idleMs : undefined,
               onSsePayload: payload => {
                 ws.data.responsesActivity?.observePayload(payload, providerExecuted);
                 observeLog(payload);
               },
-              onTerminal: (status, source) => {
+              onTerminal: (status, source, flushed) => {
+                const completed = source === "upstream" && status === "completed" && flushed !== false;
+                if (pumpReader && completed && flushed) {
+                  // Release the turn normally. The socket owns only this bounded receipt,
+                  // not the origin's accounting, admission lease, or a second send.
+                  const reader = pumpReader; pumpReader = undefined;
+                  void flushed.then(written => { reader.finish(written); reader.end(written); });
+                } else pumpReader?.finish(completed);
                 // Eager inspection can observe an origin terminal that drain prevents
                 // the WS reader from receiving. Control chains retain their last-terminal owner.
                 const observed = nativeControl?.relayActive !== true && logCtx.terminalSource === "upstream"
                   ? logCtx.observedTerminalStatus : undefined;
-                if (source === "synthetic" && observed) { status = observed; source = "upstream"; }
+                if (source === "synthetic" && flushed !== false && observed) { status = observed; source = "upstream"; }
                 // EOF/error fallbacks are not origin terminals. Preserve any earlier
                 // synthetic provenance on a generated SSE tail as well.
                 if (source === "synthetic" || logCtx.terminalSource === undefined) logCtx.terminalSource = source;
@@ -475,6 +494,15 @@ export function createWebsocketHandler(
                 sendJsonFrame(ws, buildWsErrorFrame(archiveError.status, body.error));
                 return;
               }
+              // A forced restart that escaped is framed as the same error a returned cut answer gets.
+              const restartCut = thrownRestartCutAnswer({ error: err, receipt: turnAdmissionLease.dispatchReceipt, envelope: "openai" });
+              if (restartCut) {
+                logCtx.causeHint = "transport-ambiguous";
+                logCtx.terminalSource = "synthetic";
+                finalizeLog(restartCut.status);
+                await sendResponseToWebSocket(ws, restartCut, isCurrent);
+                return;
+              }
               finalizeLog(502);
               sendJsonFrame(ws, buildWsErrorFrame(502, {
                 type: "proxy_error",
@@ -484,6 +512,7 @@ export function createWebsocketHandler(
               /* socket already gone or send dropped */
             }
           } finally {
+            pumpReader?.finish(false); pumpReader?.end(false);
             finishActivity?.();
             turnAdmissionLease.release();
             if (ws.data.nativeControl === nativeControl) ws.data.nativeControl = undefined;
@@ -492,7 +521,11 @@ export function createWebsocketHandler(
           }
         });
       },
+      drain(ws: ServerWebSocket<WsData>) {
+        if (ws.data.finishTerminalDrain && ws.getBufferedAmount() === 0) ws.data.finishTerminalDrain(true);
+      },
       close(ws: ServerWebSocket<WsData>, code: number, reason: string) {
+        ws.data.finishTerminalDrain?.(false);
         if (ws.data.kind === "remote-workspace-agent") {
           ws.data.remoteWorkspaceClose?.();
           return;

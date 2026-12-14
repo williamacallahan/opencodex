@@ -61,7 +61,8 @@ import { nativeLiveCalls } from "./live-native-calls";
 import type { RequestLogContext } from "./request-log";
 import { codexLogAccountId } from "./responses";
 import type { AdmissionLease } from "../lib/admission";
-import { codexAccountSelectionForTurn } from "./lifecycle";
+import { codexAccountSelectionForTurn, dispatchReceiptOf, linkTurnCancellation } from "./lifecycle";
+import { restartCutAnswer } from "./restart-cut-answer";
 import { codexModelAvailabilityErrorResponse } from "./responses/codex-auth-error";
 
 /** Voice call create can wait on SDP negotiation; bound a hung upstream. */
@@ -877,7 +878,10 @@ export async function handleLive(
 
   headers["content-type"] = outboundContentType;
 
-  const linkedSignal = signalWithTimeout(LIVE_UPSTREAM_TIMEOUT_MS, req.signal);
+  // A forced restart cuts the lease, not the caller's signal: link it so the POST stops on it, and answer by the receipt.
+  const turnCut = new AbortController();
+  const unlinkTurnCut = linkTurnCancellation(turnCut, turnAdmissionLease);
+  const linkedSignal = signalWithTimeout(LIVE_UPSTREAM_TIMEOUT_MS, AbortSignal.any([req.signal, turnCut.signal]));
   const sidecarExit = sidecarEnter("live");
   try {
     if (relay.authContext?.kind === "pool") {
@@ -894,6 +898,8 @@ export async function handleLive(
     }
     const egress = resolveProviderEgress({ providerName: relay.providerName, provider: relay.provider, url });
     const send = egress.kind === "inherit" ? fetch : configuredOutboundFetch;
+    // The physical POST is the handoff: a cut recorded before it sends nothing, one after it may have run.
+    dispatchReceiptOf(turnAdmissionLease).commit();
     const upstreamResponse = await send(url, {
       ...providerEgressFetchInit(egress),
       method: "POST",
@@ -942,6 +948,8 @@ export async function handleLive(
       relay.releaseProbeLease?.();
       throw err;
     }
+    const restartCut = restartCutAnswer({ callerSignal: req.signal, cutSignal: turnCut.signal, receipt: dispatchReceiptOf(turnAdmissionLease), envelope: "openai" });
+    if (restartCut) return restartCut;
     if (req.signal.aborted) {
       return formatErrorResponse(499, "client_closed_request", "live request canceled by client");
     }
@@ -962,6 +970,7 @@ export async function handleLive(
   } finally {
     sidecarExit();
     linkedSignal.cleanup();
+    unlinkTurnCut();
   }
 }
 

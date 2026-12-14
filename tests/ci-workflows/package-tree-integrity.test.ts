@@ -12,7 +12,8 @@ import { stopServerListener } from "../../src/server/lifecycle";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
-import { currentServerFixtureConfig, settleServerAuthFixture } from "../helpers/server-auth-fixture";
+import { QUOTA_TEARDOWN_HOOK_MS } from "../helpers/quota-settlement";
+import { currentServerFixtureConfig, teardownServerAuthFixture } from "../helpers/server-auth-fixture";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
 
 const TEST_DIR = join(import.meta.dir, ".tmp-package-tree-integrity");
@@ -83,13 +84,17 @@ afterEach(async () => {
   const [result] = await stopped;
   if (result.status === "rejected") throw result.reason;
   ownedServer = null;
-  await settleServerAuthFixture(TEST_DIR, isolatedCodexHome?.path);
-  if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
-  else process.env.OPENCODEX_HOME = previousOpencodexHome;
-  isolatedCodexHome?.restore();
-  isolatedCodexHome = null;
-  if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-});
+  await teardownServerAuthFixture({
+    configDir: TEST_DIR,
+    codexHome: isolatedCodexHome,
+    removeDirs: [TEST_DIR],
+    restore: () => {
+      if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = previousOpencodexHome;
+      isolatedCodexHome = null;
+    },
+  });
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 describe("package tree integrity", () => {
   test("source checkouts stay live when package.json changes during development", () => {

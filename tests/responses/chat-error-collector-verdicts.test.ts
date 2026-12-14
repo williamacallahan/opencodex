@@ -79,6 +79,34 @@ for (const producer of ["native", "translated", "direct"]) test(`suppressed erro
   } finally { encoding.mockRestore(); }
 });
 
+test("a tight Chat budget still emits the fixed malformed-completion error and never a stop", async () => {
+  // Enough for the origin frame and its decoded payload, not another charged error frame.
+  const budget = createTestTranslatorBudget({ maxTurnBytes: 192 }), sink: FailureVerdictSink = {};
+  const input = frame({ type: "response.completed", response: null });
+  const stream = responsesSseToChatCompletionsSse(new Response(input).body!, "fixture", { translatorBudget: budget, failureVerdictSink: sink });
+  const [buffered, live] = stream.tee();
+  const collecting = collectChatCompletion(buffered, "fixture", budget, sink);
+  await expect(collecting).rejects.toMatchObject({ status: 502, retryable: false, code: "upstream_server_error" });
+  const wire = await new Response(live).text();
+  expect(wire.split("\n").filter(line => line.startsWith("data: "))).toEqual([expect.stringContaining('"error"')]);
+  expect(wire).not.toContain("[DONE]"); expect(budget.snapshot().highWaterBytes).toBeLessThanOrEqual(192);
+});
+
+test("a malformed-completion verdict survives failure to encode its error frame", async () => {
+  const sink: FailureVerdictSink = {}, budget = createTestTranslatorBudget();
+  const input = new Response(frame({ type: "response.completed", response: null })).body!;
+  const original = TextEncoder.prototype.encode;
+  const encoding = spyOn(TextEncoder.prototype, "encode").mockImplementation(function (this: TextEncoder, text?: string) {
+    if (text?.startsWith("data:") && text.includes('"error"')) throw new Error("fixture cannot encode error frame");
+    return original.call(this, text);
+  });
+  try {
+    const stream = responsesSseToChatCompletionsSse(input, "fixture", { translatorBudget: budget, failureVerdictSink: sink });
+    await expect(collectChatCompletion(stream, "fixture", budget, sink)).rejects.toMatchObject({ status: 502, retryable: false });
+    expect(sink.verdict).toMatchObject({ status: 502, retryable: false });
+  } finally { encoding.mockRestore(); }
+});
+
 for (const scenario of ["empty", "mid-tool", "read-error", "policy-read-error", "auth-read-error"]) test(`generated native failure retains the legacy envelope: ${scenario}`, async () => {
   const message = scenario === "empty" ? "upstream SSE ended before a terminal event"
     : scenario === "mid-tool" ? "upstream SSE ended mid tool call without a terminal signal — possible truncation"

@@ -100,6 +100,7 @@ const CAUSE_EVIDENCE = {
   "empty-output": "processed",
   "client-cancelled": "unknown",
   "local-refusal": "not-processed",
+  "server-restart": "unknown",
 } as const satisfies Record<RequestFailureCause, UpstreamProcessingEvidence>;
 
 export function causeEvidence(cause: RequestFailureCause): UpstreamProcessingEvidence {
@@ -130,6 +131,7 @@ const CAUSE_DISPOSITION = {
   "empty-output": "resend-may-help",
   "client-cancelled": "resend-is-futile",
   "local-refusal": "resend-is-futile",
+  "server-restart": "resend-may-help",
 } as const satisfies Record<RequestFailureCause, ResendDisposition>;
 
 export function causeDisposition(cause: RequestFailureCause): ResendDisposition {
@@ -199,6 +201,7 @@ const CAUSE_SEND_CLASS = {
   "empty-output": "transient",
   "client-cancelled": null,
   "local-refusal": null,
+  "server-restart": null,
 } as const satisfies Record<RequestFailureCause, SendClass | null>;
 
 export function resendSendClass(cause: RequestFailureCause): SendClass | null {

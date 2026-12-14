@@ -716,9 +716,9 @@ export async function prepareResponsesRequest(
   // A parent thread or a session synthesized from prompt_cache_key can be shared by siblings.
   const grokConversation = managedGrokConversationId(req.headers);
   logCtx.outboundPrefixSignal = options.abortSignal ?? req.signal;
-  logCtx.outboundPrefixTranscript = inboundWire === "anthropic" ? outboundTranscript(inboundClientPrincipalId, options.claudeBridgePoolSession, inboundWire)
+  logCtx.outboundPrefixTranscript = req.headers.get("x-opencodex-grok") === "1" ? outboundTranscript(inboundClientPrincipalId, grokConversation, "managed-grok")
+    : inboundWire === "anthropic" ? outboundTranscript(inboundClientPrincipalId, options.claudeBridgePoolSession, inboundWire)
     : inboundOwnThreadId ? outboundTranscript(inboundClientPrincipalId, inboundOwnThreadId, inboundWire, inboundClientThreadId)
-    : grokConversation ? outboundTranscript(inboundClientPrincipalId, grokConversation, "managed-grok")
     : outboundTranscript(inboundClientPrincipalId, parsed._cursorConversationId, "cursor");
   bindTurnTerminationScope(parsed, resolvedConversationId);
   const rememberKiroDeliveredFinalAnswer = (adapterName: string, response: unknown): void => {
@@ -1261,7 +1261,7 @@ export async function prepareResponsesRequest(
         (body as { input?: unknown } | undefined)?.input,
         agentTaskRecovery,
         config,
-        { parentThreadId, abortSignal: options.abortSignal },
+        { parentThreadId, abortSignal: options.abortSignal, dispatchReceipt: options.dispatchReceipt },
       );
       recovered = result.recovered;
       recoveryFailureReason = result.recovered ? undefined : result.reason;

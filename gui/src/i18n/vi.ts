@@ -1371,6 +1371,7 @@ export const vi: Record<TKey, string> = {
   "logs.detail.cause.emptyOutput": "Không có đầu ra dùng được",
   "logs.detail.cause.clientCancelled": "Ứng dụng khách đã huỷ",
   "logs.detail.cause.localRefusal": "Proxy này từ chối",
+  "logs.detail.cause.serverRestart": "Bị ngắt do proxy khởi động lại",
   "logs.detail.stage.preHeader": "không có đầu phản hồi",
   "logs.detail.stage.headersOnly": "chỉ có tiêu đề",
   "logs.detail.stage.protocolPrelude": "phần mở đầu giao thức",

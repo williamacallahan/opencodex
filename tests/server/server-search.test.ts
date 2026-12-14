@@ -6,7 +6,6 @@
  * spend a different paid backend than the one the operator named.
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { encodeMessage, encodeString } from "../../src/adapters/devin/cloud-direct/wire";
@@ -29,22 +28,21 @@ import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server
 import { handleSearch, SEARCH_RESPONSE_MAX_BYTES } from "../../src/server/search";
 import type { OcxConfig } from "../../src/types";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
-import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
+import type { IsolatedCodexHome } from "../helpers/isolated-codex-home";
+import { guardExternalFetch, takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
+import { QUOTA_TEARDOWN_HOOK_MS, settleQuotaProducers, installFixtureHome, teardownQuotaFixture } from "../helpers/quota-settlement";
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
-const originalFetch = globalThis.fetch;
+const realFetch = globalThis.fetch;
+// Every fallback below goes through the guard: the quota usage URL is answered locally and any other external host fails the case.
+const originalFetch = guardExternalFetch(realFetch);
 const TEST_DIR = join(tmpdir(), "ocx-server-search-test");
 let isolatedCodexHome: IsolatedCodexHome | null = null;
 const DIRECT_CHATGPT_TOKEN = fakeChatGptJwt({ chatgpt_account_id: "acct-123" });
 
 beforeEach(() => {
-  if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-  mkdirSync(TEST_DIR, { recursive: true });
-  process.env.OPENCODEX_HOME = TEST_DIR;
-  delete process.env.OPENCODEX_API_AUTH_TOKEN;
-  isolatedCodexHome = installIsolatedCodexHome("ocx-server-search-codex-");
+  isolatedCodexHome = installFixtureHome(TEST_DIR, "ocx-server-search-codex-");
   clearCodexUpstreamHealth();
   clearThreadAccountMap();
   clearAccountNeedsReauth("pool-a");
@@ -55,24 +53,32 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  globalThis.fetch = originalFetch;
-  if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
-  else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
-  if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
-  else process.env.OPENCODEX_HOME = previousOpencodexHome;
-  isolatedCodexHome?.restore();
-  isolatedCodexHome = null;
-  clearCodexUpstreamHealth();
-  clearThreadAccountMap();
-  clearAccountNeedsReauth("pool-a");
-  clearAccountNeedsReauth("pool-b");
-  clearAccountQuota();
-  clearRequestLogsForTests();
-  // Credential writes start a Windows icacls harden of the home; it holds the directory open
-  // until it exits, so removing the home first answers EPERM on every later case.
-  await flushConfigDirHardeningForTests();
-  if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-});
+  await teardownQuotaFixture({
+    removeDirs: [TEST_DIR],
+    codexHome: isolatedCodexHome,
+    realFetch,
+    // Credential writes start a Windows icacls harden of the home; it holds the directory open
+    // until it exits, so removing the home first answers EPERM on every later case.
+    settle: async () => {
+      const settlement = await settleQuotaProducers();
+      await flushConfigDirHardeningForTests();
+      return settlement;
+    },
+    restore: () => {
+      if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
+      else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
+      if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = previousOpencodexHome;
+      isolatedCodexHome = null;
+      clearCodexUpstreamHealth();
+      clearThreadAccountMap();
+      clearAccountNeedsReauth("pool-a");
+      clearAccountNeedsReauth("pool-b");
+      clearRequestLogsForTests();
+    },
+  });
+  expect(takeUnexpectedExternalFetches()).toEqual([]);
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 interface CapturedRequest {
   path: string;

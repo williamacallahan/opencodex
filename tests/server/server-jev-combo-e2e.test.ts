@@ -6,6 +6,7 @@ import {
 } from "../../src/combos";
 import { catalogModelSlug, clearGatherRoutedModelsInflight, gatherRoutedModels } from "../../src/codex/catalog";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
+import { createTurnDispatchReceipt } from "../../src/lib/provider-admission-wait";
 import { executeComboResponses } from "../../src/server/responses/core-combo";
 import type { ResponsesDispatchers } from "../../src/server/responses/core-options";
 import type { RequestLogContext } from "../../src/server/request-log";
@@ -134,7 +135,7 @@ async function execute(
       "auto",
       config,
       parentLogCtx,
-      { translatorBudget: budget, ...(signal ? { abortSignal: signal } : {}) },
+      { translatorBudget: budget, dispatchReceipt: createTurnDispatchReceipt(), ...(signal ? { abortSignal: signal } : {}) },
       dispatchers(handler),
     );
   } finally {

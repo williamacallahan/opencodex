@@ -1,5 +1,5 @@
 import { providerFetch } from "../../src/server/responses/fetch-helpers";
-import { settleOutboundPrefix } from "../../src/usage/outbound-prefix";
+import { settleOutboundPrefix, upstreamPrefixTerminal } from "../../src/usage/outbound-prefix";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { apiKeyAccountLogLabel } from "../../src/codex/account-label";
 import { clearComboTargetCooldowns, isComboTargetInCooldown } from "../../src/combos/failover";
@@ -321,6 +321,7 @@ test("prefix history follows Mistral physical dispatch order when one model wait
     const attempt = beginRequestAttempt(1, provider, model, "openai-chat");
     const execute = providerFetch(row, undefined, { prefixContext: { activeAttempt: attempt, outboundPrefixTranscript: transcript } });
     await (await execute(url, request(model, messages))).text();
+    upstreamPrefixTerminal(attempt)?.();
     return settleOutboundPrefix(attempt)?.verdict;
   };
   const held = send("held", ["first", "append"]);

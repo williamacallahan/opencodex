@@ -1,4 +1,4 @@
-import type { AdapterRequest, IncomingMeta, ProviderAdapter } from "./base";
+import { providerDone, type AdapterRequest, type IncomingMeta, type ProviderAdapter } from "./base";
 import { randomUUID } from "node:crypto";
 import type {
   AdapterEvent,
@@ -847,7 +847,7 @@ function nativeEventsFromResponsePayload(
   try {
     const events = nativeMessageEvents(nativeBodyMessage(payload.message), state, budget);
     events.push(...flushNativeStreamToolCalls(state, issuedToolCallIds));
-    events.push({ type: "done", ...(state.usage ? { usage: state.usage } : {}), ...(state.stopReason ? { stopReason: state.stopReason } : {}) });
+    events.push(providerDone({ type: "done", ...(state.usage ? { usage: state.usage } : {}), ...(state.stopReason ? { stopReason: state.stopReason } : {}) }, true));
     state.terminal = true;
     return events;
   } catch (error) {
@@ -1043,7 +1043,7 @@ function processNativeLine(
   if (parsed.done === true) {
     state.terminal = true;
     events.push(...flushNativeStreamToolCalls(state, issuedToolCallIds));
-    events.push({ type: "done", ...(state.usage ? { usage: state.usage } : {}), ...(state.stopReason ? { stopReason: state.stopReason } : {}) });
+    events.push(providerDone({ type: "done", ...(state.usage ? { usage: state.usage } : {}), ...(state.stopReason ? { stopReason: state.stopReason } : {}) }, true));
   }
   return events;
 }

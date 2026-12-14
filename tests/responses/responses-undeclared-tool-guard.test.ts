@@ -1,3 +1,5 @@
+import { setRelayPlatformForTests } from "../../src/server/responses/passthrough-delivery";
+import type { RequestLogContext } from "../../src/server/request-log";
 /**
  * #1700: the native Responses passthrough relayed a routed provider's call to a tool the request
  * never declared. Codex has no top-level handler for it, so the turn surfaced as a bare `aborted`
@@ -1081,12 +1083,13 @@ describe("a refused turn does not become continuation state", () => {
     expect(expandedInputLength("resp_refused")).toBe(1);
   });
 
-  test("a streamed turn refused mid-stream is not remembered, even when the terminal snapshot is empty", async () => {
+  test.each(["win32", "darwin"] as const)("%s: a refused stream cannot install a continuation even with an empty origin terminal snapshot", async platform => {
     // The terminal-snapshot check alone misses this shape: the undeclared call is announced in
     // `response.output_item.added` (which trips the client guard) and the stream then closes with
     // a `response.completed` carrying an EMPTY output. The client sees `response.failed`, the
     // terminal check sees nothing undeclared, and the refused turn would enter continuation state.
     const responseId = "resp_stream_refused";
+    const origin = Promise.withResolvers<string>(), log: RequestLogContext = { model: "", provider: "" };
     const sse = [
       `data: ${JSON.stringify({ type: "response.created", response: { id: responseId, status: "in_progress" } })}\n\n`,
       `data: ${JSON.stringify({
@@ -1104,25 +1107,25 @@ describe("a refused turn does not become continuation state", () => {
     })) as typeof fetch;
     let response: Response;
     try {
-      takeSpendHome();
+      takeSpendHome(); setRelayPlatformForTests(platform);
       response = await handleResponses(new Request("http://localhost/v1/responses", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "thread-id": crypto.randomUUID() },
         body: JSON.stringify({
           model: "fixture/deepseek-v4-flash",
           stream: true,
           input: [{ role: "user", content: [{ type: "input_text", text: "edit the file" }] }],
           tools: declaredTools,
         }),
-      }), config, { model: "", provider: "" });
+      }), config, log, { replayPrincipal: { clientPrincipalId: "fixture" }, onNativePassthroughTerminal: status => origin.resolve(status) });
     } finally {
-      globalThis.fetch = savedFetch;
+      globalThis.fetch = savedFetch; setRelayPlatformForTests(undefined);
     }
 
     // Drain so the inspection side observes the whole stream before we assert on its effect.
     const clientStream = await response.text();
     expect(clientStream).toContain("response.failed");
-    await Bun.sleep(50);
+    expect(await origin.promise).toBe("completed");
 
     // Nothing to inherit: the follow-up keeps only its own single input item.
     expect(expandedInputLength(responseId)).toBe(1);

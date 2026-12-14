@@ -1,3 +1,5 @@
+import { confirmedResponsesEvent } from "../../responses/completion";
+import { OutboundPrefixDelivery, outboundPrefixResponses, type PrefixObservation, upstreamPrefixTerminal } from "../../usage/outbound-prefix";
 import { clientFacingModelText } from "../../lib/error-destination";
 import { resolveAdmissionModelScope } from "../admission-model-scope";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";
@@ -62,7 +64,7 @@ import { codexProbeLeaseId, codexProbeQuotaScope, codexTransientProbeGrant, rele
 import { isOwnerCapacityRefusal } from "./owner-capacity-refusal";
 import { upstreamEnvelopeRootCode } from "../../combos/failover";
 import { consumeComboFailure } from "./core-combo-failure";
-import { clientCancelledResponse, normalizeUpstreamErrorText, readDisplaySafeErrorText } from "./core-errors";
+import { clientCancelledResponse, turnCutResponse, normalizeUpstreamErrorText, readDisplaySafeErrorBody } from "./core-errors";
 import { streamingContextOverflowResponse, jsonContextOverflowResponse } from "./context-overflow";
 import { formatPassthroughUpstreamError } from "./passthrough-error";
 import { rewriteUpstreamPolicyRefusal } from "./policy-refusal";
@@ -164,7 +166,7 @@ export function setRelayPlatformForTests(platform: NodeJS.Platform | undefined):
   relayPlatformForTests = platform;
 }
 import { linkAbortSignal, UPSTREAM_JSON_BODY_READ_OPTIONS } from "./core-lifetime";
-import { registerTurn, unregisterTurn, trackStreamLifetime } from "../lifecycle";
+import { dispatchReceiptOf, registerTurn, unregisterTurn, trackStreamLifetime } from "../lifecycle";
 import { relaySseEagerBounded } from "../relay-eager";
 import { readBoundedResponseBody } from "../../lib/bounded-body";
 import { idleDeadline, ServerShutdownError } from "../../lib/abort";
@@ -192,6 +194,8 @@ import {
   type BufferedResponsesSseResult,
 } from "./buffered-sse-json";
 import { bufferedResetSelectionStartedAt } from "./passthrough-completion";
+import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
+import { restartCutAnswer } from "../restart-cut-answer";
 
 const PLAINTEXT_V2_SSE_PREFIX_LIMIT = 4096;
 
@@ -483,6 +487,12 @@ export async function deliverPassthroughResponse(
   const { openAiSidecar } = sidecarState;
   const { requestBindings } = transportState;
 
+  const wsResponse = isCodexWsUpstreamResponse(nativeExchange.upstreamResponse);
+  const physical = !wsResponse && outboundPrefixResponses.get(nativeExchange.upstreamResponse);
+  const terminalOnly = !wsResponse && !physical && upstreamPrefixTerminal(logCtx.activeAttempt);
+  // A reset-selection wrapper may replay bytes or supply local heartbeats. Its underlying guarded
+  // reader owns physical progress. Keep terminal evidence, never renew a lease from the wrapper.
+  const originCompleted: PrefixObservation | undefined = physical || (terminalOnly ? () => terminalOnly() : undefined);
   let upstreamResponse = nativeExchange.upstreamResponse;
   const maskCredential = responseCredentialMask(upstreamResponse, nativeExchange.request?.headers);
   // Judge the restored native payload before display projection can erase hosted-call evidence.
@@ -676,7 +686,12 @@ export async function deliverPassthroughResponse(
       }
       // The bounded reader owns the original body, deadline, abort settlement, and lock.
       // Unsafe partial data falls back to #452's non-empty status-only JSON.
-      const errorText = await readDisplaySafeErrorText(upstreamResponse, upstream.signal, "");
+      const errorRead = await readDisplaySafeErrorBody(upstreamResponse, upstream.signal, "");
+      const errorText = errorRead.text;
+      // A held error body cut by a forced restart is the restart, not the upstream's status.
+      const restartCut = errorRead.interrupted
+        ? restartCutAnswer({ cutSignal: upstream.signal, receipt: requireDispatchReceipt(options), envelope: "openai" }) : undefined;
+      if (restartCut) return restartCut;
       const verdict = codexWsPreludeVerdict(upstreamResponse);
       if (verdict === "confirmed-capacity") confirmCapacity?.();
       else if (confirmCapacity && verdict === undefined) {
@@ -790,13 +805,14 @@ export async function deliverPassthroughResponse(
           upstream,
           terminalRepairPolicy,
           translatorBudget,
-          options.responsesTerminalRepairScheduler, logCtx,
+          options.responsesTerminalRepairScheduler, logCtx, originCompleted,
         )
         : upstreamResponse.body;
       passthroughSseBody = webSearchBridgePlan
         ? createPassthroughWebSearchBridgeStream({
           plan: webSearchBridgePlan,
           firstLeg: passthroughSseBody,
+          originTerminalForLeg: !terminalRepairPolicy ? first => first ? originCompleted : upstreamPrefixTerminal(logCtx.activeAttempt) : undefined,
           requestBody: nativeExchange.request.body,
           // Continuation legs replay the same built request with the executed search appended.
           // The first leg already passed the recovery ladder, the outbound size ceiling, and the
@@ -811,7 +827,7 @@ export async function deliverPassthroughResponse(
               providerFetch(route.provider, options.codexWsRuntimeIdentity, {
                 // Pacing can outlive a manual selection change. A continuation must retain the
                 // first leg's key and appended search result, never rebuild from the original turn.
-                prefixContext: logCtx, beforeDispatch: () => {
+                dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, beforeDispatch: () => {
                   if (webSearchBridgeBinding?.kind !== "api-key"
                     || !providerApiKeySelectionIsCurrent(config, route.providerName, webSearchBridgeBinding.provider)) {
                     throw new Error("API key selection changed during a web-search continuation");
@@ -833,7 +849,7 @@ export async function deliverPassthroughResponse(
                 upstream,
                 terminalRepairPolicy,
                 translatorBudget,
-                options.responsesTerminalRepairScheduler, logCtx,
+                options.responsesTerminalRepairScheduler, logCtx, upstreamPrefixTerminal(logCtx.activeAttempt),
               ),
               continuation,
             );
@@ -862,6 +878,13 @@ export async function deliverPassthroughResponse(
           signal: upstream.signal,
         })
         : passthroughSseBody;
+      // The repair and web-search bridge inspect their own raw inputs. Their rendered terminal is not evidence.
+      const inspected = originCompleted && !terminalRepairPolicy && !webSearchBridgePlan ? (payload: unknown) => {
+        if (confirmedResponsesEvent(payload)) originCompleted();
+        noteInspectedPayload(payload);
+      } : noteInspectedPayload;
+      // A rendered bridge heartbeat is not physical activity. Repair/search renew at their own raw reader.
+      const onBodyProgress = !terminalRepairPolicy && !webSearchBridgePlan ? originCompleted?.progress : undefined;
       const repairConfig = route.provider.responsesItemIdRepair;
       // Grok Build renders deltas live but reconstructs its durable assistant
       // turn from the completed response snapshot. Native Responses streams
@@ -1021,6 +1044,11 @@ export async function deliverPassthroughResponse(
         : undefined;
       const needsClientRewrite = clientBlockRewrite !== undefined;
 
+      // Keep origin status and usage on the inspector. Only prefix settlement needs the
+      // client outcome, including when the finalizer selects a later physical leg.
+      const delivery = needsClientRewrite && logCtx.outboundPrefixTranscript ? new OutboundPrefixDelivery() : undefined;
+      logCtx.outboundPrefixDelivery = delivery;
+
       if (streamOnlyBufferedJson) {
         const signal = options.abortSignal ?? req.signal;
         // A turn whose head waited on reset selection keeps the deadline that wait already spent.
@@ -1117,9 +1145,16 @@ export async function deliverPassthroughResponse(
         let raw: BufferedResponsesSseResult | undefined = preflight?.kind === "buffered-read-failed"
           ? preflight.failure
           : await collectBufferedResponsesSse(preflight?.response.body ?? passthroughSseBody, upstream, {
-            signal, terminalBoundary: codexSafetyBufferingOptions, read: bufferedRead, retainTranscript: true,
+            signal, terminalBoundary: codexSafetyBufferingOptions, read: bufferedRead, retainTranscript: true, onBodyProgress,
           });
         if (!raw.ok) {
+          // A lease cut aborts the upstream body mid-read; that is the lifecycle's shutdown, not an
+          // upstream failure, unless the origin's own terminal was already observed.
+          if (upstream.signal.reason instanceof ServerShutdownError && logCtx.terminalSource !== "upstream") {
+            responseEffects.responseCompletionCancelled = true;
+            options.onNativePassthroughCancel?.();
+            return turnCutResponse(upstream.signal.reason, requireDispatchReceipt(options));
+          }
           if (raw.kind === "aborted" || signal.aborted) {
             responseEffects.responseCompletionCancelled = true;
             options.onNativePassthroughCancel?.();
@@ -1224,10 +1259,16 @@ export async function deliverPassthroughResponse(
             options.onNativePassthroughTerminal?.(status);
           }
           : undefined;
+        // A buffered native HTTP projection was validated above. A translator or WS pump
+        // still has to deliver its own terminal; a validated intermediate failure always vetoes.
+        if (client.terminal.status !== "completed" || ((options.inboundWire ?? "responses") === "responses" && options.inboundTransport !== "websocket")) {
+          delivery?.finish(client.terminal.status === "completed");
+        }
         const effectInspector = createSseInspector({
           onTerminal: reportNativeTerminal,
+          chatCompletion: options.inboundWire === "chat",
           logCtx,
-          onParsedPayload: noteInspectedPayload,
+          onParsedPayload: inspected,
           onFirstOutput: options.onFirstOutput,
           pinCompletedResponseIdToFirstSeen: githubCopilotRepairEnabled,
         });
@@ -1264,6 +1305,8 @@ export async function deliverPassthroughResponse(
         }));
       }
 
+      const clientRead = delivery?.takeReader(logCtx.activeAttempt);
+      const onDeliveredTerminal = clientRead ? (status: ResponsesTerminalStatus) => clientRead.finish(status === "completed") : undefined;
       const relayPlatform = relayPlatformForTests ?? process.platform;
       // #864: win32 rewrite traffic must never enter the tee()+JS-pull chain
       // (Bun#32111 JS-sink segfault — text frames pass, the terminal block is
@@ -1289,6 +1332,7 @@ export async function deliverPassthroughResponse(
         }
         const turnAc = new AbortController();
         linkAbortSignal(upstream, turnAc.signal);
+        const unlinkChatDone = linkAbortSignal(turnAc, options.chatProjectionDone);
         registerTurn(turnAc, options.turnAdmissionLease);
         const reportNativeTerminal = recordTerminalOutcomes
           ? (status: ResponsesTerminalStatus, httpStatusOverride?: number) => {
@@ -1311,14 +1355,17 @@ export async function deliverPassthroughResponse(
           : undefined;
         const inspector = (requiredStreamInspector?.inspectorFactory ?? createSseInspector)({
           onTerminal: reportNativeTerminal,
+          chatCompletion: options.inboundWire === "chat",
           logCtx,
           onCompletedResponse: rememberPassthroughResponse && !grokUpstreamEchoEnabled && responseEffects.plaintextV2AgentMessageToolNames.size === 0 ? rememberPassthroughResponseChecked : undefined,
-          onParsedPayload: noteInspectedPayload,
+          onParsedPayload: inspected,
           onFirstOutput: options.onFirstOutput,
           pinCompletedResponseIdToFirstSeen: githubCopilotRepairEnabled,
         });
         const eagerBody = relaySseEagerBounded(passthroughSseBody, turnAc, {
-          inspectChunk: chunk => inspector.feed(chunk),
+          clientRead, onDeliveredTerminal,
+          onDeliveryAbandoned: clientRead ? () => clientRead.finish(false) : undefined,
+          inspectChunk: chunk => { if (chunk.byteLength) onBodyProgress?.(); inspector.feed(chunk); },
           finishInspection: () => inspector.finish(),
           disposeInspection: () => inspector.dispose(),
           // Stream lifetime follows the protocol terminal even when this request
@@ -1350,12 +1397,12 @@ export async function deliverPassthroughResponse(
                 responseEffects.responseCompletionCancelled = true;
                 options.onNativePassthroughCancel?.();
               }
-            } finally { unregisterTurn(turnAc); }
+            } finally { unlinkChatDone(); unregisterTurn(turnAc); }
           },
         }, {
           clientGoneSignal: options.abortSignal,
           onSyntheticServerStatus, terminalBoundary: codexSafetyBufferingOptions,
-          maskCredential,
+          maskCredential, proxyErrorContext: logCtx, restartReceipt: dispatchReceiptOf(options.turnAdmissionLease),
           ...(inlineEagerRewrite ? { rewriteBudget: translatorBudget } : {}),
           ...(logCtx.upstreamError === undefined ? {} : { upstreamError: logCtx.upstreamError }),
         });
@@ -1376,18 +1423,24 @@ export async function deliverPassthroughResponse(
       const clientGoneSignal = options.abortSignal
         ? AbortSignal.any([clientGone.signal, options.abortSignal])
         : clientGone.signal;
+      if (clientRead) {
+        if (clientGoneSignal.aborted) clientRead.finish(false);
+        else clientGoneSignal.addEventListener("abort", () => clientRead.finish(false), { once: true });
+      }
       // Pace against raw bytes before rewrites, without detaching terminal ownership.
       const [nativeBody, inspectBody] = teeWithBoundedInspection(passthroughSseBody, { clientGoneSignal });
       linkAbortSignal(upstream, turnAc.signal);
+      const unlinkChatDone = linkAbortSignal(turnAc, options.chatProjectionDone);
       registerTurn(turnAc, options.turnAdmissionLease);
       const inspectionConsumerOptions = {
+        chatCompletion: options.inboundWire === "chat",
         ...(requiredStreamInspector ? { inspectorFactory: requiredStreamInspector.inspectorFactory } : {}),
         // Request abort can reject the fetch body before the response cancel hook runs.
-        clientGoneSignal,
+        clientGoneSignal, onBodyProgress,
         drainBounds: { ms: 15_000, bytes: 32 * 1024 * 1024 },
         upstream,
         pinCompletedResponseIdToFirstSeen: githubCopilotRepairEnabled,
-        onParsedPayload: noteInspectedPayload,
+        onParsedPayload: inspected,
       };
       if (recordTerminalOutcomes) {
         // A real terminal was parsed from the (teed) inspection stream — record it as the outcome
@@ -1415,7 +1468,7 @@ export async function deliverPassthroughResponse(
           inspectBody,
           reportNativeTerminal,
           turnAc.signal,
-          () => unregisterTurn(turnAc),
+          () => { unlinkChatDone(); unregisterTurn(turnAc); },
           logCtx,
           () => {
             responseEffects.responseCompletionCancelled = true;
@@ -1430,7 +1483,7 @@ export async function deliverPassthroughResponse(
           inspectBody,
           logCtx,
           turnAc.signal,
-          () => unregisterTurn(turnAc),
+          () => { unlinkChatDone(); unregisterTurn(turnAc); },
           rememberPassthroughResponse && !grokUpstreamEchoEnabled && responseEffects.plaintextV2AgentMessageToolNames.size === 0 ? rememberPassthroughResponseChecked : undefined,
           options.onFirstOutput,
           inspectionConsumerOptions,
@@ -1450,7 +1503,7 @@ export async function deliverPassthroughResponse(
           responseEffects.responseCompletionCancelled = true;
           clientGone.abort(reason);
         },
-        { upstreamError: logCtx.upstreamError, terminalBoundary: codexSafetyBufferingOptions, maskCredential, onSyntheticServerStatus },
+        { upstreamError: logCtx.upstreamError, terminalBoundary: codexSafetyBufferingOptions, maskCredential, onSyntheticServerStatus, onDeliveredTerminal, clientRead, proxyErrorContext: logCtx, restartReceipt: dispatchReceiptOf(options.turnAdmissionLease) },
       );
       return markNativePassthroughSseResponse(new Response(clientBody, {
         status: upstreamResponse.status,
@@ -1464,7 +1517,15 @@ export async function deliverPassthroughResponse(
       // without limit. This path is no longer rare — WebSocket turns for models whose
       // streaming terminal event is unreliable are deliberately answered with bounded JSON.
       // Oversize and stall deadlines both fail closed; a partial body is never parsed.
-      const bounded = await readBoundedResponseBody(upstreamResponse, UPSTREAM_JSON_BODY_READ_OPTIONS);
+      let bounded: Awaited<ReturnType<typeof readBoundedResponseBody>>;
+      try { bounded = await readBoundedResponseBody(upstreamResponse, UPSTREAM_JSON_BODY_READ_OPTIONS); }
+      catch (error) {
+        // A lease cut aborts the upstream body mid-read: the turn was sent, so answer the post-send refusal.
+        if (!(upstream.signal.reason instanceof ServerShutdownError) || logCtx.terminalSource === "upstream") throw error;
+        responseEffects.responseCompletionCancelled = true;
+        options.onNativePassthroughCancel?.();
+        return turnCutResponse(upstream.signal.reason, requireDispatchReceipt(options));
+      }
       if (bounded.oversized) {
         return formatErrorResponse(502, "upstream_error", "upstream JSON response exceeded the safe body limit");
       }
@@ -1472,7 +1533,10 @@ export async function deliverPassthroughResponse(
         return formatErrorResponse(502, "upstream_error", "upstream JSON response stalled before completing");
       }
       const text = bounded.text;
-      inspectResponseLogJson(logCtx, text);
+      if (logCtx.outboundPrefixTranscript && (options.inboundWire === "anthropic" || options.inboundWire === "chat")) {
+        logCtx.outboundPrefixDelivery ??= new OutboundPrefixDelivery();
+      }
+      inspectResponseLogJson(logCtx, text, originCompleted);
       let plaintextV2RestoreFailed = false;
       let clientJson = (() => {
         const restoredNamespace = restoreRoutedNamespaceCallsInJson(

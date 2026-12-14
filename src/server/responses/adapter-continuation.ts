@@ -1,3 +1,5 @@
+import { outboundPrefixResponses } from "../../usage/outbound-prefix";
+import { isProviderDone } from "../../adapters/base";
 import { carryProxyError, proxyErrorPresentation, isProxyError, rememberProxyErrorMessage } from "../../lib/client-error-body";
 import { bindAnthropicRejectionResponse } from "../../adapters/anthropic-rejection-memo";
 import { deferPhysicalSendReporter } from "./deferred-send-reporter";
@@ -69,6 +71,7 @@ import {
 } from "../../lib/response-body-inactivity";
 import { resolveStallTimeoutMs } from "../../stall-timeout";
 import { guardTerminalEventStream } from "./terminal-guard";
+import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
 
 /** One responsibility of the Responses request pipeline; state owners are explicit. */
 export function createAdapterContinuations(
@@ -266,7 +269,7 @@ export function createAdapterContinuations(
               onRecoveryWithheld: noteAdapterRecoveryWithheld,
               stream: nextParsed.stream,
               executor: providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                prefixContext: logCtx, pacingSlotAcquired: true,
+                dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, pacingSlotAcquired: true,
                 pacingSlot,
                 dispatchOverride: oauthDispatch(builtContinuationRequest, nextParsed),
                 providerName: route.providerName,
@@ -301,7 +304,7 @@ export function createAdapterContinuations(
               route.provider.authMode === "forward" ? connectMs : 0,
               nextParsed.stream,
               providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-              prefixContext: logCtx, dispatchOverride: oauthDispatch(builtContinuationRequest, nextParsed),
+              dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, dispatchOverride: oauthDispatch(builtContinuationRequest, nextParsed),
                 onPhysicalDispatch: deferredContinuation ? () => {
                   if (!deferredContinuation.beforeDispatch()) throw new SendBudgetExhaustedError(errorDestinationLabel(builtContinuationRequest.url));
                 } : undefined,
@@ -739,16 +742,18 @@ export function createAdapterContinuations(
       // The shared signal is not aborted on timeout: this generator must still emit
       // the error that the already-live Responses bridge turns into a terminal.
       const parse = async function* (current: Response): AsyncGenerator<AdapterEvent> {
+        const proof = outboundPrefixResponses.get(current);
         const bodyInactivityMs = resolveStallTimeoutMs(config.stallTimeoutSec, { localUpstream: isLocalUpstream(transportState.sameTargetRequest?.url ?? route.provider.baseUrl) });
         const maskCredential = responseCredentialMask(current, transportState.sameTargetRequest?.headers);
+        const observe = (event: AdapterEvent) => { if (proof && isProviderDone(event)) proof(); return bindTerminalMask(event, maskCredential); };
         if (!current.ok) {
           yield bindTerminalMask(await adapterExchange.thinkingSignatureRecovery.projectHttpFailure(current, upstream.signal), maskCredential);
         } else if (nextParsed.stream) {
           for await (const event of readResponseStreamWithInactivity(current, upstream.signal, bodyInactivityMs,
-            guarded => transportState.activeAdapter.parseStream(guarded, translatorBudget, logCtx.activeTierMetadata))) yield bindTerminalMask(event, maskCredential);
+            guarded => transportState.activeAdapter.parseStream(guarded, translatorBudget, logCtx.activeTierMetadata))) yield observe(event);
         } else if (transportState.activeAdapter.parseResponse) {
           for (const event of await readResponseBodyWithInactivity(current, upstream.signal, bodyInactivityMs,
-            guarded => transportState.activeAdapter.parseResponse!(guarded, translatorBudget, logCtx.activeTierMetadata))) yield bindTerminalMask(event, maskCredential);
+            guarded => transportState.activeAdapter.parseResponse!(guarded, translatorBudget, logCtx.activeTierMetadata))) yield observe(event);
         } else {
           try { void current.body?.cancel().catch(() => {}); } catch { /* closed */ }
           yield { type: "error", message: "Provider continuation does not support response parsing" };

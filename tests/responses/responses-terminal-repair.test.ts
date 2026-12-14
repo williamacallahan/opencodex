@@ -252,6 +252,19 @@ describe("DeepSeek Responses terminal repair", () => {
     expect(budget.snapshot().currentBytes).toBe(0);
   });
 
+  test("repair and an original completion render the same terminal but only the original proves success", async () => {
+    const raw = sse({ type: "response.completed", response: { id: "resp_probe", status: "completed", output: [] } });
+    for (const terminal of ["", raw]) {
+      const source = controlledSource(), scheduler = new ManualScheduler();
+      let confirmed = false;
+      const output = readAll(relayResponsesSseWithTerminalRepair(source.stream, new AbortController(), POLICY,
+        createTestTranslatorBudget(), scheduler, {}, () => { confirmed = true; }));
+      source.push(capturedToolCallLifecycle() + terminal);
+      await settle(); if (terminal) source.close(); else scheduler.advance(POLICY.graceMs);
+      expect(await output).toContain('"type":"response.completed"');
+      expect(confirmed).toBe(terminal !== "");
+    }
+  });
   test("a complete terminal-less tool call commits only after the grace period", async () => {
     const source = controlledSource();
     const scheduler = new ManualScheduler();

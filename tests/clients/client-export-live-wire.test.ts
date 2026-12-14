@@ -32,7 +32,7 @@ import { join } from "node:path";
 import { buildClientConfig } from "../../src/clients/config-export";
 import { saveConfig } from "../../src/config";
 import { startServer } from "../../src/server";
-import { drainAndShutdown } from "../../src/server/lifecycle";
+import { drainAndShutdown, resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome } from "../helpers/isolated-codex-home";
 import {
@@ -425,6 +425,7 @@ describe.skipIf(!OC_BIN || !KILO_BIN)("export live wire through the real proxy (
     kiloClient?.cleanup();
     upstream?.stop();
     if (proxy) await drainAndShutdown(proxy, 5_000);
+    resetLifecycleDrainStateForTests();
     if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
     else process.env.OPENCODEX_HOME = previousOpencodexHome;
     codexHome?.restore();

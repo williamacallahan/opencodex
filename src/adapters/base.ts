@@ -1,3 +1,4 @@
+import type { ResponsesWireBody } from "../codex/responses-wire-body";
 import type { AdapterEvent, OcxParsedRequest } from "../types";
 import type { TranslatorBudget } from "../lib/translator-budget";
 import type { RequestExecutionBudget } from "../lib/request-execution-budget";
@@ -5,6 +6,14 @@ import type { AttemptRecoveryKind, AttemptRecoveryWithheld } from "../usage/log"
 import type { AdapterTierMetadata } from "../providers/fastwire";
 import type { ProviderRequestSlot } from "../providers/request-pacing";
 import type { RequestAttribution } from "../server/request-attribution";
+
+// Out-of-band evidence: a lenient adapter may also emit `done` on bare EOF. Never serialize this marker.
+const originCompletions = new WeakSet<AdapterEvent>();
+export function providerDone<T extends Extract<AdapterEvent, { type: "done" }>>(event: T, confirmed: boolean): T {
+  if (confirmed) originCompletions.add(event);
+  return event;
+}
+export function isProviderDone(event: AdapterEvent): boolean { return event.type === "done" && originCompletions.has(event); }
 
 /** Metadata about the caller's incoming request, for auth-forwarding adapters. */
 export interface IncomingMeta {
@@ -53,6 +62,8 @@ export interface IncomingMeta {
    * from the request's sendCount.
    */
   onPhysicalSend?: (send: { ordinal: number; recovery?: AttemptRecoveryKind }) => void;
+  /** The turn's dispatch receipt; an adapter that sets `commitsDispatchReceipt` commits it beside its handoff. */
+  dispatchReceipt?: import("../lib/provider-admission-wait").TurnDispatchReceipt;
   /**
    * Recovery refusals for runTurn adapters. A refused replay is not a send, so this separate
    * channel explains why recovery stopped without inflating physical-send telemetry.
@@ -79,6 +90,12 @@ export interface ProviderAdapter {
    * boundary where it is actually dispatched.
    */
   reportsPhysicalSends?: boolean;
+  /**
+   * Set when the adapter commits the turn's dispatch receipt itself, at the last handoff it controls
+   * (through the injected executor, or immediately before spawning its child). Without it the caller
+   * treats entering `runTurn` as an opaque send, which can only make the retry advice more cautious.
+   */
+  commitsDispatchReceipt?: boolean;
 
   /**
    * Convert an already-read provider HTTP error into client-safe text. This hook must be pure and
@@ -146,6 +163,8 @@ export interface AdapterRequest {
     outboundModelId?: string;
     /** Already-built wire body object corresponding to {@link body}, cleared once final fetch settles. */
     wireBodyObject?: Record<string, unknown>;
+    /** Unchanged HTTP member spans for the WebSocket create envelope; scoped to this build. */
+    wireBodyLayout?: ResponsesWireBody;
     /** Final upstream wire names of custom tools lowered to functions while building this request. */
     convertedRoutedCustomToolNames?: ReadonlySet<string>;
     /** Native custom-tool wire names authorized for representation-only response repair. */

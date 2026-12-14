@@ -1,3 +1,5 @@
+import { confirmedResponsesEvent } from "../responses/completion";
+import type { PrefixObservation } from "../usage/outbound-prefix";
 /**
  * Hosted-web-search bridge for the KEY-auth Responses passthrough (#3761).
  *
@@ -415,6 +417,7 @@ export interface PassthroughWebSearchBridgeStreamOptions {
   plan: PassthroughWebSearchBridgePlan;
   /** The already-open first upstream leg, obtained through the normal core send path. */
   firstLeg: ReadableStream<Uint8Array>;
+  originTerminalForLeg?: (first: boolean) => PrefixObservation | undefined;
   /** The exact outbound body that produced the first leg; continuation legs extend it. */
   requestBody: string;
   /** Sends one continuation leg and resolves with its response. */
@@ -472,7 +475,7 @@ function isClientExecutedItem(item: unknown): boolean {
 
 /** Yield complete SSE event blocks. */
 async function* readSseBlocks(
-  body: ReadableStream<Uint8Array>,
+  body: ReadableStream<Uint8Array>, onBodyProgress?: () => void,
 ): AsyncGenerator<{ block: string }> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -495,6 +498,7 @@ async function* readSseBlocks(
         }
         return;
       }
+      if (value.byteLength) onBodyProgress?.();
       buffer += decoder.decode(value, { stream: true });
       if (buffer.length > MAX_SSE_BUFFER_CHARS) {
         throw new Error("upstream SSE event exceeded the web-search bridge buffer bound");
@@ -650,7 +654,7 @@ class BridgeStreamState {
    * call events are withheld. The terminal is held: whether it ends the turn is only decided once
    * the whole leg has been read.
    */
-  consume(block: string, isFirstLeg: boolean): string[] {
+  consume(block: string, isFirstLeg: boolean, onOriginCompleted?: PrefixObservation): string[] {
     const data = sseDataPayload(block);
     if (data === null) return [block];
     if (data === "[DONE]") return [];
@@ -669,6 +673,10 @@ class BridgeStreamState {
     if (payload.type === "response.completed"
       || payload.type === "response.incomplete"
       || payload.type === "response.failed") {
+      if (onOriginCompleted && payload.type === "response.completed") {
+        if (confirmedResponsesEvent(payload)) onOriginCompleted();
+        else onOriginCompleted.veto?.();
+      }
       this.terminalPayload = payload;
       return [];
     }
@@ -1078,9 +1086,10 @@ async function* bridgeStreamBlocks(
 
   for (;;) {
     state.beginLeg();
+    const originCompleted = options.originTerminalForLeg?.(isFirstLeg);
     try {
-      for await (const { block } of readSseBlocks(leg)) {
-        yield* emit(state.consume(block, isFirstLeg));
+      for await (const { block } of readSseBlocks(leg, originCompleted?.progress)) {
+        yield* emit(state.consume(block, isFirstLeg, originCompleted));
         if (aborted()) return;
       }
     } catch (error) {

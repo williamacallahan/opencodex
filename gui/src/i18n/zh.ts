@@ -1347,6 +1347,7 @@ export const zh: Record<TKey, string> = {
   "logs.detail.cause.emptyOutput": "没有可用输出",
   "logs.detail.cause.clientCancelled": "客户端已取消",
   "logs.detail.cause.localRefusal": "被此代理拒绝",
+  "logs.detail.cause.serverRestart": "被代理重启中断",
   "logs.detail.stage.preHeader": "无响应头",
   "logs.detail.stage.headersOnly": "仅响应头",
   "logs.detail.stage.protocolPrelude": "协议前导",

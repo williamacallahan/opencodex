@@ -1,7 +1,10 @@
-import { discardOutboundPrefix, settleOutboundPrefix, transferOutboundPrefix } from "../usage/outbound-prefix";
+import { isPausedTurn } from "../lib/client-error-body";
+import { confirmedResponsesJson } from "../responses/completion";
+import { isOutputLimitOrFilter } from "../responses/truncated-stop-reason";
+import { discardOutboundPrefix, type OutboundPrefixDelivery, settleOutboundPrefix, transferOutboundPrefix } from "../usage/outbound-prefix";
 import { existsSync, readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { promptCacheOutcomeLine, providerReportsNativeCache } from "./prompt-cache-outcome";
+import { logPromptCacheOutcome, providerReportsNativeCache } from "./prompt-cache-outcome";
 import { requestAttributionLogFields, type RequestAttribution } from "./request-attribution";
 import { normalizeRecordedClient, type UsageClient } from "../usage/client";
 import { anthropicAccountTagField, stampApiKeyAccountLabel, usesApiKeyAccount } from "../providers/label";
@@ -168,6 +171,7 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   cacheDiagnosticDraft?: CacheDiagnosticDraft;
   /** Process-private hash of the admitted caller and actual transcript, never taken from the cache routing key. */
   outboundPrefixTranscript?: string;
+  outboundPrefixDelivery?: OutboundPrefixDelivery;
   outboundPrefixSignal?: AbortSignal;
   /** Live reference to this request's execution budget; not logged. Read at final-log time so the row reports its FINAL state. */
   executionBudget?: RequestExecutionBudget;
@@ -1039,8 +1043,8 @@ export function catalogModelSupportsServiceTier(modelId: string, serviceTier: st
 
 export function applyResponseLogMetadata(logCtx: RequestLogContext, payload: unknown): void {
   if (!payload || typeof payload !== "object") return;
+  const eventType = (payload as { type?: unknown }).type;
   if (logCtx.observedTerminalStatus === undefined) {
-    const eventType = (payload as { type?: unknown }).type;
     const response = (payload as { response?: unknown }).response;
     const responseStatus = response && typeof response === "object"
       ? (response as { status?: unknown }).status
@@ -1056,7 +1060,7 @@ export function applyResponseLogMetadata(logCtx: RequestLogContext, payload: unk
     }
   }
   const source = "response" in payload && typeof (payload as { response?: unknown }).response === "object"
-    ? (payload as { response?: unknown }).response
+    ? (payload as { response?: unknown }).response ?? payload
     : payload;
   if (!source || typeof source !== "object") return;
   recordObservedServedModel(logCtx, (source as { model?: unknown }).model);
@@ -1068,7 +1072,7 @@ export function applyResponseLogMetadata(logCtx: RequestLogContext, payload: unk
   } else if (Object.prototype.hasOwnProperty.call(source, "service_tier")) {
     logCtx.activeTierMetadata?.observeResponseServiceTier(serviceTier);
   }
-  const usage = usageFromResponsesPayload((source as { usage?: unknown }).usage);
+  const usage = usageFromResponsesPayload((source as { usage?: unknown }).usage ?? (payload as { usage?: unknown }).usage);
   if (usage && !logCtx.usageFromBridge) {
     if (!recordKeyWireAttemptUsage(logCtx, usage)) {
       logCtx.usage = usage;
@@ -1169,9 +1173,11 @@ export function markLocalRequestLogRefusal(
   logCtx.terminalSource = "synthetic";
 }
 
-export function inspectResponseLogJson(logCtx: RequestLogContext, text: string): void {
+export function inspectResponseLogJson(logCtx: RequestLogContext, text: string, onOriginCompleted?: () => void): void {
   try {
-    applyResponseLogMetadata(logCtx, JSON.parse(text));
+    const payload: unknown = JSON.parse(text);
+    if (onOriginCompleted && confirmedResponsesJson(payload)) onOriginCompleted();
+    applyResponseLogMetadata(logCtx, payload);
   } catch {
     logCtx.activeTierMetadata?.markResponseUnparseable();
     /* body may not be JSON; request log metadata is best-effort only */
@@ -1245,27 +1251,11 @@ function captureUpstreamErrorParsed(
   if (parsed !== undefined && parsed !== null) {
     const json = parsed as UpstreamErrorPayload;
     captureUpstreamTerminalDiagnostics(logCtx, json);
-    const reason = json?.response?.incomplete_details?.reason;
-    if (json.type === "response.incomplete"
-      && logCtx.terminalIncompleteReason === undefined
-      && typeof reason === "string"
-      && reason.trim()) {
-      logCtx.terminalIncompleteReason = reason.trim();
-    }
     if (logCtx.upstreamError) return;
-    const message = upstreamErrorMessageFromPayload(parsed);
-    if (typeof message === "string" && message.trim()) {
-      logCtx.upstreamError = redactSecretString(message).slice(0, 500);
-      return;
-    }
-    // No human-readable error message: fall back to the structured incomplete reason emitted by
-    // the bridge on a stall-timeout or adapter EOF (response.incomplete). Maps the raw reason to a
-    // reader-facing label so a generic 502 in /api/logs explains WHY the turn ended, not just the
-    // mapped HTTP code.
-    if (typeof reason === "string" && reason.trim()) {
-      const incomplete = incompleteReasonDetail(reason.trim()); // A known reason also gets a closed row detail.
-      logCtx.upstreamError = redactSecretString(incomplete.text).slice(0, 500);
-      if (incomplete.detail) logCtx.failureDetail = incomplete.detail;
+    const error = upstreamErrorDetailForLog(json);
+    if (error) {
+      logCtx.upstreamError = error.text;
+      if (error.detail) logCtx.failureDetail = error.detail;
     }
     return;
   }
@@ -1274,6 +1264,14 @@ function captureUpstreamErrorParsed(
   if (trimmed) {
     logCtx.upstreamError = redactSecretString(trimmed).slice(0, 500);
   }
+}
+
+/** One event's bounded error message or, without one, its structured incomplete reason. */
+export function upstreamErrorDetailForLog(event: UpstreamErrorPayload): { text: string; detail?: FailureDetail } | undefined {
+  const message = upstreamErrorMessageFromPayload(event), reason = event.response?.incomplete_details?.reason;
+  const error = message !== undefined ? { text: message } : typeof reason === "string" && reason.trim() ? incompleteReasonDetail(reason.trim()) : undefined;
+  if (error) error.text = redactSecretString(error.text).slice(0, 500);
+  return error;
 }
 
 /** Map a terminal Responses error object to the HTTP status we record in /api/logs. */
@@ -1291,14 +1289,13 @@ export function httpStatusForTerminalStatus(status: ResponsesTerminalStatus): nu
 
 export function httpStatusForRequestLogTerminal(
   status: ResponsesTerminalStatus,
-  logCtx?: RequestLogContext,
+  logCtx?: Pick<RequestLogContext, "terminalHttpStatus" | "terminalIncompleteReason">,
 ): number {
   if (status === "incomplete" && (logCtx?.terminalHttpStatus === 429 || logCtx?.terminalHttpStatus === 402)) {
     return logCtx.terminalHttpStatus;
   }
-  // Only structured max_output_tokens incompletes map to 200; stall, EOF, and unknown incompletes
-  // stay visible failures, and display text is not a stable classification contract.
-  if (status === "incomplete" && logCtx?.terminalIncompleteReason === "max_output_tokens") {
+  // Structured output limits and filters are valid early finishes; stall, EOF and unknown reasons are not.
+  if (status === "incomplete" && logCtx?.terminalHttpStatus === undefined && isOutputLimitOrFilter(logCtx?.terminalIncompleteReason)) {
     return 200;
   }
   if (status === "failed" && logCtx?.terminalHttpStatus !== undefined) {
@@ -1470,20 +1467,28 @@ export function recordKeyWireAttemptUsage(logCtx: RequestLogContext, usage: OcxU
   return true;
 }
 
-type FinalRequestLogMetaArg = Pick<RequestLogEntry, "terminalStatus" | "closeReason">;
-const finalRequestLogInterceptors = new WeakMap<RequestLogContext, (status: number, meta?: FinalRequestLogMetaArg) => void>();
+/** An outer projection can describe a different terminal than the physical attempt. */
+export type RequestLogTerminalFacts = Pick<RequestLogContext, "terminalHttpStatus" | "terminalIncompleteReason" | "terminalErrorCode" | "causeHint" | "upstreamErrorCode" | "upstreamErrorType" | "errorCode" | "failureDetail">;
+export type FinalRequestLogMeta = Pick<RequestLogEntry, "terminalStatus" | "closeReason"> & { terminalFacts?: RequestLogTerminalFacts };
+const finalRequestLogInterceptors = new WeakMap<RequestLogContext, (status: number, meta?: FinalRequestLogMeta) => void>();
 
 /** Route inner final-log requests to an outer owner (native ingress) instead of writing them. */
-export function interceptFinalRequestLog(logCtx: RequestLogContext, onRequest: (status: number, meta?: FinalRequestLogMetaArg) => void): void {
+export function interceptFinalRequestLog(logCtx: RequestLogContext, onRequest: (status: number, meta?: FinalRequestLogMeta) => void): void {
   finalRequestLogInterceptors.set(logCtx, onRequest);
 }
 
 /** The outer owner's write: request-level status from the outer outcome, the physical attempt's from the inner one. */
 export function commitInterceptedFinalRequestLog(
-  requestId: string, start: number, logCtx: RequestLogContext, status: number, meta: FinalRequestLogMetaArg | undefined,
+  requestId: string, start: number, logCtx: RequestLogContext, status: number, meta: FinalRequestLogMeta | undefined,
   attemptStatus: number, addLog: (entry: RequestLogEntry) => void = addRequestLog,
 ): void {
   writeFinalRequestLog(requestId, start, logCtx, status, meta, addLog, attemptStatus);
+}
+
+const finalLogged = new WeakMap<object, Set<string>>();
+/** Whether a final row was already written for this request ID on this context; another ID sharing it is not suppressed. */
+export function hasFinalRequestLog(logCtx: object, requestId: string): boolean {
+  return finalLogged.get(logCtx)?.has(requestId) === true;
 }
 
 export function addFinalRequestLog(
@@ -1491,12 +1496,13 @@ export function addFinalRequestLog(
   start: number,
   logCtx: RequestLogContext,
   status: number,
-  meta?: Pick<RequestLogEntry, "terminalStatus" | "closeReason">,
+  meta?: FinalRequestLogMeta,
   addLog: (entry: RequestLogEntry) => void = addRequestLog,
+  attemptStatus?: number,
 ): void {
   const intercept = finalRequestLogInterceptors.get(logCtx);
-  if (intercept) { intercept(status, meta); return; }
-  writeFinalRequestLog(requestId, start, logCtx, status, meta, addLog);
+  if (intercept) { intercept(attemptStatus ?? status, meta); return; }
+  writeFinalRequestLog(requestId, start, logCtx, status, meta, addLog, attemptStatus);
 }
 
 function writeFinalRequestLog(
@@ -1504,16 +1510,25 @@ function writeFinalRequestLog(
   start: number,
   logCtx: RequestLogContext,
   status: number,
-  meta?: Pick<RequestLogEntry, "terminalStatus" | "closeReason">,
+  meta?: FinalRequestLogMeta,
   addLog: (entry: RequestLogEntry) => void = addRequestLog,
   attemptStatus?: number,
 ): void {
+  let written = finalLogged.get(logCtx);
+  if (!written) { written = new Set(); finalLogged.set(logCtx, written); }
+  written.add(requestId);
   // A genuine terminal already read from the origin wins a simultaneous shutdown abort.
   const shutdown = logCtx.cancellationReason instanceof ServerShutdownError
     && !(meta?.terminalStatus && logCtx.terminalSource === "upstream");
+  // Precedence when both happened: a caller that left after the cut never saw an answer, so the request-level
+  // outcome stays the caller's own 499 and client_cancel; a cut the caller was still connected for is a 503.
+  // Either way the row records the cut itself (error code, cause, synthetic terminal).
+  const callerLeft = status === 499 && meta?.closeReason === "client_cancel";
   if (shutdown) {
-    status = 503;
-    meta = undefined; // No caller cancellation or genuine terminal was observed.
+    if (!callerLeft) {
+      status = 503;
+      meta = undefined; // No caller cancellation or genuine terminal was observed.
+    }
     logCtx.errorCode = "server_shutdown";
     logCtx.causeHint = "transport-ambiguous"; // Shutdown does not prove the origin never processed it.
     logCtx.terminalSource = "synthetic";
@@ -1522,18 +1537,20 @@ function writeFinalRequestLog(
   // Mid-stream web-search aborts used to emit response.failed and land as 502/upstream_server_error.
   // Prefer the client-close classification whenever the captured reason says so.
   // A coordinated (attemptStatus) write carries an authoritative outer outcome; skip the heuristic.
-  const effectiveStatus = attemptStatus === undefined && !shutdown && status >= 500 && logCtx.upstreamError && isClientClosedMessage(logCtx.upstreamError)
+  const reserved = meta?.terminalFacts, terminalFacts = reserved ?? logCtx;
+  const effectiveStatus = attemptStatus === undefined && !shutdown && status >= 500 && (reserved
+    ? reserved.errorCode === "client_closed_request" : logCtx.upstreamError && isClientClosedMessage(logCtx.upstreamError))
     ? 499
-    : status === 502 && meta?.terminalStatus === "failed" && logCtx.terminalSource === "synthetic" && logCtx.bareContextOverflow
+    : !reserved && status === 502 && meta?.terminalStatus === "failed" && logCtx.terminalSource === "synthetic" && logCtx.bareContextOverflow
       ? 400 : status;
+  // The reserved event owns its code and cause; a later physical terminal owns only its attempt.
+  const { causeHint } = terminalFacts;
   // Locally assigned codes name proxy refusals that status and upstream text cannot reconstruct.
-  const errorCode = logCtx.upstreamErrorCode === REASONING_LOOP_ERROR_CODE && effectiveStatus >= 400
-    ? REASONING_LOOP_ERROR_CODE : logCtx.errorCode ?? requestLogErrorCode(
-    effectiveStatus,
-    logCtx.upstreamError,
-    logCtx.terminalErrorCode,
-    logCtx.causeHint === "transport-ambiguous" && logCtx.terminalSource === "synthetic",
-  );
+  const errorCode = terminalFacts.upstreamErrorCode === REASONING_LOOP_ERROR_CODE && effectiveStatus >= 400
+    ? REASONING_LOOP_ERROR_CODE : logCtx.errorCode ?? (reserved ? reserved.errorCode : requestLogErrorCode(
+      effectiveStatus, logCtx.upstreamError, logCtx.terminalErrorCode,
+      causeHint === "transport-ambiguous" && logCtx.terminalSource === "synthetic",
+    ));
   // A response.failed whose classified status is 499 is still a client cancel, not an upstream
   // terminal failure — keep /api/logs closeReason aligned with that.
   const closeReason = effectiveStatus === 499
@@ -1568,7 +1585,8 @@ function writeFinalRequestLog(
     ...(logCtx.transportPhase ? { transportPhase: logCtx.transportPhase } : {}),
     ...(logCtx.terminalSource ? { terminalSource: logCtx.terminalSource } : {}),
     outputObserved: logCtx.firstOutputMs !== undefined,
-    ...(logCtx.causeHint ? { causeHint: logCtx.causeHint } : {}),
+    ...(causeHint ? { causeHint } : {}),
+    ...(errorCode === "server_shutdown" ? { serverRestart: true } : {}),
     locallyAnswered: logCtx.localTerminalReason !== undefined,
     // A coordinated write derives the request pair from a copy and re-derives the attempt's own.
     ...(logCtx.activeAttempt ? { attempt: attemptStatus === undefined ? logCtx.activeAttempt : { ...logCtx.activeAttempt } } : {}),
@@ -1592,11 +1610,15 @@ function writeFinalRequestLog(
     contextWindowForModel(logCtx.providerAdapter ?? logCtx.provider, logCtx.model),
     logCtx.localTerminalReason !== undefined,
   );
-  const requestFailed = effectiveStatus !== 499
-    && (effectiveStatus >= 400 || meta?.terminalStatus === "failed" || meta?.terminalStatus === "incomplete");
+  const ordinaryCutoff = effectiveStatus >= 200 && effectiveStatus < 300 && terminalFacts.terminalHttpStatus === undefined
+    && logCtx.terminalSource !== "synthetic" && !isPausedTurn(logCtx) && isOutputLimitOrFilter(terminalFacts.terminalIncompleteReason);
+  const terminalFailed = meta?.terminalStatus === "failed" || (meta?.terminalStatus === "incomplete" && !ordinaryCutoff);
+  const requestFailed = effectiveStatus !== 499 && (effectiveStatus >= 400 || terminalFailed);
   if (requestFailed || logCtx.attempts?.some(attempt => attempt.status >= 400 && attempt.status !== 499)) {
     resolvePendingUpstreamRequestIds(logCtx, requestFailed);
   }
+  const diagnostics = reserved ? { ...reserved,
+    upstreamRequestId: logCtx.upstreamRequestId, oauthLoginProvider: logCtx.oauthLoginProvider } : logCtx;
   const attempts = logCtx.attempts?.map(attempt => ({
     ...attempt,
     recoveryKinds: [...attempt.recoveryKinds],
@@ -1616,8 +1638,9 @@ function writeFinalRequestLog(
     requestId, finalStatus: effectiveStatus, provider: logCtx.provider, model: logCtx.model,
     caller,
     route: logCtx.route ?? logCtx.metricsProtocol ?? logCtx.inboundProtocol,
-    ...(meta?.terminalStatus ? { terminalStatus: meta.terminalStatus } : {}),
-    attempts: logCtx.attempts, diagnostics: logCtx, localRefusals: logCtx.attempts?.map(attemptLocalRefusalOf),
+    terminal: terminalFailed ? "failure" : meta?.terminalStatus === "incomplete" ? "cutoff" : undefined,
+    preservedSuccessfulAttempt: attemptStatus !== undefined && attemptStatus >= 200 && attemptStatus < 300 ? logCtx.activeAttempt : undefined,
+    attempts: logCtx.attempts, diagnostics, localRefusals: logCtx.attempts?.map(attemptLocalRefusalOf),
     attemptErrorType: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptProviderErrorTypeOf(attempt); },
     attemptUpstreamRequestId: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptUpstreamRequestIdOf(attempt); },
     ...(attribution.failureCause ? { failureCause: attribution.failureCause } : {}),
@@ -1714,9 +1737,9 @@ function writeFinalRequestLog(
     ...(errorCode ? { errorCode } : {}),
     ...(meta?.terminalStatus ? { terminalStatus: meta.terminalStatus } : {}),
     ...(closeReason ? { closeReason } : {}),
-    ...(logCtx.upstreamError && !upstreamErrorIsLocal(logCtx) ? { upstreamError: logCtx.upstreamError } : {}), ...(logCtx.failureDetail ? { failureDetail: logCtx.failureDetail } : {}),
+    ...(logCtx.upstreamError && !upstreamErrorIsLocal(logCtx) ? { upstreamError: logCtx.upstreamError } : {}), ...(terminalFacts.failureDetail ? { failureDetail: terminalFacts.failureDetail } : {}),
     ...(logCtx.upstreamCondition ? { upstreamCondition: logCtx.upstreamCondition } : {}),
-    ...upstreamDiagnosticLogFields(logCtx),
+    ...upstreamDiagnosticLogFields(diagnostics),
     usageStatus,
     ...(loggedUsage ? { usage: loggedUsage } : {}),
     ...(totalTokens !== undefined ? { totalTokens } : {}),
@@ -1739,7 +1762,7 @@ function writeFinalRequestLog(
     ...(claudeCompatibility ? { claudeCompatibility } : {}),
     ...(protocolTrace ? { protocolTrace } : {}),
     ...attribution,
-  }));
+  }, reserved));
   // A retry's failed sends were also billed prompts but could never hit the cache: the rate reads the
   // attempt that answered, not the sum.
   const answering = (attempts?.length ?? 0) > 1 || isCombo ? logCtx.attempts?.filter(attempt => attempt.status < 400 && attempt.usage).at(-1) : undefined;
@@ -1750,12 +1773,14 @@ function writeFinalRequestLog(
   const comboAnswer = isCombo ? answering : undefined;
   const succeeded = effectiveStatus < 400 && meta?.terminalStatus !== "failed" && meta?.terminalStatus !== "incomplete";
   const prefixOwner = answering ?? (logCtx.activeAttempt && logCtx.activeAttempt.status >= 200 && logCtx.activeAttempt.status < 300 ? logCtx.activeAttempt : undefined);
-  const terminalConfirmed = meta?.terminalStatus === "completed" && meta.closeReason !== "client_cancel" && logCtx.terminalSource !== "synthetic";
-  const outboundPrefix = succeeded && terminalConfirmed && logCtx.localTerminalReason === undefined && prefixOwner
-    ? settleOutboundPrefix(prefixOwner) : undefined;
+  // A synthetic terminal can report an explicit delivery veto, never a positive comparison.
+  const terminalForPrefix = meta?.terminalStatus === "completed" && meta.closeReason !== "client_cancel"
+    && (logCtx.terminalSource !== "synthetic" || logCtx.outboundPrefixDelivery?.rejected === true);
+  const outboundPrefix = succeeded && terminalForPrefix && logCtx.localTerminalReason === undefined && prefixOwner
+    ? settleOutboundPrefix(prefixOwner, logCtx.outboundPrefixDelivery) : undefined;
   for (const attempt of logCtx.attempts ?? []) discardOutboundPrefix(attempt);
   if (logCtx.activeAttempt) discardOutboundPrefix(logCtx.activeAttempt);
-  if (logCtx.metricsProtocol !== "agy_rpc") console.info(promptCacheOutcomeLine({
+  if (logCtx.metricsProtocol !== "agy_rpc") logPromptCacheOutcome({
     provider: isCombo ? comboAnswer?.provider ?? "combo" : logCtx.provider,
     requestedModel: logCtx.requestedModel ?? logCtx.model,
     // The Antigravity pass-through keeps the RPC method as its ledger model, so the cache line
@@ -1770,12 +1795,11 @@ function writeFinalRequestLog(
     succeeded,
     locallyAnswered: logCtx.localTerminalReason !== undefined,
     comboParent: isCombo && !comboAnswer,
-    outboundPrefix,
     ...(comboAnswer ? { accountLogLabel: comboAnswer.accountLogLabel ?? comboAnswer.provider } : {}),
     startedAt: start,
     finishedAt: start + durationMs,
     ...(logCtx.conversationId ? { conversationId: logCtx.conversationId } : {}),
-  }, logCtx));
+  }, logCtx, outboundPrefix, requestId);
   // Formatted from the finalized snapshot, so the ring shows exactly what the ledger holds.
   for (const attempt of attempts ?? []) debugAttemptDeliverySummary(requestId, attempt);
   if (isUsageDebugEnabled()) {

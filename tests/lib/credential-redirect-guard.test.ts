@@ -9,7 +9,7 @@ import { describe, expect, test } from "bun:test";
 import { repoPath } from "../helpers/repo-root";
 import { fetchWithHeaderTimeout, providerFetch } from "../../src/server/responses/fetch-helpers";
 import { fetchWithAttemptDeadline } from "../../src/lib/upstream-retry";
-import { fetchWithHeaderDeadline } from "../../src/server/claude-messages";
+import { fetchWithHeaderDeadline } from "../../src/server/anthropic-native-passthrough";
 import { fetchGoogleWithRetry } from "../../src/adapters/google-http";
 import { fetchKiroWithRetry } from "../../src/adapters/kiro-retry";
 import type { OcxProviderConfig } from "../../src/types";

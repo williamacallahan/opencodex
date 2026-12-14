@@ -5,14 +5,27 @@ import { join } from "node:path";
 import type { AdapterRequest } from "../../src/adapters/base";
 import { saveConfig } from "../../src/config";
 import { observeBuiltResponsesRequest } from "../helpers/responses-wire-preflight";
-import { markResponseNonReplayable } from "../../src/lib/upstream-retry";
+import { isNonReplayableResponse, markResponseNonReplayable } from "../../src/lib/upstream-retry";
 import { captureProviderApiKeySelection } from "../../src/providers/api-key-selection";
 import { clearKeyCooldowns, forgetApiKeyRotationCursor, getKeyCooldownUntil, recordDistributedKeyFailure } from "../../src/providers/key-failover";
 import { providerRequestPacingStatus, resetProviderRequestPacingForTest, setProviderRequestPacingLimitsForTest, waitForProviderRequestSlot } from "../../src/providers/request-pacing";
+import { clearComboSelectionState } from "../../src/combos/resolve";
+import { clearComboTargetCooldowns } from "../../src/combos/failover";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { turnCutResponse } from "../../src/server/responses/core-errors";
+import { beginShutdownDrain, getActiveTurnCount, resetLifecycleDrainStateForTests, tryAdmitTurn } from "../../src/server/lifecycle";
+import type { RequestLogContext } from "../../src/server/request-log";
+import { handleChatCompletions } from "../../src/server/chat-completions";
+import { handleClaudeMessages } from "../../src/server/claude-messages";
 import { handleResponses } from "../../src/server/responses";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeCompactionFixture } from "../helpers/compaction-routing-fixtures";
+
+import { KEY_FAILOVER_LINE, PROMPT_CACHE_OUTCOME_LINE, UPSTREAM_FAILURE_LINE, guardOperatorLogs } from "../helpers/operator-log-guard";
+
+// The translated Messages cases log their interrupted turn and its prompt-cache outcome.
+guardOperatorLogs({ info: [PROMPT_CACHE_OUTCOME_LINE], warn: [KEY_FAILOVER_LINE, UPSTREAM_FAILURE_LINE, /^\[combo\] combo \d+: target \d+ \(\w+\) failed with 502 after \d+ms: upstream_failed$/], error: [] });
 
 const NAME = "native-key-fixture";
 const KEYS = ["fixture-key-alpha", "fixture-key-beta"];
@@ -28,11 +41,13 @@ beforeEach(() => {
   releaseOwner = acquireOwnedSpendHome();
   seen = [];
   clearKeyCooldowns(); forgetApiKeyRotationCursor(); resetProviderRequestPacingForTest();
+  clearComboSelectionState(); clearComboTargetCooldowns();
 });
 afterEach(async () => {
   globalThis.fetch = originalFetch;
   releaseOwner();
   clearKeyCooldowns(); forgetApiKeyRotationCursor(); resetProviderRequestPacingForTest();
+  resetLifecycleDrainStateForTests();
   await removeCompactionFixture(home);
   if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = previousHome;
@@ -274,3 +289,389 @@ test("native Responses rotates a non-distributed key pool on 429 before output",
   expect(seen).toEqual([`Bearer ${KEYS[0]}`, `Bearer ${KEYS[1]}`]);
   expect(getKeyCooldownUntil(NAME, "k1")).toBeGreaterThan(Date.now());
 });
+
+// A forced restart cuts the admitted turn's lease and frees its capacity without touching the
+// client's request signal; a send still queued for a pacing slot must not leave afterwards.
+async function leasedRequest(config: OcxConfig, holdSlots: boolean, wire: "responses" | "messages" = "responses") {
+  const provider = config.providers[NAME]!;
+  const client = new AbortController();
+  const logCtx: RequestLogContext = { model: "", provider: "" };
+  const lease = tryAdmitTurn(undefined, client.signal, logCtx)!;
+  const held: Awaited<ReturnType<typeof waitForProviderRequestSlot>>[] = [];
+  const req = new Request(`http://localhost/v1/${wire}`, { method: "POST", signal: client.signal,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(wire === "messages"
+      ? { model: `${NAME}/test`, max_tokens: 16, messages: [{ role: "user", content: "fixture question" }] }
+      : { model: `${NAME}/test`, input: "fixture question", stream: false, store: false }),
+  });
+  let pending: ReturnType<typeof settled> | undefined;
+  const cleanup = async () => { client.abort(); lease.release(); for (const slot of held) slot.release(); await pending?.catch(() => undefined); };
+  const settled = (work: Promise<Response>) => work.then(async response => ({ response, text: await response.text() }));
+  try {
+    if (holdSlots) {
+      held.push(await waitForProviderRequestSlot(NAME, provider));
+      // A key pool paces per key: hold the second key too so the request has nowhere to go.
+      if (provider.apiKeyPool) held.push(await waitForProviderRequestSlot(NAME, { ...provider, apiKey: KEYS[1] }));
+    }
+    pending = settled(wire === "messages"
+      ? handleClaudeMessages(req, config, logCtx, { requestId: "fixture-messages", start: Date.now(), turnAdmissionLease: lease })
+      : handleResponses(req, config, logCtx, { turnAdmissionLease: lease }));
+    void pending.catch(() => {});
+    if (holdSlots) await queued(config);
+  } catch (error) { await cleanup(); throw error; }
+  return { client, logCtx, lease, held, pending, cleanup };
+}
+/** A turn that may have run: the replay refusal, which no client resends and no 5xx rule reaches. */
+function expectNotResendable(response: Response, text: string) {
+  expect(response.status).toBe(429);
+  expect(response.headers.get("x-should-retry")).toBe("false");
+  expect(response.headers.has("retry-after")).toBe(false);
+  expect(shutdownBody(text).code).toBe("upstream_reset_replay_refused");
+}
+const shutdownBody = (text: string) => JSON.parse(text).error as { code: string; message: string };
+test("a lease cut while a send waits for its pacing slot settles it as a shutdown while the slots stay held", async () => {
+  const config = fixture();
+  intercept(completed);
+  const { client, logCtx, lease, held, pending, cleanup } = await leasedRequest(config, true);
+  try {
+    lease.cancel(new ServerShutdownError());
+    expect(client.signal.aborted).toBe(false);
+    const result = await Promise.race([pending, Bun.sleep(1_000).then(() => { throw new Error("cut was not noticed while the slots were held"); })]);
+    expect(providerRequestPacingStatus(NAME, config.providers[NAME]!).queued).toBe(0);
+    expect(result.response.status).toBe(503);
+    expect(shutdownBody(result.text).code).toBe("server_shutdown");
+    expect(result.response.headers.get("retry-after")).toBe("5");
+    expect(result.response.headers.has("x-opencodex-restarting")).toBe(false);
+    expect(isNonReplayableResponse(result.response)).toBe(true);
+    expect(logCtx.cancellationReason).toBeInstanceOf(ServerShutdownError);
+    for (const slot of held) slot.release();
+    expect(seen).toEqual([]);
+    expect(getActiveTurnCount()).toBe(0);
+    unchanged(config);
+  } finally { await cleanup(); }
+}, 10_000);
+test("a cut landing in the same turn a slot is granted sends nothing", async () => {
+  const config = fixture();
+  intercept(completed);
+  const { lease, held, pending, cleanup } = await leasedRequest(config, true);
+  try {
+    // The release grants the queued wait in a microtask; the cut lands after the grant resolved the
+    // wait and before the request resumes from it.
+    for (const slot of held) slot.release();
+    await Promise.resolve();
+    const granted = providerRequestPacingStatus(NAME, config.providers[NAME]!);
+    expect(granted.queued).toBe(0);
+    expect(granted.inFlight).toBe(1);
+    expect(seen).toEqual([]);
+    lease.cancel(new ServerShutdownError());
+    expect((await pending).response.status).toBe(503);
+    expect(seen).toEqual([]);
+    expect(getActiveTurnCount()).toBe(0);
+  } finally { await cleanup(); }
+}, 10_000);
+// OAuth and local routes count the attempt's send before it waits for pacing; the retry advice
+// must follow the physical dispatch receipt instead.
+test("a cut while a non-key send waits for its pacing slot is still an unsent, retryable shutdown", async () => {
+  const config = fixture();
+  const provider = config.providers[NAME]!;
+  provider.authMode = "local";
+  delete provider.apiKey; delete provider.apiKeyPool; delete provider.apiKeySelectionRevision;
+  provider.requestPacing = { enabled: true, maxConcurrentRequests: 1 };
+  saveConfig(config);
+  intercept(completed);
+  const { lease, held, pending, cleanup } = await leasedRequest(config, true);
+  try {
+    lease.cancel(new ServerShutdownError());
+    const result = await Promise.race([pending, Bun.sleep(1_000).then(() => { throw new Error("cut was not noticed while the slot was held"); })]);
+    expect(result.response.status).toBe(503);
+    expect(result.response.headers.get("retry-after")).toBe("5");
+    expect(shutdownBody(result.text).code).toBe("server_shutdown");
+    expect(seen).toEqual([]);
+    for (const slot of held) slot.release();
+  } finally { await cleanup(); }
+}, 10_000);
+test("a lease cut while a native JSON body is read answers the post-send refusal", async () => {
+  const config = fixture();
+  delete config.providers[NAME]!.requestPacing;
+  const encoder = new TextEncoder();
+  globalThis.fetch = (async (_input, init) => {
+    seen.push("json");
+    const signal = init?.signal as AbortSignal;
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"id":"resp_fixture","object":"resp'));
+        signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+      },
+    }), { headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  const { lease, pending, cleanup } = await leasedRequest(config, false);
+  try {
+    while (seen.length === 0) await Bun.sleep(5);
+    await Bun.sleep(50);
+    lease.cancel(new ServerShutdownError());
+    const result = await Promise.race([pending, Bun.sleep(2_000).then(() => { throw new Error("body read outlived the cut"); })]);
+    expectNotResendable(result.response, result.text);
+  } finally { await cleanup(); }
+}, 10_000);
+test("a client abort while a send waits for its pacing slot keeps its 499", async () => {
+  const config = fixture();
+  intercept(completed);
+  const { client, pending, cleanup } = await leasedRequest(config, true);
+  try {
+    client.abort();
+    expect((await pending).response.status).toBe(499);
+    expect(seen).toEqual([]);
+    expect(getActiveTurnCount()).toBe(0);
+  } finally { await cleanup(); }
+}, 10_000);
+test("graceful draining alone leaves a send waiting for its pacing slot to send when the slot opens", async () => {
+  const config = fixture();
+  intercept(completed);
+  const { held, pending, cleanup } = await leasedRequest(config, true);
+  try {
+    beginShutdownDrain();
+    for (const slot of held) slot.release();
+    const result = await pending;
+    expect(result.response.status).toBe(200);
+    expect(seen).toHaveLength(1);
+  } finally { await cleanup(); }
+}, 10_000);
+test("a lease cut during 429 backoff answers a shutdown promptly", async () => {
+  const config = fixture();
+  config.providers[NAME]!.retryOn429 = { attempts: 1, intervalMs: 30_000, respectRetryAfter: false };
+  intercept(() => Response.json({ error: { message: "fixture capacity" } }, { status: 429 }));
+  const { lease, logCtx, pending, cleanup } = await leasedRequest(config, false);
+  try {
+    while (seen.length === 0) await Bun.sleep(5);
+    await Bun.sleep(20);
+    lease.cancel(new ServerShutdownError());
+    const result = await Promise.race([pending, Bun.sleep(2_000).then(() => { throw new Error("backoff outlived the cut"); })]);
+    expectNotResendable(result.response, result.text);
+    expect(isNonReplayableResponse(result.response)).toBe(true);
+    expect(logCtx.cancellationReason).toBeInstanceOf(ServerShutdownError);
+    expect(seen).toHaveLength(1);
+  } finally { await cleanup(); }
+}, 10_000);
+test("a lease cut while the upstream SSE is folded into JSON answers a shutdown, not a 502", async () => {
+  const config = fixture();
+  config.providers[NAME]!.responsesStreamOnly = true;
+  delete config.providers[NAME]!.requestPacing;
+  const encoder = new TextEncoder();
+  globalThis.fetch = (async (_input, init) => {
+    seen.push("sse");
+    const signal = init?.signal as AbortSignal;
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('event: response.created\ndata: {"type":"response.created","response":{"id":"resp_fixture","status":"in_progress","output":[]}}\n\n'));
+        signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  }) as typeof fetch;
+  const { lease, pending, cleanup } = await leasedRequest(config, false);
+  try {
+    while (seen.length === 0) await Bun.sleep(5);
+    await Bun.sleep(50);
+    lease.cancel(new ServerShutdownError());
+    const result = await Promise.race([pending, Bun.sleep(2_000).then(() => { throw new Error("fold outlived the cut"); })]);
+    expectNotResendable(result.response, result.text);
+  } finally { await cleanup(); }
+}, 10_000);
+// The translated adapter dispatch owns its own failure boundary and 429 backoff.
+const chatFixture = () => {
+  const config = fixture();
+  config.providers[NAME]!.adapter = "openai-chat";
+  saveConfig(config);
+  return config;
+};
+test("a cut while a translated send waits for its pacing slot answers a retryable shutdown, not a 502", async () => {
+  const config = chatFixture();
+  globalThis.fetch = (async () => { seen.push("chat"); return completed(); }) as unknown as typeof fetch;
+  const { lease, held, pending, cleanup } = await leasedRequest(config, true);
+  try {
+    lease.cancel(new ServerShutdownError());
+    const result = await Promise.race([pending, Bun.sleep(1_000).then(() => { throw new Error("cut was not noticed while the slots were held"); })]);
+    expect(result.response.status).toBe(503);
+    expect(shutdownBody(result.text).code).toBe("server_shutdown");
+    expect(seen).toEqual([]);
+    for (const slot of held) slot.release();
+  } finally { await cleanup(); }
+}, 10_000);
+test("a lease cut during a translated 429 backoff is not resendable and returns promptly", async () => {
+  const config = chatFixture();
+  config.providers[NAME]!.retryOn429 = { attempts: 1, intervalMs: 30_000, respectRetryAfter: false };
+  globalThis.fetch = (async () => { seen.push("chat"); return Response.json({ error: { message: "fixture capacity" } }, { status: 429 }); }) as unknown as typeof fetch;
+  const { lease, pending, cleanup } = await leasedRequest(config, false);
+  try {
+    while (seen.length === 0) await Bun.sleep(5);
+    await Bun.sleep(20);
+    lease.cancel(new ServerShutdownError());
+    const result = await Promise.race([pending, Bun.sleep(2_000).then(() => { throw new Error("backoff outlived the cut"); })]);
+    expectNotResendable(result.response, result.text);
+    expect(seen).toHaveLength(1);
+  } finally { await cleanup(); }
+}, 10_000);
+test("a cut before any send advises a retry and a cut after one is not resendable", async () => {
+  const lease = tryAdmitTurn()!;
+  try {
+    expect(turnCutResponse(new ServerShutdownError(), lease.dispatchReceipt).headers.get("retry-after")).toBe("5");
+    lease.dispatchReceipt.commit();
+    const sent = turnCutResponse(new ServerShutdownError(), lease.dispatchReceipt);
+    expectNotResendable(sent, await sent.text());
+    expect(turnCutResponse(new Error("client gone"), lease.dispatchReceipt).status).toBe(499);
+  } finally { lease.release(); }
+});
+test("translated Messages keeps a cut before any send retryable and a cut after one not resendable", async () => {
+  const config = fixture();
+  config.providers[NAME]!.retryOn429 = { attempts: 1, intervalMs: 30_000, respectRetryAfter: false };
+  intercept(() => Response.json({ error: { message: "fixture capacity" } }, { status: 429 }));
+  const unsent = await leasedRequest(config, true, "messages");
+  try {
+    unsent.lease.cancel(new ServerShutdownError());
+    const result = await unsent.pending;
+    expect(result.response.status).toBe(529);
+    expect(result.response.headers.get("x-should-retry")).toBeNull();
+    expect(seen).toEqual([]);
+  } finally { await unsent.cleanup(); }
+  for (const slot of unsent.held) slot.release();
+  resetProviderRequestPacingForTest();
+  const sent = await leasedRequest(config, false, "messages");
+  try {
+    while (seen.length === 0) await Bun.sleep(5);
+    await Bun.sleep(20);
+    sent.lease.cancel(new ServerShutdownError());
+    const result = await sent.pending;
+    expect(result.response.status).toBe(429);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(result.response.headers.has("retry-after")).toBe(false);
+    expect(result.text).toContain("upstream_reset_replay_refused");
+    // The restart, not a closed provider connection, is why the turn stopped.
+    expect(result.text).toContain("OpenCodex was restarting");
+    expect(result.text).not.toContain("connection closed");
+  } finally { await sent.cleanup(); }
+}, 10_000);
+
+test("a non-streaming Messages turn cut while its internal SSE is held answers by the receipt, not a 502", async () => {
+  const config = fixture();
+  delete config.providers[NAME]!.requestPacing;
+  const encoder = new TextEncoder();
+  globalThis.fetch = (async (_input, init) => {
+    seen.push("sse");
+    const signal = init?.signal as AbortSignal;
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('event: response.created\ndata: {"type":"response.created","response":{"id":"resp_fixture","status":"in_progress","output":[]}}\n\n'));
+        signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  }) as typeof fetch;
+  const sent = await leasedRequest(config, false, "messages");
+  try {
+    while (seen.length === 0) await Bun.sleep(5);
+    await Bun.sleep(50);
+    sent.lease.cancel(new ServerShutdownError());
+    const result = await Promise.race([sent.pending, Bun.sleep(2_000).then(() => { throw new Error("the internal stream outlived the cut"); })]);
+    expect(result.response.status).toBe(429);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(result.response.headers.has("retry-after")).toBe(false);
+    expect(result.text).toContain("OpenCodex was restarting");
+  } finally { await sent.cleanup(); }
+  // Cut before anything is sent: the retryable shutdown answer.
+  seen.length = 0;
+  const unsent = await leasedRequest(fixture(), true, "messages");
+  try {
+    unsent.lease.cancel(new ServerShutdownError());
+    const result = await unsent.pending;
+    expect(result.response.status).toBe(529);
+    expect(result.response.headers.get("x-should-retry")).toBeNull();
+    expect(seen).toEqual([]);
+  } finally { await unsent.cleanup(); }
+}, 10_000);
+
+// A combo is one turn: what its first target sent counts when a later target is cut.
+function comboConfig(sent: string[], queuedTarget: string[], firstTargetSends: boolean): OcxConfig {
+  const failure = () => Response.json({ error: { message: "fixture upstream failure", type: "server_error" } }, { status: 502 });
+  const chat = (record: string[], reply: () => Response) => ({
+    adapter: "openai-chat", baseUrl: "https://combo.test/v1", authMode: "key", apiKey: "fixture-combo-key", models: ["m"],
+    fetch: (async () => { record.push("request"); return reply(); }) as unknown as typeof fetch,
+  });
+  return {
+    port: 0, defaultProvider: "first",
+    providers: {
+      first: firstTargetSends ? chat(sent, failure) : { ...chat(sent, failure), requestPacing: { enabled: true, maxConcurrentRequests: 1 } },
+      second: { ...chat(queuedTarget, failure), requestPacing: { enabled: true, maxConcurrentRequests: 1 } },
+    },
+    combos: { "cut-chain": { alias: "chain/cut", strategy: "failover", targets: [{ provider: "first", model: "m" }, { provider: "second", model: "m" }] } },
+  } as unknown as OcxConfig;
+}
+async function comboCut(firstTargetSends: boolean, wire: "responses" | "chat" | "messages") {
+  const first: string[] = [], second: string[] = [];
+  const cfg = comboConfig(first, second, firstTargetSends);
+  // The combo hops past a saturated target, so the unsent case saturates both and the turn queues on the last.
+  const blocked = cfg.providers.second!;
+  const blockedName = "second";
+  const holds = [await waitForProviderRequestSlot("second", blocked, "m")];
+  if (!firstTargetSends) holds.push(await waitForProviderRequestSlot("first", cfg.providers.first!, "m"));
+  const client = new AbortController();
+  const logCtx: RequestLogContext = { model: "", provider: "" };
+  const lease = tryAdmitTurn(undefined, client.signal, logCtx)!;
+  const path = wire === "responses" ? "responses" : wire === "chat" ? "chat/completions" : "messages";
+  const body = wire === "responses" ? { model: "chain/cut", input: "fixture question", stream: false, store: false }
+    : wire === "chat" ? { model: "chain/cut", messages: [{ role: "user", content: "fixture question" }] }
+      : { model: "chain/cut", max_tokens: 16, messages: [{ role: "user", content: "fixture question" }] };
+  const req = new Request(`http://localhost/v1/${path}`, { method: "POST", signal: client.signal, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const work = wire === "chat" ? handleChatCompletions(req, cfg, logCtx, { requestId: "fixture-chat", start: Date.now(), turnAdmissionLease: lease })
+    : wire === "messages" ? handleClaudeMessages(req, cfg, logCtx, { requestId: "fixture-messages", start: Date.now(), turnAdmissionLease: lease })
+      : handleResponses(req, cfg, logCtx, { turnAdmissionLease: lease });
+  const pending = work.then(async response => ({ response, text: await response.text() }));
+  void pending.catch(() => {});
+  const cleanup = async () => { client.abort(); lease.release(); for (const hold of holds) hold.release(); await pending.catch(() => undefined); };
+  try {
+    const deadline = Date.now() + 3_000;
+    while (providerRequestPacingStatus(blockedName, blocked).queued + (firstTargetSends ? 0 : providerRequestPacingStatus("first", cfg.providers.first!).queued) !== 1) {
+      if (Date.now() >= deadline) throw new Error("the combo never queued on a held target");
+      await Bun.sleep(5);
+    }
+    lease.cancel(new ServerShutdownError());
+    const result = await Promise.race([pending, Bun.sleep(1_500).then(() => { throw new Error("cut was not delivered while the slot was held"); })]);
+    for (const hold of holds) hold.release();
+    await Bun.sleep(30);
+    return { result, first, second, logCtx };
+  } finally { await cleanup(); }
+}
+test("a combo cut while its second target is queued, after the first target sent, is not resendable", async () => {
+  const { result, first, second } = await comboCut(true, "responses");
+  expectNotResendable(result.response, result.text);
+  expect(result.text).toContain("OpenCodex was restarting");
+  expect(first).toHaveLength(1);
+  expect(second).toHaveLength(0);
+});
+test("a combo cut before any target sent keeps the retryable shutdown, not an overload", async () => {
+  const { result, first, second } = await comboCut(false, "responses");
+  expect(result.response.status).toBe(503);
+  expect(result.response.headers.get("retry-after")).toBe("5");
+  expect(shutdownBody(result.text).code).toBe("server_shutdown");
+  expect(first).toHaveLength(0);
+  expect(second).toHaveLength(0);
+});
+for (const wire of ["chat", "messages"] as const) {
+  test(`a combo cut after its first target sent is not resendable on translated ${wire}`, async () => {
+    const { result, first, second } = await comboCut(true, wire);
+    expect(result.response.status).toBe(429);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(result.response.headers.has("retry-after")).toBe(false);
+    expect(result.text).toContain("upstream_reset_replay_refused");
+    expect(result.text).toContain("OpenCodex was restarting");
+    expect(first).toHaveLength(1);
+    expect(second).toHaveLength(0);
+  });
+  test(`a combo cut before any target sent stays retryable on translated ${wire}`, async () => {
+    const { result, first, second } = await comboCut(false, wire);
+    expect(result.response.status).toBe(wire === "messages" ? 529 : 503);
+    expect(result.response.headers.get("retry-after")).toBe("5");
+    expect(result.response.headers.has("x-should-retry")).toBe(false);
+    if (wire === "chat") expect(result.text).toContain("server_shutdown");
+    expect(result.text).not.toContain("server_is_overloaded");
+    expect(first).toHaveLength(0);
+    expect(second).toHaveLength(0);
+  });
+}

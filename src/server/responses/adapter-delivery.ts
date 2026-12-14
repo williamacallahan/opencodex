@@ -1,3 +1,5 @@
+import { outboundPrefixResponses, type PrefixObservation } from "../../usage/outbound-prefix";
+import { isProviderDone } from "../../adapters/base";
 import { proxyErrorPresentation, isProxyError, rememberProxyErrorMessage } from "../../lib/client-error-body";
 import { bindTerminalMask } from "../../bridge/internal";
 import { responseCredentialMask } from "../../lib/outbound-credential-registry";
@@ -28,6 +30,8 @@ import { clientEncoderForDelivery, deliverClientEncodedResponse } from "../infer
 import { noteKiroServedSuccess } from "../../providers/kiro-usage";
 import { persistKiroAccountState } from "../../providers/kiro-account-state-disk";
 import { readDisplaySafeErrorText, normalizeUpstreamErrorText } from "./core-errors";
+import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
+import { restartCutAnswer } from "../restart-cut-answer";
 import { sanitizeNonReplayableUpstreamError } from "./non-replayable-error";
 import { isNonReplayableResponse, isNonReplayableUpstreamCode } from "../../lib/upstream-retry";
 import { requiresStreamingResponses } from "../../providers/openai-tiers";
@@ -65,7 +69,9 @@ export async function deliverAdapterResponse(
   const { logCtx, options, config } = requestContext;
   // An adapter reports the model that actually answered when the provider substituted one (Anthropic's
   // server-side refusal fallback); the bridge echoes the requested selector, so record it here.
-  const observeAdapterEvent = (event: AdapterEvent) => {
+  const initialProof = outboundPrefixResponses.get(adapterExchange.upstreamResponse);
+  const observeAdapterEvent = (event: AdapterEvent, confirm: PrefixObservation | undefined) => {
+    if (confirm && isProviderDone(event)) confirm();
     options.onCompactionRecoveryAdapterEvent?.(event);
     if ((event.type === "done" || event.type === "incomplete") && event.servedModel) recordObservedServedModel(logCtx, event.servedModel);
   };
@@ -100,6 +106,7 @@ export async function deliverAdapterResponse(
     thinkingSignatureRecovery.wrap(events, async function* () {
       const result = await refetchThinkingSignature();
       let response = "failed" in result ? result.failed : result;
+      const retryProof = outboundPrefixResponses.get(response);
       const replacementMask = responseCredentialMask(response);
       // A replacement can be an HTTP/auth/budget refusal; never feed its JSON body to an SSE parser.
       if (!response.ok) {
@@ -126,7 +133,7 @@ export async function deliverAdapterResponse(
                 guarded => transportState.activeAdapter.parseResponse!(guarded, translatorBudget, logCtx.activeTierMetadata));
             })();
         for await (const event of retryEvents) {
-          observeAdapterEvent(event);
+          observeAdapterEvent(event, retryProof);
           yield bindTerminalMask(event, replacementMask);
         }
       } catch (error) {
@@ -161,7 +168,7 @@ export async function deliverAdapterResponse(
           bodyInactivityMs,
           response => transportState.activeAdapter.parseStream(response, translatorBudget, logCtx.activeTierMetadata, { completedToolBlocks: outputItemIds !== undefined }),
         )) {
-          observeAdapterEvent(event);
+          observeAdapterEvent(event, initialProof);
           yield event;
         }
       } catch (error) {
@@ -327,7 +334,7 @@ export async function deliverAdapterResponse(
           response => transportState.activeAdapter.parseResponse!(response, translatorBudget, logCtx.activeTierMetadata),
         ));
       }
-      for (const event of initialEvents) observeAdapterEvent(event);
+      for (const event of initialEvents) observeAdapterEvent(event, initialProof);
       const recoveredEvents: AdapterEvent[] = [];
       for await (const event of recoverThinkingSignature((async function* () { yield* initialEvents; })())) {
         recoveredEvents.push(event);
@@ -377,9 +384,18 @@ export async function deliverAdapterResponse(
       if (error instanceof ResponseBodyInactivityError) {
         return formatErrorResponse(504, "upstream_error", error.message);
       }
+      // A restart that cut the buffered fold is answered by the receipt, not rethrown to the caller.
+      const restartCut = restartCutAnswer({ cutSignal: upstream.signal, receipt: requireDispatchReceipt(options), envelope: "openai" });
+      if (restartCut) return restartCut;
       throw error;
     } finally {
       cleanupUpstreamAbort();
+    }
+    // An adapter's parser may report the cut as an error event rather than throw it. A fold the restart
+    // cut before any terminal is answered by the receipt; a done or incomplete event keeps its own answer.
+    if (!events.some(event => event.type === "done" || event.type === "incomplete")) {
+      const restartCut = restartCutAnswer({ cutSignal: upstream.signal, receipt: requireDispatchReceipt(options), envelope: "openai" });
+      if (restartCut) return restartCut;
     }
     const { toolNsMap, declaredToolNames, toolParameterSchemas, freeformToolNames, bareCustomToolNames, toolSearchToolNames } = deliveryToolBridgeMaps;
     let providerState: OcxProviderContinuationState | undefined;

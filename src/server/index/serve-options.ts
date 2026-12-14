@@ -91,7 +91,7 @@ import {
   type RequestLogEntry,
 } from "../request-log";
 import { sessionLaneIdFromRequest } from "../request-log-conversation";
-import { responseWithDeferredRequestLog } from "../relay";
+import { responseWithDeferredRequestLog, responseWithRestartCutTail } from "../relay";
 import { createRequestMetricsOwner } from "../request-metrics";
 import { createRuntimeMetricsCollector } from "../runtime-metrics-collector";
 import {
@@ -155,7 +155,7 @@ import {
   EXTERNAL_CALL_PREFIX,
   type LiveCallBindings,
 } from "../live-call-bindings";
-import { clearableDeadline } from "../../lib/abort";
+import { clearableDeadline, ServerShutdownError } from "../../lib/abort";
 import { handleSearch } from "../search";
 import { handleContextHistory } from "../context-history";
 import {
@@ -287,7 +287,6 @@ export interface ServeOptionsContext {
   readinessGate: ReadinessGate;
 
   deps: StartServerDeps;
-  port: number | undefined;
 }
 
 export function createServeOptions(ctx: ServeOptionsContext) {
@@ -314,9 +313,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
     packageTreeIntegrity,
     readinessGate,
     deps,
-    port,
   } = ctx;
-  void port;
   const requestMetrics = metricsExportEnabled(config)
     ? createRequestMetricsOwner(Date.now() / 1000, createRuntimeMetricsCollector(() => config)) : undefined;
   const requestMetricsLogContext = requestMetrics ? { requestMetricsRecorder: requestMetrics } : {};
@@ -1509,7 +1506,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
                 });
               },
               onNativePassthroughCancel: () => {
-                finalizeNativePassthroughLog(499, { closeReason: "client_cancel" });
+                if (!req.signal.aborted && logCtx.cancellationReason instanceof ServerShutdownError) finalizeNativePassthroughLog(503, {}); else finalizeNativePassthroughLog(499, { closeReason: "client_cancel" });
               },
             });
           } catch (error) {
@@ -1517,6 +1514,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             if (archiveError) return withRequestLogId(
               withCors(responseWithDeferredRequestLog(archiveError, requestId, start, logCtx), req, policy), requestId,
             );
+            if (error instanceof ServerShutdownError && !req.signal.aborted) throw error; // the admitted-turn wrapper answers it and writes its one row
             // A bounded upstream body can fail before handleResponses returns a client response.
             // Finalize before rethrow so accounting observes the physical send while the caller
             // retains the existing reset/rejection instead of receiving a synthesized response.
@@ -1526,8 +1524,10 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             );
             throw error;
           }
+          // The buffered fold can finish origin accounting before handleResponses returns. Its JSON
+          // EOF is not a second request; only attach the fallback logger if no terminal finalized it.
           return withRequestLogId(
-            withCors(responseWithDeferredRequestLog(response, requestId, start, logCtx), req, policy),
+            withCors(responseWithRestartCutTail(logged ? response : responseWithDeferredRequestLog(response, requestId, start, logCtx), turnAdmissionLease, req.signal), req, policy),
             requestId,
           );
         }, { requestId, start, logCtx });
@@ -1561,7 +1561,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           await handleClaudeCountTokens(messagesReq, messagesConfig, policy, { claudeIntercept: ingress === "claude-intercept", hybridMessages: hybridMessagesPath, strictMessages: strictMessagesPath, admission, turnAdmissionLease, ...requestMetricsLogContext }),
           req,
           policy,
-        ); }, { requestId, start, logCtx });
+        ); }, { requestId, start, logCtx }, { envelope: "anthropic" });
       }
 
       if (messagesPath === "/v1/messages" && req.method === "POST") {
@@ -1607,7 +1607,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           }),
           req,
           policy,
-        )), { requestId, start, logCtx, onLogged: () => { ownsRequestLog = true; } }, { deferSessionLane: hybridMessagesPath });
+        )), { requestId, start, logCtx, onLogged: () => { ownsRequestLog = true; } }, { deferSessionLane: hybridMessagesPath, envelope: "anthropic" });
         return ownsRequestLog && !strictMessagesRequest ? withMessagesRequestLogId(response, requestId) : response;
       }
 

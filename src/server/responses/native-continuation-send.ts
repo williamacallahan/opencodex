@@ -1,4 +1,3 @@
-import { bindOutboundPrefix, captureOutboundPrefix } from "../../usage/outbound-prefix";
 import { formatErrorResponse } from "../../bridge";
 import { markProxyError } from "../../lib/client-error-body";
 import type { PhysicalSendReporter } from "../../lib/request-execution-budget";
@@ -17,7 +16,6 @@ export function createNativeContinuationDispatch(
 ): (frame: { body: Record<string, unknown>; text: string }) => void {
   return frame => {
     claimNativeContinuationSend(budget.continuationSendReporter(frame), logCtx, budget.workflowRootId);
-    if (logCtx.activeAttempt) bindOutboundPrefix(logCtx.activeAttempt, captureOutboundPrefix(logCtx.outboundPrefixTranscript, frame.text, "input", logCtx.outboundPrefixSignal));
     recordAdapterReasoning(logCtx, { reasoningLog: responsesReasoningLog(frame.body) });
   };
 }

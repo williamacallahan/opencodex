@@ -312,6 +312,10 @@
   "discovered-native-models.test.ts": "codex-integration", "responses-hosted-image-delivery.test.ts": "responses",
   "responses-hosted-image-display.test.ts": "responses", "responses-hosted-image-limits.test.ts": "responses",
   "cursor-local-installer.test.ts": "providers/cursor", "codex-quota-query-backoff.test.ts": "codex-integration",
+  "quota-fixture-settlement.test.ts": "codex-integration",
+  "codex-usage-fetch-guard.test.ts": "codex-integration",
+  "pool-retry-harness-guard.test.ts": "codex-integration",
+  "sandbox-quota-barrier.test.ts": "codex-integration",
   "link-relay-bound-transport.test.ts": "clients", "link-peer-compatibility.test.ts": "clients", "pnpm-command-isolation.test.ts": "update",
   "dsh-login.test.ts": "oauth",
   "dsh-account.test.ts": "providers",
@@ -1000,7 +1004,7 @@
   "initial-selection-write-fence.test.ts": "providers", "injection-model-api.test.ts": "codex-integration",
   "inbound-body-admission.test.ts": "server",
   "inbound-body-budget.test.ts": "server",
-  "admitted-http-turn.test.ts": "server", "server-native-final-log.test.ts": "server", "server-ollama-route-policy.test.ts": "server",
+  "admitted-http-turn.test.ts": "server", "admitted-http-turn-restart-cut.test.ts": "server", "escaped-restart-routes.test.ts": "server", "live-restart-cut.test.ts": "server", "stream-restart-cut-tail.test.ts": "server", "server-native-final-log.test.ts": "server", "server-ollama-route-policy.test.ts": "server",
   "server-ollama-inbound.test.ts": "server", "server-ollama-inbound-lifecycle.test.ts": "server", "server-ollama-inbound-errors.test.ts": "server",
   "protocol-trace-suppression.test.ts": "server", "responses-ollama-codec.test.ts": "responses",
   "config-concurrent-inbound-body.test.ts": "config",
@@ -1774,5 +1778,6 @@
   "event-loop-stall.test.ts": "server",
   "security-hardening.test.ts": "server",
   "luna-subagent-and-abort-replay.test.ts": "responses",
-  "server-upload-timeout.test.ts": "server"
+  "server-upload-timeout.test.ts": "server",
+  "server-passthrough-dns-retry.test.ts": "server"
 }

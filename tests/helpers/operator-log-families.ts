@@ -63,11 +63,12 @@ export type OperatorLineVerdict =
 /** The prefix of the CI timing record a test prints on purpose; it must reach the job log. */
 const DELIBERATE_RECORD = /^\[test-phase\] /;
 /**
- * The always-on stall monitor warns whenever the serving thread is held for 1 s or more. Whether a case does
- * that depends on runner load, so neither the suite default gate nor per-file console capture fails on it;
- * tests of the monitor itself assert the line directly.
+ * The always-on stall monitor warns whenever the serving thread is held for 1 s or more, and records each tick
+ * more than 50 ms late at info level. Whether a case does either depends on runner load, so neither the suite
+ * default gate nor per-file console capture fails on them; tests of the monitor itself assert the lines directly.
  */
-export const EVENT_LOOP_STALL = /^\[opencodex\] level=warn event=event_loop\.stall stall_ms=\d+ /;
+export const EVENT_LOOP_STALL =
+  /^\[opencodex\] level=(?:warn event=event_loop\.stall stall_ms=\d+ |info event=event_loop\.late_tick pid=\d+ )/;
 
 /** Decide whether a console line stays out of the run output (`quiet`) or prints, and whether it fails the case. */
 export function judgeOperatorLine(firstLine: string, running: RunningCase, callerPath?: string): OperatorLineVerdict {

@@ -14,8 +14,9 @@ import { configuredCredentials, type ConfiguredCredentials } from "./configured-
 import { codexWsWrapperStatus } from "./responses/codex-ws-wire";
 import { REQUEST_FAILURE_CAUSES, type RequestFailureCause } from "../usage/telemetry-contract";
 import type { CodexLocalRefusalNote } from "../codex/local-refusal";
-import { comboAttemptWarningSuffix, comboWsWarningSuffix } from "./responses/combo-stream-evidence";
+import { comboAttemptWarningSuffix, comboWsWarningSuffix, recordWithOnly } from "./responses/combo-stream-evidence";
 import type { PersistedUsageAttempt } from "../usage/log";
+import { isOutputLimitOrFilter } from "../responses/truncated-stop-reason";
 import { recordUpstreamFailure } from "../lib/runtime-telemetry-store";
 
 /** First bounded upstream diagnostics shared by request contexts and final rows. */
@@ -28,6 +29,7 @@ export interface UpstreamErrorDiagnostics {
 }
 
 interface TerminalStatusContext extends UpstreamErrorDiagnostics {
+  terminalIncompleteReason?: string;
   terminalHttpStatus?: number;
   bareContextOverflow?: true;
   terminalErrorCode?: typeof CYBER_POLICY_ERROR_CODE;
@@ -62,10 +64,8 @@ export interface UpstreamErrorPayload {
   status_code?: unknown;
   error?: { type?: unknown; code?: unknown; message?: unknown };
   last_error?: { type?: unknown; code?: unknown; message?: unknown };
-  response?: {
-    error?: { type?: unknown; code?: unknown; message?: unknown };
-    incomplete_details?: { code?: unknown; message?: unknown; reason?: unknown };
-  };
+  incomplete_details?: { type?: unknown; code?: unknown; message?: unknown; reason?: unknown };
+  response?: Pick<UpstreamErrorPayload, "status" | "error" | "last_error" | "incomplete_details">;
 }
 
 // Bare error evidence is provisional: only a genuine terminal owns account-health status.
@@ -300,12 +300,14 @@ const FAILURE_CAUSES: ReadonlySet<string> = new Set(REQUEST_FAILURE_CAUSES);
 export function warnUpstreamFailures(input: {
   requestId: string;
   finalStatus: number;
-  terminalStatus?: string;
+  terminal?: "failure" | "cutoff" | undefined;
   caller?: string | undefined;
   route?: string | undefined;
   provider: string;
   model: string;
   attempts: readonly FailedAttemptView[] | undefined;
+  /** A logical failure still warrants a warning even when its physical attempt explicitly succeeded. */
+  preservedSuccessfulAttempt?: FailedAttemptView | undefined;
   /** The account-selection refusal that ended each attempt, by the same index, when the hub built the refusal itself. */
   localRefusals?: readonly (CodexLocalRefusalNote | undefined)[] | undefined;
   /** The provider class an attempt's own error body named, by attempt index; read only for a failed attempt. */
@@ -318,7 +320,6 @@ export function warnUpstreamFailures(input: {
   /** The row's final error code: a held quota refusal captures no upstream diagnostics, so only this names it. */
   errorCode?: string | undefined;
 }): void {
-  const terminalFailed = input.terminalStatus === "failed" || input.terminalStatus === "incomplete";
   const snapshot: DiagnosticSources = { registry: outboundCredentials(), configured: configuredCredentials() };
   const caller = attributionLabel(input.caller, snapshot);
   const route = attributionLabel(input.route, snapshot);
@@ -332,8 +333,14 @@ export function warnUpstreamFailures(input: {
     : [{ ordinal: 0, provider: input.provider, model: input.model, status: input.finalStatus, failureCause: input.failureCause }];
   const lastIndex = attempts.length - 1;
   attempts.forEach((attempt, index) => {
-    const failed = attempt.status >= 400 || (index === lastIndex && terminalFailed);
-    if (!failed || attempt.status === 499) return;
+    if (attempt.status === 499) return;
+    const failed = attempt.status >= 400 || (index === lastIndex && input.terminal === "failure");
+    // Keep the committed-opener diagnostic when the exchange itself proved an empty incomplete.
+    // A normal cutoff with output has no such evidence; neither cutoff is a transport failure.
+    const stage = attempt.codexWsStage;
+    const wsCommit = index === lastIndex && (failed || (input.terminal === "cutoff" && stage?.terminalEvent === "response.incomplete"))
+      ? comboWsWarningSuffix(stage) : "";
+    if (!failed && !wsCommit) return;
     // Captured diagnostics describe the terminal, which belongs to the last attempt.
     const {
       upstreamErrorCode: rawCode,
@@ -351,12 +358,26 @@ export function warnUpstreamFailures(input: {
       ?? (!hasAttempts && index === lastIndex ? terminalUpstreamRequestId : undefined);
     const refusal = input.localRefusals?.[index];
     const validCause = FAILURE_CAUSES.has(attempt.failureCause as string) ? attempt.failureCause : undefined;
-    recordUpstreamFailure(refusal?.provider ?? attempt.provider, attempt.status >= 100 ? attempt.status : undefined, validCause);
-    console.warn(`[opencodex] level=warn upstream failure request=${attributionLabel(input.requestId, snapshot)} caller=${caller} route=${route} attempt=${attempt.ordinal} provider=${attributionLabel(refusal?.provider ?? attempt.provider, snapshot)} model=${attributionLabel(attempt.model, snapshot)} status=${attempt.status >= 100 ? attempt.status : "unknown"} type=${type ?? "unknown"} code=${code ?? "unknown"} cause=${validCause ?? "unknown"}${refusal ? ` local=${refusal.code}` : ""} final=${input.finalStatus}${upstreamRequestId ? ` upstream_request_id=${upstreamRequestId}` : ""}${comboAttemptWarningSuffix(attempt)}${index === lastIndex ? oauthLoginField(input.diagnostics.oauthLoginProvider) + comboWsWarningSuffix(attempt.codexWsStage) : ""}`);
+    if (failed && attempt !== input.preservedSuccessfulAttempt) {
+      recordUpstreamFailure(refusal?.provider ?? attempt.provider, attempt.status >= 100 ? attempt.status : undefined, validCause);
+    }
+    console.warn(`[opencodex] level=warn upstream failure request=${attributionLabel(input.requestId, snapshot)} caller=${caller} route=${route} attempt=${attempt.ordinal} provider=${attributionLabel(refusal?.provider ?? attempt.provider, snapshot)} model=${attributionLabel(attempt.model, snapshot)} status=${attempt.status >= 100 ? attempt.status : "unknown"} type=${type ?? "unknown"} code=${code ?? "unknown"} cause=${validCause ?? "unknown"}${refusal ? ` local=${refusal.code}` : ""} final=${input.finalStatus}${upstreamRequestId ? ` upstream_request_id=${upstreamRequestId}` : ""}${comboAttemptWarningSuffix(attempt)}${index === lastIndex ? oauthLoginField(input.diagnostics.oauthLoginProvider) : ""}${wsCommit}`);
   });
 }
 
 export function captureUpstreamTerminalDiagnostics(logCtx: TerminalStatusContext, json: UpstreamErrorPayload): void {
+  const incomplete = json.type === "response.incomplete" ? json.response
+    : json.type === undefined && json.status === "incomplete" ? json : undefined;
+  const details = incomplete?.incomplete_details;
+  if (logCtx.terminalIncompleteReason === undefined && typeof details?.reason === "string" && details.reason.trim()) {
+    // A provider may describe the cutoff in response.error.message. Only that display-only shape
+    // is harmless: a typed/coded error, an unknown field, or a contradictory status is not.
+    const error = incomplete?.error;
+    const displayOnly = error == null || (recordWithOnly(error, ["message"]) && typeof error.message === "string");
+    if (!isOutputLimitOrFilter(details.reason) || ((json === incomplete || json.error == null) && json.last_error == null && displayOnly
+      && incomplete?.last_error == null && details.type == null && details.code == null
+      && (incomplete?.status === undefined || incomplete.status === "incomplete"))) logCtx.terminalIncompleteReason = details.reason.trim();
+  }
   captureTerminalHttpStatus(logCtx, json);
   noteStructuredQuotaTerminal(logCtx, json);
   captureUpstreamErrorClass(logCtx, json);

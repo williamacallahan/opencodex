@@ -152,6 +152,7 @@ export async function prepareResponsesSidecarAuth(
         options.abortSignal,
         recordSidecarOutcome,
         translatorBudget,
+        options.dispatchReceipt,
       );
     } finally {
       // Local validation can reject every image before the sidecar fetch records an outcome.

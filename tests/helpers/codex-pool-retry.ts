@@ -1,5 +1,8 @@
 import { expect } from "bun:test";
 import { existsSync, mkdirSync } from "node:fs";
+import { guardExternalFetch } from "./codex-usage-fetch-guard";
+import { markQuotaFixtureUndrained } from "./quota-fixture-drain";
+import { fixtureFetchAfterTeardown, settleQuotaProducers } from "./quota-settlement";
 import { removeTreeWithRetry } from "./remove-tree";
 import { saveConfig } from "../../src/config";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
@@ -22,6 +25,8 @@ export function createPoolRetryHarness(context: {
 }) {
   const { testDir: TEST_DIR, originalFetch: originalGlobalFetch,
     redirectCanonicalCodexTo, canonicalDirect } = context;
+  // The harness's own client goes through the guard too: loopback only, never an inherited proxy, no redirect off the fixture.
+  const guardedFetch = guardExternalFetch(originalGlobalFetch);
 
   function unsupportedModelBody(model = POOL_RETRY_MODEL): string {
     return JSON.stringify({
@@ -180,7 +185,7 @@ export function createPoolRetryHarness(context: {
       config,
       dispatches,
       restoreFetch: () => {
-        if (globalThis.fetch === redirectedFetch) globalThis.fetch = originalGlobalFetch;
+        if (globalThis.fetch === redirectedFetch) globalThis.fetch = fixtureFetchAfterTeardown(originalGlobalFetch);
       },
       server,
       upstream,
@@ -193,7 +198,7 @@ export function createPoolRetryHarness(context: {
         headers = {},
         extraBody = {},
         redirect,
-      } = {}) => originalGlobalFetch(new URL(path, server.url), {
+      } = {}) => guardedFetch(new URL(path, server.url), {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -207,10 +212,26 @@ export function createPoolRetryHarness(context: {
     };
   }
 
-  async function stopPoolRetryHarness(harness: PoolRetryHarness): Promise<void> {
-    harness.restoreFetch();
-    await harness.server.stop(true);
-    await harness.upstream.stop(true);
+  /**
+   * Stop both listeners and join the quota producers while the guard is still installed: a startup or lazy
+   * prime that reaches WHAM during the stop is answered locally, never by the real network. The raw fetch is
+   * restored only after a clean settlement; otherwise the guarded one stays, and the fixture is marked undrained.
+   */
+  async function stopPoolRetryHarness(harness: PoolRetryHarness, options: { settleDeadlineMs?: number } = {}): Promise<void> {
+    try {
+      try {
+        await harness.server.stop(true);
+      } finally {
+        await harness.upstream.stop(true);
+      }
+      const settlement = await settleQuotaProducers(options.settleDeadlineMs);
+      if (settlement.failure) throw settlement.failure;
+    } catch (error) {
+      markQuotaFixtureUndrained(error instanceof Error ? error.message : String(error));
+      throw error;
+    } finally {
+      harness.restoreFetch();
+    }
   }
 
   function rejectionResponse(body: BodyInit, headers: Record<string, string> = {}): Response {

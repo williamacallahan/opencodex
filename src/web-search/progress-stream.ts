@@ -1,4 +1,5 @@
-import type { ProviderAdapter } from "../adapters/base";
+import { outboundPrefixResponses } from "../usage/outbound-prefix";
+import { isProviderDone, type ProviderAdapter } from "../adapters/base";
 import type { AdapterEvent, OcxUsage } from "../types";
 import {
   isTranslatorBudgetExceededError,
@@ -171,6 +172,7 @@ export async function* parseStreamWithProgress(
     "consumerTimeoutMs",
   );
   const handoff = new ProgressHandoff();
+  const origin = outboundPrefixResponses.get(response);
   const reader = response.body?.getReader();
   if (!reader) throw new WebSearchStreamProtocolError("upstream response has no body");
 
@@ -292,6 +294,7 @@ export async function* parseStreamWithProgress(
             await new Promise<void>(resolve => setTimeout(resolve, 0));
             continue;
           }
+          origin?.progress?.();
           resetInactivity();
           handoff.offerProgress();
           controller.enqueue(result.value);
@@ -345,6 +348,9 @@ export async function* parseStreamWithProgress(
 
         if (result.done) {
           if (!heldTerminal) throw new WebSearchStreamProtocolError("adapter returned without a terminal event");
+          // The physical parser finished cleanly. The search/image loop can now fold the event;
+          // only the final answering attempt will settle, never a hidden round or superseded response.
+          if (origin && isProviderDone(heldTerminal)) origin();
           await deliverWithTimeout(heldTerminal, false);
           if (!settled) {
             settled = true;

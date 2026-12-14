@@ -3,7 +3,7 @@ import { copyForwardedClientHeaders } from "../lib/provider-client-headers";
 import { anthropicDeclaredServerTools, anthropicDeclaredTools } from "./anthropic-tool-catalog";
 import { anthropicReplayContent, createAnthropicReplayCapture } from "./anthropic-replay";
 import { withAnthropicProgressUpdates } from "./anthropic-progress";
-import type { IncomingMeta, ProviderAdapter } from "./base";
+import { providerDone, type IncomingMeta, type ProviderAdapter } from "./base";
 import { createAdapterTierMetadata, type AdapterTierMetadata } from "../providers/fastwire";
 import { ANTHROPIC_FAST_MODE_BETA, mergeAnthropicBetaHeader } from "../providers/anthropic-fast";
 import { createToolCallIdAllocator } from "./tool-call-id";
@@ -1424,13 +1424,14 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
       let currentToolCallJson = "";
       let pendingUsage: PendingAnthropicUsage;
       let pendingStopReason: string | undefined;
+      let malformedAfterStop = false;
       let emittedDone = false;
       let sawVisibleText = false;
       let servedModel: string | undefined;
       /** The open server-side web_search / web_fetch / advisor call, until its result block. */
       let serverSearch: { id: string; name: string; json: string; streaming: boolean } | undefined;
 
-      const emitDone = function* (): Generator<AdapterEvent> {
+      const emitDone = function* (confirmed = false): Generator<AdapterEvent> {
         if (emittedDone) return;
         emittedDone = true;
         // An `error` stop reason is a failed generation, not a stop. Forwarding it as `done`
@@ -1459,11 +1460,13 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
           ...(servedModel ? { servedModel } : {}),
         };
         replayCapture?.finish(done);
-        yield done;
+        yield providerDone(done, confirmed);
       };
 
       try {
-      for await (const record of decodeServerSentEvents(response.body, { includeComments: true, translatorBudget: budget })) {
+      for await (const record of decodeServerSentEvents(response.body, { includeComments: true, translatorBudget: budget,
+        onEventWithoutData: name => { if (name !== "ping" && pendingStopReason !== undefined) malformedAfterStop = true; },
+      })) {
         // Anthropic's streaming API sends `event: ping` / `{"type":"ping"}` records alongside
         // SSE comments ("Event streams may also include any number of ping events"). Both mean the
         // upstream is still alive, so a long silent thinking block must not look like a dead
@@ -1473,12 +1476,13 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
           continue;
         }
         const payload = record.data.trim();
-        if (!payload) continue;
+        if (!payload) { if (pendingStopReason !== undefined) malformedAfterStop = true; continue; }
 
         let parsed: unknown;
         try {
           parsed = JSON.parse(payload);
         } catch {
+          if (pendingStopReason !== undefined) malformedAfterStop = true;
           replayCapture?.invalidate();
           debugDroppedFrame("anthropic", payload);
           continue;
@@ -1487,14 +1491,17 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
         // it and the `data.type` read below crashed the stream. Drop a non-record frame the same
         // way an unparseable one is dropped, so the message_stop check still governs the outcome.
         if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          if (pendingStopReason !== undefined) malformedAfterStop = true;
           replayCapture?.invalidate();
           debugDroppedFrame("anthropic", payload);
           continue;
         }
         const data = parsed as Record<string, unknown>;
-        replayCapture?.accept({ ...data, type: record.event || data.type });
+        const type = record.event || data.type;
+        if (pendingStopReason !== undefined && !record.event?.trim() && (typeof data.type !== "string" || !data.type.trim())) malformedAfterStop = true;
+        replayCapture?.accept({ ...data, type });
 
-        switch (record.event || data.type) {
+        switch (type) {
               case "message_start": {
                 const message = data.message as { usage?: unknown; model?: unknown } | undefined;
                 pendingUsage = mergeAnthropicUsage(pendingUsage, message?.usage);
@@ -1653,7 +1660,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
                 break;
               }
               case "message_stop": {
-                yield* emitDone();
+                yield* emitDone(!malformedAfterStop);
                 return;
               }
               case "ping": {
@@ -1718,12 +1725,12 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
             return;
           }
           emittedDone = true;
-          yield {
+          yield providerDone({
             type: "done",
             usage: usageFromAnthropic(pendingUsage),
             ...(pendingStopReason ? { stopReason: pendingStopReason } : {}),
             ...(servedModel ? { servedModel } : {}),
-          };
+          }, !malformedAfterStop && (pendingStopReason === "end_turn" || pendingStopReason === "tool_use" || pendingStopReason === "stop_sequence"));
         } else if (provider.anthropicEofTolerance === true) {
           // AgentRouter-style compatibility profile (#658): the upstream can close the stream
           // after valid content without terminal frames. Complete only when visible text was
@@ -1856,12 +1863,12 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
         retainTranslatedEventBatch(events, budget);
         return events;
       }
-      events.push({
+      events.push(providerDone({
         type: "done",
         usage: usageFromAnthropic(usage),
         ...(stopReason ? { stopReason } : {}),
         ...(servedModel ? { servedModel } : {}),
-      });
+      }, typeof stopReason === "string" && stopReason.length > 0));
       retainTranslatedEventBatch(events, budget);
       return events;
       } finally {

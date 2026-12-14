@@ -1,7 +1,7 @@
 /**
  * The `/vibe` pass-through lane through the real public HTTP listener against a loopback upstream.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
@@ -14,6 +14,7 @@ import { routeModel } from "../../src/router";
 import { runProviderCompletionTest } from "../../src/server/management/provider-completion-test";
 import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
 import { resetVibePassthroughKeyStateForTests } from "../../src/server/vibe-passthrough-keys";
+import { abortAndReleaseAllTurns, resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
@@ -106,6 +107,7 @@ describe("vibe pass-through public HTTP lane", () => {
       await drainAndRemoveFixtureRoots({ roots: [], restoreEnvironment() {} });
       expect(unexpected).toBe(0);
     } finally {
+      resetLifecycleDrainStateForTests();
       globalThis.fetch = savedFetch;
       bindNativeHarnessConfig(null);
       resetVibePassthroughKeyStateForTests();
@@ -287,6 +289,46 @@ describe("vibe pass-through public HTTP lane", () => {
     expect(chatLog?.usage?.outputTokens).toBe(3);
     expect(chatLog?.usage?.totalTokens).toBe(15);
     expect(chatLog?.accountLogLabel).toMatch(/^k[a-f0-9]{32}$/);
+  });
+
+  test("a forced restart after the request reached Mistral is not a resendable 503", async () => {
+    await launch({ allowedProviders: [VIBE_PROVIDER_ID] });
+    reply = () => new Promise<Response>(() => {}) as unknown as Response;
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const pending = rawRequest("POST", "/vibe/v1/chat/completions", {
+        body: '{"model":"devstral-latest","messages":[{"role":"user","content":"hi"}],"stream":true}',
+      });
+      while (calls.length === 0) await Bun.sleep(5);
+      abortAndReleaseAllTurns();
+      const res = await pending;
+      expect(res.status).toBe(429);
+      expect(res.headers["x-should-retry"]).toBe("false");
+      expect(res.headers["retry-after"]).toBeUndefined();
+      expect(calls).toHaveLength(1);
+    } finally { warn.mockRestore(); }
+  });
+
+  test("a forced restart after Mistral's compressed error headers, while its body stalls, is the no-retry refusal", async () => {
+    await launch({ allowedProviders: [VIBE_PROVIDER_ID] });
+    // The error headers are out and the gzip body never completes: the cut rejects the body reader.
+    reply = () => new Response(new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array([0x1f, 0x8b])); } }), {
+      status: 400, headers: { "content-type": "application/json", "content-encoding": "gzip" },
+    });
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const pending = rawRequest("POST", "/vibe/v1/chat/completions", {
+        body: '{"model":"devstral-latest","messages":[{"role":"user","content":"hi"}],"stream":true}',
+      });
+      while (calls.length === 0) await Bun.sleep(5);
+      await Bun.sleep(100);
+      abortAndReleaseAllTurns();
+      const res = await pending;
+      expect(res.status).toBe(429);
+      expect(res.headers["x-should-retry"]).toBe("false");
+      expect(res.headers["retry-after"]).toBeUndefined();
+      expect(calls).toHaveLength(1);
+    } finally { warn.mockRestore(); }
   });
 
   test("rejects unknown paths, wrong methods, path traversal, bad auth, non-Vibe UAs, and disabled nativeHarnessOnly before touching upstream", async () => {

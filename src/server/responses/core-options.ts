@@ -10,6 +10,7 @@ import type { SingleUseDispatchPermit } from "../../lib/request-execution-budget
 import type { CodexAuthPolicyConfig, CodexAuthContext } from "../../codex/auth-context";
 import type { PoolCapacityIntent, PoolReserveWalk } from "../../codex/pool-reserve";
 import type { AdmissionLease } from "../../lib/admission";
+import type { TurnDispatchReceipt } from "../../lib/provider-admission-wait";
 import type { DataPlaneAdmission } from "../auth-cors";
 import type { AdmissionModelScope } from "../admission-model-scope";
 import { resolveCodexModelEntitlements } from "../../codex/model-entitlements";
@@ -169,6 +170,12 @@ export interface HandleResponsesOptions {
   codexAuthPolicy?: CodexAuthPolicyConfig;
   turnAdmissionLease?: AdmissionLease;
   /**
+   * The turn's single "may it have run?" answer, carried by reference to every transport. `handleResponses`
+   * fills it at the outer boundary (the lease's receipt, or a fresh one for an entry with no admission);
+   * nothing downstream allocates one or reads a missing receipt as unsent.
+   */
+  dispatchReceipt?: TurnDispatchReceipt;
+  /**
    * A JEV decision-model call issued by a combo. It never carries caller credentials, is never
    * rewritten by memory or shadow-call routing, and may not dispatch into a JEV combo.
    */
@@ -217,6 +224,8 @@ export interface HandleResponsesOptions {
   setTerminalOutcomeRecorder?: (recorder: ((status: ResponsesTerminalStatus, httpStatusOverride?: number) => void) | undefined) => void;
   onNativePassthroughTerminal?: (status: ResponsesTerminalStatus, syntheticServerStatus?: number) => void;
   onNativePassthroughCancel?: () => void;
+  /** Chat finished its own response even though its origin never sent a payload-typed terminal. */
+  chatProjectionDone?: AbortSignal;
   /** Internal deterministic clock/timer seam for provider terminal repair. */
   responsesTerminalRepairScheduler?: ResponsesTerminalRepairScheduler;
   /** Internal deterministic runtime-identity seam for Codex upstream WS selection tests. */

@@ -46,7 +46,7 @@ metadata-free frames; main and main-pool remain outside this validation.
 
 `src/adapters/openai-responses/transport.ts` and `src/adapters/openai-responses/passthrough.ts`
 apply the same identity to HTTP headers and a cloned client-metadata map. The serialized body feeds
-`src/server/responses/codex-ws-request.ts`; WebSocket preparation preserves these existence gates.
+`src/server/responses/codex-ws-request.ts`; WebSocket preparation preserves these existence gates. An adapter-built create frame copies unchanged members from that build’s HTTP JSON, edits only the transport fields in their original order, and leaves the original bytes available for HTTP fallback. A credential rebuild supplies its own bytes and offsets.
 `src/server/responses/codex-ws-pool.ts` includes immutable outgoing headers and account in its reuse
 identity. `src/server/ws-bridge.ts` isolates explicit Pool header overrides as well.
 Its inbound handshake snapshot also retains caller-supplied `user-agent` and

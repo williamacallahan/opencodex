@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveConfig } from "../../src/config";
 import { startServer } from "../../src/server";
-import { drainAndShutdown } from "../../src/server/lifecycle";
+import { drainAndShutdown, resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "./isolated-codex-home";
 import {
@@ -162,6 +162,7 @@ export async function uninstallPolicyApiHarness(h: PolicyApiHarness): Promise<vo
 /** Prefer over Bun.serve.stop — joins Workers and clears the policy scheduler. */
 export async function stopPolicyServer(server: ReturnType<typeof startServer>): Promise<void> {
   await drainAndShutdown(server, 5_000);
+  resetLifecycleDrainStateForTests(); // the drain is terminal for that listener; later work in this process starts a new serving life
 }
 
 export {

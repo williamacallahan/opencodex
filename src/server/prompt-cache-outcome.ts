@@ -267,8 +267,6 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     ["reuse_coverage_reason", reuse.reuse_coverage_reason],
     ["expected_cached_tokens", reuse.expected_cached_tokens],
     ["lost_cached_tokens", reuse.lost_cached_tokens],
-    ["outbound_items", input.outboundPrefix?.items],
-    ["outbound_prefix", input.outboundPrefix?.verdict],
     // Why an estimated turn read less than its predecessor left cached; absent when it held.
     ["break_cause", estimated ? estimate.break_cause : undefined],
     ["break_streak", breakStreak],
@@ -290,5 +288,20 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     ["decoded_bytes", logCtx?.agyRelayUpload?.decodedBytes],
   ];
   return `[opencodex] level=info ${fields.filter(([, value]) => value !== undefined)
-    .map(([name, value]) => `${name}=${logfmtValue(value!)}`).join(" ")}`;
+    .map(([name, value]) => `${name}=${logfmtValue(value!)}`).join(" ")}` + prefixFields(input.outboundPrefix);
+}
+
+function prefixFields(result?: OutboundPrefixResult): string {
+  if (!result) return "";
+  return (result.items === undefined ? "" : ` outbound_items=${result.items}`) + ` outbound_prefix=${result.verdict}`;
+}
+
+export function logPromptCacheOutcome(input: PromptCacheOutcomeInput, logCtx: RequestLogContext,
+  prefix: OutboundPrefixResult | Promise<OutboundPrefixResult> | undefined, requestId: string): void {
+  const line = promptCacheOutcomeLine(input, logCtx);
+  if (!(prefix instanceof Promise)) { console.info(line + prefixFields(prefix)); return; }
+  const correlation = ` request_id=${logfmtValue(requestId)}`;
+  console.info(line + correlation);
+  // No second outcome or usage sample. Retain only the request correlation until delivery or expiry.
+  void prefix.then(result => console.info(`[opencodex] level=info event=prompt_cache.prefix${correlation}${prefixFields(result)}`));
 }

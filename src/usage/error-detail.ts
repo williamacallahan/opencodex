@@ -125,12 +125,19 @@ function proxySentenceDetail(text: string | undefined): FailureDetail | undefine
   return undefined;
 }
 
+type FailureDetailSource = Pick<ErrorDetailSource, "failureDetail" | "upstreamError">;
+
+/** Keep a bounded detail or recognize a proxy-authored sentence from the same event. */
+export function failureDetailFor(source: FailureDetailSource): FailureDetail | undefined {
+  return boundedFailureDetail(source.failureDetail) ?? proxySentenceDetail(str(source.upstreamError));
+}
+
 /**
  * Derive the proxy-owned error facts for one row. An existing condition or reset time is kept only
  * when valid; otherwise both are derived from upstream evidence, which the caller then drops.
  * A condition is derived only when the row carries upstream evidence, so local refusals get none.
  */
-export function errorDetailFor(entry: ErrorDetailSource): ErrorDetail {
+export function errorDetailFor(entry: ErrorDetailSource, failureSource: FailureDetailSource = entry): ErrorDetail {
   const status = typeof entry.status === "number" ? entry.status : undefined;
   const errorCode = normalizeLogErrorCode(entry.errorCode, status);
   // The HTTP status decides when present: a 200 that stopped at the requested output limit is an
@@ -153,7 +160,7 @@ export function errorDetailFor(entry: ErrorDetailSource): ErrorDetail {
   const rateLimitResetAt = boundedRateLimitResetAt(entry.rateLimitResetAt, entry.timestamp)
     ?? deriveRateLimitResetAt({ provider: entry.provider, status: entry.status, timestamp: entry.timestamp, upstreamError: entry.upstreamError, errorCode });
   // A closed code with bounded parameters; free text (a legacy or edited row) is dropped.
-  const failureDetail = boundedFailureDetail(entry.failureDetail) ?? proxySentenceDetail(str(entry.upstreamError));
+  const failureDetail = failureDetailFor(failureSource);
   return {
     ...(errorCode ? { errorCode } : {}),
     ...(upstreamCondition ? { upstreamCondition } : {}),
@@ -195,7 +202,7 @@ function boundedTierOutcome(outcome: unknown): unknown {
  * codes outside the vocabulary are corrected, and every upstream field removed, in place (attempts
  * keep their identity too).
  */
-export function projectErrorDetail<T extends ProjectableEntry>(entry: T): T {
+export function projectErrorDetail<T extends ProjectableEntry>(entry: T, failureSource: FailureDetailSource = entry): T {
   if (Array.isArray(entry.attempts)) {
     for (const attempt of entry.attempts as unknown[]) {
       if (!attempt || typeof attempt !== "object") continue;
@@ -210,7 +217,7 @@ export function projectErrorDetail<T extends ProjectableEntry>(entry: T): T {
       }
     }
   }
-  const detail = errorDetailFor(entry);
+  const detail = errorDetailFor(entry, failureSource);
   const responseServiceTier = boundedServiceTier(entry.responseServiceTier);
   const tierOutcome = boundedTierOutcome(entry.tierOutcome);
   const unchanged = UPSTREAM_TEXT_FIELDS.every(field => entry[field as keyof ErrorDetailSource] === undefined)

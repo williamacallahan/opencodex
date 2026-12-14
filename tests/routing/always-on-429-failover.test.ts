@@ -32,6 +32,7 @@ import { getAccountSet, saveCredential, setActiveAccount } from "../../src/oauth
 import { clearAccountQuotaCache, setCachedProviderAccountQuotaForTests } from "../../src/providers/quota";
 import type { OcxConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { createTurnDispatchReceipt } from "../../src/lib/provider-admission-wait";
 
 const originalHome = process.env.OPENCODEX_HOME;
 let home: string;
@@ -221,7 +222,7 @@ describe("Anthropic reactive 429 failover without the pool flag", () => {
           new Request("http://127.0.0.1/v1/responses", {
             method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
           }),
-          body, "waterfall", config, { model: "", provider: "" }, { translatorBudget: budget }, poolRefusal,
+          body, "waterfall", config, { model: "", provider: "" }, { dispatchReceipt: createTurnDispatchReceipt(), translatorBudget: budget }, poolRefusal,
         );
       } finally {
         budget.dispose();

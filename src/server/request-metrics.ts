@@ -160,6 +160,7 @@ const CAUSE_METRICS_CLASS = {
   "empty-output": "empty_completion",
   "client-cancelled": "other",
   "local-refusal": "other",
+  "server-restart": "other",
 } as const satisfies Record<RequestFailureCause, RequestMetricsRecoveryClass>;
 
 function recoveryClass(kind: AttemptRecoveryKind): RequestMetricsRecoveryClass {

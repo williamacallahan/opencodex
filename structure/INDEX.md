@@ -456,6 +456,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/server/agy-passthrough.ts` | [`transports/agy-passthrough.md`](transports/agy-passthrough.md) |
 | `src/server/agy-session-affinity-store.ts` | [`transports/agy-passthrough.md`](transports/agy-passthrough.md) |
 | `src/server/agy-unlabelled-shape.ts` | [`transports/agy-passthrough.md`](transports/agy-passthrough.md) |
+| `src/server/anthropic-native-passthrough.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/server/anthropic-rate-limit-headers.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/server/audio-dictation.ts` | [`providers/codex-installation-identity.md`](providers/codex-installation-identity.md) |
 | `src/server/audio-live.ts` | [`providers/codex-installation-identity.md`](providers/codex-installation-identity.md) |
@@ -530,6 +531,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/server/responses/request-transport.ts` | [`transports/response-turn-membership.md`](transports/response-turn-membership.md)<br>[`account-auto-pause.md`](account-auto-pause.md) |
 | `src/server/responses/run-turn-execution.ts` | [`transports/max-output-completion.md`](transports/max-output-completion.md) |
 | `src/server/responses/turn-membership.ts` | [`transports/response-turn-membership.md`](transports/response-turn-membership.md) |
+| `src/server/restart-cut-answer.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/server/safe-response-headers.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/server/search.ts` | [`providers/codex-installation-identity.md`](providers/codex-installation-identity.md) |
 | `src/server/sse-payload-rewrite.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |

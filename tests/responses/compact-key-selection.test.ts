@@ -16,6 +16,8 @@ import type { RequestLogContext } from "../../src/server/request-log";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeCompactionFixture } from "../helpers/compaction-routing-fixtures";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { tryAdmitTurn } from "../../src/server/lifecycle";
 
 const NAME = "openai-apikey";
 const KEYS = ["fixture-key-alpha", "fixture-key-beta", "fixture-key-gamma"];
@@ -411,4 +413,34 @@ for (const toOpenAi of [false, true]) test(`compact citation projection follows 
     expect(input).toEqual(before);
     noLeaks(config);
   } finally { abort.abort(); held.release(); await pending.catch(() => undefined); }
+});
+
+test("a restart cut while a native compact send awaits its answer is the post-send refusal", async () => {
+  const config = fixture();
+  const provider = config.providers[NAME]!;
+  delete provider.apiKeyPool; delete provider.requestPacing;
+  saveConfig(config);
+  globalThis.fetch = ((input, init) => {
+    seen.push({ key: new Headers(init?.headers).get("authorization"), url: String(input), body: JSON.parse(String(init?.body)), headers: new Headers(init?.headers) });
+    // Like a real fetch, the request ends when its signal aborts.
+    return new Promise<Response>((_, reject) => { init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true }); });
+  }) as typeof fetch;
+  const lease = tryAdmitTurn()!;
+  const logCtx: RequestLogContext = { model: "", provider: "" };
+  const req = new Request("http://localhost/v1/responses/compact", { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: `${NAME}/test`, input: [{ role: "user", content: "fixture question" }], stream: false }) });
+  const pending = handleResponsesCompact(req, config, logCtx, lease)
+    .then(async response => ({ response, text: await response.text() }));
+  void pending.catch(() => {});
+  try {
+    while (seen.length === 0) await Bun.sleep(5);
+    await Bun.sleep(20);
+    lease.cancel(new ServerShutdownError());
+    const result = await Promise.race([pending, Bun.sleep(2_000).then(() => { throw new Error("the backoff outlived the cut"); })]);
+    expect(result.response.status).toBe(429);
+    expect(result.response.headers.get("x-should-retry")).toBe("false");
+    expect(result.response.headers.has("retry-after")).toBe(false);
+    expect(result.text).toContain("upstream_reset_replay_refused");
+    expect(seen).toHaveLength(1);
+  } finally { lease.release(); await pending.catch(() => undefined); }
 });

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { isProviderDone } from "../../../src/adapters/base";
 import { createAnthropicAdapter } from "../../../src/adapters/anthropic";
 import { createTranslatorBudget, type TranslatorBudget } from "../../../src/lib/translator-budget";
 import { parseStreamWithProgress } from "../../../src/web-search/progress-stream";
@@ -89,6 +90,37 @@ function openResponse(wire: string, rejectCancel = false) {
 }
 
 describe("Anthropic message_stop termination (#6766)", () => {
+  test.each(["end_turn", "tool_use", "stop_sequence", "", "unknown_reason", "max_tokens"])(
+    "EOF without message_stop confirms only a successful explicit stop reason: %s", async reason => {
+      const budget = createTranslatorBudget();
+      try {
+        const wire = turn(reason).replace(frame("message_stop"), "");
+        const events = await collect(stream(new Response(wire), budget, false));
+        expect(events.some(isProviderDone)).toBe(["end_turn", "tool_use", "stop_sequence"].includes(reason));
+      } finally { budget.dispose(); }
+    },
+  );
+  test.each([["cut JSON", 'event: message_stop\ndata: {"type":'], ["missing data", "event: message_stop"], ["non-object", "data: null\n\n"],
+    ["missing type", "data: {}\n\n"], ["empty type", 'data: {"type":""}\n\n']])(
+    "%s after a valid end_turn preserves client EOF but cannot confirm the origin", async (_shape, tail) => {
+      const budget = createTranslatorBudget();
+      try {
+        const wire = turn().replace(frame("message_stop"), tail);
+        const events = await collect(stream(new Response(wire), budget, false));
+        expect(events.at(-1)).toEqual({ type: "done", stopReason: "end_turn", usage });
+        expect(events.some(isProviderDone)).toBe(false);
+      } finally { budget.dispose(); }
+    },
+  );
+  test("the lenient visible-content EOF is still not an origin completion", async () => {
+    const budget = createTranslatorBudget();
+    try {
+      const adapter = createAnthropicAdapter({ ...provider, anthropicEofTolerance: true });
+      const events = await collect(adapter.parseStream(new Response(turn().split("event: message_delta")[0]), budget));
+      expect(events.at(-1)?.type).toBe("done");
+      expect(events.some(isProviderDone)).toBe(false);
+    } finally { budget.dispose(); }
+  });
   test.each(tails)("direct parser stops before %s", async (_name, tail) => {
     const budget = createTranslatorBudget();
     try {

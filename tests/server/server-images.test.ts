@@ -4,7 +4,6 @@
  * instead of the /v1/* JSON-404 guard.
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync} from "node:fs";
 import { join } from "node:path";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountNeedsReauth, clearAccountQuota } from "../../src/codex/auth-api";
@@ -19,14 +18,15 @@ import { saveCredential } from "../../src/oauth/store";
 import type { OcxConfig } from "../../src/types";
 import { ANTIGRAVITY_REQUEST_UA } from "../../src/adapters/google-antigravity-wire";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
-import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
+import type { IsolatedCodexHome } from "../helpers/isolated-codex-home";
+import { guardExternalFetch, takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
+import { QUOTA_TEARDOWN_HOOK_MS, installFixtureHome, teardownQuotaFixture } from "../helpers/quota-settlement";
 import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
 const previousImagesApiKey = process.env.OPENCODEX_TEST_IMAGES_API_KEY;
-const originalFetch = globalThis.fetch;
+const realFetch = globalThis.fetch, originalFetch = guardExternalFetch(realFetch); // quota probes reach `wham/usage`, which the codex redirects below do not cover
 const TEST_DIR = join(import.meta.dir, ".tmp-server-images-test");
 let isolatedCodexHome: IsolatedCodexHome | null = null;
 const DIRECT_CHATGPT_TOKEN = fakeChatGptJwt({ chatgpt_account_id: "acct-123" });
@@ -35,31 +35,24 @@ const OPERATOR_LOG = [/^\[opencodex\] level=(info event=prompt_cache\.outcome|wa
 const resetCodexRouting = (): void => { clearCodexUpstreamHealth(); clearThreadAccountMap(); clearAccountNeedsReauth("pool-a"); clearAccountQuota(); };
 
 beforeEach(() => {
-  if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
-  mkdirSync(TEST_DIR, { recursive: true });
-  process.env.OPENCODEX_HOME = TEST_DIR;
-  delete process.env.OPENCODEX_API_AUTH_TOKEN;
+  isolatedCodexHome = installFixtureHome(TEST_DIR, "ocx-server-images-codex-");
   process.env.OPENCODEX_TEST_IMAGES_API_KEY = "custom-images-key";
-  isolatedCodexHome = installIsolatedCodexHome("ocx-server-images-codex-");
   resetCodexRouting();
   globalThis.fetch = originalFetch;
 });
 
-afterEach(() => {
+afterEach(async () => {
   setXaiResultPinnedDownloadForTests(undefined);
-  globalThis.fetch = originalFetch;
-  if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
-  else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
-  if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME;
-  else process.env.OPENCODEX_HOME = previousOpencodexHome;
-  if (previousImagesApiKey === undefined) delete process.env.OPENCODEX_TEST_IMAGES_API_KEY;
-  else process.env.OPENCODEX_TEST_IMAGES_API_KEY = previousImagesApiKey;
-  isolatedCodexHome?.restore();
-  isolatedCodexHome = null;
-  resetCodexRouting();
-  if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
+  // The startup prime of a pool case is joined before the guard, the home and the env go.
+  await teardownQuotaFixture({ removeDirs: [TEST_DIR], codexHome: isolatedCodexHome, realFetch, restore: () => {
+    clearCodexUpstreamHealth(); clearThreadAccountMap(); clearAccountNeedsReauth("pool-a"); isolatedCodexHome = null;
+    if (previousApiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN; else process.env.OPENCODEX_API_AUTH_TOKEN = previousApiToken;
+    if (previousOpencodexHome === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = previousOpencodexHome;
+    if (previousImagesApiKey === undefined) delete process.env.OPENCODEX_TEST_IMAGES_API_KEY; else process.env.OPENCODEX_TEST_IMAGES_API_KEY = previousImagesApiKey;
+  } });
+  expect(takeUnexpectedExternalFetches()).toEqual([]);
   expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], OPERATOR_LOG)).toEqual([]);
-});
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 interface CapturedRequest {
   path: string;

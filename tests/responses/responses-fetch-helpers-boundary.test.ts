@@ -1,9 +1,16 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
+import { API } from "typescript/unstable/async";
+import { createVirtualFileSystem } from "typescript/unstable/fs";
+import { isCallExpression, isStringLiteral, SyntaxKind, type Node } from "typescript/unstable/ast";
 import { fetchWithHeaderTimeout, physicalSendCommitInit, physicalSendIntegrityInit, providerFetch, sendWithConnectionPolicy, storedPoolReplayDispatchNotifier } from "../../src/server/responses/fetch-helpers";
+import type { OcxProviderConfig } from "../../src/types";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { resolveMistralTransport } from "../../src/providers/mistral-transport";
+import { turnCutResponse } from "../../src/server/responses/core-errors";
+import { linkTurnCancellation, tryAdmitTurn } from "../../src/server/lifecycle";
 import { repoRoot as resolveRepoRoot } from "../helpers/repo-root";
 import { createPhysicalSendReporter, createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
 import { errorDestinationLabel, SendBudgetExhaustedError } from "../../src/lib/upstream-retry";
@@ -29,6 +36,88 @@ test("strict nested dispatch commits only after the final credential check", asy
     expect(commits).toBe(stale ? 0 : 1);
     expect(sends).toBe(stale ? 0 : 1);
   }
+});
+
+test("a turn cut after the dispatch override resumes commits no receipt and sends nothing", async () => {
+  const lease = tryAdmitTurn()!;
+  let sends = 0;
+  const execute = (async () => { sends++; return new Response("ok"); }) as unknown as typeof fetch;
+  const send = providerFetch({ adapter: "openai-responses", baseUrl: "https://gateway.example/v1", fetch: execute } as OcxProviderConfig, undefined, {
+    httpOnly: true,
+    dispatchReceipt: lease.dispatchReceipt,
+    // A credential or session rebuild awaits here, after pacing granted and the caller last checked.
+    dispatchOverride: async (input, init, run) => { await Promise.resolve(); lease.cancel(new ServerShutdownError()); return run(input, init); },
+  });
+  try {
+    await expect(send("https://gateway.example/v1/responses", { method: "POST", body: "{}" })).rejects.toBeInstanceOf(ServerShutdownError);
+    expect(sends).toBe(0);
+    expect(lease.dispatchReceipt.mayHaveSent).toBe(false);
+  } finally { lease.release(); }
+});
+
+test("a turn that sent stays possibly executed and refuses any later handoff once cut", async () => {
+  const lease = tryAdmitTurn()!;
+  let sends = 0;
+  const execute = (async () => { sends++; return new Response("ok"); }) as unknown as typeof fetch;
+  const send = providerFetch({ adapter: "openai-responses", baseUrl: "https://gateway.example/v1", fetch: execute } as OcxProviderConfig, undefined, {
+    httpOnly: true, dispatchReceipt: lease.dispatchReceipt,
+  });
+  try {
+    expect((await send("https://gateway.example/v1/responses", { method: "POST", body: "{}" })).status).toBe(200);
+    expect(lease.dispatchReceipt.mayHaveSent).toBe(true);
+    lease.cancel(new ServerShutdownError());
+    await expect(send("https://gateway.example/v1/responses", { method: "POST", body: "{}" })).rejects.toBeInstanceOf(ServerShutdownError);
+    expect(sends).toBe(1);
+    expect(lease.dispatchReceipt.mayHaveSent).toBe(true);
+  } finally { lease.release(); }
+});
+
+test("a Mistral queue commits only at its handoff: the queued turn stays unsent and the sent one is not resendable", async () => {
+  const hold = Promise.withResolvers<void>();
+  const reached = Promise.withResolvers<void>();
+  const sentBodies: string[] = [];
+  let primed = false;
+  const base = (async () => {
+    sentBodies.push("request");
+    if (!primed) { primed = true; return new Response("{}", { status: 429, headers: { "retry-after": "1" } }); }
+    reached.resolve();
+    await hold.promise;
+    return new Response("{}", { headers: { "content-type": "application/json" } });
+  }) as unknown as typeof fetch;
+  const resolved = resolveMistralTransport({
+    adapter: "openai-chat", baseUrl: "https://api.mistral.ai/v1", authMode: "key", apiKey: "fixture-mistral-boundary", fetch: base, retryOn429: { attempts: 0, intervalMs: 1, maxIntervalMs: 5_000 },
+  } as OcxProviderConfig & { fetch: typeof fetch });
+  const send = (lease: ReturnType<typeof tryAdmitTurn>) => {
+    // The turn's upstream controller is what a real dispatch hands the executor as its signal.
+    const upstream = new AbortController();
+    linkTurnCancellation(upstream, lease!);
+    return providerFetch(resolved as OcxProviderConfig, undefined, { dispatchReceipt: lease!.dispatchReceipt })(
+      "https://api.mistral.ai/v1/chat/completions",
+      { method: "POST", signal: upstream.signal, headers: { authorization: "Bearer fixture-mistral-boundary" }, body: JSON.stringify({ model: "mistral-boundary", messages: [] }) },
+    );
+  };
+  const priming = tryAdmitTurn()!, sent = tryAdmitTurn()!, queued = tryAdmitTurn()!;
+  try {
+    expect((await send(priming)).status).toBe(429);
+    // Wait out the server's delay first, so the turn that arrives first takes the single recovery probe
+    // and the next one queues behind it in a fixed order.
+    await Bun.sleep(1_100);
+    const first = send(sent).catch((error: unknown) => error);
+    await reached.promise;
+    const second = send(queued).catch((error: unknown) => error);
+    await Bun.sleep(30);
+    expect(sentBodies).toHaveLength(2);
+    queued.cancel(new ServerShutdownError());
+    expect(await second).toBeInstanceOf(ServerShutdownError);
+    expect(queued.dispatchReceipt.mayHaveSent).toBe(false);
+    expect(turnCutResponse(new ServerShutdownError(), queued.dispatchReceipt).status).toBe(503);
+    sent.cancel(new ServerShutdownError());
+    expect(sent.dispatchReceipt.mayHaveSent).toBe(true);
+    expect(turnCutResponse(new ServerShutdownError(), sent.dispatchReceipt).status).toBe(429);
+    hold.resolve();
+    await first;
+    expect(sentBodies).toHaveLength(2);
+  } finally { hold.resolve(); priming.release(); sent.release(); queued.release(); }
 });
 
 test("deferred accounting rejects reuse before counting an already consumed reservation", () => {
@@ -201,58 +290,51 @@ interface RuntimeImportScan {
 
 const importTranspiler = new Bun.Transpiler({ loader: "ts" });
 
-// Tokens after which a `/` divides; anywhere else it opens a regular expression literal.
-const VALUE_END = new Set<SyntaxKind>([
-  SyntaxKind.Identifier, SyntaxKind.PrivateIdentifier, SyntaxKind.NumericLiteral, SyntaxKind.BigIntLiteral,
-  SyntaxKind.StringLiteral, SyntaxKind.NoSubstitutionTemplateLiteral, SyntaxKind.TemplateTail,
-  SyntaxKind.RegularExpressionLiteral, SyntaxKind.CloseParenToken, SyntaxKind.CloseBracketToken,
-  SyntaxKind.ThisKeyword, SyntaxKind.SuperKeyword, SyntaxKind.TrueKeyword, SyntaxKind.FalseKeyword,
-  SyntaxKind.NullKeyword, SyntaxKind.PlusPlusToken, SyntaxKind.MinusMinusToken,
-]);
+// Parse only the fixture in a no-lib, no-resolve virtual project. Share one async parser across this suite.
+const project = resolve(repoRoot, ".virtual-import-boundary/tsconfig.json").replaceAll("\\", "/");
+const fs = createVirtualFileSystem({ [project]: JSON.stringify({ compilerOptions: { noLib: true, noResolve: true, types: [] }, include: ["*.ts"] }) });
+let parser: API | undefined, sourceId = 0;
+afterAll(async () => { await parser?.close(); });
 
-function nonLiteralDynamicImports(source: string): string[] {
-  const scanner = createScanner(true, LanguageVariant.Standard, source);
-  const imports: string[] = [];
-  let previous = SyntaxKind.Unknown;
-  let lastEnd = -1;
-  const next = (): SyntaxKind => {
-    let token = scanner.scan();
-    // Without a parser the scanner reads `/[?#]/` as a divide, then stalls on `#`; rescan it as one literal.
-    if ((token === SyntaxKind.SlashToken || token === SyntaxKind.SlashEqualsToken) && !VALUE_END.has(previous)) {
-      token = scanner.reScanSlashToken();
-    }
-    const end = scanner.getTokenEnd();
-    if (token !== SyntaxKind.EndOfFile && end <= lastEnd) throw new Error(`import scan stalled at offset ${end}`);
-    lastEnd = end;
-    previous = token;
-    return token;
-  };
-  for (;;) {
-    const token = next();
-    if (token === SyntaxKind.EndOfFile) return imports;
-    if (token !== SyntaxKind.ImportKeyword) continue;
-    if (next() !== SyntaxKind.OpenParenToken) continue;
-    const argument = next();
-    if (argument !== SyntaxKind.StringLiteral) imports.push(scanner.getTokenText());
-  }
+async function nonLiteralDynamicImports(source: string): Promise<string[]> {
+  const file = project.replace(/tsconfig\.json$/, `source-${++sourceId}.ts`);
+  fs.writeFile!(file, source);
+  parser ??= new API({ cwd: repoRoot, fs });
+  const snapshot = await parser.updateSnapshot({ openFiles: [file], fileChanges: { created: [file] } });
+  try {
+    const owner = await snapshot.getDefaultProjectForFile(file);
+    const tree = await owner?.program.getSourceFile(file);
+    if (!owner || !tree) throw new Error("Import-boundary fixture was not parsed");
+    expect(await owner.program.getSyntacticDiagnostics(file)).toEqual([]);
+    const imports: string[] = [];
+    const visit = (node: Node): void => {
+      if (isCallExpression(node) && node.expression.kind === SyntaxKind.ImportKeyword) {
+        const argument = node.arguments[0];
+        if (!argument || !isStringLiteral(argument)) imports.push(argument?.getText(tree) ?? "");
+      }
+      node.forEachChild(visit);
+    };
+    visit(tree);
+    return imports;
+  } finally { await snapshot.dispose(); }
 }
 
-function runtimeImports(source: string): RuntimeImportScan {
+async function runtimeImports(source: string): Promise<RuntimeImportScan> {
   return {
     specifiers: [...new Set(importTranspiler.scanImports(source).map(item => item.path))].sort(),
-    nonLiteralDynamicImports: nonLiteralDynamicImports(source),
+    nonLiteralDynamicImports: await nonLiteralDynamicImports(source),
   };
 }
 
-function expectRuntimeImportBoundary(source: string): string[] {
-  const scan = runtimeImports(source);
+async function expectRuntimeImportBoundary(source: string): Promise<string[]> {
+  const scan = await runtimeImports(source);
   expect(scan.nonLiteralDynamicImports).toEqual([]);
   return scan.specifiers;
 }
 
 describe("Responses fetch-helper import boundary", () => {
-  test("loads only transport-owned runtime dependencies", () => {
-    expect(expectRuntimeImportBoundary(readFileSync(helperPath, "utf8"))).toEqual([
+  test("loads only transport-owned runtime dependencies", async () => {
+    expect(await expectRuntimeImportBoundary(readFileSync(helperPath, "utf8"))).toEqual([
       // Import-free sent-header registry read by the request log (#6911).
       "../../lib/outbound-credential-registry",
       "../../lib/provider-admission-wait",
@@ -278,12 +360,17 @@ describe("Responses fetch-helper import boundary", () => {
     ]);
   });
 
-  test.each(["../../usage/outbound-prefix.ts", "./codex-ws-response-evidence.ts"])("%s has no runtime dependencies", path => {
-    expect(expectRuntimeImportBoundary(readFileSync(resolve(dirname(helperPath), path), "utf8"))).toEqual([]);
+  test.each(["../../usage/outbound-prefix.ts", "./codex-ws-response-evidence.ts"])("%s has no runtime dependencies", async path => {
+    expect(await expectRuntimeImportBoundary(readFileSync(resolve(dirname(helperPath), path), "utf8"))).toEqual([]);
   });
 
-  test("the guard recognizes runtime edges and ignores type-only imports", () => {
-    const scan = runtimeImports([
+  test("regex after a control condition is not code; imports inside template substitutions are", async () => {
+    const text = ['if (ready) /import(fake)/.test(label);',
+      'const display = `${label}: ${import(actual)}`;', 'import("./" + label);'].join("\n");
+    expect(await nonLiteralDynamicImports(text)).toEqual(["actual", '"./" + label']);
+  });
+  test("the guard recognizes runtime edges and ignores type-only imports", async () => {
+    const scan = await runtimeImports([
       'import type { T } from "./types";',
       'import { type T2 } from "./more-types";',
       'export type { U } from "./other-types";',

@@ -8,7 +8,7 @@ const openaiCodes = [
   "rate_limit_exceeded", "insufficient_quota", "request_send_budget_exhausted", "origin_rejected", "upstream_server_error",
   "invalid_api_key", "permission_denied", "location_not_supported", "subscription_required", "server_is_overloaded", "invalid_request_error",
   "usage_limit_reached", "slow_down", "misalignment_policy_violation", "invalid_prompt", "bio_policy", "model_not_in_plan",
-  "upstream_reset_replay_refused", "upstream_no_response", "upstream_closed_before_response", "claude_subscription_cooldown",
+  "upstream_reset_replay_refused", "server_shutdown", "upstream_no_response", "upstream_closed_before_response", "claude_subscription_cooldown",
   "model_not_found", "model_not_allowed_for_key", "undeclared_tool_call", "required_tool_contract_unsatisfied",
   "translation_buffer_limit", "invalid_refusal", "unsupported_feature", "agent_assertion_unsupported", "upstream_error", "reasoning_loop_detected",
   "upstream_sse_truncated", "upstream_sse_error", "upstream_sse_unterminated", "upstream_sse_invalid", "upstream_stream_incomplete", "upstream_stream_error", "upstream_stall_timeout",
@@ -34,6 +34,7 @@ export const CLIENT_ERROR_CONTRACTS = {
   bio_policy: "The provider refused this request under its policy.",
   model_not_in_plan: "The selected model is not included in your provider plan (MODEL_NOT_IN_PLAN). Choose a model the plan includes or change the plan; retrying this request will not succeed.",
   replay_refused: "The provider connection closed after the request was sent. This proxy refused to replay the request automatically.",
+  shutdown_interrupted: "OpenCodex was restarting and stopped this request after it was sent. It may already have run, so this proxy did not retry it automatically.",
   translation_buffer_limit: "upstream translation buffer exceeded the safe limit",
   invalid_refusal: "upstream refusal representations are inconsistent",
   undeclared_tool_call: "Upstream emitted a client tool call outside this request's declared tool catalog.",
@@ -46,10 +47,30 @@ export const UNDECLARED_TOOL_CALL_MESSAGE = "routed provider emitted undeclared 
 /** Only producers of synthetic incomplete events register these process-local origins. */
 type ProxyIncompleteReason = "adapter_eof" | "upstream_stall_timeout" | "missing_terminal_event";
 const proxyIncompletes = new WeakMap<object, Set<string>>();
+/**
+ * Contexts whose response stream carries a terminal the PROXY wrote (a synthesized incomplete at a
+ * clean end, a failed tail after a read error), as opposed to one the provider sent. The frame is
+ * identical on the wire and must stay so; this process-local fact is the only distinction, read by a
+ * consumer that must not take a proxy-written terminal as evidence of what the provider did.
+ */
+interface TerminalProvenance { proxyWritten: boolean }
+const terminalProvenance = new WeakMap<object, TerminalProvenance>();
+function provenanceOf(context: object): TerminalProvenance {
+  let cell = terminalProvenance.get(context);
+  if (!cell) { cell = { proxyWritten: false }; terminalProvenance.set(context, cell); }
+  return cell;
+}
+export function rememberProxySynthesizedTerminal(context: object | undefined): void {
+  if (context !== undefined) provenanceOf(context).proxyWritten = true;
+}
+export function hasProxySynthesizedTerminal(context: object | undefined): boolean {
+  return context !== undefined && terminalProvenance.get(context)?.proxyWritten === true;
+}
 export function rememberProxyIncomplete(context: object, reason: ProxyIncompleteReason): void {
   let reasons = proxyIncompletes.get(context);
   if (!reasons) { reasons = new Set(); proxyIncompletes.set(context, reasons); }
   reasons.add(reason);
+  provenanceOf(context).proxyWritten = true;
 }
 export function hasProxyIncomplete(context: object | undefined, reason: unknown, message?: unknown): boolean {
   return message === undefined && context !== undefined && typeof reason === "string" && proxyIncompletes.get(context)?.has(reason) === true;
@@ -58,6 +79,9 @@ export function carryProxyIncompleteContext<T extends object>(source: object, ta
   let reasons = proxyIncompletes.get(source);
   if (!reasons) { reasons = new Set(); proxyIncompletes.set(source, reasons); }
   proxyIncompletes.set(target, reasons);
+  // By reference, per attempt: a terminal the relay writes after this hand-off is still seen through the
+  // target, and an attempt that is never carried cannot mark the winner.
+  terminalProvenance.set(target, provenanceOf(source));
   return target;
 }
 /**
@@ -70,9 +94,13 @@ export function carryProxyIncompleteContext<T extends object>(source: object, ta
  * paused turn is neither replayed on another target nor read as a zero-output token limit.
  */
 const pausedTurns = new WeakSet<object>();
-export function rememberPausedTurn(context: object): void { pausedTurns.add(context); }
+function pauseOwner(context: object): object {
+  const attempt = "activeAttempt" in context ? context.activeAttempt : undefined;
+  return attempt !== null && typeof attempt === "object" ? attempt : context;
+}
+export function rememberPausedTurn(context: object): void { pausedTurns.add(pauseOwner(context)); }
 export function isPausedTurn(context: object | undefined): boolean {
-  return context !== undefined && pausedTurns.has(context);
+  return context !== undefined && pausedTurns.has(pauseOwner(context));
 }
 const CODE_MESSAGES: ReadonlyMap<string, string> = new Map([
   ["context_length_exceeded", CLIENT_ERROR_CONTRACTS.context_overflow],

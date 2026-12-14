@@ -166,6 +166,11 @@ function inspectTree(
   return { safe: true, latestMtimeMs };
 }
 
+/** What a caller with `remainingMs` left may spend on removal retries: never more than the removal's own retry cap. */
+export function boundedRemoveBudgetMs(remainingMs: number): number {
+  return Math.min(Math.max(0, remainingMs), REMOVE_RETRY_BUDGET_MS);
+}
+
 /**
  * The waits between removal attempts: exponential from the base delay, capped, bounded by budget.
  *

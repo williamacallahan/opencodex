@@ -1,3 +1,4 @@
+import type { PrefixBodyReader } from "../../usage/outbound-prefix";
 import {
   codexAccountModelRefusal,
   codexAccountModelRefusalPayload,
@@ -19,7 +20,7 @@ import type { RequestLogContext } from "../request-log";
 import { carryProviderResponseProvenance } from "../../providers/request-pacing";
 import { carryResponseToolOwnership } from "./response-tool-ownership";
 import { attachCredentialMask, carryCredentialMask, combineCredentialMasks, physicalCredentialMasks, type CredentialMask } from "../../lib/outbound-credential-registry";
-import { createSseInspector } from "../relay";
+import { createSseInspector, isNativePassthroughSseResponse } from "../relay";
 import { sseDataPayload } from "../sse-payload-rewrite";
 import { MAX_CLIENT_SSE_FRAME_BYTES } from "../sse-frame-buffer";
 import { REQUIRED_TOOL_CONTRACT_CODE } from "../../lib/errors";
@@ -387,32 +388,51 @@ export function reserveQuotaPrelude() {
   };
 }
 
+interface ReplayPrefix {
+  child: PrefixBodyReader;
+  client: PrefixBodyReader;
+  terminalIndex?: number;
+}
+
 function replayBufferedResponse(
   response: Response,
   reader: ReadableStreamDefaultReader<Uint8Array>,
   buffered: Uint8Array[],
   pendingRead?: ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>,
+  prefix?: ReplayPrefix,
 ): Response {
   let index = 0;
   const body = new ReadableStream<Uint8Array>({
     async pull(controller) {
-      if (index < buffered.length) {
-        controller.enqueue(buffered[index++]!);
-        return;
-      }
+      let consumed = false;
+      prefix?.client.begin();
       try {
-        const next = await (pendingRead ?? reader.read());
-        pendingRead = undefined;
-        if (next.done) controller.close();
-        else controller.enqueue(next.value);
+        let chunk: Uint8Array, terminal: boolean;
+        if (index < buffered.length) {
+          terminal = index === prefix?.terminalIndex;
+          chunk = buffered[index++]!;
+        } else {
+          const next = await (pendingRead ?? reader.read());
+          pendingRead = undefined;
+          if (next.done) { prefix?.client.finish(false); controller.close(); return; }
+          chunk = next.value;
+          terminal = prefix?.child.completed === true;
+        }
+        controller.enqueue(chunk);
+        if (prefix) {
+          consumed = chunk.byteLength > 0 && controller.desiredSize === 0;
+          if (terminal) prefix.client.finish(consumed);
+        }
       } catch (error) {
+        prefix?.client.finish(false);
         try { controller.error(error); } catch { /* consumer already closed */ }
-      }
+      } finally { prefix?.client.end(consumed); }
     },
     cancel(reason) {
+      prefix?.client.finish(false);
       reader.cancel(reason).catch(() => undefined);
     },
-  });
+  }, prefix ? { highWaterMark: 0 } : undefined);
   const replay = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
   return carryProviderResponseProvenance(response, carryResponseToolOwnership(response, replay));
 }
@@ -558,11 +578,17 @@ export async function preflightComboStreamResponse(
     return { kind: "accepted", response, skipped: true };
   }
 
+  // The child reader now serves preflight, not the HTTP client. Keep its accepted terminal's
+  // position across slice()/replay without decoding the bytes again or opening a second reader.
+  const delivery = isNativePassthroughSseResponse(response) ? logCtx.outboundPrefixDelivery : undefined;
+  const prefix: ReplayPrefix | undefined = delivery?.reader ? { child: delivery.reader, client: delivery.takeReader() } : undefined;
   const reader = response.body.getReader();
   const cancelRead = () => { reader.cancel(options?.signal?.reason).catch(() => undefined); };
   if (options?.signal?.aborted) cancelRead();
   else options?.signal?.addEventListener("abort", cancelRead, { once: true });
   const buffered: Uint8Array[] = [];
+  const replay = (chunks: Uint8Array[], pending?: ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>) =>
+    replayBufferedResponse(response, reader, chunks, pending, prefix);
   let bufferedBytes = 0;
   let outputCommitted = false;
   const nativeEvidence = selectedComboWsEvidence(logCtx);
@@ -718,7 +744,7 @@ export async function preflightComboStreamResponse(
         if (observed === "hold-expired") {
           // Expiry commits this child. Hand the in-flight read to the relay so its
           // eventual chunk/error is delivered exactly once, never lost to the race.
-          return { kind: "accepted", response: replayBufferedResponse(response, reader, buffered, pendingRead) };
+          return { kind: "accepted", response: replay(buffered, pendingRead) };
         }
         next = observed;
       } catch (error) {
@@ -733,24 +759,25 @@ export async function preflightComboStreamResponse(
         // The native relay still owns post-header transport failures. Preserve
         // the bounded prefix and the errored reader; cancelling it here would
         // erase the failure before either client relay or inspection sees it.
-        const replay = replayBufferedResponse(response, reader, buffered);
+        const replayedResponse = replay(buffered);
         if (outputCommitted || terminalStatus !== undefined || retryableTerminalPayload) {
-          return { kind: "accepted", response: replay };
+          return { kind: "accepted", response: replayedResponse };
         }
         const stage = observedResponsesStage({ outputCommitted, terminalStatus, responseCreated });
-        return { kind: "read-error", response: replay, error, stage };
+        return { kind: "read-error", response: replayedResponse, error, stage };
       }
       if (next.done) {
         inspector.finish();
         if (options?.replayCleanEof && !outputCommitted && terminalStatus === undefined && !retryableTerminalPayload) {
           return {
             kind: "pre-output-eof",
-            response: replayBufferedResponse(response, reader, buffered),
+            response: replay(buffered),
             error: new ProtocolPreOutputEof(),
             stage: observedResponsesStage({ outputCommitted, terminalStatus, responseCreated }),
           };
         }
       } else {
+        if (prefix?.child.completed === true && prefix.terminalIndex === undefined) prefix.terminalIndex = buffered.length;
         if (next.value.byteLength > 0) options?.onUpstreamActivity?.();
         if (bufferedBytes + next.value.byteLength > COMBO_STREAM_PREFLIGHT_MAX_BYTES) {
           // Keep the cap about memory the preflight allocates. The upstream chunk already exists;
@@ -758,7 +785,7 @@ export async function preflightComboStreamResponse(
           // replay benefit. Preserve it unsliced behind the already-bounded prefix.
           return {
             kind: "accepted",
-            response: replayBufferedResponse(response, reader, [...buffered, next.value]),
+            response: replay([...buffered, next.value]),
           };
         }
         const retained = next.value.slice();
@@ -778,7 +805,7 @@ export async function preflightComboStreamResponse(
         const hardStatus = readCodexWsResponseEvidence(response)?.hardStopStatus;
         if (hardStatus !== undefined) {
           logCtx.terminalHttpStatus = hardStatus;
-          return { kind: "hard-stop", status: hardStatus, response: replayBufferedResponse(response, reader, buffered) };
+          return { kind: "hard-stop", status: hardStatus, response: replay(buffered) };
         }
         const canceled = reader.cancel("retrying zero-output combo stream terminal").catch(() => undefined);
         if (!options?.read) await canceled;
@@ -788,7 +815,7 @@ export async function preflightComboStreamResponse(
           ? retryableTerminalPayload.response
           : retryableTerminalPayload;
         recordUpstreamProviderErrorDetail(logCtx, failed.status, rawUpstreamRecord, response);
-        if (quotaStatus !== undefined) markCodexWsPreOutputRefusal(failed, () => replayBufferedResponse(response, reader, buffered));
+        if (quotaStatus !== undefined) markCodexWsPreOutputRefusal(failed, () => replay(buffered));
         // The rebuilt envelope keeps only the record. When either the whole frame or that slim
         // envelope reads as a moderation verdict, the combo loop must judge the whole frame: a
         // verdict needs the evidence the envelope dropped (a root code, an innererror), and a veto
@@ -811,9 +838,9 @@ export async function preflightComboStreamResponse(
       if (next.done || terminalStatus !== undefined || outputCommitted
         || bufferedBytes >= COMBO_STREAM_PREFLIGHT_MAX_BYTES
         || buffered.length >= COMBO_STREAM_PREFLIGHT_MAX_CHUNKS) {
-        const replay = replayBufferedResponse(response, reader, buffered);
+        const replayedResponse = replay(buffered);
         if (semanticCommit !== undefined) nativeEvidence?.commit(semanticCommit);
-        return { kind: "accepted", response: replay };
+        return { kind: "accepted", response: replayedResponse };
       }
     }
   } finally {

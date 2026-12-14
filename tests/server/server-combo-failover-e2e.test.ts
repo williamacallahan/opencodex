@@ -9,7 +9,6 @@ import { INTERNAL_DEADLINE_MS } from "../helpers/test-budget";
 import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 import { logsFromApiBody } from "../helpers/logs-api";
 import { managementFetch as fetch, ManagementRequest as Request } from "../helpers/management-auth";
-import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -24,7 +23,7 @@ import { saveCredential } from "../../src/oauth/store";
 import { XAI_OAUTH_DISCOVERY_URL } from "../../src/oauth/xai";
 import { XAI_GROK_CLI_BASE_URL } from "../../src/providers/xai-transport";
 import type { AdapterEvent, OcxConfig, OcxProviderConfig, OcxProviderContinuationState } from "../../src/types";
-import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
+import type { IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { clearRequestLogsForTests, hydrateRequestLogsFromDisk, httpStatusForRequestLogTerminal, inspectResponseLogSsePayload, type RequestLogContext } from "../../src/server/request-log";
 import { responseWithDeferredRequestLog } from "../../src/server/relay";
 import { readUsageEntries } from "../../src/usage/log";
@@ -40,9 +39,10 @@ import { clearAccountQuota, getAccountQuota } from "../../src/codex/quota";
 import { startServer } from "../../src/server";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { catalogConvergenceFactory } from "../helpers/catalog-convergence";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { chatErrorStream, chatStream, chatSuccess, chatTruncatedZeroOutputStream, responsesSuccess } from "../helpers/combo-failover-upstream";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { guardExternalFetch, takeUnexpectedExternalFetches } from "../helpers/codex-usage-fetch-guard";
+import { QUOTA_TEARDOWN_HOOK_MS, installFixtureHome, teardownQuotaFixture } from "../helpers/quota-settlement";
 import { heldResponse } from "../helpers/held-response";
 import {
   clearResponseStateForTests,
@@ -150,7 +150,9 @@ let testDir = "";
 let previousHome: string | undefined;
 let previousCursorToken: string | undefined;
 let isolatedCodexHome: IsolatedCodexHome | null = null;
-let originalFetch: typeof fetch;
+let realFetch: typeof globalThis.fetch;
+// Installed for every case: the quota usage URL is answered locally (a 503 with no reading), and any other external host fails the case.
+let originalFetch: typeof globalThis.fetch;
 let originalNow: () => number;
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
 
@@ -179,14 +181,15 @@ const OPERATOR_LINES = [
 ];
 
 beforeEach(() => {
-  originalFetch = globalThis.fetch;
-  originalNow = Date.now;
+  // The undrained check comes before anything is replaced: the home, the Codex home and then fetch.
   previousHome = process.env.OPENCODEX_HOME;
+  isolatedCodexHome = installFixtureHome(testDir = join(tmpdir(), `ocx-combo-030-${crypto.randomUUID()}`), "ocx-combo-030-codex-");
+  realFetch = globalThis.fetch;
+  originalFetch = guardExternalFetch(realFetch);
+  globalThis.fetch = originalFetch;
+  originalNow = Date.now;
   previousCursorToken = process.env.OPENCODEX_CURSOR_TEST_TOKEN;
   delete process.env.OPENCODEX_CURSOR_TEST_TOKEN;
-  isolatedCodexHome = installIsolatedCodexHome("ocx-combo-030-codex-");
-  testDir = mkdtempSync(join(tmpdir(), "ocx-combo-030-"));
-  process.env.OPENCODEX_HOME = testDir;
   clearComboSelectionState();
   clearComboRecallForTests();
   clearComboTargetCooldowns();
@@ -210,6 +213,7 @@ afterEach(() => {
 afterEach(async () => {
   let responseStatePending = true;
   let cancelFailure: unknown;
+  let quotaFailure: unknown;
   try {
     // Rows that assert only on a status leave a transformed body unread. Cancelling those first
     // means no reader is still attached when the listeners stop and the lease is given back. A
@@ -224,31 +228,40 @@ afterEach(async () => {
     await flushResponseState();
     responseStatePending = responseStatePersistPendingForTests();
   } finally {
-    // After the listeners are stopped and the response state is flushed, both of which can
-    // still account against the journal, and before the home below is removed.
-    releaseSpendHome?.();
-    releaseSpendHome = undefined;
-    clearResponseStateForTests();
-    clearCursorThreadContinuityForTests();
-    globalThis.fetch = originalFetch;
-    Date.now = originalNow;
-    if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
-    else process.env.OPENCODEX_HOME = previousHome;
-    if (previousCursorToken === undefined) delete process.env.OPENCODEX_CURSOR_TEST_TOKEN;
-    else process.env.OPENCODEX_CURSOR_TEST_TOKEN = previousCursorToken;
-    isolatedCodexHome?.restore();
-    isolatedCodexHome = null;
-    if (testDir) removeTreeWithRetry(testDir);
-    clearComboSelectionState();
-    clearComboRecallForTests();
-    clearComboTargetCooldowns();
-    clearKeyCooldowns();
-    clearCodexUpstreamHealth();
-    clearRequestLogsForTests();
+    // Quota probes (lazy and startup primes) and their debounced write are joined while this case's
+    // home and fetch are still installed; the home is removed only once nothing can still write into it.
+    try {
+      await teardownQuotaFixture({
+        removeDirs: testDir ? [testDir] : [],
+        codexHome: isolatedCodexHome,
+        realFetch,
+        restore: () => {
+          // After the listeners stop and the response state is flushed (both can still touch the journal), before the home goes.
+          releaseSpendHome?.();
+          releaseSpendHome = undefined;
+          clearResponseStateForTests();
+          clearCursorThreadContinuityForTests();
+          Date.now = originalNow;
+          if (previousHome === undefined) delete process.env.OPENCODEX_HOME;
+          else process.env.OPENCODEX_HOME = previousHome;
+          if (previousCursorToken === undefined) delete process.env.OPENCODEX_CURSOR_TEST_TOKEN;
+          else process.env.OPENCODEX_CURSOR_TEST_TOKEN = previousCursorToken;
+          isolatedCodexHome = null;
+          clearComboSelectionState();
+          clearComboRecallForTests();
+          clearComboTargetCooldowns();
+          clearKeyCooldowns();
+          clearCodexUpstreamHealth();
+          clearRequestLogsForTests();
+        },
+      });
+    } catch (error) { quotaFailure = error; }
   }
   if (cancelFailure !== undefined) throw cancelFailure;
+  if (quotaFailure !== undefined) throw quotaFailure;
   expect(responseStatePending).toBe(false);
-});
+  expect(takeUnexpectedExternalFetches()).toEqual([]);
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 function serve(handler: (request: Request) => Response | Promise<Response>) {
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler });

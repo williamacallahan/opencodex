@@ -287,7 +287,7 @@ export async function collectChatCompletionResponse(
     });
   } catch (err) {
     if (isChatCompletionsStreamError(err)) {
-      return ownedChatErrorResponse(err.status, err.message, err.type, err.code, failureVerdictSink?.contract, failureVerdictSink?.proxyAuthored);
+      return err.toResponse(failureVerdictSink);
     }
     return ownedChatErrorResponse(502, err instanceof Error ? err.message : String(err), "server_error");
   }

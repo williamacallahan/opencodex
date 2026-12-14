@@ -1,7 +1,10 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { guardExternalFetch } from "./codex-usage-fetch-guard";
 const originalGlobalFetch = globalThis.fetch;
+// Quota probes ask `wham/usage`, which the codex redirect below does not cover; the guard answers it locally.
+const guardedGlobalFetch = guardExternalFetch(originalGlobalFetch);
 
 // A per-run directory, not a fixed path, for the same reason server-auth.test.ts gives:
 // `bun test --isolate` gives each file its own module registry but all files share one
@@ -36,8 +39,9 @@ export function redirectCanonicalCodexTo(baseUrl: string): void {
     const url = new URL(requestUrl);
     if (url.hostname === "chatgpt.com" && url.pathname.startsWith(prefix)) {
       const target = new URL(`${url.pathname.slice(prefix.length)}${url.search}`, baseUrl);
-      return originalGlobalFetch(target, init);
+      // The rewritten address is the fixture itself; the guard still dials it as loopback, off any proxy, and refuses a redirect away from it.
+      return guardedGlobalFetch(target, init);
     }
-    return originalGlobalFetch(input, init);
+    return guardedGlobalFetch(input, init);
   }) as typeof fetch;
 }

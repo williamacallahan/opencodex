@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { OcxProviderConfig } from "../types";
 import { isEgressTransparentExecutor, markEgressTransparentExecutor } from "../lib/provider-egress";
 import { configuredOutboundFetch } from "../lib/proxy-env";
-import { markDispatchReceiptOwner, ownsDispatchReceipt, physicalAdmission, settlePhysicalDispatch, waitOutsideProviderHeaderDeadline } from "../lib/provider-admission-wait";
+import { markDispatchReceiptOwner, ownsDispatchReceipt, physicalAdmission, dispatchReceiptOfInit, settlePhysicalDispatch, waitOutsideProviderHeaderDeadline } from "../lib/provider-admission-wait";
 import { markSameTargetRetryHold, sleepWithAbort } from "../lib/upstream-retry";
 import { RequestPacingQueueOverloadError } from "./request-pacing";
 import type { OcxProviderTransport } from "./xai-transport";
@@ -202,6 +202,8 @@ export function resolveMistralTransport(
       init?.signal?.throwIfAborted();
       physicalAdmission.getStore()?.();
       settlePhysicalDispatch(init);
+      // After the queue grant, the abort check, admission and accounting: the last handoff.
+      dispatchReceiptOfInit(init)?.commit();
       return baseFetch(input, init);
     };
     const url = new URL(input instanceof Request ? input.url : String(input));

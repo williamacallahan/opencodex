@@ -1,10 +1,13 @@
+import { hasResponseMediaType } from "../lib/http-response-semantics";
+import { EncodedPrefixBody } from "../usage/outbound-prefix";
 import { projectLocalModelRefusalLog } from "./request-log-failure-detail";
 import { carryWorkflowRefusal } from "./workflow-refusal";
 import { clientFacingModelLabel, clientFacingModelText, type ClientFacingModelLabel } from "../lib/error-destination";
 import { wasAccountAutoPaused } from "../lib/account-auto-pause-response";
 import { ownedChatErrorPayload, isProxyError, LOCAL_CHAT_ERROR_MESSAGES, markProxyError } from "../lib/client-error-body";
 import { NativeHarnessRefusal, nativeHarnessOnly, nativeHarnessVendorForName } from "../lib/native-harness";
-import { ownedChatErrorResponse } from "../chat/outbound";
+import { deliverableResponsesJson } from "../responses/completion";
+import { ChatCompletionsStreamError, ownedChatErrorResponse } from "../chat/outbound";
 import type { FailureVerdictSink } from "../chat/failure-verdict";
 /**
  * OpenAI Chat Completions inbound (/v1/chat/completions) for GitHub Copilot App
@@ -49,6 +52,8 @@ import {
   REPLAY_REFUSAL_CLIENT_HEADERS,
   REPLAY_REFUSED_STATUS,
   retainReplayRefusal,
+  isShutdownInterrupted,
+  markShutdownInterrupted,
   UPSTREAM_RESET_REPLAY_REFUSED_CODE,
   REASONING_LOOP_ERROR_CODE,
 } from "../lib/upstream-retry";
@@ -75,11 +80,11 @@ import {
   recordRequestBodyRead,
   type RequestLogContext,
 } from "./request-log";
-import { createFinalRequestLog } from "./inference/final-log";
+import { createFinalRequestLog, type FinalRequestLog } from "./inference/final-log";
 import { clientWireLogOf, clientWireOf } from "./inference/client-wire";
 import { attachAdvisorReasoning } from "./inference/advisor-diagnostics";
 import { directEncodersApply } from "./inference/client-encoder-delivery";
-import { responseWithDeferredRequestLog } from "./relay";
+import { withRestartCutTail, chatTerminalRow, chatRequestLogTerminal, type ChatRowTerminal, isNativePassthroughSseResponse, responseWithDeferredRequestLog } from "./relay";
 import { handleResponses } from "./responses";
 import { mayApplyMainHardLockFallback } from "./responses/main-hard-lock-routing";
 import { previewXaiOauthWireModel } from "./responses/core-normalize";
@@ -121,6 +126,8 @@ import { isCanonicalOpenAiForwardProvider } from "../providers/openai-tiers";
 import { CODEX_RESERVE_HELPER_UNSUPPORTED_MESSAGE, isCodexReserveHelperUnsupported } from "../codex/loopback-target";
 import { applyDroidReasoningDefault, droidReasoningDefault, DROID_DEFAULT_EFFORT_HEADER } from "./droid-reasoning-default";
 import { requestWorkload } from "./request-attribution";
+import { dispatchReceiptOf, linkTurnCancellation } from "./lifecycle";
+import { restartCutAnswer } from "./restart-cut-answer";
 
 type Rec = Record<string, unknown>;
 
@@ -156,23 +163,26 @@ export async function handleChatCompletions(
   assignNativeLogConversationId(logCtx, nativeLogConversationIdFromHeaders(req.headers));
   fillHermesLogConversationFallback(logCtx, req.headers);
   const translatorBudget = createTranslatorBudget();
+  const finalLog = createFinalRequestLog(logIds, logCtx);
   try {
-    let response = await handleChatCompletionsWithBudget(req, config, logCtx, translatorBudget, logIds);
+    let response = await handleChatCompletionsWithBudget(req, config, logCtx, translatorBudget, finalLog, logIds);
     if (isInternalCallCapability(req.headers.get(ADVISOR_INTERNAL_CAPABILITY_HEADER))) response = attachAdvisorReasoning(response, logCtx);
     return finalizeTranslatorBudgetResponse(
       response,
       translatorBudget,
       req.signal,
+      logCtx.outboundPrefixDelivery?.publishEncoding(response.ok),
     );
   } catch (error) {
+    logCtx.outboundPrefixDelivery?.finish(false);
     translatorBudget.dispose();
     if (isTranslatorBudgetExceededError(error)) {
-      if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 502, { closeReason: "non_stream" });
+      finalLog.finish(502, { closeReason: "non_stream" });
       return chatCompletionsErrorResponse(502, "upstream translation buffer exceeded the safe limit", "upstream_error", "translation_buffer_limit");
     }
     if (isChatCompletionsStreamError(error)) {
-      if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, error.status, { closeReason: "non_stream" });
-      return ownedChatErrorResponse(error.status, error.message, error.type, error.code);
+      finalLog.finish(error.status, { closeReason: "non_stream" });
+      return error.toResponse();
     }
     throw error;
   }
@@ -183,6 +193,7 @@ async function handleChatCompletionsWithBudget(
   config: OcxConfig,
   logCtx: RequestLogContext,
   translatorBudget: TranslatorBudget,
+  finalLog: FinalRequestLog,
   logIds?: {
     requestId: string; start: number; turnAdmissionLease?: AdmissionLease; admission?: DataPlaneAdmission;
     advisorAdmissionPolicy?: CapturedAdmissionPolicy;
@@ -596,7 +607,24 @@ async function handleChatCompletionsWithBudget(
   });
   linkRequestSessionLane(req, internalReq);
 
-  const finalizeNativeLog = createFinalRequestLog(logIds, logCtx).finish;
+  const finalizeNativeLog = finalLog.finish;
+  // A named Chat terminal can precede the payload-type terminal awaited by the native reader.
+  const projectionSource = new AbortController();
+  let namedOutcome: ChatRowTerminal | undefined;
+  const finishRow = ({ terminalStatus, status, originStatus, terminalFacts }: ChatRowTerminal) => {
+    if (originStatus !== undefined) finalLog.noteOriginStatus(originStatus);
+    finalizeNativeLog(status, { terminalStatus, terminalFacts, closeReason: "terminal" });
+  };
+  const finishNamed = (row: ChatRowTerminal) => {
+    finishRow(row);
+    projectionSource.abort();
+  };
+  // The lease cut is not the caller's signal: read it from here so the buffered answer follows the
+  // turn's receipt instead of a transport 502 (restart-cut-answer.ts).
+  const turnCut = new AbortController();
+  linkTurnCancellation(turnCut, logIds?.turnAdmissionLease);
+  const restartCutOf = () => restartCutAnswer({ callerSignal: req.signal, cutSignal: turnCut.signal,
+    receipt: dispatchReceiptOf(logIds?.turnAdmissionLease), envelope: "openai" });
   const upstream = await handleResponses(internalReq, config, logCtx, {
     clientModelLabel: clientFacingModelLabel(requestedModel),
     openAiSidecarAuth,
@@ -612,6 +640,7 @@ async function handleChatCompletionsWithBudget(
     // The bridge request carries no caller credential, so resolve the replay principal here.
     replayPrincipal: { clientPrincipalId: resolveContextPrincipal(req, config, logIds?.admission) },
     abortSignal: req.signal,
+    chatProjectionDone: projectionSource.signal,
     // Body is Responses-shaped by now, but the client spoke Chat Completions.
     inboundWire: "chat",
     preParsedBody: internalBody,
@@ -646,8 +675,13 @@ async function handleChatCompletionsWithBudget(
     ...(inheritedAdmissionScope ? { admissionScope: inheritedAdmissionScope } : {}),
     translatorBudget,
     ...(logIds ? { onFirstOutput: () => recordFirstOutput(logCtx, logIds.start) } : {}),
-    onNativePassthroughTerminal: status => finalizeNativeLog(httpStatusForRequestLogTerminal(status, logCtx), { terminalStatus: status, closeReason: "terminal" }),
-    onNativePassthroughCancel: () => finalizeNativeLog(499, { closeReason: "client_cancel" }),
+    onNativePassthroughTerminal: origin => {
+      const originStatus = httpStatusForRequestLogTerminal(origin, logCtx);
+      finishRow(chatRequestLogTerminal(logCtx, origin, originStatus));
+    },
+    onNativePassthroughCancel: () => {
+      if (namedOutcome === undefined || req.signal.aborted) finalizeNativeLog(499, { closeReason: "client_cancel" });
+    },
     // The direct lane answers through the direct encoder whatever `directEncoders` says: the
     // point of the lane is that neither direction passes through the internal Responses body.
     ...(directRoute && directConversation
@@ -742,6 +776,9 @@ async function handleChatCompletionsWithBudget(
       // below could never restore this one -- the translated client was told the provider
       // throttled the turn, and handed a two-second wait to send it again.
       classified.code = UPSTREAM_RESET_REPLAY_REFUSED_CODE;
+    } else if (upstreamCode === "server_shutdown") {
+      // A forced restart that stopped the turn before any send: the explicit code, not capacity.
+      classified.code = "server_shutdown";
     } else if (upstreamCode === REASONING_LOOP_ERROR_CODE) {
       classified.code = REASONING_LOOP_ERROR_CODE;
     } else if (upstreamCode === "claude_subscription_cooldown") {
@@ -781,6 +818,7 @@ async function handleChatCompletionsWithBudget(
     const rewritten = new Response(proxyAuthored ? legacyEnvelope : JSON.stringify(ownedChatErrorPayload({ status, type: classified.type, code: classified.code,
       evidence: { status: upstream.status, type: upstreamType, code: upstreamCode ?? undefined, message },
       localReason,
+      ...(isShutdownInterrupted(upstream) ? { contract: "shutdown_interrupted" as const } : {}),
     })), {
       status,
       headers: {
@@ -790,6 +828,7 @@ async function handleChatCompletionsWithBudget(
       },
     });
     if (replayRefusal) retainReplayRefusal(rewritten);
+    if (isShutdownInterrupted(upstream)) markShutdownInterrupted(rewritten);
     carryWorkflowRefusal(upstream, rewritten);
     return logIds
       // Deferred logging re-wraps this response and carries the verdict with it.
@@ -797,17 +836,23 @@ async function handleChatCompletionsWithBudget(
       : rewritten;
   }
 
-  const contentType = upstream.headers.get("content-type") ?? "";
-  // JSON is not complete for the client until its Chat projection succeeds.
-  // Logging the upstream JSON body here would persist 200 before a later
-  // conversion/serialization error, double-counting both the request and usage.
-  const response = logIds && contentType.includes("text/event-stream")
+  const isEventStream = hasResponseMediaType(upstream.headers, "text/event-stream");
+  // JSON below has a bounded parser and a finish-once origin logger; do not tap its body twice.
+  const response = logIds && isEventStream
     ? responseWithDeferredRequestLog(upstream, logIds.requestId, logIds.start, logCtx)
     : upstream;
 
-  if (contentType.includes("text/event-stream") && response.body) {
+  if (isEventStream && response.body) {
     const failureVerdictSink: FailureVerdictSink = {};
-    const chatSse = responsesSseToChatCompletionsSse(response.body, requestedModel, { translatorBudget, failureVerdictSink, proxyErrorContext: logCtx });
+    const encoding = EncodedPrefixBody.forStream(logCtx, !stream);
+    const chatSse = responsesSseToChatCompletionsSse(withRestartCutTail(response.body, { cutSignal: turnCut.signal, receipt: dispatchReceiptOf(logIds?.turnAdmissionLease), callerSignal: req.signal }), requestedModel, {
+      translatorBudget, failureVerdictSink, proxyErrorContext: logCtx, encoding,
+      ...(isNativePassthroughSseResponse(upstream) ? { onNamedTerminal: event => {
+        namedOutcome = chatTerminalRow(event);
+        // Buffered callers can still fail while folding; live callers already have their terminal batch.
+        if (stream) finishNamed(namedOutcome);
+      } } : {}),
+    });
     if (stream) {
       // Stream failures surface as an error SSE frame then abort the body — never a
       // success completion that embeds `[error] ...` + clean [DONE].
@@ -820,36 +865,43 @@ async function handleChatCompletionsWithBudget(
         },
       });
     }
+    const finishCollected = (reply: Response) => {
+      if (namedOutcome) finishNamed(reply.ok || failureVerdictSink.verdict ? namedOutcome
+        : { terminalStatus: "failed", status: reply.status });
+      return reply;
+    };
     try {
       const completion = await collectChatCompletion(chatSse, requestedModel, translatorBudget, failureVerdictSink);
-      return new Response(JSON.stringify(completion), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
+      return finishCollected(new Response(JSON.stringify(completion), { status: 200, headers: { "Content-Type": "application/json" } }));
     } catch (err) {
-      if (isChatCompletionsStreamError(err)) {
-        return ownedChatErrorResponse(err.status, err.message, err.type, err.code, failureVerdictSink.contract, failureVerdictSink.proxyAuthored);
-      }
-      return ownedChatErrorResponse(
-        502,
-        err instanceof Error ? err.message : String(err),
-        "server_error",
-      );
+      const restartCut = restartCutOf();
+      if (restartCut) return finishCollected(restartCut);
+      return finishCollected(isChatCompletionsStreamError(err) ? err.toResponse(failureVerdictSink)
+        : ownedChatErrorResponse(502, err instanceof Error ? err.message : String(err), "server_error"));
     }
   }
 
-  // Defensive: JSON despite stream:true.
+  // A translated JSON body (including synthesized SSE) has not reached the caller at upstream EOF.
+  const jsonEncoding = EncodedPrefixBody.forStream(logCtx, true);
   const finishJson = (result: Response): Response => {
-    finalizeNativeLog(result.status, { closeReason: "non_stream" });
+    finalizeNativeLog(result.status, {
+      closeReason: "non_stream",
+      ...(result.ok && logCtx.observedTerminalStatus === "incomplete" ? { terminalStatus: "incomplete" } : {}),
+    });
     return result;
   };
   let json: unknown;
   try {
     json = await response.json();
   } catch {
+    // A live body the lease tracks errors when the restart cuts it: that is the restart, not a bad body.
+    const restartCut = restartCutOf();
+    if (restartCut) return finishJson(restartCut);
     return finishJson(ownedChatErrorResponse(502, "internal replay returned a non-JSON response", "server_error"));
   }
   const status = (json as Rec)?.status;
+  if (logCtx.observedTerminalStatus === "completed") finalLog.noteOriginStatus(upstream.status);
+  if (status !== "completed") jsonEncoding?.reader.finish(false);
   if (status === "failed") {
     const error = (json as { error?: { message?: string; type?: string; code?: string | null } }).error;
     const message = redactSecretString(error?.message ?? "upstream request failed");
@@ -890,12 +942,16 @@ async function handleChatCompletionsWithBudget(
       classified.code,
     ));
   }
+  if (status !== "incomplete" && !deliverableResponsesJson(json)) {
+    jsonEncoding?.reader.finish(false);
+    return finishJson(ChatCompletionsStreamError.invalidCompletion().toResponse());
+  }
   const completion = responsesJsonToChatCompletion(json, requestedModel, translatorBudget);
   const body = stream
     ? jsonCompletionSse(completion, requestedModel, translatorBudget)
     : JSON.stringify(completion);
   if (!stream) translatorBudget.chargeRetained(Buffer.byteLength(body) * 2, { kind: "live_transient" });
-  return finishJson(new Response(body, {
+  return finishJson(new Response(jsonEncoding?.body(body) ?? body, {
     status: 200,
     headers: stream
       ? { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache", Connection: "keep-alive" }

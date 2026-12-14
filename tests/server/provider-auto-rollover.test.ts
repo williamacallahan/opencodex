@@ -16,6 +16,7 @@ import { applyMainHardLockFallbackOverride } from "../../src/server/responses/ma
 import type { RequestLogContext } from "../../src/server/request-log";
 import type { OcxConfig, OcxParsedRequest } from "../../src/types";
 import { catalogConvergenceFactory } from "../helpers/catalog-convergence";
+import { captureConsole } from "../helpers/captured-console";
 import { ManagementRequest as Request } from "../helpers/management-auth";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -142,7 +143,14 @@ describe("provider autoRollover switch", () => {
     cfg.providers["openai-apikey"]!.autoRollover = false;
 
     // Direct selection works while enabled with autoRollover=false.
-    const direct = routeConcreteModel(cfg, "openai-apikey/gpt-6.1-terra");
+    const directWarnings = captureConsole(["warn"]);
+    let direct: ReturnType<typeof routeConcreteModel>;
+    try {
+      direct = routeConcreteModel(cfg, "openai-apikey/gpt-6.1-terra");
+    } finally {
+      directWarnings.restore();
+    }
+    expect(directWarnings.lines("warn")).toEqual([expect.stringContaining('config.json provider "openai-apikey"')]);
     expect(direct.providerName).toBe("openai-apikey");
     expect(direct.modelId).toBe("gpt-6.1-terra");
 
@@ -158,7 +166,17 @@ describe("provider autoRollover switch", () => {
       stickyLimit: 1,
       targets: [{ provider: "openai-apikey", model: "gpt-6.1-terra", weight: 1 }],
     };
-    const catalog = await gatherRoutedModels(cfg);
+    const catalogWarnings = captureConsole(["warn"]);
+    let catalog: Awaited<ReturnType<typeof gatherRoutedModels>>;
+    try {
+      catalog = await gatherRoutedModels(cfg);
+    } finally {
+      catalogWarnings.restore();
+    }
+    expect(catalogWarnings.lines("warn")).toEqual([
+      expect.stringContaining("replacing conflicting live OpenAI API metadata for openai-apikey/gpt-6.1-terra"),
+      expect.stringContaining('Combo "onlyApiKey" is omitted from the catalog'),
+    ]);
     expect(catalog.some(m => m.provider === "combo" && m.id === "gpt-6.1-terra")).toBe(true);
     expect(catalog.some(m => m.provider === "combo" && m.id === "onlyApiKey")).toBe(false);
 

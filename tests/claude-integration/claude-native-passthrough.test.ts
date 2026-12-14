@@ -1503,3 +1503,52 @@ test.each(["missing-credential", "disabled", "provider-alias", "model-map"])("na
     upstream.stop(true);
   }
 });
+
+async function rawPassthroughTurn(cutBeforeSend: boolean) {
+  let reached!: () => void;
+  const arrived = new Promise<void>(resolve => { reached = resolve; });
+  let requests = 0;
+  const upstream = Bun.serve({ port: 0, fetch: () => { requests++; reached(); return new Promise<Response>(() => {}); } });
+  const config = cfg(upstream.url.toString().replace(/\/$/, ""));
+  const { handleClaudeMessages } = await import("../../src/server/claude-messages");
+  const { tryAdmitTurn } = await import("../../src/server/lifecycle");
+  const { ServerShutdownError } = await import("../../src/lib/abort");
+  const client = new AbortController();
+  const logCtx: RequestLogContext = { model: "", provider: "" };
+  const lease = tryAdmitTurn(undefined, client.signal, logCtx)!;
+  if (cutBeforeSend) lease.cancel(new ServerShutdownError());
+  const req = new Request("http://localhost/v1/messages", { method: "POST", headers: OAUTH_HEADERS, body: JSON.stringify(claudeBody()), signal: client.signal });
+  const pending = handleClaudeMessages(req, config, logCtx, { requestId: "fixture-raw", start: Date.now(), turnAdmissionLease: lease });
+  const cleanup = async () => { client.abort(); lease.release(); await pending.catch(() => undefined); await upstream.stop(true); };
+  return { lease, arrived, pending, cleanup, requests: () => requests, cut: () => lease.cancel(new ServerShutdownError()) };
+}
+
+test("a turn cut after the raw passthrough sent answers the Anthropic replay refusal", async () => {
+  const turn = await rawPassthroughTurn(false);
+  try {
+    expect(turn.lease.dispatchReceipt.mayHaveSent).toBe(false);
+    await turn.arrived;
+    expect(turn.lease.dispatchReceipt.mayHaveSent).toBe(true);
+    turn.cut();
+    const res = await Promise.race([turn.pending, Bun.sleep(2_000).then(() => { throw new Error("the raw passthrough outlived the cut"); })]);
+    expect(res.status).toBe(429);
+    expect(res.headers.get("x-should-retry")).toBe("false");
+    expect(res.headers.has("retry-after")).toBe(false);
+    const body = await res.json() as { type: string; error: { type: string; message: string } };
+    expect(body.type).toBe("error");
+    expect(body.error.message).toContain("OpenCodex was restarting");
+    expect(turn.requests()).toBe(1);
+  } finally { await turn.cleanup(); }
+});
+
+test("a turn cut before the raw passthrough sent answers a retryable 529 and sends nothing", async () => {
+  const turn = await rawPassthroughTurn(true);
+  try {
+    const res = await turn.pending;
+    expect(res.status).toBe(529);
+    expect(res.headers.get("retry-after")).toBe("5");
+    expect(res.headers.has("x-should-retry")).toBe(false);
+    expect(turn.requests()).toBe(0);
+    expect(turn.lease.dispatchReceipt.mayHaveSent).toBe(false);
+  } finally { await turn.cleanup(); }
+});

@@ -1377,6 +1377,7 @@ export const tr: Record<TKey, string> = {
   "logs.detail.cause.emptyOutput": "Kullanılabilir çıktı yok",
   "logs.detail.cause.clientCancelled": "İstemci iptal etti",
   "logs.detail.cause.localRefusal": "Bu proxy reddetti",
+  "logs.detail.cause.serverRestart": "Proxy yeniden başlatması kesti",
   "logs.detail.stage.preHeader": "yanıt başlığı yok",
   "logs.detail.stage.headersOnly": "yalnızca başlıklar",
   "logs.detail.stage.protocolPrelude": "protokol ön bölümü",

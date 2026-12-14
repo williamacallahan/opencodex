@@ -32,6 +32,7 @@ import { createTranslatorBudget } from "../../src/lib/translator-budget";
 import { routeModel } from "../../src/router";
 import { getRequestLogEntries } from "../../src/server/request-log";
 import { providerRequestPacingStatus, resetProviderRequestPacingForTest, waitForProviderRequestSlot } from "../../src/providers/request-pacing";
+import { flushAccountQuotaPersistence } from "../../src/providers/account-quota-disk";
 import { setCachedProviderAccountQuotaForTests } from "../../src/providers/quota";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
@@ -80,7 +81,9 @@ beforeEach(() => {
   releaseSpendHome = acquireOwnedSpendHome();
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // The case's debounced provider quota snapshot is written into this home while it still exists; left to its timer it can fire after the removal below.
+  await flushAccountQuotaPersistence();
   clearUpstreamHostHealth();
   resetProviderRequestPacingForTest();
   releaseSpendHome?.();
