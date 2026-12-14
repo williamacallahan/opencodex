@@ -121,6 +121,8 @@ test("a restart cut, then the caller leaving, writes exactly one 499 row that st
     expect(rows[0]!.status).toBe(499);
     expect(rows[0]!.closeReason).toBe("client_cancel");
     expect(rows[0]!.errorCode).toBe("server_shutdown");
+    // The status stays the caller's own, but restart impact stays visible: the cause is the restart, not a client cancel.
+    expect(rows[0]!.failureCause).toBe("server-restart");
   } finally { handler.mockRestore(); for (const spy of quiet) spy.mockRestore(); }
 });
 
@@ -163,3 +165,48 @@ test("a restart escaping a Responses WebSocket turn before a send is the retryab
   expect(frame.error.code).toBe("server_shutdown");
   expect(frame.headers["retry-after"]).toBe("5");
 });
+
+// A translated provider streams a first delta over the Responses WebSocket, then the lease is cut while the next
+// read is pending. The tracked stream rejects (or, when the upstream closes cleanly, ends with no terminal): either
+// way the frames already sent stay, and the turn ends with the receipt's no-retry answer, not a 502.
+for (const closeOnAbort of [false, true]) {
+  test(`a restart cutting a translated Responses WebSocket stream mid-delta (${closeOnAbort ? "clean close" : "rejected read"}) is the no-retry error frame`, async () => {
+    const quiet = [spyOn(console, "warn"), spyOn(console, "info"), spyOn(console, "error")];
+    for (const spy of quiet) spy.mockImplementation(() => {});
+    const realFetch = globalThis.fetch;
+    let sends = 0;
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).startsWith("https://fixture.test/")) return realFetch(input, init);
+      sends += 1;
+      const signal = init?.signal as AbortSignal;
+      return Promise.resolve(new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"first delta"},"finish_reason":null}]}\n\n'));
+          signal.addEventListener("abort", () => { try { if (closeOnAbort) controller.close(); else controller.error(signal.reason); } catch { /* already closed */ } }, { once: true });
+        },
+      }), { headers: { "content-type": "text/event-stream" } }));
+    }) as unknown as typeof fetch;
+    try {
+      const target = new URL("/v1/responses", `http://127.0.0.1:${proxy!.port}`);
+      target.protocol = "ws:";
+      const frames: Array<{ type: string; status?: number; delta?: string; error?: { code?: string }; headers?: Record<string, string> }> = [];
+      const done = await new Promise<(typeof frames)[number]>((resolve, reject) => {
+        const socket = new WebSocket(target, { headers: { "X-OpenCodex-API-Key": hubKey } } as unknown as string[]);
+        const timer = setTimeout(() => { socket.close(); reject(new Error(`no final frame; saw ${frames.map(frame => frame.type)}`)); }, 8_000);
+        let cut = false;
+        socket.addEventListener("open", () => socket.send(JSON.stringify({ type: "response.create", model: "m", input: "hi" })));
+        socket.addEventListener("message", event => {
+          const frame = JSON.parse(String(event.data));
+          frames.push(frame);
+          if (frame.type === "response.output_text.delta" && !cut) { cut = true; abortAndReleaseAllTurns(); }
+          if (frame.type === "error") { clearTimeout(timer); socket.close(); resolve(frame); }
+        });
+      });
+      expect(sends).toBe(1);
+      expect(frames.some(frame => frame.type === "response.output_text.delta")).toBe(true);
+      expect(done.status).toBe(429);
+      expect(done.error?.code).toBe("upstream_reset_replay_refused");
+      expect(done.headers?.["retry-after"]).toBeUndefined();
+    } finally { globalThis.fetch = realFetch; for (const spy of quiet) spy.mockRestore(); }
+  });
+}
