@@ -2,6 +2,7 @@ import { expect, mock, test } from "bun:test";
 import * as slot from "../../src/server/responses/advisor-plan-slot";
 import type { AdvisorPlanInput } from "../../src/server/responses/advisor-plan-slot";
 import type { OcxConfig } from "../../src/types";
+import type { OcxProviderTransport } from "../../src/providers/xai-transport";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { runAdmittedBodyWork } from "../../src/server/inbound-body-admission";
 import { inboundBodyBudget } from "../../src/server/inbound-body-budget";
@@ -23,14 +24,16 @@ const { createServeOptions } = await import("../../src/server/index/serve-option
 const stream = 'data: {"choices":[{"delta":{"content":"fixture"},"finish_reason":null}]}\n\n'
   + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
 function config(raised: boolean): OcxConfig {
+  const worker: OcxProviderTransport = { adapter: "openai-chat", apiKey: "fixture", models: ["m"],
+    liveModels: false, baseUrl: "https://worker.test/v1",
+    fetch: Object.assign(async (_input: string | URL | Request, init?: RequestInit) => JSON.parse(String(init?.body)).stream
+      ? new Response(stream, { headers: { "content-type": "text/event-stream" } })
+      : Response.json({ choices: [{ message: { content: "fixture" }, finish_reason: "stop" }] }),
+    { preconnect: globalThis.fetch.preconnect }) };
   return {
-    hostname: "0.0.0.0", defaultProvider: "worker",
+    hostname: "0.0.0.0", port: 10100, defaultProvider: "worker",
     ...(raised ? { maxInboundBodyBytes: MAX_DECOMPRESSED_BODY_BYTES + 1 } : {}),
-    providers: { worker: { adapter: "openai-chat", apiKey: "fixture", models: ["m"],
-      liveModels: false, baseUrl: "https://worker.test/v1",
-      fetch: (async (_input, init) => JSON.parse(String(init?.body)).stream
-        ? new Response(stream, { headers: { "content-type": "text/event-stream" } })
-        : Response.json({ choices: [{ message: { content: "fixture" }, finish_reason: "stop" }] })) as typeof fetch } },
+    providers: { worker },
     apiKeys: [{ id: "laptop", name: "laptop", key: "ocx_data_" + "c".repeat(40), createdAt: "2026-01-01", allowMeteredComboTargets: false }],
     fallback: { devices: { laptop: { provider: false } } },
   };
