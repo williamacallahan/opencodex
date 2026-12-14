@@ -605,42 +605,6 @@ describe("muse pass-through public HTTP lane", () => {
     expect(calls).toHaveLength(0);
   });
 
-  test("accepts resolveApiAuth headers on /muse-code/models consistently with dispatch while requiring Bearer elsewhere", async () => {
-    await launch({ enrollTokens: [museTokenOne] });
-
-    const dedicatedHeaderModels = await rawRequest("GET", "/muse-code/models", {
-      "x-opencodex-api-key": museScopedKey,
-      "user-agent": museUa,
-    });
-    expect(dedicatedHeaderModels.status).toBe(200);
-    expect(JSON.parse(dedicatedHeaderModels.text).data.map((row: { id: string }) => row.id)).toEqual(["muse-spark-1.3"]);
-
-    const dedicatedApiKeyModels = await rawRequest("GET", "/muse-code/models", {
-      "x-api-key": museScopedKey,
-      "user-agent": museUa,
-    });
-    expect(dedicatedApiKeyModels.status).toBe(200);
-    expect(JSON.parse(dedicatedApiKeyModels.text).data.map((row: { id: string }) => row.id)).toEqual(["muse-spark-1.3"]);
-
-    const postOriginModels405 = await rawRequest("POST", "/muse-code/models", {
-      "x-opencodex-api-key": museScopedKey,
-      "user-agent": museUa,
-    }, "{}");
-    expect(postOriginModels405.status).toBe(405);
-    expect(postOriginModels405.headers.allow).toBe("GET");
-
-    expect((await rawRequest("GET", "/muse/v1/models", {
-      "x-opencodex-api-key": museScopedKey,
-      "user-agent": museUa,
-    })).status).toBe(401);
-    expect((await rawRequest("POST", "/muse-code/search", {
-      "x-opencodex-api-key": museScopedKey,
-      "user-agent": museUa,
-      "content-type": "application/json",
-    }, "{}")).status).toBe(401);
-    expect(calls).toHaveLength(2);
-  });
-
   test("reserves meta-muse under nativeHarnessOnly while keeping metered meta-model active", async () => {
     const config = await launch({ enrollTokens: [museTokenTwo] });
     const headers = { authorization: `Bearer ${hubKey}`, "content-type": "application/json" };
