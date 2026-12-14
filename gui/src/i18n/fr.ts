@@ -1372,6 +1372,7 @@ export const fr: Record<TKey, string> = {
   "logs.detail.cause.emptyOutput": "Aucune sortie exploitable",
   "logs.detail.cause.clientCancelled": "Annulé par le client",
   "logs.detail.cause.localRefusal": "Refusé par ce proxy",
+  "logs.detail.cause.serverRestart": "Interrompu par un redémarrage du proxy",
   "logs.detail.stage.preHeader": "aucun en-tête de réponse",
   "logs.detail.stage.headersOnly": "en-têtes seulement",
   "logs.detail.stage.protocolPrelude": "prélude de protocole",

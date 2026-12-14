@@ -54,6 +54,11 @@ export interface RequestFailureFacts extends RequestOutcomeFacts {
    * about the origin.
    */
   readonly causeHint?: RequestFailureCause | undefined;
+  /**
+   * True when a forced restart of this proxy cut the turn. A closed fact the recorder sets, so a caller that left after
+   * the cut (a 499 row) still reads as a restart rather than a plain client cancel: the restart is what ended the turn.
+   */
+  readonly serverRestart?: boolean | undefined;
 }
 
 /**
@@ -126,6 +131,7 @@ function refinedFourHundredCause(
 export function deriveRequestFailureCause(facts: RequestFailureFacts): RequestFailureCause | undefined {
   const outcome = classifyRequestOutcome(facts);
   if (outcome === "completed" || outcome === "incomplete") return undefined;
+  if (facts.serverRestart === true) return "server-restart";
   if (outcome === "aborted") return "client-cancelled";
   if (facts.locallyAnswered === true) return "local-refusal";
   // A cause the finalizer proved outranks anything reconstructed from the status.

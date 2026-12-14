@@ -291,6 +291,8 @@ export async function pumpResponsesSseToWebSocket(
     onTerminal?: ResponsesTerminalReporter;
     terminalDrainMs?: number;
     onSsePayload?: ResponsesPayloadObserver;
+    /** The turn's answer when a forced restart ended the stream before a terminal: framed instead of a 502. */
+    restartCut?: () => Response | undefined;
   } = {},
 ): Promise<void> {
   const reader = sseStream.getReader();
@@ -369,7 +371,10 @@ export async function pumpResponsesSseToWebSocket(
     }
     if (!terminalSeen && isCurrent() && !clientCancelled) {
       reportTerminal("incomplete", "synthetic");
-      sendProtocolError(ws, 502, "Upstream stream ended before response terminal event");
+      // A clean end the cut caused is the restart, not a protocol fault.
+      const cut = options.restartCut?.();
+      if (cut) await sendResponseToWebSocket(ws, cut, isCurrent);
+      else sendProtocolError(ws, 502, "Upstream stream ended before response terminal event");
     }
   } catch (err) {
     framer.dispose();
@@ -380,7 +385,10 @@ export async function pumpResponsesSseToWebSocket(
       && !(err instanceof WsSendDroppedError)) {
       reportTerminal(err instanceof NativeContinuationRefusalError ? "failed" : "incomplete", "synthetic");
       try {
-        if (err instanceof NativeContinuationRefusalError) await sendResponseToWebSocket(ws, err.response, isCurrent);
+        // The rejection the lease cut raises on a tracked stream is the restart: answer by the receipt.
+        const cut = err instanceof NativeContinuationRefusalError ? undefined : options.restartCut?.();
+        if (cut) await sendResponseToWebSocket(ws, cut, isCurrent);
+        else if (err instanceof NativeContinuationRefusalError) await sendResponseToWebSocket(ws, err.response, isCurrent);
         else sendUpstreamError(ws, 502, err);
       } catch (sendErr) {
         // If delivery is already dropped, there is no useful error frame left
@@ -450,6 +458,7 @@ export async function sendResponseToWebSocket(
     onTerminal?: ResponsesTerminalReporter;
     terminalDrainMs?: number;
     onSsePayload?: ResponsesPayloadObserver;
+    restartCut?: () => Response | undefined;
   } = {},
 ): Promise<void> {
   if (!isCurrent()) {
@@ -485,6 +494,7 @@ export async function sendResponseToWebSocket(
       terminalDrainMs: options.terminalDrainMs,
       onTerminal: options.onTerminal,
       onSsePayload: options.onSsePayload,
+      restartCut: options.restartCut,
     });
     return;
   }
@@ -509,6 +519,7 @@ export async function sendResponseToWebSocket(
       terminalDrainMs: options.terminalDrainMs,
       onTerminal: options.onTerminal,
       onSsePayload: options.onSsePayload,
+      restartCut: options.restartCut,
     });
     return;
   }

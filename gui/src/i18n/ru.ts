@@ -1350,6 +1350,7 @@ export const ru: Record<TKey, string> = {
   "logs.detail.cause.emptyOutput": "Нет пригодного вывода",
   "logs.detail.cause.clientCancelled": "Отменено клиентом",
   "logs.detail.cause.localRefusal": "Отклонено этим прокси",
+  "logs.detail.cause.serverRestart": "Прервано перезапуском прокси",
   "logs.detail.stage.preHeader": "нет заголовка ответа",
   "logs.detail.stage.headersOnly": "только заголовки",
   "logs.detail.stage.protocolPrelude": "начало протокола",

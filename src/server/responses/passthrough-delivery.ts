@@ -166,7 +166,7 @@ export function setRelayPlatformForTests(platform: NodeJS.Platform | undefined):
   relayPlatformForTests = platform;
 }
 import { linkAbortSignal, UPSTREAM_JSON_BODY_READ_OPTIONS } from "./core-lifetime";
-import { registerTurn, unregisterTurn, trackStreamLifetime } from "../lifecycle";
+import { dispatchReceiptOf, registerTurn, unregisterTurn, trackStreamLifetime } from "../lifecycle";
 import { relaySseEagerBounded } from "../relay-eager";
 import { readBoundedResponseBody } from "../../lib/bounded-body";
 import { idleDeadline, ServerShutdownError } from "../../lib/abort";
@@ -1402,7 +1402,7 @@ export async function deliverPassthroughResponse(
         }, {
           clientGoneSignal: options.abortSignal,
           onSyntheticServerStatus, terminalBoundary: codexSafetyBufferingOptions,
-          maskCredential, proxyErrorContext: logCtx,
+          maskCredential, proxyErrorContext: logCtx, restartReceipt: dispatchReceiptOf(options.turnAdmissionLease),
           ...(inlineEagerRewrite ? { rewriteBudget: translatorBudget } : {}),
           ...(logCtx.upstreamError === undefined ? {} : { upstreamError: logCtx.upstreamError }),
         });
@@ -1503,7 +1503,7 @@ export async function deliverPassthroughResponse(
           responseEffects.responseCompletionCancelled = true;
           clientGone.abort(reason);
         },
-        { upstreamError: logCtx.upstreamError, terminalBoundary: codexSafetyBufferingOptions, maskCredential, onSyntheticServerStatus, onDeliveredTerminal, clientRead, proxyErrorContext: logCtx },
+        { upstreamError: logCtx.upstreamError, terminalBoundary: codexSafetyBufferingOptions, maskCredential, onSyntheticServerStatus, onDeliveredTerminal, clientRead, proxyErrorContext: logCtx, restartReceipt: dispatchReceiptOf(options.turnAdmissionLease) },
       );
       return markNativePassthroughSseResponse(new Response(clientBody, {
         status: upstreamResponse.status,

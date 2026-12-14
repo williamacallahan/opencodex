@@ -1274,6 +1274,7 @@ export const ja: Record<TKey, string> = {
   "logs.detail.cause.emptyOutput": "利用可能な出力なし",
   "logs.detail.cause.clientCancelled": "クライアントがキャンセル",
   "logs.detail.cause.localRefusal": "このプロキシが拒否",
+  "logs.detail.cause.serverRestart": "プロキシの再起動で中断",
   "logs.detail.stage.preHeader": "レスポンスヘッダーなし",
   "logs.detail.stage.headersOnly": "ヘッダーのみ",
   "logs.detail.stage.protocolPrelude": "プロトコル前段",

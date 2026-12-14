@@ -1,4 +1,5 @@
 import type { PrefixBodyReader } from "../usage/outbound-prefix";
+import type { TurnDispatchReceipt } from "../lib/provider-admission-wait";
 import { rememberProxySynthesizedTerminal } from "../lib/client-error-body";
 import type { ResponsesTerminalStatus } from "../bridge/sse";
 /**
@@ -84,6 +85,8 @@ export type EagerRelayHooks = {
 export type EagerRelayOptions = {
   /** Where a synthesized terminal is recorded, so a consumer can tell it from one the provider sent. */
   proxyErrorContext?: object;
+  /** The turn's receipt: a forced-restart tail after a possible send is the no-retry refusal. */
+  restartReceipt?: TurnDispatchReceipt;
   /** Caller cancellation, independent of the turn/shutdown controller. */
   clientGoneSignal?: AbortSignal;
   /** Bounded client queue in bytes; producer pauses above it. Default 8 MiB. */
@@ -137,7 +140,7 @@ export function relaySseEagerBounded(
   const encodeFailedTail = (error: unknown): Uint8Array | null => {
     try {
       rememberProxySynthesizedTerminal(opts?.proxyErrorContext);
-      return failedTailFrame(terminalEncoder, error, opts?.maskCredential);
+      return failedTailFrame(terminalEncoder, error, opts?.maskCredential, opts?.restartReceipt);
     } catch {
       return null;
     }

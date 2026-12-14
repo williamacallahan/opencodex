@@ -23,6 +23,8 @@ export interface FinalRequestAttributionFacts {
   readonly terminalSource?: "upstream" | "synthetic" | undefined;
   /** A failure cause proved by the transport's in-process verdict. */
   readonly causeHint?: RequestFailureCause | undefined;
+  /** A forced restart cut the turn (row error code `server_shutdown`). */
+  readonly serverRestart?: boolean | undefined;
   /** The REQUEST's first-output observation, not the final attempt's. See below. */
   readonly outputObserved: boolean;
   readonly locallyAnswered: boolean;
@@ -56,6 +58,7 @@ export function attributeFinalRequest(facts: FinalRequestAttributionFacts): Stam
     ...(facts.transportPhase ? { transportPhase: facts.transportPhase } : {}),
     ...(facts.terminalSource ? { terminalSource: facts.terminalSource } : {}),
     ...(facts.causeHint ? { causeHint: facts.causeHint } : {}),
+    ...(facts.serverRestart ? { serverRestart: true } : {}),
     ...(facts.attempt?.streamAborted === true ? { streamAborted: true } : {}),
     outputObserved: facts.outputObserved,
     // The one fact that can raise a stage above `semantic-output`, and the reason it is counted

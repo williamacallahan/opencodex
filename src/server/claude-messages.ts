@@ -278,6 +278,7 @@ function wantsNativePassthrough(
  */
 import { anthropicNativePassthrough, singleCredentialToken } from "./anthropic-native-passthrough";
 import { restartCutAnswer } from "./restart-cut-answer";
+import { withRestartCutTail } from "./relay";
 import { dispatchReceiptOf, linkTurnCancellation } from "./lifecycle";
 import {
   anthropicUsageToOcx,
@@ -1381,7 +1382,7 @@ async function handleClaudeMessagesWithBudget(
 
   if (hasResponseMediaType(response.headers, "text/event-stream") && response.body) {
     const failureVerdictSink: MessagesFailureVerdictSink = {};
-    const anthropicSse = responsesSseToAnthropicSse(response.body, clientFacingModelText(clientModelLabel), {
+    const anthropicSse = responsesSseToAnthropicSse(withRestartCutTail(response.body, { cutSignal: turnCut.signal, receipt: dispatchReceiptOf(logIds?.turnAdmissionLease), callerSignal: req.signal }), clientFacingModelText(clientModelLabel), {
       translatorBudget, encoding: EncodedPrefixBody.forStream(logCtx, !stream),
       nativeReasoningSelector,
       nativeReasoningTagFor: blob => nativeReasoningTag(nativeReasoningMint.owner, blob),

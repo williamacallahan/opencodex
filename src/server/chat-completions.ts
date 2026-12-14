@@ -84,7 +84,7 @@ import { createFinalRequestLog, type FinalRequestLog } from "./inference/final-l
 import { clientWireLogOf, clientWireOf } from "./inference/client-wire";
 import { attachAdvisorReasoning } from "./inference/advisor-diagnostics";
 import { directEncodersApply } from "./inference/client-encoder-delivery";
-import { chatTerminalRow, chatRequestLogTerminal, type ChatRowTerminal, isNativePassthroughSseResponse, responseWithDeferredRequestLog } from "./relay";
+import { withRestartCutTail, chatTerminalRow, chatRequestLogTerminal, type ChatRowTerminal, isNativePassthroughSseResponse, responseWithDeferredRequestLog } from "./relay";
 import { handleResponses } from "./responses";
 import { mayApplyMainHardLockFallback } from "./responses/main-hard-lock-routing";
 import { previewXaiOauthWireModel } from "./responses/core-normalize";
@@ -843,7 +843,7 @@ async function handleChatCompletionsWithBudget(
   if (isEventStream && response.body) {
     const failureVerdictSink: FailureVerdictSink = {};
     const encoding = EncodedPrefixBody.forStream(logCtx, !stream);
-    const chatSse = responsesSseToChatCompletionsSse(response.body, requestedModel, {
+    const chatSse = responsesSseToChatCompletionsSse(withRestartCutTail(response.body, { cutSignal: turnCut.signal, receipt: dispatchReceiptOf(logIds?.turnAdmissionLease), callerSignal: req.signal }), requestedModel, {
       translatorBudget, failureVerdictSink, proxyErrorContext: logCtx, encoding,
       ...(isNativePassthroughSseResponse(upstream) ? { onNamedTerminal: event => {
         namedOutcome = chatTerminalRow(event);

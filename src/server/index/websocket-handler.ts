@@ -6,7 +6,7 @@ import { createNativeSteeringLogObserver } from "../responses/native-steering-lo
 import { reasoningArchiveErrorResponse } from "../responses/reasoning-archive-error";
 import { captureAdmissionPolicy } from "../capture-admission-policy";
 import type { Server, ServerWebSocket } from "bun";
-import { thrownRestartCutAnswer } from "../restart-cut-answer";
+import { restartCutAnswer, thrownRestartCutAnswer } from "../restart-cut-answer";
 import {
   LIVE_SIDEBAND_UPSTREAM_OPEN_TIMEOUT_MS,
   MAX_WS_FRAME_BYTES,
@@ -429,6 +429,7 @@ export function createWebsocketHandler(
               delivery.publish(); pumpReader.begin();
             }
             await sendResponseToWebSocket(ws, response, isCurrent, {
+              restartCut: () => restartCutAnswer({ cutSignal: turnAbort.signal, receipt: turnAdmissionLease.dispatchReceipt, envelope: "openai" }),
               untilEof: nativeControl?.relayActive === true,
               terminalDrainMs: pumpReader ? idleMs : undefined,
               onSsePayload: payload => {

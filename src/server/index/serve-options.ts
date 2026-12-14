@@ -91,7 +91,7 @@ import {
   type RequestLogEntry,
 } from "../request-log";
 import { sessionLaneIdFromRequest } from "../request-log-conversation";
-import { responseWithDeferredRequestLog } from "../relay";
+import { responseWithDeferredRequestLog, responseWithRestartCutTail } from "../relay";
 import { createRequestMetricsOwner } from "../request-metrics";
 import { createRuntimeMetricsCollector } from "../runtime-metrics-collector";
 import {
@@ -1506,7 +1506,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
                 });
               },
               onNativePassthroughCancel: () => {
-                finalizeNativePassthroughLog(499, { closeReason: "client_cancel" });
+                if (!req.signal.aborted && logCtx.cancellationReason instanceof ServerShutdownError) finalizeNativePassthroughLog(503, {}); else finalizeNativePassthroughLog(499, { closeReason: "client_cancel" });
               },
             });
           } catch (error) {
@@ -1527,7 +1527,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           // The buffered fold can finish origin accounting before handleResponses returns. Its JSON
           // EOF is not a second request; only attach the fallback logger if no terminal finalized it.
           return withRequestLogId(
-            withCors(logged ? response : responseWithDeferredRequestLog(response, requestId, start, logCtx), req, policy),
+            withCors(responseWithRestartCutTail(logged ? response : responseWithDeferredRequestLog(response, requestId, start, logCtx), turnAdmissionLease, req.signal), req, policy),
             requestId,
           );
         }, { requestId, start, logCtx });

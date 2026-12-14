@@ -1586,6 +1586,7 @@ function writeFinalRequestLog(
     ...(logCtx.terminalSource ? { terminalSource: logCtx.terminalSource } : {}),
     outputObserved: logCtx.firstOutputMs !== undefined,
     ...(causeHint ? { causeHint } : {}),
+    ...(errorCode === "server_shutdown" ? { serverRestart: true } : {}),
     locallyAnswered: logCtx.localTerminalReason !== undefined,
     // A coordinated write derives the request pair from a copy and re-derives the attempt's own.
     ...(logCtx.activeAttempt ? { attempt: attemptStatus === undefined ? logCtx.activeAttempt : { ...logCtx.activeAttempt } } : {}),

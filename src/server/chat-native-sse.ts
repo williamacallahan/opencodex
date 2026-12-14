@@ -167,6 +167,8 @@ export function jsonCompletionSse(value: Rec, requestedModel: string, budget?: T
 }
 
 interface NativeChatSseOptions {
+  /** The turn's answer when a forced restart cut the stream: written as the final error block, never a silent end. */
+  restartCut?: () => Response | undefined;
   provider?: Pick<OcxProviderConfig, "adapter" | "authMode" | "baseUrl">;
   requestedModel: string;
   failureVerdictSink?: FailureVerdictSink;
@@ -444,6 +446,17 @@ export function nativeChatSse(
     }
   };
 
+  // A client that left gets a plain close; a forced restart gets the receipt's answer as the last block, so a
+  // stream the cut ended is never mistaken for one the model finished.
+  const closeCut = async (controller: ReadableStreamDefaultController<Uint8Array>) => {
+    releaseBuffer();
+    try {
+      const answer = cancelled ? undefined : options.restartCut?.();
+      if (answer) controller.enqueue(encoder.encode(canonicalSseErrorBlock(await answer.json() as Rec)));
+    } catch { /* the cut answer is best effort; the close below still ends the body */ }
+    try { controller.close(); } catch { /* already closed */ }
+  };
+
   function onAbort() {
     cancelledBySignal = true;
     releaseBuffer();
@@ -463,8 +476,7 @@ export function nativeChatSse(
       try {
         for (;;) {
           if (cancelledBySignal) {
-            releaseBuffer();
-            controller.close();
+            await closeCut(controller);
             return;
           }
           const next = buffer.next();
@@ -497,8 +509,7 @@ export function nativeChatSse(
           const { done, value } = read;
           if (cancelled) return;
           if (cancelledBySignal) {
-            releaseBuffer();
-            controller.close();
+            await closeCut(controller);
             return;
           }
           if (!done) {
@@ -534,8 +545,7 @@ export function nativeChatSse(
         }
       } catch (error) {
         if (cancelled || cancelledBySignal) {
-          releaseBuffer();
-          try { controller.close(); } catch { /* already closed */ }
+          await closeCut(controller);
           return;
         }
         const overflow = isTranslatorBudgetExceededError(error)

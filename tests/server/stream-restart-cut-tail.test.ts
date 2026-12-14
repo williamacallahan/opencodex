@@ -1,0 +1,90 @@
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { saveConfig } from "../../src/config";
+import { startServer } from "../../src/server";
+import { abortAndReleaseAllTurns, resetLifecycleDrainStateForTests } from "../../src/server/lifecycle";
+import { ServerShutdownError } from "../../src/lib/abort";
+import { createTurnDispatchReceipt } from "../../src/lib/provider-admission-wait";
+import { relaySseWithFailedTail } from "../../src/server/relay";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+const hubKey = `ocx_data_${"e".repeat(40)}`;
+let home: string, saved: string | undefined, rel: (() => void) | undefined, proxy: ReturnType<typeof startServer> | undefined;
+beforeEach(() => {
+  saved = process.env.OPENCODEX_HOME; home = mkdtempSync(join(tmpdir(), "ocx-probe-")); process.env.OPENCODEX_HOME = home; rel = acquireOwnedSpendHome();
+  saveConfig({ port: 0, hostname: "0.0.0.0", defaultProvider: "fixture", apiKeys: [{ id: "k", name: "f", key: hubKey, createdAt: "2026-01-01T00:00:00.000Z" }],
+    providers: { fixture: { adapter: "openai-chat", authMode: "key", apiKey: "k", baseUrl: "https://fixture.test/v1", models: ["m"] } },
+    clientIntegrations: { codex: false }, checkForUpdates: false, syncResumeHistory: false } as never);
+  proxy = startServer(0);
+});
+afterEach(async () => { await proxy?.stop(true); resetLifecycleDrainStateForTests(); rel?.(); if (saved === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = saved; });
+// A translated or native provider streams a first delta, then a forced restart cuts the turn while the next read
+// is pending. The client already holds deltas, so the last thing it reads must say the request may have run and was
+// not retried (the replay refusal), never a transport failure, an overload, or a bare end that a retry loop resends.
+const routes = [
+  ["/v1/responses", { model: "m", input: "hi", stream: true }],
+  ["/v1/chat/completions", { model: "m", messages: [{ role: "user", content: "hi" }], stream: true }],
+  ["/v1/messages", { model: "m", max_tokens: 8, messages: [{ role: "user", content: "hi" }], stream: true }],
+] as const;
+for (const [path, body] of routes) for (const closeOnAbort of [false, true]) {
+  test(`a restart cutting ${path} after a delta (${closeOnAbort ? "clean close" : "rejected read"}) ends with the no-retry error`, async () => {
+    const realFetch = globalThis.fetch;
+    let sends = 0;
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).startsWith("https://fixture.test/")) return realFetch(input, init);
+      sends += 1;
+      const signal = init?.signal as AbortSignal;
+      return Promise.resolve(new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"first delta"},"finish_reason":null}]}\n\n'));
+          signal.addEventListener("abort", () => { try { if (closeOnAbort) controller.close(); else controller.error(signal.reason); } catch { /* already closed */ } }, { once: true });
+        },
+      }), { headers: { "content-type": "text/event-stream" } }));
+    }) as unknown as typeof fetch;
+    const quiet = [spyOn(console, "warn"), spyOn(console, "info"), spyOn(console, "error")];
+    for (const spy of quiet) spy.mockImplementation(() => {});
+    try {
+      const res = await realFetch(`http://127.0.0.1:${proxy!.port}${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${hubKey}`, "x-forwarded-for": "203.0.113.10" },
+        body: JSON.stringify(body),
+      });
+      const reader = res.body!.getReader();
+      let text = "";
+      let cut = false;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          text += new TextDecoder().decode(value);
+          if (!cut && text.includes("first delta")) { cut = true; abortAndReleaseAllTurns(); }
+        }
+      } catch { /* a reset is asserted below by the missing tail */ }
+      expect(sends).toBe(1);
+      expect(text).toContain("first delta");
+      expect(text).toContain("upstream_reset_replay_refused");
+      expect(text).not.toContain("overloaded_error");
+      expect(text).not.toContain("could not reach");
+      expect(text).not.toContain("server_shutdown");
+    } finally { globalThis.fetch = realFetch; for (const spy of quiet) spy.mockRestore(); }
+  });
+}
+
+// The native Responses relay writes its own failed tail when the upstream read dies. A shutdown read error after a
+// possible send carries the replay refusal; before a send it stays the retryable server_shutdown error.
+for (const sent of [true, false]) {
+  test(`the native relay tail for a restart cut ${sent ? "after" : "before"} a send is ${sent ? "the replay refusal" : "server_shutdown"}`, async () => {
+    const receipt = createTurnDispatchReceipt();
+    if (sent) receipt.commit();
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"x"}\n\n'));
+      },
+      pull() { throw new ServerShutdownError(); },
+    });
+    const text = await new Response(relaySseWithFailedTail(source, new AbortController(), undefined, { restartReceipt: receipt })).text();
+    expect(text).toContain(sent ? "upstream_reset_replay_refused" : "server_shutdown");
+    expect(text).not.toContain(sent ? "server_shutdown" : "upstream_reset_replay_refused");
+  });
+}
