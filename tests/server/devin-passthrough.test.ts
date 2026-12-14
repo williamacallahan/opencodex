@@ -248,6 +248,29 @@ describe("devin pass-through public HTTP lane", () => {
     warn.mockRestore();
   });
 
+  test("a forced restart after Devin's compressed error headers, while its body stalls, is the no-retry refusal", async () => {
+    // The error headers are out and the gzip body never completes: the cut rejects the body reader.
+    reply = () => new Response(new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array([0x1f, 0x8b])); } }), {
+      status: 503, headers: { "content-type": "application/json", "content-encoding": "gzip" },
+    });
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const pending = fetch(`http://127.0.0.1:${proxy!.port}/devin/exa.seat_management_pb.SeatManagementService/GetUserStatus`, {
+        method: "POST",
+        headers: { "content-type": "application/proto", "connect-protocol-version": "1", authorization: "Basic synthetic-placeholder-key-synthetic-placeholder-key", ...hubKeyHeader },
+        body: new Uint8Array(buildSampleProto("synthetic-placeholder-key")),
+      });
+      while (calls.length === 0) await Bun.sleep(5);
+      await Bun.sleep(100);
+      abortAndReleaseAllTurns();
+      const res = await pending;
+      expect(res.status).toBe(429);
+      expect(res.headers.get("x-should-retry")).toBe("false");
+      expect(res.headers.has("retry-after")).toBe(false);
+      expect(calls).toHaveLength(1);
+    } finally { warn.mockRestore(); }
+  });
+
   test("fails over on HTTP 429 and on HTTP 200 Connect EOS resource_exhausted trailer", async () => {
     const framed = frameConnectStream(buildSampleProto("synthetic-placeholder-key"), true);
     let attempt = 0;

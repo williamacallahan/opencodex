@@ -30,3 +30,20 @@ export function restartCutAnswer(input: {
   if (!(reason instanceof ServerShutdownError)) return undefined;
   return input.envelope === "anthropic" ? shutdownCutResponse(input.receipt) : turnCutResponse(reason, input.receipt);
 }
+
+/**
+ * The same decision for a value a route THREW: a forced-restart exception, or the very reason the turn's
+ * lease recorded for its cut, surfaces as the receipt's answer in the route's envelope instead of an
+ * unhandled 500. Anything else is not this decision and returns nothing, so unrelated exceptions keep
+ * their own handling.
+ */
+export function thrownRestartCutAnswer(input: {
+  error: unknown;
+  receipt: TurnDispatchReceipt;
+  callerSignal?: AbortSignal;
+  envelope: RestartCutEnvelope;
+}): Response | undefined {
+  // The lease records the very exception it cuts with, so a thrown cut reason is a ServerShutdownError too.
+  if (!(input.error instanceof ServerShutdownError)) return undefined;
+  return restartCutAnswer({ callerSignal: input.callerSignal, cutSignal: AbortSignal.abort(input.error), receipt: input.receipt, envelope: input.envelope });
+}

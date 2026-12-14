@@ -624,6 +624,8 @@ export async function handleDevinPassthrough(req: Request, ctx: DevinPassthrough
       failLog("body", error, upstream.reusedSocket);
       settle(isDraining() ? 503 : cancelled ? 499 : 502);
       void upstream.body.cancel().catch(() => {});
+      // The same no-retry decision as before the headers: the origin already has the request.
+      if (lease.dispatchReceipt.mayHaveSent && controller.signal.reason instanceof ServerShutdownError) return refuse(429, "the hub restarted after the request was sent; it was not retried", { "x-should-retry": "false" });
       if (isDraining()) return refuse(503, "hub is restarting");
       return cancelled ? refuse(499, "request cancelled") : refuse(502, "failed to relay Devin response");
     }

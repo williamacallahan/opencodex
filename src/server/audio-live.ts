@@ -13,7 +13,8 @@ import type { OcxConfig } from "../types";
 import type { AudioClient } from "./audio-client";
 import { finishAudioUpstream, type AudioSocketTarget } from "./audio-dictation";
 import { LIVE_AUDIO_MODEL, resolveAudioUpstream, type AudioUpstream } from "./audio-upstream";
-import { registerTurn, unregisterTurn } from "./lifecycle";
+import { dispatchReceiptOf, registerTurn, unregisterTurn } from "./lifecycle";
+import { restartCutAnswer } from "./restart-cut-answer";
 import {
   backendJsonBodyFromApiMultipart, buildLiveSidebandUpstreamWsUrl, forwardLiveUrl, hasDuplicateLiveQueryModel, keyedLiveUrl,
   LIVE_CLIENT_PROTOCOL_HEADERS, LIVE_REQUEST_MAX_BYTES, LIVE_RESPONSE_MAX_BYTES, liveSidebandModel,
@@ -109,6 +110,8 @@ export async function handleExternalLive(
       : forwardLiveUrl(relay.providerBaseUrl, true);
     const egress = resolveProviderEgress({ providerName: relay.providerName, provider: relay.provider, url });
     const send = egress.kind === "inherit" ? fetch : configuredOutboundFetch;
+    // The physical POST is the handoff: a cut recorded before it sends nothing, one after it may have run.
+    dispatchReceiptOf(options.lease).commit();
     const upstream = await send(url, { method: "POST", headers, body, signal: deadline.signal, redirect: "manual", ...providerEgressFetchInit(egress) });
     outcome = upstream.status;
     const detach = cancelBodyOnAbort(upstream.body, deadline.signal);
@@ -141,6 +144,8 @@ export async function handleExternalLive(
   } catch (error) {
     if (error instanceof InvalidProviderEgressError) throw error;
     if (error instanceof CodexInstallationIdUnavailableError) return formatErrorResponse(503, "server_busy", error.message);
+    const restartCut = restartCutAnswer({ callerSignal: req.signal, cutSignal: controller.signal, receipt: dispatchReceiptOf(options.lease), envelope: "openai" });
+    if (restartCut) { outcome = undefined; return restartCut; }
     if (req.signal.aborted || controller.signal.aborted) {
       outcome = undefined;
       return formatErrorResponse(req.signal.aborted ? 499 : 503, "client_closed_request", "Live call canceled");

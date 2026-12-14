@@ -10,14 +10,18 @@ export function providerEgressRefusalResponse(error: unknown): Response | undefi
 import { withCors, type RequestPolicyView } from "./auth-cors";
 import { runAdmittedBodyWork } from "./inbound-body-admission";
 import { tryAdmitTurn, type ActiveTurnLease } from "./lifecycle";
-import { addFinalRequestLog } from "./request-log";
+import { addFinalRequestLog, hasFinalRequestLog } from "./request-log";
 import { sessionLaneIdFromRequest } from "./request-log-conversation";
 import { admitHttpWorkflowTurn, workflowDecisionRefusalResponse, type WorkflowRefusalLog } from "./workflow-refusal";
+import { thrownRestartCutAnswer, type RestartCutEnvelope } from "./restart-cut-answer";
+import { ServerShutdownError } from "../lib/abort";
 
 export interface AdmittedHttpTurnOptions {
   /** Hybrid Messages determines its conversation lane only after reading the model. */
   deferSessionLane?: boolean;
   mapRefusal?: (response: Response) => Response;
+  /** The error envelope the matched route speaks, for a forced restart that escapes it. Default OpenAI-shaped. */
+  envelope?: RestartCutEnvelope;
   onAdmissionError?: (error: unknown) => Response;
 }
 
@@ -69,6 +73,24 @@ export function createAdmittedHttpTurn(
       return response;
     } catch (error) {
       lease.release();
+      // The backstop for any route: a forced restart that surfaces as a thrown value is the turn's receipt
+      // answer in the route's envelope, never an unhandled 500. Unrelated errors fall through unchanged.
+      const restartCut = thrownRestartCutAnswer({ error, receipt: lease.dispatchReceipt, callerSignal: req.signal,
+        envelope: options?.envelope ?? "openai" });
+      if (restartCut) {
+        // This wrapper owns the row for a restart that escaped; a route that already wrote one keeps it.
+        if (refusalLog && !hasFinalRequestLog(refusalLog.logCtx, refusalLog.requestId)) {
+          addFinalRequestLog(refusalLog.requestId, refusalLog.start, refusalLog.logCtx, restartCut.status);
+          refusalLog.onLogged?.();
+        }
+        return withCors(map(restartCut), req, policy);
+      }
+      // A shutdown the caller's own disconnect outran has no answer to give, but its row is still owed.
+      if (error instanceof ServerShutdownError && refusalLog && !hasFinalRequestLog(refusalLog.logCtx, refusalLog.requestId)) {
+        addFinalRequestLog(refusalLog.requestId, refusalLog.start, refusalLog.logCtx, req.signal.aborted ? 499 : 502,
+          { closeReason: req.signal.aborted ? "client_cancel" : "non_stream" });
+        refusalLog.onLogged?.();
+      }
       const response = providerEgressRefusalResponse(error);
       if (!response) throw error;
       if (refusalLog) {

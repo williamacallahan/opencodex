@@ -11,6 +11,7 @@ import { clearAccountQuota, setAccountQuotaFromParsed } from "../../src/codex/qu
 import { clearCodexUpstreamHealth, clearThreadAccountMap, getCodexUpstreamHealth } from "../../src/codex/routing";
 import { clearUpstreamHostHealth } from "../../src/codex/upstream-host-health";
 import { handleResponsesCompact } from "../../src/server/responses/compact";
+import { handleResponses } from "../../src/server/responses";
 import * as relayModule from "../../src/server/relay";
 import {
   createRequestExecutionBudget,
@@ -641,5 +642,36 @@ describe("native compact answers a recorded restart cut by the turn's receipt", 
       expect(response.headers.has("retry-after")).toBe(false);
       expect(body).toContain("upstream_reset_replay_refused");
     } finally { inspect.mockRestore(); warn.mockRestore(); error.mockRestore(); info.mockRestore(); lease.release(); await pending.catch(() => undefined); }
+  }, 10_000);
+
+  // A Pool account sends and gets a 429; alternate selection then reads the recorded cut and throws it.
+  // The thrown reason used to escape native dispatch as an unhandled rejection (HTTP 500).
+  test("a cut that makes alternate selection throw the shutdown reason is the no-retry refusal, not a rejection", async () => {
+    const lease = tryAdmitTurn()!;
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const error = spyOn(console, "error").mockImplementation(() => {});
+    const info = spyOn(console, "info").mockImplementation(() => {});
+    upstream(() => Response.json({ error: { message: "The usage limit has been reached" } }, { status: 429 }));
+    const original = authContext.resolveCodexAuthContext;
+    let selections = 0;
+    const select = spyOn(authContext, "resolveCodexAuthContext").mockImplementation(async (...args) => {
+      selections += 1;
+      if (selections === 1) return original(...args);
+      const reason = new ServerShutdownError();
+      lease.cancel(reason);
+      throw reason;
+    });
+    try {
+      const response = await handleResponses(new Request("http://localhost/v1/responses", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-5.5", input: "fixture question", stream: false, store: false }) }), poolConfig(),
+      { model: "", provider: "" }, { turnAdmissionLease: lease });
+      const text = await response.text();
+      expect(selections).toBeGreaterThan(1);
+      expect(sends).toHaveLength(1);
+      expect(response.status).toBe(429);
+      expect(response.headers.get("x-should-retry")).toBe("false");
+      expect(response.headers.has("retry-after")).toBe(false);
+      expect(text).toContain("upstream_reset_replay_refused");
+    } finally { select.mockRestore(); warn.mockRestore(); error.mockRestore(); info.mockRestore(); lease.release(); }
   }, 10_000);
 });
