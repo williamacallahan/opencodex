@@ -312,21 +312,17 @@ Run the proxy with `bun run src/cli/index.ts start --port <port>`. `/healthz`
 reports status, `/` serves the dashboard, and the management API requires the
 admin token the server writes to `$OPENCODEX_HOME/admin-api-token` at startup.
 
-`bun run test` has five known environment-only failures in such containers.
+`bun run test` has two known environment-only failures in such containers.
 They are not regressions; do not re-investigate them:
 
-- `service diagnostics > status summary exposes the service log path`,
-  `CLI subcommand help > status prints diagnostics without starting the proxy`,
-  and `CLI subcommand help > invalid service and codex-shim usage include
-  remove alias` require a running systemd init; in a container PID 1 is
-  typically `tini` or another minimal init, so service commands report
-  "systemd not found".
 - `package tree integrity > an in-place rewrite of the same byte length is
   still a replacement` and `Codex Log Guard inspection > repeat inspection is
   memoized and invalidated by a write` rely on filesystem mtime granularity
   that some container filesystems do not provide.
 
-Everything else passes (15480 pass / 16 skip / 5 fail as of 2.35.0).
+Everything else passes. The service-status and service-usage cases mask the container and
+systemd probes through `tests/helpers/linux-service-manager-present.ts`, so they no longer
+depend on the host's init.
 
 ## Issues and pull requests (agents)
 
