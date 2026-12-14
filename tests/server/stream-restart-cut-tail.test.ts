@@ -118,3 +118,38 @@ test("the pump turns the proxy's restart refusal tail into the top-level 429 err
   expect(frames[1]!.error?.code).toBe("upstream_reset_replay_refused");
   expect(frames[1]!.headers?.["retry-after"]).toBeUndefined();
 });
+
+// A terminal whose closing blank line never arrived, then the cut. The native tee relay flushes the buffered frame into
+// the body, so the caller does receive the genuine terminal there.
+test("the native tee relay delivers an undelimited terminal that the cut interrupts", async () => {
+  const receipt = createTurnDispatchReceipt();
+  receipt.commit();
+  const source = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"type":"response.completed","response":{"id":"r"}}'));
+    },
+    pull() { throw new ServerShutdownError(); },
+  });
+  const text = await new Response(relaySseWithFailedTail(source, new AbortController(), undefined, { restartReceipt: receipt })).text();
+  expect(codexRetryVerdict(text)).toBe("completed");
+  expect(text).not.toContain("upstream_reset_replay_refused");
+});
+
+// The WebSocket pump counts a terminal as seen only after it sent the frame, so a buffered undelimited terminal that the
+// cut ended is answered with the refusal.
+test("the pump answers a buffered undelimited terminal that a cut ended with the 429 error frame", async () => {
+  const receipt = createTurnDispatchReceipt();
+  receipt.commit();
+  const frames: Array<{ type: string; status?: number; error?: { code?: string } }> = [];
+  const ws = { readyState: 1, data: {} as WsData, send(message: string) { frames.push(JSON.parse(message)); return 1; } } as unknown as ServerWebSocket<WsData>;
+  const source = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"type":"response.completed","response":{"id":"r"}}'));
+    },
+    pull() { throw new ServerShutdownError(); },
+  });
+  await pumpResponsesSseToWebSocket(ws, source, { restartCut: () => turnCutResponse(new ServerShutdownError(), receipt) });
+  expect(frames.map(frame => frame.type)).toEqual(["error"]);
+  expect(frames[0]!.status).toBe(429);
+  expect(frames[0]!.error?.code).toBe("upstream_reset_replay_refused");
+});
