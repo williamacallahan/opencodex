@@ -1069,7 +1069,7 @@ describe("credential-bound plain-main Responses quota", () => {
         firstResponse: new Response(null, { status: 429, headers: { "retry-after": "60", ...Object.fromEntries(quotaHeaders("91")) } }),
         outcomeStatus: 429, route: { providerName: "openai", modelId: "gpt-5.5", provider: config.providers.openai! },
         parsed: parseRequest({ model: "gpt-5.5", input: "hi", stream: false }), logCtx: { model: "", provider: "" },
-        options: { translatorBudget: budget, turnAdmissionLease: turn! }, upstream: new AbortController(),
+        options: { translatorBudget: budget, turnAdmissionLease: turn!, dispatchReceipt: turn!.dispatchReceipt }, upstream: new AbortController(),
         connectMs: 1000, stream: false, httpOnly: true });
       expect(result.kind).toBe("retried");
       if (result.kind !== "retried") throw new Error("fixture did not retry");

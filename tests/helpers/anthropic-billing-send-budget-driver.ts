@@ -10,6 +10,7 @@ import {
   CODEX_TEXT_GUARDED_BUDGET_POLICY,
 } from "../../src/lib/request-execution-budget";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
+import { createTurnDispatchReceipt } from "../../src/lib/provider-admission-wait";
 import { budgetOwner } from "./send-budget-owner";
 
 // Retain real retry policies and billing evidence/ownership. Replace only key selection's
@@ -120,7 +121,7 @@ async function probe(firstStatus: 401 | 429 | 400) {
       config,
       req: new Request("http://localhost/v1/responses"),
       logCtx: { model: "claude-x", provider: "anth" },
-      options: {},
+      options: { dispatchReceipt: createTurnDispatchReceipt() },
     } as Parameters<typeof prepareAdapterExchange>[0], { authCtx: {} } as Parameters<typeof prepareAdapterExchange>[1], {
       parsed: {
         stream: false, modelId: "claude-x", options: {},
