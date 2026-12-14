@@ -1,6 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
+import { resetRuntimeTelemetryForTests, snapshotRuntimeTelemetryCounters } from "../../src/lib/runtime-telemetry-store";
 import { jsonUtf8Bytes } from "../../src/lib/json-byte-size";
 import { countCjk } from "../../src/lib/token-estimate";
 import { TurnStringSizes } from "../../src/lib/turn-string-sizes";
@@ -86,6 +87,44 @@ function trackedBodyStream(
   }, { highWaterMark: 0 });
   return { body, stats };
 }
+
+describe("body phase telemetry", () => {
+  test("separates a delayed receive from JSON preparation and omits unfinished phases", async () => {
+    resetRuntimeTelemetryForTests();
+    let now = 0;
+    const clock = spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      let finish!: () => void;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) { finish = () => { controller.enqueue(PAYLOAD_BYTES); controller.close(); }; },
+      });
+      const pending = readBoundedJsonRequestBody(new Request("http://localhost/", { method: "POST", body }), 1024);
+      now = 3000;
+      finish();
+      expect(await pending).toEqual(PAYLOAD);
+      const success = snapshotRuntimeTelemetryCounters().bodyPhaseDuration;
+      expect(success.wire_receive.count).toBe(1);
+      expect(success.wire_receive.sum).toBe(3);
+      expect(success.json_prepare.count).toBe(1);
+      expect(success.json_prepare.sum).toBe(0);
+      expect(success.content_decode.count).toBe(0);
+
+      const abort = new AbortController();
+      const stalled = new ReadableStream<Uint8Array>({ start() {} });
+      const aborted = readBoundedJsonRequestBody(new Request("http://localhost/", { method: "POST", body: stalled }), 1024, undefined, { signal: abort.signal });
+      abort.abort(new Error("cancelled"));
+      await expect(aborted).rejects.toThrow("cancelled");
+      expect(snapshotRuntimeTelemetryCounters().bodyPhaseDuration).toEqual(success);
+
+      const compressed = gzipSync(PAYLOAD_BYTES);
+      expect(await readBoundedJsonRequestBody(new Request("http://localhost/", { method: "POST", headers: { "content-encoding": "gzip" }, body: compressed }), 1024)).toEqual(PAYLOAD);
+      expect(snapshotRuntimeTelemetryCounters().bodyPhaseDuration.content_decode.count).toBe(1);
+    } finally {
+      clock.mockRestore();
+      resetRuntimeTelemetryForTests();
+    }
+  });
+});
 
 describe("DecompressedBodyTooLargeError", () => {
   test("preserves one- and two-argument constructors without guessing measurement provenance", async () => {

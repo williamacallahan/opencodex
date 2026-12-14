@@ -148,6 +148,7 @@ export function createRuntimeMetricsCollector(
         response_state: responseState.totalBytes,
         translator_buffers: appOwned.observedInFlight.translator_buffers?.currentBytes ?? 0,
       },
+      bodyPhaseDuration: counters.bodyPhaseDuration,
       eventLoopDelay: counters.eventLoopDelay,
       eventLoopStallsTotal: counters.eventLoopStallsTotal,
       responseStateEntries: {

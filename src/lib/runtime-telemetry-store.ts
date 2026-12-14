@@ -53,6 +53,9 @@ export const STORAGE_WRITE_DURATION_BUCKETS_SECONDS = Object.freeze([
   0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5,
 ] as const);
 
+export const BODY_PHASES = Object.freeze(["wire_receive", "content_decode", "json_prepare"] as const);
+export type BodyPhase = typeof BODY_PHASES[number];
+
 export const MEMORY_SEGMENTS = Object.freeze([
   "rss",
   "heap_used",
@@ -91,6 +94,7 @@ export interface UpstreamFailureCounterRow {
 }
 
 export interface RuntimeTelemetryCountersSnapshot {
+  readonly bodyPhaseDuration: Readonly<Record<BodyPhase, BoundedHistogramSnapshot>>;
   readonly eventLoopDelay: BoundedHistogramSnapshot;
   readonly eventLoopStallsTotal: number;
   readonly storageWriteDuration: Readonly<Record<StorageWriteStore, BoundedHistogramSnapshot>>;
@@ -154,6 +158,10 @@ function createStorageFailureMap(): Record<StorageWriteStore, number> {
   };
 }
 
+function createBodyPhaseHistograms(): Record<BodyPhase, MutableHistogram> {
+  return { wire_receive: createHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS.length), content_decode: createHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS.length), json_prepare: createHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS.length) };
+}
+let bodyPhaseDuration = createBodyPhaseHistograms();
 let eventLoopDelay = createHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS.length);
 let eventLoopStallsTotal = 0;
 let storageWriteDuration = createStorageDurationMap();
@@ -201,6 +209,10 @@ export function classifyUpstreamFailureStatus(status: number | undefined): Upstr
   if (status >= 400 && status < 500) return "4xx_other";
   if (status >= 500 && status < 600) return "5xx";
   return "transport";
+}
+
+export function recordBodyPhase(phase: BodyPhase, durationMs: number): void {
+  observeMutableHistogram(bodyPhaseDuration[phase], EVENT_LOOP_DELAY_BUCKETS_SECONDS, durationMs / 1000);
 }
 
 export function recordEventLoopTick(delayMs: number, stalled: boolean): void {
@@ -267,6 +279,11 @@ export function snapshotRuntimeTelemetryCounters(): RuntimeTelemetryCountersSnap
     || a.cause.localeCompare(b.cause)
   ));
   return {
+    bodyPhaseDuration: {
+      wire_receive: cloneHistogram(bodyPhaseDuration.wire_receive),
+      content_decode: cloneHistogram(bodyPhaseDuration.content_decode),
+      json_prepare: cloneHistogram(bodyPhaseDuration.json_prepare),
+    },
     eventLoopDelay: cloneHistogram(eventLoopDelay),
     eventLoopStallsTotal,
     storageWriteDuration: durationCopy,
@@ -277,6 +294,7 @@ export function snapshotRuntimeTelemetryCounters(): RuntimeTelemetryCountersSnap
 }
 
 export function resetRuntimeTelemetryForTests(): void {
+  bodyPhaseDuration = createBodyPhaseHistograms();
   eventLoopDelay = createHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS.length);
   eventLoopStallsTotal = 0;
   storageWriteDuration = createStorageDurationMap();

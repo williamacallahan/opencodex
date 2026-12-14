@@ -107,7 +107,7 @@ body nested deeper than the call stack is measured instead of throwing during ac
 observations retain the existing ownership and release lifecycle and do not consume the translator's
 hard byte cap. Compressed bodies decode in start order under a bounded concurrency (`MAX_CONCURRENT_DECODES`), so at most that many decoded outputs exist at once while the serving thread stays free and a small body does not wait behind a large one; a failed decode does not stall the next. A request whose signal aborts (or whose total body deadline expires) while its decode is queued or running settles at once with the abort reason without waiting for its turn; a job whose request was cancelled before its turn is skipped undecoded, and a late result is discarded. Per-body limits, parsing, compression, and reader error envelopes are unchanged.
 Claude Messages turns (`claude-messages.ts` routed and hybrid reads, `messages-native.ts` strict reads) pass
-`offThread: true`. A decoded body of at least `OFF_THREAD_PARSE_MIN_BYTES` (512 KiB) is decoded as text, parsed,
+`offThread: true`. A decoded body of at least `OFF_THREAD_PARSE_MIN_BYTES` (4 MiB) is decoded as text, parsed,
 checked for a repeated top-level key and sized by `parseJsonBodyBytes` (`src/server/json-body-parse.ts`) across
 a bounded pool of up to 4 resident workers (`src/server/request-json-worker.ts`, supervised by
 `src/server/request-json-offload.ts`), so the serving thread receives only the finished tree, the UTF-8 text length,
@@ -125,6 +125,8 @@ The string-size table is copied as well as the tree, so a body with many large s
 bounded by the table's 16 Mi-unit cap. `tests/usage/request-json-offload.test.ts` covers parity of value, size table and
 accounting, the compressed and retained-wire hand-offs, error parity, the empty-body fallback, the small-body inline path, a
 worker stopped mid-job, abort of a job in flight, and abort of a queued job that is never posted.
+
+The runtime exporter aggregates completed body phases without request, model, or user labels: wire receive includes stream wait, content decode includes compressed-body queueing and decompression (identity bodies have no sample), and JSON preparation includes UTF-8 decoding, parsing, sizing, worker queueing and IPC. Aborted or failed unfinished phases produce no sample. These are wall-clock durations, not CPU attribution.
 
 `tests/usage/request-decompress.test.ts` covers exact accounting across codecs and Unicode/numeric
 normalization, UTF-8 counting without encoded copies, release after malformed or optional empty input,
