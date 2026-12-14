@@ -3251,6 +3251,7 @@ export const zhTW: Record<TKey, string> = {
   "logs.detail.cause.emptyOutput": "沒有可用輸出",
   "logs.detail.cause.clientCancelled": "用戶端已取消",
   "logs.detail.cause.localRefusal": "遭此代理拒絕",
+  "logs.detail.cause.serverRestart": "因代理重新啟動而中斷",
   "logs.detail.stage.preHeader": "無回應標頭",
   "logs.detail.stage.headersOnly": "僅標頭",
   "logs.detail.stage.protocolPrelude": "協定前導",

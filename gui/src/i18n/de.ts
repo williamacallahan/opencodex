@@ -1335,6 +1335,7 @@ export const de: Record<TKey, string> = {
   "logs.detail.cause.emptyOutput": "Keine verwertbare Ausgabe",
   "logs.detail.cause.clientCancelled": "Vom Client abgebrochen",
   "logs.detail.cause.localRefusal": "Von diesem Proxy abgelehnt",
+  "logs.detail.cause.serverRestart": "Durch einen Proxy-Neustart abgebrochen",
   "logs.detail.stage.preHeader": "kein Antwortkopf",
   "logs.detail.stage.headersOnly": "nur Kopfzeilen",
   "logs.detail.stage.protocolPrelude": "Protokollvorspann",

@@ -244,7 +244,7 @@ describe("devin pass-through public HTTP lane", () => {
     expect(res.headers.get("x-should-retry")).toBe("false");
     expect(res.headers.has("retry-after")).toBe(false);
     expect(calls).toHaveLength(1);
-    expect(warn.mock.calls.map(call => String(call[0])).some(line => line.includes("cause=transport-ambiguous final=503"))).toBe(true);
+    expect(warn.mock.calls.map(call => String(call[0])).some(line => line.includes("cause=server-restart final=503"))).toBe(true);
     warn.mockRestore();
   });
 

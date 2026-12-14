@@ -33,6 +33,7 @@ const FAILURE_CAUSE_KEYS = {
   "empty-output": "logs.detail.cause.emptyOutput",
   "client-cancelled": "logs.detail.cause.clientCancelled",
   "local-refusal": "logs.detail.cause.localRefusal",
+  "server-restart": "logs.detail.cause.serverRestart",
 } as const satisfies Record<RequestFailureCause, string>;
 
 /** i18n key for each stage the caller's view of the exchange reached. */

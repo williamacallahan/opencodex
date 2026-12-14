@@ -106,6 +106,9 @@ describe("request failure attribution", () => {
   test("an aborted request is attributed to the caller, whichever way it was signalled", () => {
     expect(deriveRequestFailureCause({ status: 499 })).toBe("client-cancelled");
     expect(deriveRequestFailureCause({ status: 502, closeReason: "client_cancel" })).toBe("client-cancelled");
+    // A restart that cut the turn is the cause even when the caller then left (499) or the row is a 503.
+    expect(deriveRequestFailureCause({ status: 499, closeReason: "client_cancel", serverRestart: true })).toBe("server-restart");
+    expect(deriveRequestFailureCause({ status: 503, serverRestart: true })).toBe("server-restart");
   });
 
   test("a stage never claims more than the caller observed", () => {

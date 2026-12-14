@@ -796,7 +796,7 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       }
       expect(row.status).toBe(503);
       expect(row.errorCode).toBe("server_shutdown");
-      expect(row.failureCause).toBe("transport-ambiguous");
+      expect(row.failureCause).toBe("server-restart");
       expect(row.closeReason).not.toBe("client_cancel");
       expect(row.spend?.sends).toBe(1);
       expect(row.spend?.settled).toBe(1);
@@ -806,8 +806,10 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       expect(getActiveTurnCount()).toBe(before);
       expect(sends).toBe(1);
       if (streamMode === "legacy-tee") {
-        expect(wire).toContain('"code":"server_shutdown"');
-        expect(wire).not.toContain("upstream_reset");
+        // A delta already reached the caller, so the cut ends in the no-retry refusal rather than a retryable server_shutdown.
+        expect(wire).toContain('"code":"upstream_reset_replay_refused"');
+        expect(wire).not.toContain('"code":"server_shutdown"');
+        expect(wire).not.toContain('"code":"upstream_reset"');
       } else {
         expect(wire).not.toContain("response.failed");
       }
@@ -882,7 +884,7 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       expect(row.errorCode).toBe("server_shutdown");
       expect(row.terminalStatus).toBeUndefined();
       expect(row.terminalSource).toBe("synthetic");
-      expect(row.failureCause).toBe("transport-ambiguous");
+      expect(row.failureCause).toBe("server-restart");
       expect(row.spend).toMatchObject({ sends: 1, settled: 1, unresolved: 0 });
       expect(rows).toHaveLength(1);
       expect(readUsageEntries().filter(entry => entry.requestId === row.requestId)).toHaveLength(1);
@@ -1032,7 +1034,8 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       })), { once: true });
       socket.addEventListener("message", event => {
         const payload = String(event.data); wire.push(payload);
-        if (payload.includes("websocket_protocol_error")) fallbackReceived.resolve();
+        // The cut ended the body before the settled terminal reached the caller: the answer is the no-retry refusal, not a 502.
+        if (payload.includes("upstream_reset_replay_refused")) fallbackReceived.resolve();
       });
       const row = await awaitBounded(finalized.promise, "upstream-observed WS terminal was not finalized");
       await awaitBounded(fallbackReceived.promise, "WS EOF fallback did not arrive");

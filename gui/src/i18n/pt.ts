@@ -1386,6 +1386,7 @@ export const pt: Record<TKey, string> = {
   "logs.detail.cause.emptyOutput": "Nenhuma saída utilizável",
   "logs.detail.cause.clientCancelled": "Cancelada pelo cliente",
   "logs.detail.cause.localRefusal": "Recusada por este proxy",
+  "logs.detail.cause.serverRestart": "Interrompida por uma reinicialização do proxy",
   "logs.detail.stage.preHeader": "sem cabeçalho de resposta",
   "logs.detail.stage.headersOnly": "somente cabeçalhos",
   "logs.detail.stage.protocolPrelude": "preâmbulo do protocolo",
