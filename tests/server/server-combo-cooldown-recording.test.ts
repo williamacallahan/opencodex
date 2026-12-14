@@ -27,7 +27,7 @@ import { clearResponseStateForTests, flushResponseState } from "../../src/respon
 import { chatSuccess, responsesSuccess } from "../helpers/combo-failover-upstream";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearCodexUpstreamHealth, clearCodexUpstreamHealthForAccount, getCodexQuotaHealthSnapshot, recordCodexUpstreamOutcome } from "../../src/codex/routing";
-import { clearAccountQuota, flushQuotaObservationsForTests, setAccountQuotaFromParsed } from "../../src/codex/quota";
+import { clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, setAccountQuotaFromParsed, settleQuotaPersistenceForTests } from "../../src/codex/quota";
 import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
 import {
   CodexAccountCooldownError, CodexMainAccountHardLockError, CodexMainAccountCreditsOffError,
@@ -121,6 +121,11 @@ afterEach(async () => {
     clearComboTargetCooldowns();
     resetProviderRequestPacingForTest();
   } finally {
+    // Any case that records quota observations or clears the quota cache queues a debounced write into this home.
+    // flushQuotaPersistence fires the debounce timer and waits on the write chain (bounded to 500 ms); the settle joins
+    // the chain, rename included, so no write lands after the home is removed and logs ENOENT into the next case.
+    await flushQuotaPersistence();
+    await settleQuotaPersistenceForTests();
     codex?.restore();
     codex = undefined;
     if (previous === undefined) delete process.env.OPENCODEX_HOME;
