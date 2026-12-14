@@ -169,6 +169,18 @@ let savedProxyEnv: Record<string, string | undefined> = {};
 let releaseSpendHome: (() => void) | undefined;
 let fallbackSends = 0;
 
+/** A fetch stand-in typed as `fetch` itself: the handler plus the `preconnect` member Bun's fetch type carries. */
+function stubFetch(handler: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>): typeof fetch {
+  return Object.assign(handler, { preconnect: () => {} });
+}
+
+/** The shared ledger's snapshot for a pool scope, which the test expects to exist. */
+function spendSnapshot(scopeId: string) {
+  const snapshot = sharedSpendLedger().snapshot("pool", scopeId);
+  if (!snapshot) throw new Error(`no spend snapshot for pool ${scopeId}`);
+  return snapshot;
+}
+
 function writeSeats(...ids: string[]): void {
   writeFileSync(join(home, "codex-accounts.json"), JSON.stringify(Object.fromEntries(ids.map(id => [id, {
     credential: { accessToken: `${id}-access`, refreshToken: `${id}-grant`,
@@ -255,7 +267,7 @@ function comboConfig(): OcxConfig {
     },
     activeCodexAccountId: WORK,
     autoSwitchThreshold: 0,
-    codexAccounts: [{ id: WORK, label: WORK }],
+    codexAccounts: [{ id: WORK, email: `${WORK}@fixture.test`, alias: WORK, isMain: false }],
     combos: {
       overload: {
         alias: "chain/overload",
@@ -361,7 +373,7 @@ describe("a failover combo moves past a native Codex overload that preceded any 
   test("an alternate seat's rejected credential becomes unavailable without a replay", async () => {
     const cfg = comboConfig();
     writeSeats(WORK, "backup");
-    cfg.codexAccounts!.push({ id: "backup", label: "backup" });
+    cfg.codexAccounts!.push({ id: "backup", email: "backup@fixture.test", alias: "backup", isMain: false });
     setAccountQuotaFromParsed("backup", { weeklyPercent: 50 });
     const marker = "backup-access";
     FakeWebSocket.plan = ["first-quota", { status: 401, code: "origin_rejected", error: { code: "token_invalidated", message: `Alternate rejected: ${marker}` } }];
@@ -558,7 +570,7 @@ describe("a failover combo moves past a native Codex overload that preceded any 
     cfg.combos!.overload!.targets[0]!.model = "gpt-6-luna";
     if (alternate) {
       writeSeats(WORK, "backup");
-      cfg.codexAccounts!.push({ id: "backup", label: "backup" });
+      cfg.codexAccounts!.push({ id: "backup", email: "backup@fixture.test", alias: "backup", isMain: false });
       setAccountQuotaFromParsed("backup", { weeklyPercent: 50 });
     }
     FakeWebSocket.plan = [refusal, "issue-reasoning"];
@@ -737,9 +749,9 @@ describe("a failover combo moves past a native Codex overload that preceded any 
     config.combos!.overload!.targets.shift();
     const synthetic = "orchard-sample";
     config.providers.fallback!.apiKey = synthetic;
-    globalThis.fetch = (async () => Response.json({ error: { message: `Fixture diagnosis: ${synthetic}` } }, {
+    globalThis.fetch = stubFetch(async () => Response.json({ error: { message: `Fixture diagnosis: ${synthetic}` } }, {
       status: 403, statusText: `Denied ${synthetic}`, headers: { "x-fixture-note": `From ${synthetic}`, "x-trace": "trace-42" },
-    })) as typeof fetch;
+    }));
     const { response, body } = await send(config, "hello", undefined, model);
     expect(response.status).toBe(403);
     expect(body).toContain("Fixture diagnosis:");
@@ -754,13 +766,13 @@ describe("a failover combo moves past a native Codex overload that preceded any 
     config.providers.fallback!.retryOn429 = { attempts: 1, intervalMs: 1 };
     let sends = 0;
     let firstBooking = 0;
-    globalThis.fetch = (async () => {
+    globalThis.fetch = stubFetch(async () => {
       if (++sends === 1) {
-        firstBooking = sharedSpendLedger().snapshot("pool", "fallback").reserved;
+        firstBooking = spendSnapshot("fallback").reserved;
         return Response.json({ error: { message: "busy" }, usage: { input_tokens: 13, output_tokens: 2 } }, { status: 429, headers: { "retry-after": "0" } });
       }
       return Response.json({ error: { message: "forbidden" } }, { status: 403 });
-    }) as typeof fetch;
+    });
     const response = await sendWithSpendLedger(config);
     expect(response.status).toBe(403);
     expect(await response.text()).toContain("forbidden");
@@ -773,21 +785,21 @@ describe("a failover combo moves past a native Codex overload that preceded any 
     const config = comboConfig();
     config.providers.primary = { ...config.providers.fallback!, baseUrl: "https://primary.invalid/v1" };
     config.combos!.overload!.targets[0]!.provider = "primary";
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
+    globalThis.fetch = stubFetch(async (input: RequestInfo | URL) => {
       const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
       if (host === "primary.invalid") return Response.json({ error: { message: "weekly usage limit reached" }, usage: { input_tokens: 13, output_tokens: 2 } }, { status: 429 });
       if (host !== "combo-fixture.invalid") throw new Error(`unexpected host ${host}`);
       return Response.json({ error: { message: "forbidden" }, ...(reportsUsage && { usage: { input_tokens: 3, output_tokens: 1 } }) }, { status: 403 });
-    }) as typeof fetch;
+    });
     const response = await sendWithSpendLedger(config);
     expect(response.status).toBe(429);
     expect(await response.text()).toContain("weekly usage limit reached");
     const row = getRequestLogEntries().find(row => row.requestId === response.headers.get("x-opencodex-request-id"));
     expect(row?.attempts).toMatchObject([{ status: 429, sendCount: 1, usage: { inputTokens: 13, outputTokens: 2 } }, { status: 403, sendCount: 1 }]);
-    const primary = sharedSpendLedger().snapshot("pool", "primary");
+    const primary = spendSnapshot("primary");
     expect(primary.settled).toBe(0);
     expect(primary.unresolved).toBeGreaterThan(0);
-    const fallback = sharedSpendLedger().snapshot("pool", "fallback");
+    const fallback = spendSnapshot("fallback");
     expect(fallback.settled).toBe(reportsUsage ? 4 : 0);
     expect(fallback.unresolved > 0).toBe(!reportsUsage);
   });
@@ -887,7 +899,7 @@ describe("a failover combo moves past a native Codex overload that preceded any 
     const reorderedQuota = { rate_limits: { limit_reached: false, allowed: true }, type: "codex.rate_limits" };
     FakeWebSocket.plan = [{ frames: [commitCreated, reorderedQuota, opener, terminal] }];
     const { response, body, logCtx } = await send();
-    const bareTail = terminal.type === "error" ? new TextDecoder().decode(upstreamErrorTailFrame(
+    const bareTail = "error" in terminal ? new TextDecoder().decode(upstreamErrorTailFrame(
       new TextEncoder(), terminal.error.message, undefined, undefined, terminal.error.type, terminal.error.code,
     )) : "";
     const relayedQuota = { type: "codex.rate_limits", rate_limits: { allowed: true, limit_reached: false } };

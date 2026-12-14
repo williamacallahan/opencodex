@@ -931,7 +931,7 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
     // terminal was parsed, immediately before the WS pump invokes its terminal callback.
     const inspection = spyOn(requestLog, "inspectResponseLogSsePayload").mockImplementation((logCtx, payload) => {
       inspectPayload(logCtx, payload);
-      if (outcome !== "silent" && /"type":"response\.(completed|failed)"/.test(payload) && !raced) {
+      if (outcome !== "silent" && payload !== null && /"type":"response\.(completed|failed)"/.test(payload) && !raced) {
         raced = true;
         abortAndReleaseAllTurns();
       }
