@@ -16,11 +16,8 @@ import { publishSegment } from "../helpers/published-segment";
 import { TrimHome, row, trimDescribe } from "../helpers/trim-home";
 import { FIRST_AT, HOUR, archiveGet, attachTotals, catalogRows, rowsGet } from "../helpers/usage-catalog-http";
 
-// The ordering case below publishes five segments and retires four; each commit is several fsyncs, so it opts into a
-// RAM-backed home. Every other case, and the durability case, keep the real disk.
-let memoryBacked = false;
-let fixture = new TrimHome();
-beforeEach(() => { fixture = new TrimHome({ memoryBacked }); fixture.setup(); });
+const fixture = new TrimHome();
+beforeEach(() => fixture.setup());
 afterEach(async () => {
   setSystemTime();
   closeArchiveCatalogViews();
@@ -71,9 +68,22 @@ function removeObjects(segmentId: string): void {
 
 const candidateOf = (owner: ArchiveCatalog, segment: PublishedSegment) => owner.archiveExpiryCandidate(segment.segmentId)!;
 
+/** Run `owner`-mode catalog connections with `PRAGMA synchronous = OFF` in place of EXTRA, for the cases that exercise ordering and not durability. */
+function withoutDurableSyncs(): () => void {
+  const realExec = Database.prototype.exec;
+  const exec = spyOn(Database.prototype, "exec").mockImplementation(function (this: Database, ...args: Parameters<Database["exec"]>) {
+    return realExec.apply(this, args[0] === "PRAGMA synchronous = EXTRA" ? ["PRAGMA synchronous = OFF"] as unknown as typeof args : args);
+  } as never);
+  return () => exec.mockRestore();
+}
+
 trimDescribe("when a prefix may expire", () => {
-  beforeAll(() => { memoryBacked = true; });
-  afterAll(() => { memoryBacked = false; });
+  // Five publications and four retirements are about forty catalog commits, each several fsyncs under journal DELETE with
+  // synchronous EXTRA: on any platform the case would spend its budget on storage latency. The real catalog operations run
+  // unchanged except for that one pragma; the next describe asserts that production still issues EXTRA on a real disk.
+  let restoreSync: (() => void) | undefined;
+  beforeAll(() => { restoreSync = withoutDurableSyncs(); });
+  afterAll(() => { restoreSync?.(); restoreSync = undefined; });
   test("the youngest raw row and the seal time both protect the prefix", () => {
     const owner = fixture.ownerCatalog(fixture.bound());
     // Every row is far older than the seal: the seal time starts the 31 days.
