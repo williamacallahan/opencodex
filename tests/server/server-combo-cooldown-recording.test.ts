@@ -22,12 +22,12 @@ import { handleResponses } from "../../src/server/responses";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { QUOTA_TEARDOWN_HOOK_MS, teardownQuotaFixture } from "../helpers/quota-settlement";
 import { clearResponseStateForTests, flushResponseState } from "../../src/responses/state";
 import { chatSuccess, responsesSuccess } from "../helpers/combo-failover-upstream";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearCodexUpstreamHealth, clearCodexUpstreamHealthForAccount, getCodexQuotaHealthSnapshot, recordCodexUpstreamOutcome } from "../../src/codex/routing";
-import { clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, setAccountQuotaFromParsed, settleQuotaPersistenceForTests } from "../../src/codex/quota";
+import { clearAccountQuota, flushQuotaObservationsForTests, setAccountQuotaFromParsed } from "../../src/codex/quota";
 import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
 import {
   CodexAccountCooldownError, CodexMainAccountHardLockError, CodexMainAccountCreditsOffError,
@@ -121,18 +121,21 @@ afterEach(async () => {
     clearComboTargetCooldowns();
     resetProviderRequestPacingForTest();
   } finally {
-    // Any case that records quota observations or clears the quota cache queues a debounced write into this home.
-    // flushQuotaPersistence fires the debounce timer and waits on the write chain (bounded to 500 ms); the settle joins
-    // the chain, rename included, so no write lands after the home is removed and logs ENOENT into the next case.
-    await flushQuotaPersistence();
-    await settleQuotaPersistenceForTests();
-    codex?.restore();
+    // Any case that records quota observations or clears the quota cache queues a debounced write into this home. The
+    // shared teardown joins it under a deadline inside the hook budget, restores the environment whatever happens, and
+    // removes the home only after a clean settlement; a stalled write keeps the home and fails with its reason.
+    const codexHome = codex;
     codex = undefined;
-    if (previous === undefined) delete process.env.OPENCODEX_HOME;
-    else process.env.OPENCODEX_HOME = previous;
-    removeTreeWithRetry(home);
+    await teardownQuotaFixture({
+      removeDirs: [home],
+      codexHome,
+      restore: () => {
+        if (previous === undefined) delete process.env.OPENCODEX_HOME;
+        else process.env.OPENCODEX_HOME = previous;
+      },
+    });
   }
-});
+}, QUOTA_TEARDOWN_HOOK_MS);
 test("an in-flight cooldown retry cannot initiate an opt-in reprobe", async () => {
   let hits = 0;
   const server = serve(() => {
