@@ -1946,12 +1946,10 @@ export function sanitizePassthroughHeaders(upstream: Headers, options?: Passthro
 }
 
 /**
- * A Responses SSE body the lease tracks rejects when a forced restart cuts it, and every consumer that reads it
- * (the Chat and Messages converters, the Responses route itself) would otherwise turn that rejection into a
- * reset, a silent end, or a "could not reach the provider" transport error: all of which read as retryable.
- * This ends the body with a `response.failed` terminal that carries the receipt's answer instead (the replay
- * refusal once a send may have happened, the retryable shutdown error before one). Any other failure, and a
- * caller disconnect, pass through unchanged.
+ * A lease-tracked Responses SSE body rejects when a forced restart cuts it, which every consumer would turn into a
+ * retryable reset or transport error. This ends the body with a terminal carrying the receipt's answer instead (the
+ * replay refusal once a send may have happened, the retryable shutdown error before one). Other failures and a
+ * caller disconnect pass through unchanged.
  */
 export function withRestartCutTail(body: ReadableStream<Uint8Array>, input: {
   cutSignal: AbortSignal;
@@ -1982,10 +1980,7 @@ export function withRestartCutTail(body: ReadableStream<Uint8Array>, input: {
   });
 }
 
-/**
- * The Responses route's own answer to a translated stream a forced restart cut: the same tail, with the cut read
- * from a controller the turn's lease aborts. Native passthrough bodies already end in their relay's tail.
- */
+/** The Responses route's answer to a translated stream a forced restart cut: the same tail; native passthrough bodies already end in their relay's tail. */
 export function responseWithRestartCutTail(
   response: Response,
   lease: { linkCancellation?: (ac: AbortController) => () => void; dispatchReceipt?: TurnDispatchReceipt } | undefined,
