@@ -131,7 +131,8 @@ const CAUSE_DISPOSITION = {
   "empty-output": "resend-may-help",
   "client-cancelled": "resend-is-futile",
   "local-refusal": "resend-is-futile",
-  "server-restart": "resend-may-help",
+  // The proxy that would resend is the one shutting down; the caller retries against its successor (503 Retry-After).
+  "server-restart": "resend-is-futile",
 } as const satisfies Record<RequestFailureCause, ResendDisposition>;
 
 export function causeDisposition(cause: RequestFailureCause): ResendDisposition {
