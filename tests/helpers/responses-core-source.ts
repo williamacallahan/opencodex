@@ -42,6 +42,8 @@ export const RESPONSES_CORE_MODULES = [
   "combo-body-size.ts",
   // Reached from core-combo.ts: a continuing conversation stays on the lane's previous target (#7298).
   "combo-conversation-pin.ts",
+  // Reached from core-combo.ts: combo failure attribution and account labels, split out for the line ratchet.
+  "combo-account-labels.ts",
   // Reached from core-combo.ts: the Luna Reserve leg order across the native pool and codex-lb.
   "combo-luna-legs.ts",
   "owner-capacity-refusal.ts",
@@ -110,6 +112,8 @@ export const RESPONSES_CORE_MODULES = [
   "adapter-dispatch.ts",
   // Reached from adapter-dispatch.ts: the non-2xx upstream message this proxy composes (#8352).
   "adapter-failure-message.ts",
+  // Reached from adapter-dispatch.ts: the restart answer for a local adapter terminal.
+  "adapter-local-terminal.ts",
   "antigravity-validation-refusal.ts",
   "antigravity-model-denial-recovery.ts",
   "adapter-continuation.ts",
