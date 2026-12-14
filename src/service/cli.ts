@@ -259,10 +259,6 @@ export async function serviceCommand(...args: (string | undefined)[]): Promise<v
       process.exit(1);
     }
     const { parsed, command } = plan;
-    if (!SERVICE_MANAGER_VERBS.has(command)) {
-      printServiceUsage();
-      process.exit(1);
-    }
     const refusal = desktopServiceCommandRefusal(command, undefined, supervisionLatch);
     if (refusal) {
       console.error(refusal);
@@ -522,6 +518,13 @@ export async function serviceCommand(...args: (string | undefined)[]): Promise<v
   // and the Windows mutation lock, so a misplaced --json never reaches either.
   if (preliminary.json && preliminary.sub !== "status" && preliminary.sub !== "claim") {
     console.error(SERVICE_JSON_STATUS_ONLY);
+    process.exitCode = 1;
+    return;
+  }
+  // An unknown verb is refused before the Desktop check and the Windows mutation lock, so a typo neither waits on a
+  // held lock nor creates lock files. A bare `ocx service` parses as `install`; its install-or-repair plan runs in the lock.
+  if (preliminary.invalid.length === 0 && preliminary.sub !== "claim" && !SERVICE_MANAGER_VERBS.has(preliminary.sub)) {
+    printServiceUsage();
     process.exitCode = 1;
     return;
   }

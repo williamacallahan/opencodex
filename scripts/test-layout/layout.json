@@ -1655,6 +1655,7 @@
     "windows-secret-acl-diagnostics.test.ts": "windows", "windows-secret-acl.test.ts": "windows", "windows-secret-acl-removal-flight.test.ts": "windows",
     "windows-config-read-acl-memo.test.ts": "windows",
     "windows-service-mutation-lock.test.ts": "windows",
+    "windows-service-unknown-verb.test.ts": "windows",
     "windows-service-wrappers.test.ts": "windows",
     "windows-text-decoding.test.ts": "windows",
     "windows-tray-restart-hardening.test.ts": "windows",
