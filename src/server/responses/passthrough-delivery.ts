@@ -883,8 +883,8 @@ export async function deliverPassthroughResponse(
       // Repair and search own their raw inputs. Their rendered events aren't provider timing evidence.
       const inspectsRaw = !terminalRepairPolicy && !webSearchBridgePlan;
       const observeUpstreamEvent = inspectsRaw && !streamOnlyBufferedJson ? translatedMessagesHttpEventObserver(upstreamResponse) : undefined;
-      const inspected = inspectsRaw && (originCompleted || observeUpstreamEvent) ? (payload: unknown) => {
-        observeUpstreamEvent?.(payload);
+      const inspected = inspectsRaw && (originCompleted || observeUpstreamEvent) ? (payload: unknown, eventName?: string) => {
+        observeUpstreamEvent?.(payload, eventName);
         if (originCompleted && confirmedResponsesEvent(payload)) originCompleted();
         noteInspectedPayload(payload);
       } : noteInspectedPayload;

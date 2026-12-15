@@ -53,6 +53,10 @@ export function createPhysicalReplayGuard(providerExecuted: () => boolean) {
       // The body that physically left was judged above; only fresh substitution flags remain.
       return current.body === last!.body ? !current.hosted && !current.providerExecuted : safe(current);
     },
+    releaseSnapshot: () => {
+      last = undefined;
+      lastSafe = undefined;
+    },
     authorize: () => { pending = true; },
     record: (request: AdapterRequest, body: BodyInit | null | undefined, next?: () => void) => {
       const physical = snapshot(request, body);

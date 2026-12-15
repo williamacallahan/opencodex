@@ -8,6 +8,7 @@ interface SendObservation {
   physicalSendMs: number;
   upstreamHeadersMs?: number;
   firstUpstreamEventMs?: number;
+  firstUpstreamContentMs?: number;
 }
 
 // Keep late enqueue observations on the existing live log row, not in a second request index
@@ -72,15 +73,29 @@ export class TranslatedMessagesTiming {
     }
   }
 
-  event(send: SendObservation): void {
+  /** Stop inspecting once the physical stream offers text or a tool, before any downstream filtering. */
+  event(send: SendObservation, payload: unknown, eventName?: string): boolean {
+    if (this.repeated || send.firstUpstreamContentMs !== undefined) return true;
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+    const type = eventName?.trim() || ("type" in payload ? payload.type : undefined);
+    if (typeof type !== "string" || (!type.startsWith("response.") && type !== "error") || type === "response.heartbeat") return false;
     send.firstUpstreamEventMs ??= this.elapsed();
+    if (type === "response.output_text.delta") {
+      if (!("delta" in payload) || typeof payload.delta !== "string" || !payload.delta) return false;
+    } else {
+      if (!("item" in payload) || !payload.item || typeof payload.item !== "object" || !("type" in payload.item)) return false;
+      if (!(type === "response.output_item.added" && payload.item.type === "function_call")
+        && !(type === "response.output_item.done" && payload.item.type === "web_search_call")) return false;
+    }
+    send.firstUpstreamContentMs = this.elapsed();
+    return true;
   }
 
   readonly visible = (): void => {
     this.firstVisibleOutputMs ??= this.elapsed();
   };
 
-  fields(entry: RequestLogEntry) {
+  fields(entry: Pick<RequestLogEntry, "attempts">) {
     const firstVisibleOutput = this.firstVisibleOutputMs;
     const comparable = !this.repeated && entry.attempts?.length === 1
       && entry.attempts[0]?.sendCount === 1 && entry.attempts[0].adapter === "openai-responses";
@@ -93,14 +108,13 @@ export class TranslatedMessagesTiming {
 }
 
 /** Only inspect already parsed provider events, and only for the matching physical HTTP response. */
-export function translatedMessagesHttpEventObserver(response: Response): ((payload: unknown) => void) | undefined {
-  const observation = httpObservations.get(response);
+export function translatedMessagesHttpEventObserver(response: Response): ((payload: unknown, eventName?: string) => void) | undefined {
+  let observation = httpObservations.get(response);
   if (!observation) return;
-  return payload => {
-    if (observation.send.firstUpstreamEventMs !== undefined || !payload || typeof payload !== "object" || !("type" in payload)) return;
-    const { type } = payload;
-    if (typeof type !== "string" || (!type.startsWith("response.") && type !== "error") || type === "response.heartbeat") return;
-    observation.timing.event(observation.send);
-    httpObservations.delete(response);
+  return (payload, eventName) => {
+    if (observation?.timing.event(observation.send, payload, eventName)) {
+      httpObservations.delete(response);
+      observation = undefined;
+    }
   };
 }

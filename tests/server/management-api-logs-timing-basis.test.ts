@@ -6,6 +6,8 @@ import { decodeTokPerSecondResult, requestLogDto, tokPerSecondResult } from "../
 import { handleManagementAPI } from "../../src/server/management-api";
 import { addRequestLog, clearRequestLogsForTests, hydrateRequestLogsFromDisk, type RequestLogEntry } from "../../src/server/request-log";
 import { usageLogPath } from "../../src/usage/log";
+import { TranslatedMessagesTiming, translatedMessagesHttpEventObserver } from "../../src/server/translated-messages-timing";
+import { preflightComboStreamResponse } from "../../src/server/responses/combo-stream-preflight";
 import type { OcxConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { ManagementRequest } from "../helpers/management-auth";
@@ -98,6 +100,52 @@ describe("decode timing basis is additive display data", () => {
     for (const attempt of history.attempts) expect(attempt.displayMetrics).not.toHaveProperty("decodeTokPerSecond");
     expect(history.displayMetrics.tokPerSecond).toEqual(dto.displayMetrics.tokPerSecond);
     expect(JSON.stringify(entry)).toBe(before);
+  });
+});
+
+describe("translated stream observations", () => {
+  const entry: RequestLogEntry = { ...scalar, attempts: [
+    { ordinal: 1, provider: "openai", model: scalar.model, adapter: "openai-responses", status: 200,
+      durationMs: scalar.durationMs, sendCount: 1, recoveryKinds: [], usageStatus: "reported", usage: scalar.usage },
+  ] };
+  test("a replayed reasoning prelude keeps the first later answer on its original send", async () => {
+    const timing = new TranslatedMessagesTiming(Date.now());
+    const encoder = new TextEncoder();
+    const answer = { type: "response.output_text.delta", delta: "answer" };
+    const response = new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(encoder.encode('data: {"type":"response.reasoning_text.delta","delta":"thinking"}\n\n'));
+      controller.enqueue(encoder.encode(`data: ${JSON.stringify(answer)}\n\n`));
+      controller.close();
+    } }), { headers: { "content-type": "text/event-stream" } });
+    timing.httpHeaders(response, timing.send("http")!);
+    const selected = await preflightComboStreamResponse(response, { provider: "openai", model: scalar.model });
+    if (selected.kind !== "accepted") throw new Error("reasoning did not commit the original response");
+    expect(timing.fields(entry).translatedMessagesTiming).not.toHaveProperty("firstUpstreamContentMs");
+    const observe = translatedMessagesHttpEventObserver(selected.response);
+    for (const line of (await selected.response.text()).split("\n")) {
+      if (line.startsWith("data: ")) observe?.(JSON.parse(line.slice(6)));
+    }
+    expect(timing.fields(entry).translatedMessagesTiming?.firstUpstreamContentMs).toBeNumber();
+  });
+  test.each([
+    { type: "response.output_item.added", item: { type: "function_call" } },
+    { type: "response.output_item.done", item: { type: "web_search_call" } },
+  ])("a tool event is distinct from prelude, reasoning and downstream delivery: %j", tool => {
+    const timing = new TranslatedMessagesTiming(Date.now());
+    const send = timing.send("websocket")!;
+    timing.event(send, { type: "response.heartbeat" });
+    expect(timing.fields(entry).translatedMessagesTiming).not.toHaveProperty("firstUpstreamEventMs");
+    timing.event(send, { type: "response.created" });
+    timing.event(send, { type: "response.output_text.delta", delta: "" });
+    timing.event(send, { type: "response.reasoning_text.delta", delta: "thought" });
+    expect(timing.fields(entry).translatedMessagesTiming).not.toHaveProperty("firstUpstreamContentMs");
+    timing.event(send, tool);
+    const marks = timing.fields(entry).translatedMessagesTiming!;
+    expect(marks.firstUpstreamContentMs).toBeGreaterThanOrEqual(marks.firstUpstreamEventMs!);
+    expect(marks).not.toHaveProperty("firstVisibleOutputMs");
+    timing.visible();
+    timing.send("http");
+    expect(timing.fields(entry).translatedMessagesTiming).toEqual({ firstVisibleOutputMs: expect.any(Number) });
   });
 });
 

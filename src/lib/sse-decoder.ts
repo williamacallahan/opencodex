@@ -25,14 +25,8 @@ export type SseRecord =
  * callers own that choice, and some of them intentionally keep trailing bytes.
  */
 export function sseFieldValue(line: string, field: string): string | null {
-  if (!line.startsWith(field)) return null;
-  const rest = line.slice(field.length);
-  // A colonless field line is the field with an empty value per the SSE rules, and
-  // `decodeServerSentEvents` below treats it that way (`colon < 0` -> valueStart = line.length).
-  // These helpers must not disagree with the decoder they mirror.
-  if (rest.length === 0) return "";
-  if (!rest.startsWith(":")) return null;
-  return rest.startsWith(": ") ? rest.slice(2) : rest.slice(1);
+  const valueStart = sseFieldOffset(line, 0, line.length, field);
+  return valueStart < 0 ? null : line.slice(valueStart);
 }
 
 /**
@@ -82,8 +76,7 @@ export async function* decodeServerSentEvents(
   // prefix on every fragment can repeatedly flatten/copy a long string rope.
   let linePrefix = "";
   let skipLineFeed = false;
-  let lineRawBytes = 0;
-  let lineRetainedBytes = 0;
+  let lineBytes = 0;
   let event: string | undefined;
   let eventBytes = 0;
   let dataLines: string[] = [];
@@ -91,6 +84,7 @@ export async function* decodeServerSentEvents(
   const scope = { kind: "live_transient" as const };
 
   const utf8SliceBytes = (value: string, start: number, end: number): number => {
+    if (start === 0 && end === value.length) return Buffer.byteLength(value);
     let bytes = 0;
     for (let index = start; index < end; index++) {
       const codePoint = value.codePointAt(index)!;
@@ -110,31 +104,24 @@ export async function* decodeServerSentEvents(
     return linePrefix + sourceValue.slice(start, Math.min(end, start + 6 - linePrefix.length));
   };
 
-  const accountedLineBytes = (rawBytes: number, prefix: string): number => {
-    if (prefix.length < 5 && "data:".startsWith(prefix)) return 0;
-    if (!prefix.startsWith("data:")) return rawBytes;
-    return Math.max(0, rawBytes - (prefix[5] === " " ? 6 : 5));
-  };
-
   const appendLine = (sourceValue: string, start: number, end: number): void => {
     if (start >= end) return;
-    const nextRawBytes = lineRawBytes + utf8SliceBytes(sourceValue, start, end);
+    const nextLineBytes = lineBytes + utf8SliceBytes(sourceValue, start, end);
     const prefix = linePrefixAfter(sourceValue, start, end);
-    const nextRetainedBytes = accountedLineBytes(nextRawBytes, prefix);
-    if (prefix.startsWith("data:")) {
-      const logicalEventBytes = dataLinesBytes + dataLines.length + nextRetainedBytes;
+    const valueStart = sseFieldOffset(prefix, 0, prefix.length, "data");
+    // Until the colon arrives, a bare `data` is only a possible field.
+    if (valueStart > "data".length) {
+      const logicalEventBytes = dataLinesBytes + dataLines.length + nextLineBytes - valueStart;
       if (logicalEventBytes > TRANSLATOR_MAX_SSE_EVENT_BYTES) {
         throw new TranslatorBudgetExceededError("live_transient", TRANSLATOR_MAX_SSE_EVENT_BYTES);
       }
     }
-    const reservation = translatorBudget.reserveTransient(nextRawBytes, scope);
+    const reservation = translatorBudget.reserveTransient(nextLineBytes, scope);
     try {
-      const fragment = sourceValue.slice(start, end);
-      lineBuffer += fragment;
+      lineBuffer += sourceValue.slice(start, end);
       reservation.commitRetained();
-      translatorBudget.releaseRetained(lineRetainedBytes, scope);
-      lineRawBytes = nextRawBytes;
-      lineRetainedBytes = nextRawBytes;
+      translatorBudget.releaseRetained(lineBytes, scope);
+      lineBytes = nextLineBytes;
       linePrefix = prefix;
     } catch (error) {
       reservation.release();
@@ -191,7 +178,7 @@ export async function* decodeServerSentEvents(
 
   const acceptLine = (): { record: ServerSentEvent | SseRecord; bytes: number } | undefined => {
     const line = lineBuffer;
-    const retainedLineBytes = lineRetainedBytes;
+    const retainedLineBytes = lineBytes;
     let lineOwned = true;
     const releaseLine = (): void => {
       if (!lineOwned) return;
@@ -200,8 +187,7 @@ export async function* decodeServerSentEvents(
     };
     lineBuffer = "";
     linePrefix = "";
-    lineRawBytes = 0;
-    lineRetainedBytes = 0;
+    lineBytes = 0;
     try {
       if (line === "") {
         releaseLine();
@@ -213,7 +199,7 @@ export async function* decodeServerSentEvents(
           return undefined;
         }
         const commentStart = line[1] === " " ? 2 : 1;
-        const commentBytes = utf8SliceBytes(line, commentStart, line.length);
+        const commentBytes = retainedLineBytes - commentStart;
         translatorBudget.chargeRetained(commentBytes, scope);
         try {
           const comment = line.slice(commentStart);
@@ -225,24 +211,32 @@ export async function* decodeServerSentEvents(
         }
       }
 
-      const colon = line.indexOf(":");
-      const fieldEnd = colon < 0 ? line.length : colon;
-      const fieldBytes = utf8SliceBytes(line, 0, fieldEnd);
+      const dataStart = sseFieldOffset(line, 0, line.length, "data");
+      const eventStart = dataStart < 0 ? sseFieldOffset(line, 0, line.length, "event") : -1;
+      const valueStart = Math.max(dataStart, eventStart);
+      let fieldBytes: number;
+      if (dataStart >= 0) fieldBytes = "data".length;
+      else if (eventStart >= 0) fieldBytes = "event".length;
+      else {
+        const colon = line.indexOf(":");
+        fieldBytes = colon < 0 ? retainedLineBytes : utf8SliceBytes(line, 0, colon);
+      }
+      // Keep the original field overlap check, even when the field is ignored.
       const fieldReservation = translatorBudget.reserveTransient(fieldBytes, scope);
-      let field = "";
       try {
-        field = line.slice(0, fieldEnd);
         fieldReservation.commitRetained();
       } catch (error) {
         fieldReservation.release();
         throw error;
       }
       try {
-        let valueStart = colon < 0 ? line.length : colon + 1;
-        if (line[valueStart] === " ") valueStart += 1;
-        const valueBytes = utf8SliceBytes(line, valueStart, line.length);
-
-        if (field === "event") {
+        if (valueStart < 0) {
+          releaseLine();
+          return undefined;
+        }
+        // Recognized names, colon and the optional stripped space are ASCII.
+        const valueBytes = retainedLineBytes - valueStart;
+        if (eventStart >= 0) {
           const reservation = translatorBudget.reserveTransient(valueBytes, scope);
           try {
             const value = line.slice(valueStart);
@@ -255,8 +249,7 @@ export async function* decodeServerSentEvents(
             reservation.release();
             throw error;
           }
-        }
-        else if (field === "data") {
+        } else {
           const nextEventBytes = dataLinesBytes + valueBytes + dataLines.length;
           if (nextEventBytes > TRANSLATOR_MAX_SSE_EVENT_BYTES) {
             throw new TranslatorBudgetExceededError("live_transient", TRANSLATOR_MAX_SSE_EVENT_BYTES);
@@ -273,8 +266,6 @@ export async function* decodeServerSentEvents(
             translatorBudget.releaseRetained(valueBytes, scope);
             throw error;
           }
-        } else {
-          releaseLine();
         }
       } finally {
         translatorBudget.releaseRetained(fieldBytes, scope);
@@ -365,7 +356,7 @@ export async function* decodeServerSentEvents(
       break;
     }
   } finally {
-    translatorBudget.releaseRetained(lineRetainedBytes + dataLinesBytes + eventBytes, scope);
+    translatorBudget.releaseRetained(lineBytes + dataLinesBytes + eventBytes, scope);
     signal?.removeEventListener("abort", onAbort);
     try { await reader.cancel(); } catch { /* already closed/errored */ }
     try { reader.releaseLock(); } catch { /* already released */ }

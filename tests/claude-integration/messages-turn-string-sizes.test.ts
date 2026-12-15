@@ -254,6 +254,24 @@ describe("a repeated string that mixes every case JSON and the estimator treat s
 });
 
 describe("translated-body sizing keeps its refusal point", () => {
+  test("long literal spans preserve exact bytes and characters around escapes and Unicode", () => {
+    const line = "file:line checked; ".repeat(16);
+    const sparse = `${line}\n`.repeat(256) + line;
+    const mixed = `"${line}\u0000${line}é𠀀\ud800x\udc00${line}`;
+    const body = { messages: [{ role: "user", content: [sparse, mixed] }] };
+    const oracle = Buffer.byteLength(JSON.stringify(body), "utf8");
+    const sizes = TurnStringSizes.open(createTestTranslatorBudget());
+
+    expect(serializedJsonByteLength(body, sizes)).toBe(oracle);
+    expect(sizes.lookup(mixed)).toEqual(exactMeasure(mixed));
+    for (const known of [undefined, sizes]) {
+      expect(jsonUtf8Bytes(body, oracle, known)).toBe(oracle);
+      expect(() => jsonUtf8Bytes(body, oracle - 1, known)).toThrow(TranslatorBudgetExceededError);
+    }
+    const literalTailLimit = exactMeasure(sparse).bytes - 1;
+    expect(() => jsonUtf8Bytes(sparse, literalTailLimit)).toThrow(TranslatorBudgetExceededError);
+  });
+
   test("a measured string is admitted at exactly its size and refused one byte under it", () => {
     const sizes = TurnStringSizes.open(createTestTranslatorBudget());
     const text = `${latin}${astral}`;

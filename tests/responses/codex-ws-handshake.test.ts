@@ -2,6 +2,7 @@ import { ResponsesWireBody } from "../../src/codex/responses-wire-body";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { codexWsExchange } from "../../src/server/responses/codex-ws-exchange";
 import { CodexWsSession } from "../../src/server/responses/codex-ws-session";
+import { TranslatedMessagesTiming, translatedMessagesTiming } from "../../src/server/translated-messages-timing";
 import { CODEX_RESPONSES_HTTP_URL, prepareCodexWsRequest, withPreParsedCodexBody } from "../../src/server/responses/codex-ws-request";
 
 const usage = { input_tokens: 3, output_tokens: 4, total_tokens: 7 };
@@ -29,7 +30,7 @@ function request() {
   return { init, prepared: prepareCodexWsRequest(CODEX_RESPONSES_HTTP_URL, init)! };
 }
 
-type MetadataPlan = { before?: Record<string, string>; after?: Record<string, string> };
+type MetadataPlan = { before?: Record<string, string>; after?: Record<string, string>; text?: string; waitForHead?: Promise<void> };
 type EventPayload = { type: string; response?: { usage?: typeof usage }; headers?: Record<string, string> };
 
 /** Real Bun upgrade and production exchange, with no credentials or provider traffic. */
@@ -37,7 +38,7 @@ async function withLoopback(
   headers: Record<string, string>,
   plan: (index: number) => MetadataPlan,
   run: (fixture: {
-    next(hold?: boolean): Promise<{ response: Response; events: EventPayload[]; body: string }>;
+    next(hold?: boolean, onHead?: () => void): Promise<{ response: Response; events: EventPayload[]; body: string }>;
     connections(): number;
     extensions(): string | null | undefined;
     creates: Record<string, unknown>[];
@@ -58,14 +59,16 @@ async function withLoopback(
     },
     websocket: {
       open() { connections++; },
-      message(ws, message) {
+      async message(ws, message) {
         creates.push(JSON.parse(String(message)));
-        const { before, after } = plan(creates.length - 1);
+        const { before, after, text, waitForHead } = plan(creates.length - 1);
         const id = `response-${creates.length}`;
         const send = (event: unknown) => ws.send(JSON.stringify(event));
         if (before) send({ type: "codex.response.metadata", headers: before });
         send({ type: "response.created", response: { id, status: "in_progress", output: [] } });
         if (after) send({ type: "codex.response.metadata", headers: after });
+        if (waitForHead) await waitForHead;
+        if (text) send({ type: "response.output_text.delta", response_id: id, delta: text });
         send({ type: "response.done", response: { id, status: "completed", output: [], usage } });
       },
     },
@@ -74,15 +77,16 @@ async function withLoopback(
   try {
     await run({
       connections: () => connections, extensions: () => extensions, creates, quotas,
-      async next(hold = false) {
+      async next(hold = false, onHead) {
         expect(session.reserve()).toBe(true);
         const { init, prepared } = request();
         const response = await codexWsExchange({
           session, url: CODEX_RESPONSES_HTTP_URL, init, prepared, bunVersion: Bun.version,
           onQuota: value => quotas.push(value),
           ...(hold ? { preOutputRefusalHold: { maxMs: 1000, until: Date.now() + 1000 } } : {}),
-          sseFallback: (async () => { fallbacks++; throw new Error("unexpected HTTP fallback"); }) as typeof fetch,
+          sseFallback: Object.assign(async () => { fallbacks++; throw new Error("unexpected HTTP fallback"); }, { preconnect: fetch.preconnect }),
         });
+        onHead?.();
         const body = await response.text();
         const events: EventPayload[] = body.split("\n").filter(line => line.startsWith("data: "))
           .map(line => JSON.parse(line.slice(6)));
@@ -98,6 +102,28 @@ async function withLoopback(
     await server.stop(true);
   }
 }
+
+test("the physical WebSocket preserves UTF-8 content after the prelude and reports it separately", async () => {
+  const text = '雪 🦉 "quote"\n' + "é".repeat(8192);
+  const timing = new TranslatedMessagesTiming(Date.now());
+  const head = Promise.withResolvers<void>();
+  const readMarks = () => timing.fields({ attempts: [{ ordinal: 1, provider: "openai", model: "fixture-model",
+    adapter: "openai-responses", status: 200, durationMs: 1, sendCount: 1, recoveryKinds: [], usageStatus: "unreported" }] }).translatedMessagesTiming;
+  await translatedMessagesTiming.run(timing, () => withLoopback({}, () => ({ text, waitForHead: head.promise }), async fixture => {
+    const { body } = await fixture.next(false, () => {
+      const prelude = readMarks();
+      head.resolve();
+      expect(prelude?.firstUpstreamEventMs).toBeNumber();
+      expect(prelude).not.toHaveProperty("firstUpstreamContentMs");
+    });
+    const payload = { type: "response.output_text.delta", response_id: "response-1", delta: text };
+    expect(body).toContain(`event: ${payload.type}\ndata: ${JSON.stringify(payload)}\n\n`);
+    const marks = readMarks();
+    expect(marks?.wire).toBe("websocket");
+    expect(marks?.firstUpstreamContentMs).toBeGreaterThanOrEqual(marks!.firstUpstreamEventMs!);
+    expect(marks).not.toHaveProperty("firstVisibleOutputMs");
+  }));
+});
 
 test("upstream handshake does not offer permessage-deflate", async () => {
   await withLoopback({}, () => ({}), async fixture => {
@@ -189,7 +215,7 @@ test("an invalid 101 handshake cannot contaminate the HTTP fallback", async () =
     expect(session.reserve()).toBe(true);
     const response = await codexWsExchange({
       session, url: CODEX_RESPONSES_HTTP_URL, init, prepared, bunVersion: Bun.version,
-      sseFallback: (async () => { fallbacks++; return fallback; }) as typeof fetch,
+      sseFallback: Object.assign(async () => { fallbacks++; return fallback; }, { preconnect: fetch.preconnect }),
     });
     expect(handshakes).toBe(1);
     expect(session.opened).toBe(false);

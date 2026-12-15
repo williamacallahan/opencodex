@@ -1192,7 +1192,7 @@ export type SseInspectorHandlers = {
    * needs to see the incremental events, because a stream can announce an item and then close
    * with an empty `output`.
    */
-  onParsedPayload?: (payload: unknown) => void;
+  onParsedPayload?: (payload: unknown, eventName?: string) => void;
   /** Opt-in access to the original bounded frame before payload classification. */
   onFrame?: (frame: string) => void;
   /**
@@ -1381,7 +1381,7 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
   };
 
   const scanFrame = (frame: string, sourceBytes: number): void => {
-    const named: { event?: string } | undefined = handlers.chatCompletion ? {} : undefined;
+    const named: { event?: string } | undefined = handlers.chatCompletion || handlers.onParsedPayload ? {} : undefined;
     const payload = sseDataPayload(frame, named);
     if (!payload) return;
     let parsed: unknown | undefined;
@@ -1398,7 +1398,7 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
     // Before any terminal handling: a consumer deciding on the whole turn must observe this
     // payload even when the terminal snapshot that follows no longer mentions it.
     if (handlers.onParsedPayload && parsed !== undefined) {
-      try { handlers.onParsedPayload(parsed); } catch { /* inspection must never throw into the pump */ }
+      try { handlers.onParsedPayload(parsed, named?.event); } catch { /* inspection must never throw into the pump */ }
     }
     // The other half of the same observation. A payload that did not parse still reached the
     // caller, so a consumer deciding whether anything has been emitted has to hear about it.
@@ -1407,7 +1407,7 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
     }
     reportFirstOutput.parsed(parsed);
     const status = terminalStatusFromParsed(parsed);
-    if (named && handlers.logCtx && !sawTerminal) {
+    if (handlers.chatCompletion && named && handlers.logCtx && !sawTerminal) {
       const frame = asJsonRecord(parsed);
       if (frame) observeChatRowTerminal(handlers.logCtx, frame, named.event, status);
     }
@@ -1621,7 +1621,7 @@ export type InspectionConsumerOptions = {
   /** Forward provider-scoped response-id pinning to the owned inspector. */
   pinCompletedResponseIdToFirstSeen?: boolean;
   /** Observe every parsed SSE payload on the inspection side; see SseInspectorHandlers. */
-  onParsedPayload?: (payload: unknown) => void;
+  onParsedPayload?: (payload: unknown, eventName?: string) => void;
   /** Test seam for proving both public consumers dispose their owned inspector. */
   inspectorFactory?: (handlers: SseInspectorHandlers) => SseInspector;
 };
@@ -1805,10 +1805,10 @@ export function consumeForInspection(
     chatCompletion: options?.chatCompletion === true,
     logCtx,
     onCompletedResponse,
-    onParsedPayload: payload => {
+    onParsedPayload: (payload, eventName) => {
       const message = boundedBareUpstreamErrorMessage(payload);
       if (message !== undefined) bareUpstreamError = message;
-      options?.onParsedPayload?.(payload);
+      options?.onParsedPayload?.(payload, eventName);
     },
     onFirstOutput,
     pinCompletedResponseIdToFirstSeen: options?.pinCompletedResponseIdToFirstSeen,

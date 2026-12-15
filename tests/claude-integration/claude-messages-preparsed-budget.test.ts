@@ -73,8 +73,8 @@ describe("in-memory preParsedBody handoff and budget parity", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "mock/gpt-test", max_tokens: 32, stream: false, messages: [{ role: "user", content: "hello" }] }),
     });
-    const turnId = `preparsed-${crypto.randomUUID()}`;
-    registerTurn(turnId);
+    const turn = new AbortController();
+    registerTurn(turn);
     try {
       const response = await handleClaudeMessages(req, config, { model: "", provider: "" });
       expect(response.status).toBe(200);
@@ -86,11 +86,41 @@ describe("in-memory preParsedBody handoff and budget parity", () => {
       expect(inputStringifies.length).toBeLessThanOrEqual(1);
       expect(responseContinuationRetainedStoreSnapshot().count).toBe(0);
     } finally {
-      unregisterTurn(turnId);
+      unregisterTurn(turn);
       factory.mockRestore();
       stringify.mockRestore();
       charge.mockRestore();
       budget.dispose();
+      await upstream.stop(true);
+    }
+  });
+
+  test.each(["owned", "borrowed", "different"] as const)("streaming delivery detaches only the exact Messages translation (%s)", async ownership => {
+    const input = [{ role: "user", content: [{ type: "input_text", text: "history" }] }];
+    const body = { model: "mock/gpt-test", input, stream: true };
+    const other = { ...body };
+    const sent = Promise.withResolvers<string>();
+    const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+      sent.resolve(await req.text());
+      return new Response('data: {"type":"response.output_text.delta","delta":"ok"}\n\n'
+        + 'data: {"type":"response.completed","response":{"id":"resp_fixture","status":"completed","output":[]}}\n\n',
+      { headers: { "content-type": "text/event-stream" } });
+    } });
+    try {
+      const response = await handleResponses(new Request("http://localhost/v1/responses", { method: "POST" }), {
+        port: 0, defaultProvider: "mock", providers: {
+          mock: { adapter: "openai-responses", baseUrl: upstream.url.origin, apiKey: "fixture", allowPrivateNetwork: true },
+        },
+      }, { model: "", provider: "" }, {
+        inboundWire: "anthropic", preParsedBody: body, preParsedBodyCharged: true,
+        ownedMessagesBody: ownership === "owned" ? body : ownership === "different" ? other : undefined,
+      });
+      expect(response.status).toBe(200);
+      expect(await sent.promise).toContain("history");
+      expect(body.input).toEqual(ownership === "owned" ? [] : input);
+      expect(other.input[0]?.content[0]?.text).toBe("history");
+      expect(await response.text()).toContain("response.completed");
+    } finally {
       await upstream.stop(true);
     }
   });
@@ -129,7 +159,7 @@ describe("in-memory preParsedBody handoff and budget parity", () => {
     const initialHeadroom = budget.snapshot().admissionHeadroomBytes;
     const charge = spyOn(budget, "chargeRetained");
     const observeCopy = spyOn(budget, "observeAcceptedRequestCopy");
-    const config: OcxConfig = { port: 0, providers: {} };
+    const config: OcxConfig = { port: 0, defaultProvider: "missing", providers: {} };
     const childBody = { model: "missing/target", input: "y".repeat(380) };
     try {
       for (let attempt = 0; attempt < 3; attempt++) {
