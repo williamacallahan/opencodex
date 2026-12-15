@@ -1,13 +1,13 @@
 import { Agent, request } from "node:http";
 import { Readable } from "node:stream";
-import { ADMISSION, HOST, MAX_IN_FLIGHT, PATHS, type Payload, type Scenario } from "./turn-capacity-workload";
+import { ADMISSION, HOST, MAX_IN_FLIGHT, PATHS, TURN_ID_HEADER, type Payload, type Scenario } from "./turn-capacity-workload";
 
 // A private agent avoids Bun fetch's process-wide concurrency queue becoming the
 // benchmark. It never follows redirects or uses an ambient HTTP proxy.
 export function startClient(port: number) {
   const agent = new Agent({ keepAlive: true, maxSockets: MAX_IN_FLIGHT, maxTotalSockets: MAX_IN_FLIGHT, maxFreeSockets: 64 });
   return {
-    send(scenario: Scenario, payload: Payload, signal: AbortSignal, uploadGapMs: number, onSocket: () => void): Promise<Response> {
+    send(turnId: string, scenario: Scenario, payload: Payload, signal: AbortSignal, uploadGapMs: number, onSocket: () => void): Promise<Response> {
       return new Promise((resolve, reject) => {
         let pace: ReturnType<typeof setTimeout> | undefined;
         const turn = request({
@@ -18,6 +18,7 @@ export function startClient(port: number) {
             "accept-encoding": "identity",
             ...(scenario.encoding !== "identity" ? { "content-encoding": scenario.encoding } : {}),
             "x-opencodex-api-key": ADMISSION,
+            [TURN_ID_HEADER]: turnId,
             "anthropic-version": "2023-06-01",
           },
         }, incoming => {

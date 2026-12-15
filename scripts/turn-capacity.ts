@@ -6,8 +6,8 @@ import { decodeServerSentEvents } from "../src/lib/sse-decoder";
 import { createTranslatorBudget } from "../src/lib/translator-budget";
 import { startClient } from "./turn-capacity-http";
 import {
-  ADMISSION, ANSWER_DELTA, ANSWER_PREFIX, LOAD_MS, MAX_IN_FLIGHT, PILOT_MS, SMOKE_TURN_TIMEOUT_MS,
-  TURN_TIMEOUT_MS, arrivals, expectedTextLength, preflight, preparePayloads, startFakeUpstream,
+  ADMISSION, ANSWER_DELTA, LOAD_MS, MAX_EXTERNAL_MEMORY_BYTES, MAX_IN_FLIGHT, PILOT_MS, SMOKE_TURN_TIMEOUT_MS,
+  TURN_ID_PREFIX, TURN_TIMEOUT_MS, arrivals, expectedTextLength, externalMemoryLimit, firstAnswerDelta, preflight, preparePayloads, startFakeUpstream,
   type Behavior, type Mode, type Pattern, type Payload, type PayloadShape, type Scenario,
 } from "./turn-capacity-workload";
 
@@ -17,6 +17,8 @@ smoke: seven short contract cases, including one >4 MiB decoded request.
 pilot: 110 arrivals over eight seconds at the 10x pace, unscaled streams.
 10x: 826 arrivals in one minute. 100x: 8258 arrivals in one minute. burst moves arrivals from seconds 30–34 to second 30.
 Calibration payloads are the default; full-size approximates the observed compressed Messages sizes.
+Full-rate and full-size trials require an externally enforced Linux memory limit of at most 4 GiB.
+The sampled RSS early-stop threshold is not memory containment.
 No external target, provider, trace, credential, or configuration inputs are accepted.`;
 
 function field(object: unknown, name: string): unknown {
@@ -26,6 +28,7 @@ function field(object: unknown, name: string): unknown {
 type ResultName = "success" | "expected429" | "expectedStreamError" | "expectedCancellation"
   | "unexpectedHttp" | "unexpectedStream" | "transport" | "timeout" | "interrupted";
 type Client = ReturnType<typeof startClient>;
+type Fixture = ReturnType<typeof startFakeUpstream>;
 type Result = { outcome: ResultName; status: number | null; socketMs: number | null; headersMs: number | null; firstUsefulMs: number | null; terminalMs: number };
 const expectedOutcomes = new Set<ResultName>(["success", "expected429", "expectedStreamError", "expectedCancellation"]);
 
@@ -53,7 +56,7 @@ async function readSmallJson(response: Response): Promise<unknown> {
   }
 }
 
-async function driveTurn(client: Client, scenario: Scenario, payload: Payload, stop: AbortSignal, smoke: boolean): Promise<Result> {
+async function driveTurn(client: Client, turnId: string, scenario: Scenario, payload: Payload, stop: AbortSignal, smoke: boolean): Promise<Result> {
   const started = performance.now();
   const cancelled = new AbortController();
   const deadline = AbortSignal.timeout(smoke ? SMOKE_TURN_TIMEOUT_MS : TURN_TIMEOUT_MS);
@@ -67,7 +70,7 @@ async function driveTurn(client: Client, scenario: Scenario, payload: Payload, s
   let translatorBudget: ReturnType<typeof createTranslatorBudget> | undefined;
   const finish = (outcome: ResultName): Result => ({ outcome, status, socketMs, headersMs, firstUsefulMs, terminalMs: terminalEventMs ?? performance.now() - started });
   try {
-    const response = await client.send(scenario, payload, signal, smoke ? 35 : 1150, () => { socketMs = performance.now() - started; });
+    const response = await client.send(turnId, scenario, payload, signal, smoke ? 35 : 1150, () => { socketMs = performance.now() - started; });
     status = response.status;
     headersMs = performance.now() - started;
     if (status !== 200 || route === "count") {
@@ -87,8 +90,10 @@ async function driveTurn(client: Client, scenario: Scenario, payload: Payload, s
     }
 
     let textLength = 0;
+    const firstDelta = firstAnswerDelta(turnId);
     let complete = 0;
     let failures = 0;
+    let expectedFixtureErrors = 0;
     let endTurn = false;
     let validText = true;
     translatorBudget = createTranslatorBudget();
@@ -101,9 +106,9 @@ async function driveTurn(client: Client, scenario: Scenario, payload: Payload, s
         : route === "messages" && eventType === "content_block_delta" && field(delta, "type") === "text_delta" ? field(delta, "text") : undefined;
       if (typeof text === "string" && text.length > 0) {
         if (complete || failures) validText = false;
-        const expected = textLength === 0 ? ANSWER_PREFIX : ANSWER_DELTA;
+        const expected = textLength === 0 ? firstDelta : ANSWER_DELTA;
         if (text !== expected) validText = false;
-        if (firstUsefulMs === null && text === ANSWER_PREFIX) firstUsefulMs = performance.now() - started;
+        if (firstUsefulMs === null && text === firstDelta) firstUsefulMs = performance.now() - started;
         textLength += text.length;
         if (behavior === "cancel" && validText && firstUsefulMs !== null) {
           cancelled.abort();
@@ -118,13 +123,18 @@ async function driveTurn(client: Client, scenario: Scenario, payload: Payload, s
       }
       if (eventType === "error" || eventType === "response.failed" || eventType === "response.incomplete") {
         failures++;
+        const error = field(parsed, "error");
+        if (event.event === "error" && eventType === "error" && field(error, "type") === "overloaded_error"
+          && field(error, "message") === "The provider is temporarily unavailable; retry later."
+          && field(error, "code") === undefined) expectedFixtureErrors++;
         terminalEventMs ??= performance.now() - started;
       }
     }
     if (stop.aborted || deadline.aborted) return finish(stop.aborted ? "interrupted" : "timeout");
-    if (behavior === "streamError" && validText && firstUsefulMs !== null && failures === 1 && complete === 0) return finish("expectedStreamError");
-    if (behavior !== "streamError" && behavior !== "cancel" && behavior !== "http429" && validText
-      && firstUsefulMs !== null && textLength === expectedTextLength(behavior) && complete === 1 && failures === 0) return finish("success");
+    const fullText = validText && firstUsefulMs !== null && textLength === expectedTextLength(behavior, firstDelta);
+    if (behavior === "streamError" && fullText && failures === 1 && expectedFixtureErrors === 1 && complete === 0) return finish("expectedStreamError");
+    if (behavior !== "streamError" && behavior !== "cancel" && behavior !== "http429"
+      && fullText && complete === 1 && failures === 0) return finish("success");
     return finish("unexpectedStream");
   } catch (error) {
     if (stop.aborted || deadline.aborted) return finish(stop.aborted ? "interrupted" : "timeout");
@@ -157,7 +167,7 @@ function summarize({ headers, firstUsefulFromOffer, firstUsefulFromSend, termina
     firstUsefulMsFromSend: distribution(firstUsefulFromSend), successTerminalMsFromOffer: distribution(terminalFromOffer) };
 }
 
-async function driveSchedule(client: Client, mode: Mode, signal: AbortSignal, plan: ReturnType<typeof arrivals>, payloadFor: ReturnType<typeof preparePayloads>) {
+async function driveSchedule(client: Client, fixture: Fixture, mode: Mode, signal: AbortSignal, plan: ReturnType<typeof arrivals>, payloadFor: ReturnType<typeof preparePayloads>) {
   const smoke = mode === "smoke";
   const total = bucket();
   const classes = new Map<string, Bucket>();
@@ -172,7 +182,7 @@ async function driveSchedule(client: Client, mode: Mode, signal: AbortSignal, pl
   let losses = 0;
   let activePeak = 0;
   const start = performance.now();
-  for (const { offsetMs, scenario } of plan) {
+  for (const [index, { offsetMs, scenario }] of plan.entries()) {
     const due = start + offsetMs;
     const kind = scenario.route === "count" ? "count" : `${scenario.route}/${scenario.behavior}`;
     const classified = classes.get(kind) ?? bucket();
@@ -194,13 +204,17 @@ async function driveSchedule(client: Client, mode: Mode, signal: AbortSignal, pl
       continue;
     }
     const payload = payloadFor(scenario);
-    if (scenario.route !== "count") count(startedUpstream, scenario.behavior);
+    const turnId = `${TURN_ID_PREFIX}${index + preflight.length}`;
+    if (scenario.route !== "count") {
+      fixture.expectTurn(turnId, scenario.behavior);
+      count(startedUpstream, scenario.behavior);
+    }
     for (const stats of buckets) {
       stats.started++;
       stats.wireBytesOfferedToFetch += payload.bytes.byteLength;
       stats.decodedBytesOfferedToFetch += payload.decodedBytes;
     }
-    const turn = driveTurn(client, scenario, payload, signal, smoke).then(result => {
+    const turn = driveTurn(client, turnId, scenario, payload, signal, smoke).then(result => {
       if (result.socketMs !== null) socketWait.push(result.socketMs);
       if (!expectedOutcomes.has(result.outcome)) losses++;
       count(statuses, String(result.status ?? "noHeaders"));
@@ -225,14 +239,20 @@ async function driveSchedule(client: Client, mode: Mode, signal: AbortSignal, pl
 }
 
 type MemorySample = {
-  elapsedMs: number; proxyRssBytes: number; proxyCpuUserUs: number; proxyCpuSystemUs: number;
+  elapsedMs: number; sampleId: number | null; proxyRssBytes: number; proxyCpuUserUs: number; proxyCpuSystemUs: number;
   driverAndFixtureRssBytes: number; turns: number; observedBytes: number; reservedBytes: number;
 };
 
 async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
   const smoke = mode === "smoke";
+  const capacityTrial = mode === "10x" || mode === "100x";
+  const requiresLimit = capacityTrial || shape === "full-size";
+  const memoryLimit = externalMemoryLimit();
+  if (requiresLimit && (memoryLimit === null || memoryLimit > MAX_EXTERNAL_MEMORY_BYTES)) {
+    throw new Error("An externally enforced Linux memory limit of at most 4 GiB is required for full-rate and full-size trials");
+  }
   const plan = arrivals(mode, pattern);
-  const payloadFor = preparePayloads([preflight, ...plan.map(arrival => arrival.scenario)], shape);
+  const payloadFor = preparePayloads([...preflight, ...plan.map(arrival => arrival.scenario)], shape);
   const messages = plan.filter(arrival => arrival.scenario.route === "messages");
   const offeredMessagesBytes = {
     wire: distribution(messages.map(({ scenario }) => payloadFor(scenario).bytes.byteLength)),
@@ -246,7 +266,7 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
   process.once("SIGTERM", interrupt);
   const memory: MemorySample[] = [];
   const clock = performance.now();
-  const ready = Promise.withResolvers<number>();
+  const ready = Promise.withResolvers<{ port: number; memoryLimit: number | null }>();
   let proxyReaped = true;
   try {
     const ocxHome = join(scratch, "opencodex");
@@ -254,9 +274,12 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
     await mkdir(ocxHome);
     await mkdir(scratchTmp);
     abort.signal.throwIfAborted();
-    const fake = startFakeUpstream(smoke);
+    const fake = startFakeUpstream(smoke, plan.length + preflight.length);
     try {
       let proxyEnteredShutdown = false;
+      let ipcOpen = true;
+      let sampleSequence = 0;
+      let pendingSample: { id: number; resolve(sample: MemorySample): void } | undefined;
       const proxy = Bun.spawn([process.execPath, "--no-env-file", "--no-install", join(import.meta.dir, "turn-capacity-proxy.ts")], {
         cwd: scratch,
         env: {
@@ -271,12 +294,15 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
           OCX_DISABLE_UPDATE_CHECK: "1",
         },
         stdin: "ignore", stdout: 2, stderr: "inherit",
-        timeout: smoke ? 43000 : 160000, killSignal: "SIGKILL",
+        timeout: smoke ? 50000 : 168000, killSignal: "SIGKILL",
+        onDisconnect() { ipcOpen = false; },
         ipc(message: unknown) {
           const kind = field(message, "kind");
           if (kind === "stopping") proxyEnteredShutdown = true;
           const port = field(message, "port");
-          if (kind === "ready" && typeof port === "number" && Number.isInteger(port) && port > 0 && port <= 65535 && port !== fake.port) ready.resolve(port);
+          const childLimit = field(message, "externalMemoryLimitBytes");
+          if (kind === "ready" && typeof port === "number" && Number.isInteger(port) && port > 0 && port <= 65535 && port !== fake.port
+            && (childLimit === null || typeof childLimit === "number")) ready.resolve({ port, memoryLimit: childLimit });
           if (kind !== "sample") return;
           const rss = field(message, "rssBytes");
           const cpu = field(message, "cpu");
@@ -285,15 +311,19 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
           const turns = field(message, "turns");
           const observedBytes = field(message, "observedBytes");
           const reservedBytes = field(message, "reservedBytes");
+          const sampleId = field(message, "sampleId");
           if (typeof rss !== "number" || typeof user !== "number" || typeof system !== "number"
-            || typeof turns !== "number" || typeof observedBytes !== "number" || typeof reservedBytes !== "number") {
+            || typeof turns !== "number" || typeof observedBytes !== "number" || typeof reservedBytes !== "number"
+            || (sampleId !== null && typeof sampleId !== "number")) {
             abort.abort("Incomplete proxy measurement");
             return;
           }
-          // Leave room for the driver and in-flight allocations inside the 4 GiB fixture.
-          if (rss >= 3 * 1024 ** 3) abort.abort("Proxy reached the 3 GiB trial safety limit");
-          memory.push({ elapsedMs: Math.round(performance.now() - clock), proxyRssBytes: rss, turns, observedBytes, reservedBytes,
-            proxyCpuUserUs: user, proxyCpuSystemUs: system, driverAndFixtureRssBytes: process.memoryUsage.rss() });
+          // Request a soft stop before more work is offered; the external memory limit contains the processes.
+          if (rss >= 3 * 1024 ** 3) abort.abort("Proxy reached the 3 GiB RSS early-stop threshold");
+          const sample = { elapsedMs: Math.round(performance.now() - clock), sampleId, proxyRssBytes: rss, turns, observedBytes, reservedBytes,
+            proxyCpuUserUs: user, proxyCpuSystemUs: system, driverAndFixtureRssBytes: process.memoryUsage.rss() };
+          memory.push(sample);
+          if (pendingSample && pendingSample.id === sampleId) pendingSample.resolve(sample);
         },
       });
       proxyReaped = false;
@@ -303,61 +333,107 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
         if (!normalStop) abort.abort(`owned OpenCodex exited early (${code})`);
         return code;
       });
+      async function requestSample(due: number): Promise<MemorySample | null> {
+        const remaining = due - performance.now();
+        if (!ipcOpen || proxyReaped || remaining <= 0) return null;
+        const receipt = Promise.withResolvers<MemorySample>();
+        pendingSample = { id: ++sampleSequence, resolve: receipt.resolve };
+        try {
+          proxy.send(sampleSequence);
+          return await Promise.race([receipt.promise, exited.then(() => null), delay(remaining, null, { ref: false })]);
+        } catch {
+          abort.abort("Could not request a fresh sample from the OpenCodex child");
+          return null;
+        } finally {
+          pendingSample = undefined;
+        }
+      }
       let client: Client | undefined;
       let summary: { valid: boolean; report: object } | undefined;
       try {
         proxy.send({ port: fake.port, prefix: fake.prefix });
         const startup = AbortSignal.any([abort.signal, AbortSignal.timeout(15000)]);
-        const port = await Promise.race([ready.promise, new Promise<never>((_, reject) => {
+        const proxyReady = await Promise.race([ready.promise, new Promise<never>((_, reject) => {
           const rejectStartup = () => reject(new Error(`OpenCodex readiness not observed: ${String(startup.reason)}`));
           if (startup.aborted) rejectStartup();
           else startup.addEventListener("abort", rejectStartup, { once: true });
         })]);
-        client = startClient(port);
-        // Prove the first request went to this instance, not just that a socket answers on loopback.
-        const before = fake.snapshot();
-        const proof = await driveTurn(client, preflight, payloadFor(preflight), startup, smoke);
-        const baseline = fake.snapshot();
-        if (proof.outcome !== "success" || baseline.requests !== before.requests + 1 || baseline.finished !== before.finished + 1 || baseline.active !== 0) {
-          throw new Error(`Local proxy preflight did not complete one translated stream via its own fixture: ${JSON.stringify({ proof, upstream: baseline })}`);
+        if (requiresLimit && proxyReady.memoryLimit !== memoryLimit) throw new Error("OpenCodex child did not report the driver's external memory limit");
+        const idleBaseline = await requestSample(performance.now() + 3000);
+        if (!idleBaseline || idleBaseline.turns !== 0 || idleBaseline.reservedBytes !== 0) {
+          throw new Error("Could not establish the idle OpenCodex baseline before preflight");
         }
+        client = startClient(proxyReady.port);
+        // Both wires must deliver their own turn ID before the measurement window opens.
+        for (const [index, scenario] of preflight.entries()) {
+          const turnId = `${TURN_ID_PREFIX}${index}`;
+          fake.expectTurn(turnId, scenario.behavior);
+          const proof = await driveTurn(client, turnId, scenario, payloadFor(scenario), startup, smoke);
+          const upstream = fake.snapshot();
+          if (proof.outcome !== "success" || upstream.requests !== index + 1 || upstream.finished !== index + 1 || upstream.active !== 0
+            || upstream.refused || upstream.exceptions || upstream.unregisteredIds || upstream.duplicateIds) {
+            throw new Error(`Local proxy ${scenario.route} preflight did not complete one correlated stream: ${JSON.stringify({ proof, upstream })}`);
+          }
+        }
+        const baseline = fake.snapshot();
         const windowStartMs = Math.round(performance.now() - clock);
-        const results = await driveSchedule(client, mode, abort.signal, plan, payloadFor);
+        const results = await driveSchedule(client, fake, mode, abort.signal, plan, payloadFor);
         const drainedAtMs = Math.round(performance.now() - clock);
-        // Let upstream cancellation and the last memory sample become visible before judging the run.
-        if (!abort.signal.aborted) await delay(1500);
+        // A reply bearing this IPC request's ID is taken after client drain, not just received after it.
+        const settleDeadline = performance.now() + 5000;
+        let postDrainSample: MemorySample | null = null;
+        let returnedToBaseline = false;
+        while (performance.now() < settleDeadline) {
+          const sample = await requestSample(settleDeadline);
+          if (!sample) break;
+          postDrainSample = sample;
+          returnedToBaseline = sample.turns === idleBaseline.turns && sample.reservedBytes === idleBaseline.reservedBytes
+            && sample.observedBytes === idleBaseline.observedBytes && fake.active === 0;
+          if (returnedToBaseline) break;
+          await delay(Math.max(0, Math.min(250, settleDeadline - performance.now())));
+        }
         const observed = fake.snapshot();
         const receivedByBehavior = Object.fromEntries(Object.entries(observed.sends).map(([behavior, received]) => [behavior, received - (baseline.sends[behavior as Behavior] ?? 0)]));
-        const sentAsPlanned = Object.entries({ ...receivedByBehavior, ...results.startedUpstream }).every(([behavior]) =>
-          (receivedByBehavior[behavior] ?? 0) === (results.startedUpstream[behavior as Behavior] ?? 0));
+        const correlation = fake.correlation();
+        const sentAsPlanned = correlation.registered === correlation.receivedOnceWithExpectedOutcome
+          && correlation.duplicateIds === 0 && correlation.unregisteredIds === 0;
         const cancelledAtUpstream = observed.cancelled - baseline.cancelled;
-        const failedAtUpstream = observed.failed - baseline.failed;
-        const memoryCovered = memory.some(sample => sample.elapsedMs <= windowStartMs)
-          && memory.some(sample => sample.elapsedMs >= drainedAtMs);
-        const valid = !abort.signal.aborted && memoryCovered && results.losses === 0 && sentAsPlanned && observed.refused === 0 && observed.active === 0
+        const failedAtUpstream = observed.injectedStreamErrors - baseline.injectedStreamErrors;
+        const memoryCovered = postDrainSample !== null;
+        const valid = !abort.signal.aborted && returnedToBaseline && results.losses === 0 && sentAsPlanned
+          && observed.refused === 0 && observed.exceptions === 0 && observed.active === 0
           && cancelledAtUpstream === (results.totals.outcomes.expectedCancellation ?? 0)
           && failedAtUpstream === (results.totals.outcomes.expectedStreamError ?? 0);
-        summary = { valid, report: { mode, pattern, payloadShape: shape, offeredMessagesBytes, synthetic: true, capacityTrial: mode === "10x" || mode === "100x",
+        summary = { valid, report: { mode, pattern, payloadShape: shape, offeredMessagesBytes, synthetic: true, capacityTrial,
           interruption: abort.signal.reason ?? null,
           nominalRpm: mode === "smoke" ? null : mode === "100x" ? 8258 : 826,
           nominalWindowMs: mode === "pilot" ? PILOT_MS : smoke ? null : LOAD_MS, ...results,
-          upstream: { receivedByBehavior, sentAsPlanned, cancelledAtUpstream, failedAtUpstream,
-            refused: observed.refused, peakActive: observed.peak, remainingActive: observed.active },
-          memory: { windowStartMs, drainedAtMs, memoryCovered,
+          upstream: { receivedByBehavior, sentAsPlanned, cancelledAtUpstream, failedAtUpstream, correlation, preflightTurns: preflight.length,
+            fixtureExceptions: observed.exceptions, refused: observed.refused, peakActive: observed.peak, remainingActive: observed.active },
+          memory: { windowStartMs, drainedAtMs, memoryCovered, returnedToBaseline, idleBaseline, postDrainSample,
+            externalMemoryLimitBytes: memoryLimit, childExternalMemoryLimitBytes: proxyReady.memoryLimit,
             proxyPeakRssBytes: memory.length ? Math.max(...memory.map(sample => sample.proxyRssBytes)) : null, samples: memory } } };
         if (!valid) process.exitCode = 1;
       } finally {
         client?.stop();
         normalStop = true;
-        if (!proxyReaped) proxy.kill("SIGTERM");
+        let stopIpcSent = false;
+        if (!proxyReaped && ipcOpen) {
+          try {
+            proxy.send("stop");
+            stopIpcSent = true;
+          } catch {
+            abort.abort("Could not send the OpenCodex stop command over IPC");
+          }
+        }
         const graceful = await Promise.race([exited, delay(9000, null, { ref: false })]);
-        if (graceful === null) {
+        if (graceful === null && !proxyReaped) {
           proxy.kill("SIGKILL");
           await Promise.race([exited, delay(3000, null, { ref: false })]);
         }
-        const proxyStoppedCleanly = graceful === 0 && proxyEnteredShutdown;
+        const proxyStoppedCleanly = stopIpcSent && graceful === 0 && proxyEnteredShutdown;
         if (summary) console.log(JSON.stringify({ ...summary.report, valid: summary.valid && proxyStoppedCleanly,
-          proxyEnteredShutdown, proxyStoppedCleanly, proxyReaped }));
+          stopIpcSent, proxyEnteredShutdown, proxyStoppedCleanly, proxyReaped }));
         if (!proxyStoppedCleanly) throw new Error("Owned OpenCodex did not stop cleanly within its cleanup deadline");
       }
     } finally {

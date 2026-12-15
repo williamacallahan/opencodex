@@ -1,4 +1,4 @@
-import { ADMISSION, HOST, MODEL, PROVIDER, UPSTREAM_KEY } from "./turn-capacity-workload";
+import { ADMISSION, HOST, MODEL, PROVIDER, TURN_ID_HEADER, UPSTREAM_KEY, externalMemoryLimit } from "./turn-capacity-workload";
 
 // This entry point is private to the driver's owned subprocess. No argv/env URL is accepted.
 if (!process.send || process.argv.length !== 2 || process.env.OPENCODEX_API_AUTH_TOKEN !== ADMISSION) {
@@ -12,26 +12,42 @@ process.once("disconnect", () => { parentConnected = false; stop(); });
 process.once("SIGINT", stop);
 process.once("SIGTERM", stop);
 
-const upstream = await new Promise<{ port: number; prefix: string }>((resolve, reject) => {
-  const timer = setTimeout(() => reject(new Error("Missing private upstream announcement")), 5000);
-  process.once("message", (announcement: unknown) => {
-    clearTimeout(timer);
-    if (typeof announcement !== "object" || announcement === null
-      || !("port" in announcement) || typeof announcement.port !== "number"
-      || !Number.isInteger(announcement.port) || announcement.port <= 0 || announcement.port > 65535
-      || !("prefix" in announcement) || typeof announcement.prefix !== "string"
-      || !/^\/fixture-[0-9a-f-]{36}\/v1$/.test(announcement.prefix)) {
-      reject(new Error("Invalid private upstream announcement"));
+const announcement = Promise.withResolvers<{ port: number; prefix: string }>();
+const announcementTimer = setTimeout(() => announcement.reject(new Error("Missing private upstream announcement")), 5000);
+let announced = false;
+let sampleNow: ((sampleId: number) => void) | undefined;
+process.on("message", (command: unknown) => {
+  if (command === "stop") { stop(); return; }
+  if (!announced) {
+    clearTimeout(announcementTimer);
+    if (typeof command !== "object" || command === null
+      || !("port" in command) || typeof command.port !== "number"
+      || !Number.isInteger(command.port) || command.port <= 0 || command.port > 65535
+      || !("prefix" in command) || typeof command.prefix !== "string"
+      || !/^\/fixture-[0-9a-f-]{36}\/v1$/.test(command.prefix)) {
+      announcement.reject(new Error("Invalid private upstream announcement"));
       return;
     }
-    resolve({ port: announcement.port, prefix: announcement.prefix });
-  });
+    announced = true;
+    announcement.resolve({ port: command.port, prefix: command.prefix });
+    return;
+  }
+  if (sampleNow && typeof command === "number" && Number.isSafeInteger(command) && command > 0) {
+    sampleNow(command);
+    return;
+  }
+  process.exitCode = 1;
+  stop();
 });
+const upstream = await announcement.promise;
 stopped.signal.throwIfAborted();
 const baseUrl = `http://${HOST}:${upstream.port}${upstream.prefix}`;
 const { loadConfig, saveConfig } = await import("../src/config");
 const { startServer } = await import("../src/server");
 const { createReadinessGate } = await import("../src/server/readiness");
+const { translatorObservedBufferSnapshot } = await import("../src/lib/translator-budget");
+const { getActiveTurnCount } = await import("../src/server/lifecycle");
+const { inboundBodyBudget } = await import("../src/server/inbound-body-budget");
 
 saveConfig({
   port: 0,
@@ -54,12 +70,15 @@ saveConfig({
       contextWindow: 8_000_000,
       liveModels: false,
       models: [MODEL],
+      forwardClientHeaders: [TURN_ID_HEADER],
     },
   },
 });
 const config = loadConfig();
+const fixtureProvider = config.providers[PROVIDER];
 if (config.hostname !== HOST || config.defaultProvider !== PROVIDER || Object.keys(config.providers).length !== 1
-  || config.providers[PROVIDER]?.baseUrl !== baseUrl || config.providers[PROVIDER]?.authMode !== "key") {
+  || fixtureProvider?.baseUrl !== baseUrl || fixtureProvider.authMode !== "key"
+  || fixtureProvider.forwardClientHeaders?.length !== 1 || fixtureProvider.forwardClientHeaders[0] !== TURN_ID_HEADER) {
   throw new Error("OpenCodex did not load the exclusively local fixture configuration");
 }
 
@@ -72,29 +91,24 @@ try {
     throw new Error("OpenCodex did not bind a distinct IPv4 loopback listener");
   }
   readinessGate.markReady();
-  const { translatorObservedBufferSnapshot } = await import("../src/lib/translator-budget");
-  const { getActiveTurnCount } = await import("../src/server/lifecycle");
-  const { inboundBodyBudget } = await import("../src/server/inbound-body-budget");
-  const sample = () => send({ kind: "sample", rssBytes: process.memoryUsage.rss(), cpu: process.cpuUsage(),
+  const sample = (sampleId: number | null) => send({ kind: "sample", sampleId, rssBytes: process.memoryUsage.rss(), cpu: process.cpuUsage(),
     turns: getActiveTurnCount(), observedBytes: translatorObservedBufferSnapshot().currentBytes,
     reservedBytes: inboundBodyBudget.snapshot().reservedBytes });
-  send({ kind: "ready", port: server.port });
-  sample();
-  sampler = setInterval(sample, 1000);
+  sampleNow = sample;
+  send({ kind: "ready", port: server.port, externalMemoryLimitBytes: externalMemoryLimit() });
+  sampler = setInterval(() => sample(null), 1000);
   await new Promise<void>(resolve => {
     if (stopped.signal.aborted || !parentConnected) resolve();
-    else {
-      process.once("message", (command: unknown) => {
-        if (command !== "stop") process.exitCode = 1;
-        stop();
-      });
-      stopped.signal.addEventListener("abort", () => resolve(), { once: true });
-    }
+    else stopped.signal.addEventListener("abort", () => resolve(), { once: true });
   });
 } finally {
   clearInterval(sampler);
-  if (parentConnected) send({ kind: "stopping" });
-  await server.stop(true);
+  sampleNow = undefined;
+  try {
+    if (parentConnected) send({ kind: "stopping" });
+  } finally {
+    await server.stop(true);
+  }
 }
 // startServer.stop has drained its listeners, workers, and ledger. Do not leave
 // its other process-scoped timers alive in this one-use Bun subprocess.

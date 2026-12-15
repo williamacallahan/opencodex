@@ -5,6 +5,13 @@ export const PROVIDER = "capacity-fixture";
 export const MODEL = "fixture-model";
 export const ADMISSION = "capacity-synthetic-admission";
 export const UPSTREAM_KEY = "capacity-synthetic-upstream";
+export const TURN_ID_HEADER = "x-client-request-id";
+export const MAX_EXTERNAL_MEMORY_BYTES = 4 * 1024 ** 3;
+
+export function externalMemoryLimit(): number | null {
+  const bytes = process.platform === "linux" ? process.constrainedMemory() : 0;
+  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
+}
 export const MAX_IN_FLIGHT = 2048;
 export const LOAD_MS = 60_000;
 export const TURN_TIMEOUT_MS = 55_000;
@@ -40,7 +47,7 @@ const smokeCases: readonly Scenario[] = [
   { route: "responses", behavior: "http429", size: 0, encoding: "identity", slowUpload: false },
   { route: "messages", behavior: "streamError", size: 1, encoding: "gzip", slowUpload: false },
 ];
-export const preflight = smokeCases[0];
+export const preflight = smokeCases.slice(0, 2);
 
 export function arrivals(mode: Mode, pattern: Pattern): Arrival[] {
   if (mode === "smoke") return smokeCases.map((scenario, index) => ({ offsetMs: index < 3 ? index * 80 : 300, scenario }));
@@ -167,18 +174,28 @@ async function fixtureBehavior(request: Request): Promise<Behavior | undefined> 
   }
 }
 
-export const ANSWER_PREFIX = "Fixture answer: ";
+export const TURN_ID_PREFIX = "capacity-turn-";
 export const ANSWER_DELTA = "The synthetic request finished this step without external inference. ";
+export const UPSTREAM_STREAM_ERROR = { type: "server_error", code: "server_is_overloaded", message: "Synthetic provider overload" } as const;
 
-export function expectedTextLength(behavior: Behavior): number {
-  return ANSWER_PREFIX.length + (STREAMS[behavior].deltas - 1) * ANSWER_DELTA.length;
+export function firstAnswerDelta(turnId: string): string {
+  return `Fixture answer: ${turnId}. `;
+}
+
+export function expectedTextLength(behavior: Behavior, firstDelta: string): number {
+  return firstDelta.length + (STREAMS[behavior].deltas - 1) * ANSWER_DELTA.length;
 }
 
 const frame = (event: string, fields: object) =>
   encoder.encode(`event: ${event}\ndata: ${JSON.stringify({ type: event, ...fields })}\n\n`);
 
-export function startFakeUpstream(smoke: boolean) {
-  const counters = { requests: 0, refused: 0, active: 0, peak: 0, finished: 0, cancelled: 0, failed: 0 };
+type FixtureOutcome = "finished" | "cancelled" | "injectedStreamErrors" | "exceptions";
+type Receipt = { behavior: Behavior; state: "waiting" | "received" | "refused" | "http429" | FixtureOutcome; duplicated?: true };
+
+export function startFakeUpstream(smoke: boolean, maxTurns: number) {
+  const counters = { requests: 0, refused: 0, active: 0, peak: 0, finished: 0, cancelled: 0,
+    injectedStreamErrors: 0, exceptions: 0, duplicateIds: 0, unregisteredIds: 0 };
+  const receipts = new Map<string, Receipt>();
   const sends: Partial<{ [ScenarioBehavior in Behavior]: number }> = {};
   const pending = new Set<AbortController>();
   const prefix = `/fixture-${crypto.randomUUID()}/v1`;
@@ -188,21 +205,55 @@ export function startFakeUpstream(smoke: boolean) {
     hostname: HOST,
     maxRequestBodySize: 12 * 1024 * 1024,
     idleTimeout: 0,
+    error() {
+      counters.exceptions++;
+      return Response.json({ error: { message: "Local streaming fixture exception" } }, { status: 500 });
+    },
     async fetch(request) {
       if (request.method !== "POST" || new URL(request.url).pathname !== `${prefix}/responses`
         || request.headers.get("authorization") !== `Bearer ${UPSTREAM_KEY}`) {
         counters.refused++;
         return new Response(null, { status: 404 });
       }
-      const behavior = await fixtureBehavior(request);
-      if (!behavior) {
+      const turnId = request.headers.get(TURN_ID_HEADER);
+      const receipt = turnId ? receipts.get(turnId) : undefined;
+      if (!turnId || !receipt) {
+        counters.unregisteredIds++;
+        return new Response(null, { status: 400 });
+      }
+      if (receipt.state !== "waiting") {
+        receipt.duplicated = true;
+        counters.duplicateIds++;
+        return new Response(null, { status: 409 });
+      }
+      receipt.state = "received";
+      const ordinal = ++counters.requests;
+      let behavior: Behavior | undefined;
+      try {
+        behavior = await fixtureBehavior(request);
+      } catch (error) {
+        if (!request.signal.aborted) {
+          receipt.state = "exceptions";
+          throw error; // The fixture error handler records this once.
+        }
+      }
+      if (request.signal.aborted) {
+        receipt.state = "cancelled";
+        counters.cancelled++;
+        return new Response(null, { status: 499 });
+      }
+      if (!behavior || behavior !== receipt.behavior) {
+        receipt.state = "refused";
         counters.refused++;
         return Response.json({ error: { message: "Unrecognized local fixture request" } }, { status: 400 });
       }
-      const ordinal = ++counters.requests;
       sends[behavior] = (sends[behavior] ?? 0) + 1;
       const spec = STREAMS[behavior];
-      if (behavior === "http429") return Response.json({ error: { type: "rate_limit_error", code: "rate_limit_exceeded", message: "Synthetic upstream rate limit" } }, { status: 429, headers: { "retry-after": "1" } });
+      if (behavior === "http429") {
+        receipt.state = "http429";
+        return Response.json({ error: { type: "rate_limit_error", code: "rate_limit_exceeded", message: "Synthetic upstream rate limit" } }, { status: 429, headers: { "retry-after": "1" } });
+      }
+      const firstDelta = firstAnswerDelta(turnId);
       const id = `resp_fixture_${ordinal}`;
       const itemId = `msg_fixture_${ordinal}`;
       const started = performance.now();
@@ -210,8 +261,9 @@ export function startFakeUpstream(smoke: boolean) {
       pending.add(lifetime);
       counters.active++;
       counters.peak = Math.max(counters.peak, counters.active);
-      const finish = (outcome: "finished" | "cancelled" | "failed") => {
+      const finish = (outcome: FixtureOutcome) => {
         if (!pending.delete(lifetime)) return;
+        receipt.state = outcome;
         lifetime.abort();
         request.signal.removeEventListener("abort", onAbort);
         counters[outcome]++;
@@ -235,13 +287,13 @@ export function startFakeUpstream(smoke: boolean) {
             if (remaining > 0) await delay(remaining, undefined, { signal: lifetime.signal });
             if (lifetime.signal.aborted) return;
             if (position <= spec.deltas) {
-              controller.enqueue(frame("response.output_text.delta", { output_index: 0, content_index: 0, item_id: itemId, delta: position === 1 ? ANSWER_PREFIX : ANSWER_DELTA }));
+              controller.enqueue(frame("response.output_text.delta", { output_index: 0, content_index: 0, item_id: itemId, delta: position === 1 ? firstDelta : ANSWER_DELTA }));
             } else if (behavior === "streamError") {
-              controller.enqueue(frame("response.failed", { response: { id, status: "failed", output: [], error: { code: "server_error", message: "Synthetic stream failure" } } }));
+              controller.enqueue(frame("response.failed", { response: { id, status: "failed", output: [], error: UPSTREAM_STREAM_ERROR } }));
               controller.close();
-              finish("failed");
+              finish("injectedStreamErrors");
             } else {
-              const text = ANSWER_PREFIX + ANSWER_DELTA.repeat(spec.deltas - 1);
+              const text = firstDelta + ANSWER_DELTA.repeat(spec.deltas - 1);
               const output = [{ id: itemId, type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text, annotations: [] }] }];
               controller.enqueue(frame("response.completed", { response: { id, model: MODEL, status: "completed", output, usage: { input_tokens: 90, output_tokens: spec.deltas * 12, total_tokens: 90 + spec.deltas * 12 } } }));
               controller.close();
@@ -249,7 +301,7 @@ export function startFakeUpstream(smoke: boolean) {
             }
           } catch (error) {
             if (lifetime.signal.aborted) return;
-            finish("failed");
+            finish("exceptions");
             controller.error(error);
           }
         },
@@ -261,7 +313,26 @@ export function startFakeUpstream(smoke: boolean) {
   return {
     port: server.port,
     prefix,
+    get active() { return counters.active; },
+    expectTurn(turnId: string, behavior: Behavior) {
+      if (receipts.has(turnId) || receipts.size >= maxTurns) throw new Error("Invalid local fixture turn registration");
+      receipts.set(turnId, { behavior, state: "waiting" });
+    },
     snapshot: () => ({ ...counters, sends: { ...sends } }),
+    correlation() {
+      let missing = 0;
+      let wrongOutcome = 0;
+      let receivedOnceWithExpectedOutcome = 0;
+      for (const { behavior, state, duplicated } of receipts.values()) {
+        const outcome = behavior === "cancel" ? "cancelled" : behavior === "streamError" ? "injectedStreamErrors"
+          : behavior === "http429" ? "http429" : "finished";
+        if (state === "waiting") missing++;
+        else if (state !== outcome) wrongOutcome++;
+        else if (!duplicated) receivedOnceWithExpectedOutcome++;
+      }
+      return { registered: receipts.size, receivedOnceWithExpectedOutcome,
+        missing, wrongOutcome, duplicateIds: counters.duplicateIds, unregisteredIds: counters.unregisteredIds };
+    },
     async stop() {
       for (const lifetime of pending) lifetime.abort();
       await server.stop(true);
