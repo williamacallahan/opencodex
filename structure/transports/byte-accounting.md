@@ -141,7 +141,7 @@ same numbers. Every refusal threshold still applies to the recorded size.
 Ingress records: while `src/server/request-decompress.ts` measures the parsed body, each string value of 512 to
 65,536 UTF-16 units, at any position (`system`, message and `tool_result` text, `tool_use.input`, tool
 definitions, thinking text and signatures), stores its quoted UTF-8 size, quoted UTF-16 length and CJK count, up to
-4,096 entries and 16 Mi units. Object keys are never recorded.
+4,096 entries and 16 Mi units. Object keys are never recorded. Ingress and translation use the same quoted-string counter in `src/lib/json-byte-size.ts`. On a miss, long strings without escapes or surrogate code units use the native UTF-8 byte count plus two quotes. Translation checks the remaining budget before scanning and against the exact result, without populating the table.
 
 Reuse: the translated-body measurements in `claude-messages.ts` (`src/lib/json-byte-size.ts`, for values and for keys
 equal to a recorded string); the token estimate in `src/server/messages-shared.ts` (message and tool values, array

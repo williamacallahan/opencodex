@@ -1,6 +1,44 @@
 import type { TurnStringSizes } from "./turn-string-sizes";
 import { TRANSLATOR_MAX_TURN_BYTES, TranslatorBudgetExceededError } from "./translator-budget";
 
+// Quotes, backslashes, controls and unpaired surrogates can expand under JSON encoding.
+const NEEDS_ESCAPING = /["\\\x00-\x1f\ud800-\udfff]/;
+
+/** Count a single quoted string. Only ingress supplies a table to populate. */
+export function jsonStringUtf8ByteLength(text: string, sizes?: TurnStringSizes): number {
+  const known = sizes?.lookup(text);
+  if (known) return known.bytes;
+  if (text.length >= 512 && !NEEDS_ESCAPING.test(text)) {
+    const bytes = 2 + Buffer.byteLength(text, "utf8");
+    if (sizes?.admits(text)) sizes.store(text, bytes, text.length + 2);
+    return bytes;
+  }
+  let escapeChars = 0;
+  let bytes = 2;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x20 && code < 0x80) {
+      if (code === 0x22 || code === 0x5c) { bytes += 2; escapeChars++; } else bytes++;
+    } else if (code === 8 || code === 9 || code === 10 || code === 12 || code === 13) {
+      bytes += 2; escapeChars++;
+    } else if (code < 0x20) {
+      bytes += 6; escapeChars += 5;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i++; }
+      else { bytes += 6; escapeChars += 5; }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      bytes += 6; escapeChars += 5;
+    } else {
+      bytes += 3;
+    }
+  }
+  if (sizes?.admits(text)) sizes.store(text, bytes, text.length + 2 + escapeChars);
+  return bytes;
+}
+
 /** Count one JSON string formed from parts without joining, serializing or encoding it. */
 export function jsonStringPartsUtf8Bytes(parts: readonly string[], limit = TRANSLATOR_MAX_TURN_BYTES): number {
   if (2 > limit) throw new TranslatorBudgetExceededError("request_copies", limit);
@@ -47,35 +85,9 @@ export function jsonUtf8Bytes(value: unknown, limit = TRANSLATOR_MAX_TURN_BYTES,
     // Every UTF-16 code unit needs at least one JSON UTF-8 byte; reject large inputs
     // before walking them. Escapes and unpaired surrogates are counted below.
     if (text.length + 2 > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
-    const known = sizes?.lookup(text);
-    if (known) {
-      if (known.bytes > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
-      bytes += known.bytes;
-      return;
-    }
-    let local = bytes + 2;
-    for (let i = 0; i < text.length; i++) {
-      const code = text.charCodeAt(i);
-      if (code >= 0x20 && code < 0x80) {
-        local += code === 0x22 || code === 0x5c ? 2 : 1;
-      } else if (code === 8 || code === 9 || code === 10 || code === 12 || code === 13) {
-        local += 2;
-      } else if (code < 0x20) {
-        local += 6;
-      } else if (code < 0x800) {
-        local += 2;
-      } else if (code >= 0xd800 && code <= 0xdbff) {
-        const next = text.charCodeAt(i + 1);
-        if (next >= 0xdc00 && next <= 0xdfff) { local += 4; i++; }
-        else local += 6;
-      } else if (code >= 0xdc00 && code <= 0xdfff) {
-        local += 6;
-      } else {
-        local += 3;
-      }
-      if (local > limit) throw new TranslatorBudgetExceededError("request_copies", limit);
-    }
-    bytes = local;
+    const measured = sizes?.lookup(text)?.bytes ?? jsonStringUtf8ByteLength(text);
+    if (measured > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
+    bytes += measured;
   };
   const visit = (item: unknown): void => {
     if (item === null) {
