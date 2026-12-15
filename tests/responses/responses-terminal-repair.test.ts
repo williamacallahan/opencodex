@@ -257,11 +257,16 @@ describe("DeepSeek Responses terminal repair", () => {
     for (const terminal of ["", raw]) {
       const source = controlledSource(), scheduler = new ManualScheduler();
       let confirmed = false;
+      const observed: string[] = [];
       const output = readAll(relayResponsesSseWithTerminalRepair(source.stream, new AbortController(), POLICY,
-        createTestTranslatorBudget(), scheduler, {}, () => { confirmed = true; }));
+        createTestTranslatorBudget(), scheduler, {}, () => { confirmed = true; }, payload => {
+          if (payload && typeof payload === "object" && "type" in payload && typeof payload.type === "string") observed.push(payload.type);
+        }));
       source.push(capturedToolCallLifecycle() + terminal);
       await settle(); if (terminal) source.close(); else scheduler.advance(POLICY.graceMs);
       expect(await output).toContain('"type":"response.completed"');
+      expect(observed[0]).toBe("response.created");
+      expect(observed.includes("response.completed")).toBe(terminal !== "");
       expect(confirmed).toBe(terminal !== "");
     }
   });

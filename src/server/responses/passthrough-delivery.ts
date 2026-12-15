@@ -807,6 +807,7 @@ export async function deliverPassthroughResponse(
           terminalRepairPolicy,
           translatorBudget,
           options.responsesTerminalRepairScheduler, logCtx, originCompleted,
+          translatedMessagesHttpEventObserver(upstreamResponse),
         )
         : upstreamResponse.body;
       passthroughSseBody = webSearchBridgePlan

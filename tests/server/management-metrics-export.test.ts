@@ -339,11 +339,7 @@ async function runWebSocketTurn(server: ReturnType<typeof startServer>): Promise
 }
 
 // The metrics fixtures finish requests on purpose, so each one logs its outcome and, when it fails, an upstream failure.
-const logs = guardOperatorLogs({
-  info: [PROMPT_CACHE_OUTCOME_LINE],
-  warn: [UPSTREAM_FAILURE_LINE, UPSTREAM_RETRY_LINE],
-  error: [],
-});
+guardOperatorLogs({ info: [PROMPT_CACHE_OUTCOME_LINE], warn: [UPSTREAM_FAILURE_LINE, UPSTREAM_RETRY_LINE], error: [] });
 
 describe("request metrics aggregation", () => {
   test("a 200 stream whose terminal failed counts as a failed logical request", () => {
@@ -1854,7 +1850,7 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
     }
   });
 
-  test("translated Messages logs separate upstream headers and prelude from useful output", async () => {
+  test.each([false, true])("translated Messages separate upstream prelude from useful output (reset guard: %s)", async guarded => {
     installUpstream(originalFetch, async () => {
       await Bun.sleep(30);
       const encoder = new TextEncoder();
@@ -1868,7 +1864,9 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
         controller.close();
       } }), { headers: { "content-type": "text/event-stream" } });
     });
-    saveConfig(runtimeConfig("openai-responses"));
+    const config = runtimeConfig("openai-responses");
+    if (guarded) config.providers.fixture.retryOnReset = { enabled: true, replacements: 1 };
+    saveConfig(config);
     const server = startMetricsServer();
     const finalized = nextFinalRequestLog(entry => entry.inboundProtocol === "messages");
     try {

@@ -6,8 +6,11 @@ const NEEDS_ESCAPING = /["\\\x00-\x1f\ud800-\udfff]/;
 
 /** Count a single quoted string. Only ingress supplies a table to populate. */
 export function jsonStringUtf8ByteLength(text: string, sizes?: TurnStringSizes): number {
-  const known = sizes?.lookup(text);
-  if (known) return known.bytes;
+  return sizes?.lookup(text)?.bytes ?? measureQuotedString(text, Infinity, sizes);
+}
+
+/** A bounded count stops at the first overflow; never cache a partial measurement. */
+function measureQuotedString(text: string, remaining: number, sizes?: TurnStringSizes): number {
   if (text.length >= 512 && !NEEDS_ESCAPING.test(text)) {
     const bytes = 2 + Buffer.byteLength(text, "utf8");
     if (sizes?.admits(text)) sizes.store(text, bytes, text.length + 2);
@@ -34,6 +37,7 @@ export function jsonStringUtf8ByteLength(text: string, sizes?: TurnStringSizes):
     } else {
       bytes += 3;
     }
+    if (bytes > remaining) return bytes;
   }
   if (sizes?.admits(text)) sizes.store(text, bytes, text.length + 2 + escapeChars);
   return bytes;
@@ -85,7 +89,7 @@ export function jsonUtf8Bytes(value: unknown, limit = TRANSLATOR_MAX_TURN_BYTES,
     // Every UTF-16 code unit needs at least one JSON UTF-8 byte; reject large inputs
     // before walking them. Escapes and unpaired surrogates are counted below.
     if (text.length + 2 > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
-    const measured = sizes?.lookup(text)?.bytes ?? jsonStringUtf8ByteLength(text);
+    const measured = sizes?.lookup(text)?.bytes ?? measureQuotedString(text, limit - bytes);
     if (measured > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
     bytes += measured;
   };

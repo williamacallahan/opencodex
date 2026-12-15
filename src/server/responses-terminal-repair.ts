@@ -85,6 +85,7 @@ export function relayResponsesSseWithTerminalRepair(
   scheduler: ResponsesTerminalRepairScheduler = systemScheduler,
   proxyErrorContext: object = {},
   onOriginCompleted?: PrefixObservation,
+  onOriginEvent?: (payload: unknown) => void,
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -249,6 +250,7 @@ export function relayResponsesSseWithTerminalRepair(
       tainted = true;
       return "ordinary";
     }
+    onOriginEvent?.(parsed);
     if (Number.isInteger(parsed.sequence_number)) {
       maxSequence = Math.max(maxSequence, parsed.sequence_number as number);
     }

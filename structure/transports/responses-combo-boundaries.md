@@ -192,7 +192,7 @@ children omit those timer-generated comments while their parent holds the header
 cannot consume the retained-chunk cap. In all selection modes, the stall budget runs on upstream
 reads: `src/server/responses/passthrough-completion.ts` guards the original body and any accepted
 replacement before preflight, so each physical attempt is bounded from its own head and only its
-non-empty reads restart the clock. A prelude read during selection and replayed later, or a generated
+non-empty reads restart the clock. The guarded response keeps the physical HTTP timing observation. Reset inspection and terminal repair record the first parsed provider event before replay or synthesis, never from a generated terminal. A prelude read during selection and replayed later, or a generated
 comment, cannot extend it, and the reset gate never resends a guard timeout. For canonical buffered
 JSON, the collector reports the guard's failure as a stall timeout. The hold emits a comment only when
 it reads non-empty upstream bytes or a replacement head lands behind a committed head, so the collector's own clock, which starts after
