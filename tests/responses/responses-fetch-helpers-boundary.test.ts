@@ -350,6 +350,7 @@ describe("Responses fetch-helper import boundary", () => {
       "../../providers/request-pacing",
       // Import-free wire-prefix hashing at physical dispatch, after pacing and adapter rewrites.
       "../../usage/outbound-prefix",
+      "../translated-messages-timing",
       // Turn-state handle redemption at the send (src/server/turn-state-handles.ts); node: built-ins only.
       "../turn-state-handles",
       // Runtime-import-free response marker distinguishes a WebSocket send from its HTTP fallback.
@@ -358,6 +359,11 @@ describe("Responses fetch-helper import boundary", () => {
       "./request-compression",
       "./ws-upstream",
     ]);
+  });
+
+  test("transport timing does not load the server or request log", async () => {
+    const timing = readFileSync(resolve(dirname(helperPath), "../translated-messages-timing.ts"), "utf8");
+    expect(await expectRuntimeImportBoundary(timing)).toEqual(["node:async_hooks"]);
   });
 
   test.each(["../../usage/outbound-prefix.ts", "./codex-ws-response-evidence.ts"])("%s has no runtime dependencies", async path => {
