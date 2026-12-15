@@ -14,7 +14,7 @@
  * while `nativeHarnessOnly` is on, because only then does the hub itself send Google nothing faked.
  * `agy-passthrough-accounts.ts` owns the account choice.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import { promisify } from "node:util";
 import { brotliDecompress, gunzip, inflate, zstdDecompress } from "node:zlib";
 import { admissionFields, isLoopbackHostname, resolveDataPlaneAdmissionSecret, withRequestAttribution, type DataPlaneAdmission } from "./auth-cors";
@@ -37,7 +37,7 @@ import { attributePhysicalAttempt } from "./request-log-failure-attribution";
 import { decodeRequestBody } from "./request-decompress";
 import { noteAttemptProviderErrorType, recordUpstreamProviderErrorDetail } from "./request-log-failure-detail";
 import {
-  agyReadingShowsCapacity, agySpentHoldSeconds, beginAgyAccountInFlight, chooseAgy503RetryAccount, chooseAgyAccount, chooseAgyRecheckAccount, chooseAlternateAgyOwnerOnRefreshFailure, confirmAgyDetourHome, extendAgyHold, isAgyRecheckDue, spentGeminiLabels, learnAgyAccountProject, noteAgyDetourForSession, noteAgySent, rebindAgyFallbackAccount, releaseAgyHold, remainingAgyHoldSeconds,
+  agyReadingShowsCapacity, agySpentHoldSeconds, agyWarmPinTransientWaitMs, AGY_WARM_PIN_TRANSIENT_WAIT_MAX_MS, AGY_WARM_PIN_TRANSIENT_WAIT_MIN_BYTES, beginAgyAccountInFlight, chooseAgy503RetryAccount, chooseAgyAccount, chooseAgyRecheckAccount, chooseAlternateAgyOwnerOnRefreshFailure, confirmAgyDetourHome, extendAgyHold, isAgyRecheckDue, spentGeminiLabels, learnAgyAccountProject, noteAgyDetourForSession, noteAgySent, rebindAgyFallbackAccount, releaseAgyHold, remainingAgyHoldSeconds,
   type AgyAccountChoice, type AgyAccountDecisionMeta,
 } from "./agy-passthrough-accounts";
 import {
@@ -106,6 +106,7 @@ export function setAgyMaxConcurrentUploadsForTests(value: number | undefined): v
 /** Bound on a relayed answer copied for reading; a larger one is not read (agy still gets it whole). */
 const MAX_OBSERVED_ANSWER_BYTES = 4 * 1024 * 1024;
 const MAX_AGY_503_SENDS = 2;
+const MAX_AGY_WARM_503_SENDS = 3;
 const AGY_503_RETRY_BASE_DELAY_MS = 400;
 const AGY_DISCARDED_ERROR_BYTES = 16_384;
 const AGY_DISCARDED_ERROR_READ_MS = 1_000;
@@ -1181,6 +1182,21 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     }
     if (project === undefined && PROJECT_REQUIRED.test(parts.method)) return abandon(400, "a generation call must name its Cloud Code project", "project-required");
 
+    // Hold warm large-context sessions briefly through short transient RPM cooldowns rather than bouncing them cold.
+    if (parts.recheckRun === undefined && GENERATE_METHOD.test(parts.method) && body.session !== undefined
+      && decodedBytes >= AGY_WARM_PIN_TRANSIENT_WAIT_MIN_BYTES && !isDraining() && !req.signal.aborted) {
+      const transientWaitMs = agyWarmPinTransientWaitMs({ project, session: body.session, model: body.model });
+      if (transientWaitMs !== undefined) {
+        const waitMs = Math.min(transientWaitMs + 50 + randomInt(200), AGY_WARM_PIN_TRANSIENT_WAIT_MAX_MS + 250);
+        try {
+          await sleepWithAbort(waitMs, req.signal);
+        } catch {
+          if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
+        }
+        if (isDraining()) return abandon(503, "hub is restarting", "draining");
+      }
+    }
+
     let agyDecision: AgyAccountDecisionMeta = {};
     const choice = parts.recheckRun !== undefined ? chooseAgyRecheckAccount({ project, runId: parts.recheckRun }) : chooseAgyAccount({
       project, callerKey: caller, mayRotate: parts.method === "/v1internal:loadCodeAssist", session: body.session, model: body.model,
@@ -1363,7 +1379,8 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     }
     const upstreamMethod: "GET" | "POST" = isGetPath ? "GET" : "POST";
     let upstream: ExactResponse | undefined;
-    for (let attempt = 0; attempt < MAX_AGY_503_SENDS; attempt += 1) {
+    const maxSends = agyDecision.warmPinned ? MAX_AGY_WARM_503_SENDS : MAX_AGY_503_SENDS;
+    for (let attempt = 0; attempt < maxSends; attempt += 1) {
       if (abortStatus() !== undefined) return refuseAbortedOrUnreachable();
       releaseInFlight?.();
       releaseInFlight = beginAgyAccountInFlight(activeAccountId);
@@ -1409,7 +1426,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
 
       const retryCause = upstream.status === 503 ? deriveRequestFailureCause({ status: upstream.status }) : undefined;
       const retryAllowed = upstream.status === 503
-        && attempt + 1 < MAX_AGY_503_SENDS
+        && attempt + 1 < maxSends
         && !req.signal.aborted
         && !controller.signal.aborted
         && !isDraining()

@@ -661,9 +661,15 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   };
   let oauthBinding: NativeOAuthBinding | undefined;
   const oauthProvider = (binding: NativeOAuthBinding): OcxProviderConfig => ({ ...route.provider, apiKey: binding.snapshot.accessToken });
+  const parsedContentLength = Number(req.headers.get("content-length") ?? 0);
+  const estimatedPromptBytes = Math.max(
+    strictWireBytes,
+    Number.isFinite(parsedContentLength) && parsedContentLength > 0 ? parsedContentLength : 0,
+    (logCtx.spendInputEstimateTokens ?? logCtx.usageLogInputTokens ?? 0) * 4,
+  );
   if (route.provider.authMode === "oauth") {
     try {
-      oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey, model: route.modelId, ...routingBindingOpts });
+      oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey, model: route.modelId, estimatedPromptBytes, ...routingBindingOpts });
     } catch (error) {
       cleanupAbort();
       upstream.abort();
@@ -856,7 +862,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
               for (let attempt = 0; !nativeOAuthBindingIsCurrent(oauthBinding); attempt++) {
                 if (attempt >= 3 || (oauthBinding.sameAccountRetry && oauthBinding.manualSelectionGeneration === anthropicRoutingFor(oauthBinding.instance).captureAnthropicManualSelectionGeneration())) throw new NativeOAuthSelectionChangedError();
                 try {
-                  oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey, model: route.modelId, expectedAffinityResetGeneration: oauthBinding.affinityResetGeneration, ...routingBindingOpts });
+                  oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey, model: route.modelId, estimatedPromptBytes: Math.max(estimatedPromptBytes, retainedRequestBytes), expectedAffinityResetGeneration: oauthBinding.affinityResetGeneration, ...routingBindingOpts });
                 } catch (error) {
                   if (error instanceof OAuthAccountPausedError || error instanceof OAuthLoginRequiredError
                     || error instanceof AnthropicAccountCooldownError || error instanceof NativeOAuthModelRouteError) throw error;

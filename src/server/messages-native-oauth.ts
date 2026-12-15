@@ -143,6 +143,8 @@ export interface NativeOAuthBindingOptions {
   /** Keep per-subagent detour origins isolated from count_tokens while parent affinity stays read-only. */
   recordDetour?: boolean;
   detourAgentId?: string;
+  /** Encoded request byte size so large unbound sessions prefer seats with maximum headroom. */
+  estimatedPromptBytes?: number;
 }
 
 /** Compatibility entrypoint: the original instance only. */
@@ -191,8 +193,12 @@ export async function resolveNativeOAuthBindingForInstance(
           ...(options.ignoreFamilyAffinity ? { ignoreFamilyAffinity: true } : {}),
           ...(options.recordDetour ? { recordDetour: true } : {}),
           ...(detourAgentId ? { detourAgentId } : {}),
+          ...(options.estimatedPromptBytes !== undefined ? { estimatedPromptBytes: options.estimatedPromptBytes } : {}),
         }
-      : options.ignoreFamilyAffinity ? { ignoreFamilyAffinity: true } : undefined;
+      : {
+          ...(options.ignoreFamilyAffinity ? { ignoreFamilyAffinity: true } : {}),
+          ...(options.estimatedPromptBytes !== undefined ? { estimatedPromptBytes: options.estimatedPromptBytes } : {}),
+        };
     const dispatchSelection = recoveryAccountId
       ? undefined
       : await routing.resolveAnthropicDispatchSelection(config, sessionKey, routeDecision, model, routingOpts);

@@ -14,7 +14,8 @@ import {
 import { clearThreadAccountMap, noteThreadTransientDetour } from "../../src/codex/routing/thread-affinity";
 import { clearPoolSeatReleases, recordPoolSeatRelease } from "../../src/lib/pool-seat-release";
 import { promptCacheBreakSnapshot, resetPromptCacheBreaks } from "../../src/server/prompt-cache-breaks";
-import { stopNativePromptCacheObservations } from "../../src/server/prompt-cache-observer";
+import { PromptCacheContinuity } from "../../src/server/prompt-cache-continuity";
+import { setContinuityPersistencePathForTests, stopNativePromptCacheObservations } from "../../src/server/prompt-cache-observer";
 import { promptCacheOutcomeLine, type PromptCacheOutcomeInput } from "../../src/server/prompt-cache-outcome";
 import { noteAffinityMove, noteCodexSelectionAffinity, type RequestLogContext } from "../../src/server/request-log";
 import type { ClaudeRequestShape } from "../../src/server/claude-request-shape";
@@ -769,5 +770,66 @@ describe("Codex pool routing account_move_cause attribution", () => {
     const missAfterHold = promptCacheOutcomeLine(agyTurn(203_000, 0, 3), ctx("tools-2"));
     expect(outcome(missAfterHold)).toBe("reuse/token_continuity");
     expect(field(missAfterHold, "break_cause")).toBe("tools_changed");
+  });
+
+  test("emits evicted_cached_tokens on account move and ttl expiry without populating lost_cached_tokens", () => {
+    promptCacheOutcomeLine(turn({ prompt: 200_000, cached: 180_000, conversationId: "evict-move" }), context());
+    const moved = promptCacheOutcomeLine(
+      turn({ prompt: 205_000, cached: 0, conversationId: "evict-move", provider: "openai-pdef456", startMinute: 1 }),
+      context(undefined, "pdef456"),
+    );
+    expect(outcome(moved)).toBe("moved/credential_changed");
+    expect(moved).not.toContain("lost_cached_tokens=");
+    expect(field(moved, "evicted_cached_tokens")).toBe("199936");
+
+    promptCacheOutcomeLine(turn({ prompt: 150_000, cached: 140_000, conversationId: "evict-ttl" }), context());
+    const expired = promptCacheOutcomeLine(
+      turn({ prompt: 151_000, cached: 14_272, conversationId: "evict-ttl", startMinute: 35 }),
+      context(),
+    );
+    expect(outcome(expired)).toBe("expired/ttl_elapsed");
+    expect(expired).not.toContain("lost_cached_tokens=");
+    // 150_000 rounded to 128-token step = 149888; minus 14272 partial read = 135616 evicted.
+    expect(field(expired, "evicted_cached_tokens")).toBe("135616");
+  });
+
+  test("continuity snapshot persists across observer restarts and drops stale entries past 2 hours", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ocx-continuity-persist-"));
+    const file = join(dir, "prompt-cache-continuity.json");
+    const realNow = Date.now;
+    Date.now = () => T0 + 10 * MINUTE;
+    try {
+      setContinuityPersistencePathForTests(file);
+      stopNativePromptCacheObservations();
+
+      promptCacheOutcomeLine(turn({ prompt: 180_000, cached: 170_000, conversationId: "persist-conv", tookMinutes: 0 }), context());
+      // Simulated restart: flushes snapshot on close and clears in-memory observer.
+      stopNativePromptCacheObservations();
+
+      const nextTurn = promptCacheOutcomeLine(
+        turn({ prompt: 182_000, cached: 180_000, conversationId: "persist-conv", startMinute: 2, tookMinutes: 0 }),
+        context(),
+      );
+      expect(outcome(nextTurn)).toBe("reuse/token_continuity");
+      expect(field(nextTurn, "expected_cached_tokens")).toBe("179968");
+
+      const continuity = new PromptCacheContinuity();
+      const snapshot = [
+        {
+          key: "stale\0gpt\0",
+          previous: { provider: "openai", account: "p1", promptTokens: 50_000, warmTokens: 50_000, hasHeldCache: true, startedAt: T0, finishedAt: T0 },
+        },
+        {
+          key: "fresh\0gpt\0",
+          previous: { provider: "openai", account: "p1", promptTokens: 50_000, warmTokens: 50_000, hasHeldCache: true, startedAt: T0 + 120 * MINUTE, finishedAt: T0 + 120 * MINUTE },
+        },
+      ];
+      expect(continuity.importSnapshot(snapshot, T0 + 121 * MINUTE)).toBe(1);
+    } finally {
+      setContinuityPersistencePathForTests(undefined);
+      stopNativePromptCacheObservations();
+      Date.now = realNow;
+      removeTreeWithRetry(dir);
+    }
   });
 });

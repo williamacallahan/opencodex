@@ -23,7 +23,7 @@ import { getConfigDir } from "../config/paths";
 import { recordPoolSeatRelease } from "../lib/pool-seat-release";
 import { isTestHomeGuardArmed } from "../lib/test-home-guard";
 import { credentialGeneration, getAccountSet, listAccounts, mergeAccountCredential } from "../oauth/store";
-import { eligibleFailoverAccounts, genericFailoverRetryAfterSeconds } from "../oauth/generic-account-failover";
+import { eligibleFailoverAccounts, genericAccountCooldownRemainingMs, genericFailoverRetryAfterSeconds } from "../oauth/generic-account-failover";
 import { classifyModelFamilyForQuota } from "../oauth/account-quota-rank";
 import { ANTIGRAVITY_OAUTH_STORE_KEY, antigravityLoginIdentity } from "../providers/antigravity-quota-identity";
 import { isAntigravityGeminiWindow } from "../providers/antigravity-window-family";
@@ -42,6 +42,45 @@ import {
 } from "./agy-session-affinity-store";
 
 export { AGY_CACHE_LIFETIME_MS, flushAgySessionAffinity, noteAgyManualSelection };
+
+/** Bounded wait before detouring a warm large-context Antigravity session on a short transient cooldown. */
+export const AGY_WARM_PIN_TRANSIENT_WAIT_MAX_MS = 12_000;
+export const AGY_WARM_PIN_TRANSIENT_WAIT_MIN_BYTES = 100_000;
+
+/**
+ * Remaining short transient cooldown in ms when holding the warm-pinned account is preferable to a cold detour.
+ * Returns undefined unless the session is warm-pinned, owned by an otherwise usable non-spent seat, has an
+ * eligible alternate owner, and the transient cooldown fits inside `AGY_WARM_PIN_TRANSIENT_WAIT_MAX_MS`.
+ */
+export function agyWarmPinTransientWaitMs(
+  request: Pick<AgyAccountRequest, "project" | "session" | "model">,
+  now = Date.now(),
+): number | undefined {
+  if (!request.session || request.project === undefined) return undefined;
+  const set = getAccountSet(ANTIGRAVITY_OAUTH_STORE_KEY);
+  const roster = set?.accounts ?? [];
+  if (roster.length <= 1) return undefined;
+  const rosterById = new Map(roster.map(row => [row.id, row]));
+  const accountSet = set ?? { activeAccountId: roster[0]!.id, accounts: roster };
+  const digest = agySessionDigest(request.session);
+  const pinned = sessionAffinity.get(digest, accountSet, now);
+  if (!pinned || now - pinned.lastUsedAt >= AGY_CACHE_LIFETIME_MS) return undefined;
+  const owners = roster.filter(row => projectOf(row) === request.project);
+  const ownerIds = new Set(owners.map(row => row.id));
+  if (!ownerIds.has(pinned.accountId)) return undefined;
+  const pinnedRow = rosterById.get(pinned.accountId);
+  if (!pinnedRow || pinnedRow.paused === true || pinnedRow.needsReauth === true) return undefined;
+  if (remainingAgyHoldSeconds(pinned.accountId, now) !== undefined || bindingUsage(pinned.accountId, now, rosterById) >= 100) {
+    return undefined;
+  }
+  const family = request.model ? classifyModelFamilyForQuota(ANTIGRAVITY_OAUTH_STORE_KEY, request.model) : undefined;
+  const eligibleOwners = eligibleFailoverAccounts(ANTIGRAVITY_OAUTH_STORE_KEY, now, family, accountSet).filter(id => ownerIds.has(id));
+  if (eligibleOwners.length === 0 || eligibleOwners.includes(pinned.accountId)) return undefined;
+  const remainingMs = genericAccountCooldownRemainingMs(ANTIGRAVITY_OAUTH_STORE_KEY, pinned.accountId, now, family);
+  return remainingMs !== undefined && remainingMs > 0 && remainingMs <= AGY_WARM_PIN_TRANSIENT_WAIT_MAX_MS
+    ? remainingMs
+    : undefined;
+}
 
 const CALLER_AFFINITY_LIMIT = 1024;
 const CALLER_AFFINITY_TTL_MS = 6 * 60 * 60_000;

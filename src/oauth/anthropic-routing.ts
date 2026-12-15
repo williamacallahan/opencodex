@@ -76,6 +76,7 @@ const DEFAULT_AUTO_SWITCH_THRESHOLD = 80;
  * minutes more; record the request's lifetime on the binding if that hold ever costs something.
  */
 const PROMPT_CACHE_MAX_LIFETIME_MS = 60 * 60_000;
+const LARGE_PROMPT_PLACEMENT_BYTES = 200_000;
 const DEFAULT_QUOTA_WINDOW: OcxAccountPoolQuotaWindow = "five-hour";
 const VALID_QUOTA_WINDOWS = new Set<OcxAccountPoolQuotaWindow>(["five-hour", "weekly", "max-utilization"]);
 /** Cap same-request 429 rotations so short Retry-After cannot infinite-loop. */
@@ -251,7 +252,7 @@ export interface AnthropicAccountSelection {
 
 /** "serve" is a recovery or detour answered by an account other than the session's binding, which must stay put; default "place". */
 export type AnthropicCommitIntent = "place" | "serve";
-export interface AnthropicResolveOptions { readOnly?: boolean; allowFamilyAffinityBind?: boolean; ignoreFamilyAffinity?: boolean; recordDetour?: boolean; detourAgentId?: string }
+export interface AnthropicResolveOptions { readOnly?: boolean; allowFamilyAffinityBind?: boolean; ignoreFamilyAffinity?: boolean; recordDetour?: boolean; detourAgentId?: string; estimatedPromptBytes?: number }
 
 export interface AnthropicSelectionRoutingOptions {
   config: OcxConfig;
@@ -1188,8 +1189,13 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       }
     } else if (threshold > 0) {
       const window = anthropicQuotaWindow(anthropicAccountPoolConfig(config));
+      const preferHighHeadroom = (options?.estimatedPromptBytes ?? 0) >= LARGE_PROMPT_PLACEMENT_BYTES
+        || (model !== undefined && anthropicModelFamily(model) === "Fable");
       // Unknown usage must NOT force a switch away from the healthy active account.
+      // Large prompts (>= 50k tokens) and Fable sessions skip the sticky active shortcut and start on the
+      // lowest-utilization seat so multi-hundred-thousand-token caches are not immediately evicted.
       if (activeOk
+        && !preferHighHeadroom
         && !(window === "weekly" && exhausted5h(set.activeAccountId))
         && (!hasKnownUsage(config, set.activeAccountId, model) || usageScore(config, set.activeAccountId, model) < threshold)) {
         accountId = set.activeAccountId;

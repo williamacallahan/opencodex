@@ -1973,4 +1973,70 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       await fx.upstream.stop(true);
     }
   });
+
+  test("warm large-context session waits out short transient cooldown on its warm seat instead of detouring", async () => {
+    let cooldownSec = "1";
+    const seenAuths: string[] = [];
+    const fx = await seedDetourThreeSeatFixture((_, auth) => {
+      seenAuths.push(auth);
+      if (cooldownSec && auth === "Bearer synthetic-a-access") return fx.rate429(cooldownSec);
+      return fx.sseOk();
+    });
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const session = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+      const largeBody = JSON.stringify({
+        project: "proj-shared",
+        model: "gemini-3.8-flash",
+        request: {
+          labels: { trajectory_id: session },
+          contents: [{ role: "user", parts: [{ text: "x".repeat(110_000) }] }],
+        },
+      });
+      const sendLarge = () => handleAgyPassthrough(new Request("http://localhost/agy/v1internal:streamGenerateContent?alt=sse", {
+        method: "POST",
+        headers: { "x-opencodex-api-key": hubKey, "user-agent": agyAgent, authorization: "Bearer warm-wait", "content-type": "application/json" },
+        body: largeBody,
+      }), { config: fx.config, draining: false });
+
+      // Turn 1 pins warm onto acctA.
+      cooldownSec = "";
+      const t1 = await sendLarge();
+      expect(t1.status).toBe(200);
+      await t1.text();
+      await Bun.sleep(3);
+
+      // Turn 2 gets a 1s transient 429 on acctA; cooldown expires on recovery check for Turn 3.
+      cooldownSec = "1";
+      const t2 = await sendLarge();
+      expect(t2.status).toBe(429);
+      await t2.text();
+
+      cooldownSec = "";
+      // Turn 3 arrives while acctA is inside its 1s transient cooldown: hub waits briefly and keeps acctA!
+      const t3 = await sendLarge();
+      expect(t3.status).toBe(200);
+      await t3.text();
+      expect(seenAuths).toEqual([
+        "Bearer synthetic-a-access",
+        "Bearer synthetic-a-access",
+        "Bearer synthetic-a-access",
+      ]);
+
+      // Long cooldown (> 12s) still detours immediately to acctB without waiting 20s.
+      cooldownSec = "20";
+      const t4 = await sendLarge();
+      expect(t4.status).toBe(429);
+      await t4.text();
+      const started = Date.now();
+      const t5 = await sendLarge();
+      expect(t5.status).toBe(200);
+      await t5.text();
+      expect(Date.now() - started).toBeLessThan(3_000);
+      expect(seenAuths.at(-1)).toBe("Bearer synthetic-b-access");
+    } finally {
+      warnSpy.mockRestore();
+      await fx.upstream.stop(true);
+    }
+  });
 });

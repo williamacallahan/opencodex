@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clearPoolRotationState } from "../../src/codex/pool-rotation";
-import { clearAnthropicAccountPoolState } from "../../src/oauth/anthropic-routing";
+import { anthropicRoutingFor, clearAnthropicAccountPoolState } from "../../src/oauth/anthropic-routing";
 import { getAccountSet, saveCredential, setAccountPaused, setActiveAccount } from "../../src/oauth/store";
 import { clearAccountQuotaCache, clearProviderQuotaCache, fetchProviderQuotaReports, flushProviderQuotaObservationsForTests, setCachedProviderAccountQuotaForTests, setProviderQuotaBeforePublishForTests } from "../../src/providers/quota";
 import type { QuotaResetEvent } from "../../src/quota/reset-detector";
@@ -403,4 +403,63 @@ test("setup-token pool accounts survive idle age and restart hydration with obse
   } finally {
     Date.now = realNow;
   }
+});
+
+test("large prompt and Fable placements bypass sticky active seat under threshold and pick lowest-usage seat", async () => {
+  const [a, b, c] = ids as [string, string, string];
+  const now = Date.now();
+  await setActiveAccount("anthropic", a);
+  const routing = anthropicRoutingFor("anthropic");
+  routing.clearAnthropicAccountPoolState();
+  setCachedProviderAccountQuotaForTests("anthropic", a, {
+    fiveHourPercent: 20,
+    weeklyPercent: 72,
+    modelQuotas: { fable: { fiveHourPercent: 10, weeklyPercent: 72 } },
+    updatedAt: now,
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", b, {
+    fiveHourPercent: 10,
+    weeklyPercent: 15,
+    modelQuotas: { fable: { fiveHourPercent: 5, weeklyPercent: 15 } },
+    updatedAt: now,
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", c, {
+    fiveHourPercent: 10,
+    weeklyPercent: 40,
+    modelQuotas: { fable: { fiveHourPercent: 5, weeklyPercent: 40 } },
+    updatedAt: now,
+  });
+
+  const cfg: OcxConfig = {
+    ...config(true),
+    anthropicAccountPool: { enabled: true, quotaWindow: "weekly", autoSwitchThreshold: 80 },
+  };
+
+  // Consume initial active-seat manual selection so subsequent unbound picks use pool headroom/threshold policy.
+  const rev = getAccountSet("anthropic")!.selectionRevision;
+  await routing.resolveAnthropicDispatchSelection(cfg, "sess-init", null, "claude-sonnet-5-5");
+  expect(routing.commitAnthropicSelectionRouting(a, { accountId: a, revision: rev }, { accountId: a, revision: rev }, {
+    config: cfg, reason: "manual", intent: "place", sessionKey: "sess-init", model: "claude-sonnet-5-5",
+  })).toBe(true);
+
+  // Small non-Fable prompt keeps sticky active account a (72 < 80).
+  const smallPick = await routing.resolveAnthropicDispatchSelection(cfg, "sess-small", null, "claude-sonnet-5-5", {
+    estimatedPromptBytes: 20_000,
+  });
+  expect(smallPick.accountId).toBe(a);
+  expect(smallPick.reason).toBe("active");
+
+  // Large prompt (>= 200k bytes) jumps to lowest-usage account b (15% weekly).
+  const largePick = await routing.resolveAnthropicDispatchSelection(cfg, "sess-large", null, "claude-sonnet-5-5", {
+    estimatedPromptBytes: 250_000,
+  });
+  expect(largePick.accountId).toBe(b);
+  expect(largePick.reason).toBe("lowest-usage");
+
+  // New Fable session regardless of payload size jumps to lowest-usage Fable account b.
+  const fablePick = await routing.resolveAnthropicDispatchSelection(cfg, "sess-fable", null, "claude-fable-5-2", {
+    estimatedPromptBytes: 10_000,
+  });
+  expect(fablePick.accountId).toBe(b);
+  expect(fablePick.reason).toBe("lowest-usage");
 });
