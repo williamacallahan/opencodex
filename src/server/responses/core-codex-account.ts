@@ -862,6 +862,7 @@ async function dispatchCodexAccountRetry(args: CodexPoolAccountRetryArgs, signal
           excludeAccountId: firstAuthCtx.accountId,
           // Outside a strict placement walk the ordinary single move still requires verified Reserve.
           verifiedPoolReserveOnly: !args.reserveWalk && firstAuthCtx.kind === "pool" && firstAuthCtx.poolReserve === true,
+          bindAlternateOnCompletion: outcomeStatus === 429 || outcomeStatus === 402,
           remainingReserveSeats: args.reserveWalk?.remaining,
           poolCapacityIntent: options.poolCapacityIntent,
           signal,

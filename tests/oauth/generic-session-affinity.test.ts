@@ -184,3 +184,38 @@ test("a held Kiro capacity lease cannot invalidate its own affinity or dispatch 
     else process.env.OPENCODEX_KIRO_MODEL_DISCOVERY = priorDiscovery;
   }
 });
+
+test("exhausted bound account releases once to the highest-headroom non-exhausted alternate and sticks there", async () => {
+  cfg.providers.xai!.oauthAccountFailover = {
+    enabled: true,
+    sessionAffinity: "conversation",
+    strategy: "quota",
+    autoSwitchThreshold: 0,
+  };
+  const clock = now();
+  setCachedProviderAccountQuotaForTests("xai", ids[0]!, { weeklyPercent: 92, updatedAt: clock });
+  setCachedProviderAccountQuotaForTests("xai", ids[1]!, { weeklyPercent: 45, updatedAt: clock });
+  setCachedProviderAccountQuotaForTests("xai", ids[2]!, { weeklyPercent: 10, updatedAt: clock });
+
+  // Stays sticky on ids[0] while it still has capacity (< 100%).
+  bindGenericSessionAccount(cfg, "xai", "sticky-session", ids[0]!, undefined, clock);
+  expect(genericSessionAccount(cfg, "xai", "sticky-session", undefined, clock)).toBe(ids[0]);
+  expect(preferredGenericSessionAccount(cfg, "xai", "sticky-session", undefined, clock)).toBe(ids[0]);
+
+  // Once ids[0] hits 100% usage, it releases once to highest-headroom ids[2] (90% remaining) and sticks there.
+  setCachedProviderAccountQuotaForTests("xai", ids[0]!, { weeklyPercent: 100, updatedAt: clock });
+  expect(genericSessionAccount(cfg, "xai", "sticky-session", undefined, clock)).toBeNull();
+  const next = preferredGenericSessionAccount(cfg, "xai", "sticky-session", undefined, clock);
+  expect(next).toBe(ids[2]);
+  bindGenericSessionAccount(cfg, "xai", "sticky-session", next!, undefined, clock);
+  expect(genericSessionAccount(cfg, "xai", "sticky-session", undefined, clock)).toBe(ids[2]);
+
+  // Under quota + autoSwitchThreshold=0, partial evidence on an exhausted bound seat also releases once to a non-exhausted seat.
+  clearAccountQuotaCache("xai");
+  setCachedProviderAccountQuotaForTests("xai", ids[0]!, { weeklyPercent: 100, updatedAt: clock });
+  await setActiveAccount("xai", ids[0]!);
+  bindGenericSessionAccount(cfg, "xai", "sticky-partial", ids[0]!, undefined, clock);
+  expect(genericSessionAccount(cfg, "xai", "sticky-partial", undefined, clock)).toBeNull();
+  const partialNext = preferredGenericSessionAccount(cfg, "xai", "sticky-partial", undefined, clock);
+  expect(partialNext).not.toBe(ids[0]);
+});

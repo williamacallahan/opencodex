@@ -144,7 +144,7 @@ fallback. `tests/server/agy-passthrough.test.ts` and
   that account. Google can hand several accounts the same project (two pooled sign-ins shared one on
   2026-11-22), so among owners a bound warm conversation (`body.session`) wins first, then sessionless
   calls (`agent_monitoring`) on a fresh bound caller, then an idle (30m–24h) bound conversation on its
-  10pp-rebalance check, then any pending manual selection for an unbound placement, and otherwise the
+  10pp-rebalance check (unless `providers["google-antigravity"].oauthAccountFailover` enables sticky mode with `autoSwitchThreshold: 0`, in which case sessions and callers remain pinned until spent or cooled, then rotate once to the highest-capacity non-spent owner), then any pending manual selection for an unbound placement, and otherwise the
   least-used owner that is not cooling down (falling back to the first usable owner). An unowned
   project is a local 400; a project whose owners are all paused or reauth-marked is a local 503.
 - **Per-session persisted affinity (`src/server/agy-session-affinity-store.ts`).** Every request carrying

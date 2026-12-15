@@ -1211,10 +1211,13 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       }
     }
 
+    const agyFailover = config.providers?.[ANTIGRAVITY_OAUTH_STORE_KEY]?.oauthAccountFailover;
+    const stickyUntilExhausted = (agyFailover?.enabled ?? config.oauthAccountFailover?.enabled) === true
+      && agyFailover?.autoSwitchThreshold === 0;
     let agyDecision: AgyAccountDecisionMeta = {};
     const choice = parts.recheckRun !== undefined ? chooseAgyRecheckAccount({ project, runId: parts.recheckRun }) : chooseAgyAccount({
       project, callerKey: caller, mayRotate: parts.method === "/v1internal:loadCodeAssist", session: body.session, model: body.model,
-      onDecision: meta => { agyDecision = meta; },
+      stickyUntilExhausted, onDecision: meta => { agyDecision = meta; },
     });
     if (choice.kind !== "account") return abandonLocal(choiceRefusal(choice), choice.kind);
     // Captured with the account choice: a roster change or another sign-in in the slot fences the quota write.

@@ -836,7 +836,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     const unfiltered = candidates.filter(id => id !== excludeId && !excludedAccountIds?.has(id));
     const available = window === "weekly" ? unfiltered.filter(id => !exhausted5h(id)
       || isAnthropicAccountPoolEnabled(config) && anthropicAccountAutoSwitchThreshold(config, id) === 0) : unfiltered;
-    const modelAvailable = model ? available.filter(id => !anthropicModelExhausted(id, model)) : available;
+    const modelAvailable = available.filter(id => !anthropicModelExhausted(id, model));
     const availableOrFallback = modelAvailable.length > 0 ? modelAvailable : available.length > 0 ? available : unfiltered;
     // Thresholds are preferences, never eligibility. Keep the old lowest-usage fallback
     // when every candidate is drained, and keep pool-off reactive recovery policy inert.
@@ -885,7 +885,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     const window = anthropicQuotaWindow(anthropicAccountPoolConfig(config));
     const available = window === "weekly" ? eligible.filter(id => !exhausted5h(id)
       || anthropicAccountAutoSwitchThreshold(config, id) === 0) : eligible;
-    const modelAvailable = model ? available.filter(id => !anthropicModelExhausted(id, model)) : available;
+    const modelAvailable = available.filter(id => !anthropicModelExhausted(id, model));
     const candidates = modelAvailable.length > 0 ? modelAvailable : available.length > 0 ? available : eligible;
     if (candidates.length === 0) return null;
     const routeOrder = usesDeclaredRouteOrder(eligible, decision);
@@ -939,7 +939,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
    * every new session landed on the first account.
    */
   function roundRobinCandidates(config: OcxConfig, eligible: readonly string[], model?: string): readonly string[] {
-    const headroom = model ? eligible.filter(id => !anthropicModelExhausted(id, model)) : eligible;
+    const headroom = eligible.filter(id => !anthropicModelExhausted(id, model));
     const open = headroom.length ? headroom : eligible;
     const underThreshold = open.filter(id => isActiveUnderFillFirstThreshold(config, id, model));
     return underThreshold.length ? underThreshold : open;
@@ -977,7 +977,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     if (eligible.length === 0) return null;
 
     const active = set?.activeAccountId;
-    if (active && eligible.includes(active) && (!model || !anthropicModelExhausted(active, model)) && isActiveUnderFillFirstThreshold(config, active, model)) {
+    if (active && eligible.includes(active) && !anthropicModelExhausted(active, model) && isActiveUnderFillFirstThreshold(config, active, model)) {
       return active;
     }
 
@@ -1164,7 +1164,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     // No session identity (Desktop turns without a sticky key): hold the current
     // active under RR/fill-first instead of treating every turn as a new session.
     // Round-robin only when there is a real new-session key (or active is unusable).
-    const activeOk = eligible.includes(set.activeAccountId) && (!model || !anthropicModelExhausted(set.activeAccountId, model));
+    const activeOk = eligible.includes(set.activeAccountId) && !anthropicModelExhausted(set.activeAccountId, model);
     if (!key && (strategy === "round-robin" || strategy === "fill-first") && activeOk) return { accountId: set.activeAccountId, reason: "active", routePosition: decision?.position };
 
     const strategyPick = pickUnboundStrategyAccount(config, decision, model, set, eligible);

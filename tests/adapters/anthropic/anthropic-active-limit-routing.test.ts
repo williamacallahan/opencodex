@@ -138,3 +138,46 @@ for (const duplicate of [false, true]) test(`G6 incomplete shared enumeration re
 test("G6 complete enumeration retires passive Fable refusal", async () => {
   await familyRecovery({ limits: [{ kind: "weekly_all", is_active: true, percent: 1 }, inactiveFable] }, true, false);
 });
+
+test("autoSwitchThreshold 0 keeps bound and unbound sessions sticky until exhausted, then picks highest capacity", async () => {
+  const {
+    bindAnthropicSessionAffinity,
+    resolveAnthropicAccountForSession,
+  } = await import("../../../src/oauth/anthropic-routing");
+  const { anthropicAccountQuotaExhausted } = await import("../../../src/oauth/anthropic-model-quota");
+  const { resolveAnthropicAccountPoolConfig } = await import("../../../src/oauth/anthropic-pool-config");
+  const { setActiveAccount } = await import("../../../src/oauth/store");
+  const [a, b] = await seed();
+  const c = (await saveCredential("anthropic", {
+    access: "synthetic-active-c", refresh: "synthetic-refresh-c", expires: Date.now() + 3_600_000, accountId: "synthetic-account-c",
+  }), getAccountSet("anthropic")!.accounts.find(r => r.credential.accountId === "synthetic-account-c")!.id);
+  await setActiveAccount("anthropic", a!);
+  const stickyCfg = {
+    ...config,
+    anthropicAccountPool: { enabled: true, strategy: "quota", autoSwitchThreshold: 0, quotaWindow: "max-utilization" },
+  } as OcxConfig;
+  expect(resolveAnthropicAccountPoolConfig(stickyCfg, "anthropic").autoSwitchThreshold).toBe(0);
+
+  const now = Date.now();
+  setCachedProviderAccountQuotaForTests("anthropic", a!, { fiveHourPercent: 95, weeklyPercent: 95, updatedAt: now });
+  setCachedProviderAccountQuotaForTests("anthropic", b!, { fiveHourPercent: 50, weeklyPercent: 50, updatedAt: now });
+  setCachedProviderAccountQuotaForTests("anthropic", c, { fiveHourPercent: 10, weeklyPercent: 10, updatedAt: now });
+
+  // Unbound and bound sessions (even well past 1h prompt-cache lifetime) remain sticky on a at 95%.
+  expect(resolveAnthropicAccountForSession(null, stickyCfg, now).accountId).toBe(a!);
+  bindAnthropicSessionAffinity("sticky-anth-session", a!, now - 2 * 60 * 60_000);
+  expect(resolveAnthropicAccountForSession("sticky-anth-session", stickyCfg, now, null, "claude-sonnet-5-5").accountId).toBe(a!);
+
+  // Exhaustion on a (100%) routes both model-less active requests and bound sessions once to c (highest capacity).
+  setCachedProviderAccountQuotaForTests("anthropic", a!, { fiveHourPercent: 100, weeklyPercent: 95, updatedAt: now + 1 });
+  expect(anthropicAccountQuotaExhausted(a!)).toBe(true);
+  expect(resolveAnthropicAccountForSession(null, stickyCfg, now + 1).accountId).toBe(c);
+  expect(resolveAnthropicAccountForSession("sticky-anth-session", stickyCfg, now + 1, null, "claude-sonnet-5-5").accountId).toBe(c);
+
+  // Keyed fill-first + autoSwitchThreshold=0 with model=undefined also leaves exhausted active account.
+  const fillFirstCfg = {
+    ...config,
+    anthropicAccountPool: { enabled: true, strategy: "fill-first", autoSwitchThreshold: 0, quotaWindow: "max-utilization" },
+  } as OcxConfig;
+  expect(resolveAnthropicAccountForSession("sticky-ff-key", fillFirstCfg, now + 1).accountId).not.toBe(a!);
+});
