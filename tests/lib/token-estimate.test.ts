@@ -15,12 +15,23 @@ describe("supplementary Han token estimates", () => {
     });
   }
 
-  test("mixed supplementary Han, Hangul and Latin keep the existing model ratios", () => {
-    const text = "abc".repeat(30) + "한".repeat(20) + String.fromCodePoint(0x20000).repeat(10);
-    for (const model of [undefined, "gpt-5", "claude-sonnet-5", "kiro/kiro-auto"]) {
-      expect(estimateTokens(text, model)).toBe(estimateTokensFromCharacterCounts(90, 40, model));
-    }
-  });
+  // #3476, #8207 and the context cap: generate the two buckets independently
+  // of the classifier. Move each dense run before and after the sparse run.
+  for (const [model, ratio] of [[undefined, 4], ["gpt-5", 4], ["claude-sonnet-5", 3.5], ["kiro/kiro-auto", 2.8]] as const) {
+    test(`script order and context caps preserve the weighted estimate for ${model ?? "default"}`, () => {
+      for (const sparse of ["", "abc".repeat(30), "é😀\ud800!\udc00", "x".repeat(513)]) {
+        for (const dense of ["", "ᄀ", "かなカナ", "㄰㐀一힣", "한".repeat(20) + "𠀀".repeat(10)]) {
+          const tokens = Math.ceil(sparse.length / ratio + dense.length / 1.5);
+          for (const text of [sparse + dense, dense + sparse]) {
+            for (const cap of [undefined, 1, Math.max(1, tokens - 1), tokens + 1]) {
+              expect(estimateTokens(text, model, cap), JSON.stringify({ text, cap }))
+                .toBe(Math.min(tokens, cap ?? Infinity));
+            }
+          }
+        }
+      }
+    });
+  }
 
   test("emoji, mathematical symbols and lone surrogates keep their previous weights", () => {
     for (const text of ["😀".repeat(30), String.fromCodePoint(0x1d400).repeat(30),

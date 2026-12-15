@@ -32,7 +32,7 @@ export function serializeForUsage(value: unknown): string {
   try { return JSON.stringify(value); } catch { return String(value); }
 }
 export function currentTurnUsageMessages(messages: OcxMessage[]): OcxMessage[] {
-  return messages.slice(messages.map(m => m.role).lastIndexOf("assistant") + 1).filter(m => m.role !== "assistant");
+  return messages.slice(messages.findLastIndex(message => message.role === "assistant") + 1);
 }
 export function kiroPayloadMessages(parsed: OcxParsedRequest): OcxMessage[] {
   return parsed.context.messages;
@@ -88,7 +88,6 @@ export const kiroCjkCount = countCjk;
 export function estimateKiroWireTokens(text: string, modelId: string): number {
   if (!text) return 0;
   const cjk = kiroCjkCount(text);
-  if (cjk === 0) return Math.ceil(estimateKiroTokens(text, modelId) * KIRO_LATIN_WIRE_EXPANSION);
   const prefixedModelId = `kiro/${modelId}`;
   const latinTokens = estimateTokensFromCharacterCounts(text.length - cjk, 0, prefixedModelId);
   const cjkTokens = estimateTokensFromCharacterCounts(0, cjk, prefixedModelId);
@@ -203,7 +202,10 @@ export function estimateKiroLogInputTokens(parsed: OcxParsedRequest): number {
   const parts = parsed.context.messages.map(messageLogText).filter(Boolean);
   if (parsed.context.systemPrompt?.length) parts.push(...parsed.context.systemPrompt);
   if (parsed.context.tools?.length) parts.push(serializeForUsage(parsed.context.tools));
-  return Math.max(estimateKiroInputTokens(parsed), estimateKiroTokens(parts.join("\n"), parsed.modelId));
+  // The current turn's nonempty messages are a suffix of the logged messages.
+  // Any overhead it includes is logged too. LF separators prevent surrogate
+  // pairing across parts, so neither script count can shrink in the log.
+  return estimateKiroTokens(parts.join("\n"), parsed.modelId);
 }
 
 export function kiroUpstreamContextWindow(modelId: string | undefined): number | undefined {
