@@ -45,6 +45,9 @@ const MAX_HISTORIES = 16_384;
 /** Maximum age of a persisted continuity turn recovered after a hub restart. */
 const CONTINUITY_PERSIST_MAX_AGE_MS = 2 * 60 * 60_000;
 const CONTINUITY_KEY_MAX_BYTES = 512;
+const CONTINUITY_PERSIST_MAX_ENTRIES = 4_096;
+/** Leave safe headroom under prompt-cache-observer's 8 MiB file read ceiling. */
+const CONTINUITY_PERSIST_MAX_BYTES = 6 * 1024 * 1024;
 
 export type CacheBreakCause =
   /** The client's tool list changed: tools open the cached prefix, so the whole prompt is re-read. */
@@ -197,14 +200,25 @@ export class PromptCacheContinuity {
     return { reuse_expectation: "reuse", reuse_reason: "token_continuity", expected_cached_tokens: warm, break_cause: breakCause(previous, turn) };
   }
 
-  /** Export recent continuity records (oldest first) for restart persistence. */
-  exportSnapshot(now = Date.now()): Array<{ readonly key: string; readonly previous: PreviousTurn }> {
+  /** Export the newest continuity records within age, entry, and byte budgets for restart persistence. */
+  exportSnapshot(
+    now = Date.now(),
+    maxEntries = CONTINUITY_PERSIST_MAX_ENTRIES,
+    maxBytes = CONTINUITY_PERSIST_MAX_BYTES,
+  ): Array<{ readonly key: string; readonly previous: PreviousTurn }> {
     const out: Array<{ readonly key: string; readonly previous: PreviousTurn }> = [];
-    for (const [key, previous] of this.#previous) {
+    let jsonBytes = 2; // "[" + "]"
+    const entries = Array.from(this.#previous.entries());
+    for (let i = entries.length - 1; i >= 0 && out.length < maxEntries; i -= 1) {
+      const [key, previous] = entries[i]!;
       if (previous.finishedAt > now || now - previous.finishedAt > CONTINUITY_PERSIST_MAX_AGE_MS) continue;
-      out.push({ key, previous: { ...previous } });
+      const item = { key, previous: { ...previous } };
+      const itemBytes = Buffer.byteLength(JSON.stringify(item)) + (out.length > 0 ? 1 : 0);
+      if (jsonBytes + itemBytes > maxBytes) break;
+      jsonBytes += itemBytes;
+      out.push(item);
     }
-    return out;
+    return out.reverse();
   }
 
   /** Restore validated continuity records from disk without overwriting newer in-memory turns. */

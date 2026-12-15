@@ -1188,12 +1188,26 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
       const transientWaitMs = agyWarmPinTransientWaitMs({ project, session: body.session, model: body.model });
       if (transientWaitMs !== undefined) {
         const waitMs = Math.min(transientWaitMs + 50 + randomInt(200), AGY_WARM_PIN_TRANSIENT_WAIT_MAX_MS + 250);
+        const waitAbort = new AbortController();
+        const onWaitClientAbort = () => waitAbort.abort(req.signal.reason);
+        if (req.signal.aborted) onWaitClientAbort();
+        else req.signal.addEventListener("abort", onWaitClientAbort, { once: true });
+        const unlinkWaitCancel = lease.linkCancellation(waitAbort);
+        const deadline = Date.now() + waitMs;
         try {
-          await sleepWithAbort(waitMs, req.signal);
+          while (!waitAbort.signal.aborted && !isDraining()) {
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) break;
+            await sleepWithAbort(Math.min(remaining, 500), waitAbort.signal);
+          }
         } catch {
           if (req.signal.aborted) return abandon(499, "request cancelled", "client-abort");
+          if (waitAbort.signal.aborted) return abandon(503, "hub is restarting", "draining");
+        } finally {
+          req.signal.removeEventListener("abort", onWaitClientAbort);
+          unlinkWaitCancel();
         }
-        if (isDraining()) return abandon(503, "hub is restarting", "draining");
+        if (isDraining() || waitAbort.signal.aborted) return abandon(503, "hub is restarting", "draining");
       }
     }
 

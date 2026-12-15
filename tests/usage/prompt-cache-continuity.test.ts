@@ -825,6 +825,18 @@ describe("Codex pool routing account_move_cause attribution", () => {
         },
       ];
       expect(continuity.importSnapshot(snapshot, T0 + 121 * MINUTE)).toBe(1);
+
+      const bounded = new PromptCacheContinuity();
+      for (let i = 0; i < 12; i += 1) {
+        bounded.observe({
+          provider: "openai", account: "p1", model: "gpt-6", conversation: `conv-${i}`,
+          startedAt: T0 + i, finishedAt: T0 + i, promptTokens: 100, cachedTokens: 0, cacheWriteTokens: 0,
+        });
+      }
+      const capped = bounded.exportSnapshot(T0 + 20, 100, 700);
+      expect(capped.length).toBeGreaterThan(0);
+      expect(Buffer.byteLength(JSON.stringify(capped))).toBeLessThanOrEqual(700);
+      expect(capped.at(-1)?.key).toContain("conv-11");
     } finally {
       setContinuityPersistencePathForTests(undefined);
       stopNativePromptCacheObservations();
