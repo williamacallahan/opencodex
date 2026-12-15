@@ -111,14 +111,21 @@ function schedulePersistParks(now: number): Promise<void> {
   return persistQueue;
 }
 
-registerKeyCooldownClearListener(providerName => {
+registerKeyCooldownClearListener((providerName, keyId) => {
   if (resettingState) return;
   if (providerName !== undefined && providerName !== VIBE_PROVIDER_ID) return;
   const now = Date.now();
-  persistedParks.clear();
-  persistEpoch += 1;
   const configDir = getConfigDir();
-  if (hydratedConfigDir === configDir || existsSync(join(configDir, COOLDOWN_FILENAME))) {
+  const hasPersistedFile = existsSync(join(configDir, COOLDOWN_FILENAME));
+  if (keyId !== undefined) {
+    // Hydrate first so key-scoped resets never wipe unrelated persisted monthly parks.
+    if (hydratedConfigDir !== configDir && hasPersistedFile) hydratePersistedCooldowns(now);
+    if (!persistedParks.delete(keyId)) return;
+  } else {
+    persistedParks.clear();
+  }
+  persistEpoch += 1;
+  if (hydratedConfigDir === configDir || hasPersistedFile) {
     hydratedConfigDir = configDir;
     void schedulePersistParks(now);
   }

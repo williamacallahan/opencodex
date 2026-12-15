@@ -1,7 +1,7 @@
 /** Process-local cooldown state shared by selection validation and key failover. */
 const KEY_PROBE_LEASE_MS = 10_000;
 const keyCooldowns = new Map<string, { cooldownUntil: number; probeInFlightUntil?: number }>();
-const clearListeners = new Set<(providerName?: string) => void>();
+const clearListeners = new Set<(providerName?: string, keyId?: string) => void>();
 const clearAtByProvider = new Map<string, number>();
 let lastClearAllAt = 0;
 
@@ -9,7 +9,7 @@ function cooldownKey(providerName: string, keyId: string): string {
   return `${providerName}\0${keyId}`;
 }
 
-export function registerKeyCooldownClearListener(listener: (providerName?: string) => void): () => void {
+export function registerKeyCooldownClearListener(listener: (providerName?: string, keyId?: string) => void): () => void {
   clearListeners.add(listener);
   return () => { clearListeners.delete(listener); };
 }
@@ -68,6 +68,14 @@ export function sweepExpiredApiKeyCooldowns(now = Date.now()): number {
     removed += 1;
   }
   return removed;
+}
+
+export function clearKeyCooldown(providerName: string, keyId: string): void {
+  const key = cooldownKey(providerName, keyId);
+  keyCooldowns.delete(key);
+  for (const listener of clearListeners) listener(providerName, keyId);
+  // Listeners may hydrate from disk before deleting; clear memory again so keyId never lingers.
+  keyCooldowns.delete(key);
 }
 
 /** Manual key management clears this provider's cooldowns. */

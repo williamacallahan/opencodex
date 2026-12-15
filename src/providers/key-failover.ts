@@ -22,6 +22,7 @@ import {
 } from "./api-key-cooldowns";
 export {
   clearApiKeyProbeLease,
+  clearKeyCooldown,
   clearKeyCooldowns,
   getKeyCooldownUntil,
   morphUltraDailyAllowanceResetAt,

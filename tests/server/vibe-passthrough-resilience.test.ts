@@ -623,4 +623,223 @@ describe("vibe pass-through key pool resilience", () => {
       else process.env.OPENCODEX_ADMIN_AUTH_TOKEN = savedAdminToken;
     }
   });
+
+  test("scans past multiple 402 billing_vibe_budget_exhausted keys, records cached tokens, and preserves sibling parks across key management", async () => {
+    await drainAndRemoveFixtureRoots({ roots: [], restoreEnvironment() {} });
+    await proxy?.stop(true);
+    proxy = undefined;
+    await upstream?.stop(true);
+    upstream = undefined;
+    resetVibePassthroughKeyStateForTests();
+    clearKeyCooldowns();
+
+    let calls = 0;
+    const seenBearers: string[] = [];
+    upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        calls++;
+        await req.arrayBuffer();
+        const auth = req.headers.get("authorization") ?? "";
+        seenBearers.push(auth);
+        if (auth !== "Bearer vibe-k4") {
+          return new Response(JSON.stringify({ code: "billing_vibe_budget_exhausted", message: "monthly limit hit" }), {
+            status: 402,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            id: "ok-4",
+            choices: [{ message: { role: "assistant", content: "healthy fourth key" } }],
+            usage: { prompt_tokens: 120, completion_tokens: 10, total_tokens: 130, prompt_tokens_details: { cached_tokens: 96 } },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const config: OcxConfig = {
+      port: 0,
+      hostname: "0.0.0.0",
+      defaultProvider: VIBE_PROVIDER_ID,
+      nativeHarnessOnly: true,
+      apiKeys: [{ id: "vibe", name: "vibe", key: hubKey, createdAt: "2026-01-01T00:00:00.000Z" }],
+      providers: {
+        [VIBE_PROVIDER_ID]: {
+          adapter: "openai-chat",
+          authMode: "key",
+          apiKey: "vibe-k1",
+          apiKeyPool: [
+            { id: "vibe-k1", key: "vibe-k1" },
+            { id: "vibe-k2", key: "vibe-k2" },
+            { id: "vibe-k3", key: "vibe-k3" },
+            { id: "vibe-k4", key: "vibe-k4" },
+          ],
+          baseUrl: `${upstream.url.origin}/v1`,
+          allowPrivateNetwork: true,
+          liveModels: false,
+        },
+      },
+      clientIntegrations: { codex: false },
+      checkForUpdates: false,
+      syncResumeHistory: false,
+    } as OcxConfig;
+    const adminToken = `ocx_admin_${"k".repeat(43)}`;
+    const savedTestAdminToken = process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
+    try {
+      process.env.OPENCODEX_ADMIN_AUTH_TOKEN = adminToken;
+      saveConfig(config);
+      bindNativeHarnessConfig(config);
+      proxy = (await import("../../src/server")).startServer(0);
+
+      const postVibe = (headers: Record<string, string> = {}) => new Promise<{ status: number; text: string; requestId: string }>((resolve, reject) => {
+        const req = request({
+          host: "127.0.0.1",
+          port: proxy!.port,
+          path: "/vibe/v1/chat/completions",
+          method: "POST",
+          headers: { authorization: `Bearer ${hubKey}`, "user-agent": vibeUa, "content-type": "application/json", ...headers },
+        }, res => {
+          let text = "";
+          res.setEncoding("utf8");
+          res.on("data", chunk => { text += chunk; });
+          res.on("end", () => resolve({
+            status: res.statusCode ?? 0,
+            text,
+            requestId: String(res.headers["x-opencodex-request-id"] ?? ""),
+          }));
+        });
+        req.on("error", reject);
+        req.end('{"model":"devstral-latest","messages":[{"role":"user","content":"hi"}],"stream":false}');
+      });
+
+      clearRequestLogsForTests();
+      const okRes = await postVibe();
+      expect(okRes.status).toBe(200);
+      expect(JSON.parse(okRes.text).choices[0].message.content).toBe("healthy fourth key");
+      expect(calls).toBe(4);
+      expect(new Set(seenBearers).size).toBe(4);
+      await flushVibeKeyCooldownWritesForTests();
+
+      const logEntry = (await import("../../src/server/request-log")).getRequestLogEntries().find(entry => entry.requestId === okRes.requestId);
+      expect(logEntry?.usage).toEqual({
+        inputTokens: 120,
+        outputTokens: 10,
+        totalTokens: 130,
+        cachedInputTokens: 96,
+        cacheReadInputTokens: 96,
+      });
+
+      // Adding, activating, pausing/unpausing, or removing another pooled key must NOT wipe parked 402 sibling keys on disk.
+      const addRes = await fetch(new URL("/api/providers/keys", proxy.url), {
+        method: "POST",
+        headers: { "x-opencodex-api-key": adminToken, "content-type": "application/json" },
+        body: JSON.stringify({ name: VIBE_PROVIDER_ID, key: "vibe-k5", label: "fifth" }),
+      });
+      expect(addRes.status).toBe(201);
+      const { id: fifthId } = await addRes.json() as { id: string };
+
+      const useRes = await fetch(new URL("/api/providers/keys/active", proxy.url), {
+        method: "PUT",
+        headers: { "x-opencodex-api-key": adminToken, "content-type": "application/json" },
+        body: JSON.stringify({ name: VIBE_PROVIDER_ID, id: fifthId }),
+      });
+      expect(useRes.status).toBe(200);
+
+      const pauseRes = await fetch(new URL("/api/providers/keys/pause", proxy.url), {
+        method: "PUT",
+        headers: { "x-opencodex-api-key": adminToken, "content-type": "application/json" },
+        body: JSON.stringify({ name: VIBE_PROVIDER_ID, id: fifthId, paused: true }),
+      });
+      expect(pauseRes.status).toBe(200);
+
+      const resumeRes = await fetch(new URL("/api/providers/keys/pause", proxy.url), {
+        method: "PUT",
+        headers: { "x-opencodex-api-key": adminToken, "content-type": "application/json" },
+        body: JSON.stringify({ name: VIBE_PROVIDER_ID, id: fifthId, paused: false }),
+      });
+      expect(resumeRes.status).toBe(200);
+
+      const delRes = await fetch(new URL(`/api/providers/keys?name=${VIBE_PROVIDER_ID}&id=${encodeURIComponent(fifthId)}`, proxy.url), {
+        method: "DELETE",
+        headers: { "x-opencodex-api-key": adminToken },
+      });
+      expect(delRes.status).toBe(200);
+
+      await flushVibeKeyCooldownWritesForTests();
+      const persisted = JSON.parse(readFileSync(join(home, "vibe-key-cooldowns.json"), "utf8")) as { parks: Record<string, number> };
+      expect(Object.keys(persisted.parks).sort()).toEqual(["vibe-k1", "vibe-k2", "vibe-k3"]);
+
+      // Pre-hydration key-scoped clear of a parked key (vibe-k1) must remove it from both memory and disk while keeping vibe-k2/k3 parked.
+      resetVibePassthroughKeyStateForTests();
+      const { clearKeyCooldown } = await import("../../src/providers/api-key-cooldowns");
+      clearKeyCooldown(VIBE_PROVIDER_ID, "vibe-k1");
+      await flushVibeKeyCooldownWritesForTests();
+      const afterPreHydrationClear = JSON.parse(readFileSync(join(home, "vibe-key-cooldowns.json"), "utf8")) as { parks: Record<string, number> };
+      expect(Object.keys(afterPreHydrationClear.parks).sort()).toEqual(["vibe-k2", "vibe-k3"]);
+      const unparkedChoice = chooseVibeKey(config.providers[VIBE_PROVIDER_ID], null, new Set(["vibe-k4"]));
+      expect(unparkedChoice.kind === "key" && unparkedChoice.key.id).toBe("vibe-k1");
+
+      // Key scoped only to mistral-vibe honoring x-opencodex-max-sends: 1 still fails fast on 1 send.
+      await proxy.stop(true);
+      resetVibePassthroughKeyStateForTests();
+      clearKeyCooldowns();
+      const singleKeyConfig: OcxConfig = {
+        ...config,
+        apiKeys: [{ id: "vibe-only", name: "vibe-only", key: hubKey, createdAt: "2026-01-01T00:00:00.000Z", allowedProviders: [VIBE_PROVIDER_ID] }],
+        providers: {
+          [VIBE_PROVIDER_ID]: {
+            adapter: "openai-chat",
+            authMode: "key",
+            apiKey: "vibe-k1",
+            apiKeyPool: [
+              { id: "vibe-k1", key: "vibe-k1" },
+              { id: "vibe-k2", key: "vibe-k2" },
+            ],
+            baseUrl: `${upstream.url.origin}/v1`,
+            allowPrivateNetwork: true,
+            liveModels: false,
+          },
+        },
+      };
+      saveConfig(singleKeyConfig);
+      bindNativeHarnessConfig(singleKeyConfig);
+      proxy = (await import("../../src/server")).startServer(0);
+      calls = 0;
+      const fastFail = await postVibe({ "x-opencodex-max-sends": "1" });
+      expect(fastFail.status).toBe(402);
+      expect(calls).toBe(1);
+
+      // Bounded 402 failover stops at 1 + MAX_VIBE_BUDGET_EXHAUSTED_FAILOVERS (13 sends) across 14 keys.
+      await proxy.stop(true);
+      resetVibePassthroughKeyStateForTests();
+      clearKeyCooldowns();
+      const fourteenPool = Array.from({ length: 14 }, (_, idx) => ({ id: `k-${idx + 1}`, key: `vibe-m-${idx + 1}` }));
+      const fourteenConfig: OcxConfig = {
+        ...config,
+        providers: {
+          [VIBE_PROVIDER_ID]: {
+            adapter: "openai-chat",
+            authMode: "key",
+            apiKey: fourteenPool[0]!.key,
+            apiKeyPool: fourteenPool,
+            baseUrl: `${upstream.url.origin}/v1`,
+            allowPrivateNetwork: true,
+            liveModels: false,
+          },
+        },
+      };
+      saveConfig(fourteenConfig);
+      bindNativeHarnessConfig(fourteenConfig);
+      proxy = (await import("../../src/server")).startServer(0);
+      calls = 0;
+      const capped402 = await postVibe();
+      expect(capped402.status).toBe(402);
+      expect(calls).toBe(13);
+    } finally {
+      if (savedTestAdminToken === undefined) delete process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
+      else process.env.OPENCODEX_ADMIN_AUTH_TOKEN = savedTestAdminToken;
+    }
+  });
 });

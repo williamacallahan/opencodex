@@ -132,15 +132,22 @@ function schedulePersistParks(now: number): Promise<void> {
   return persistQueue;
 }
 
-registerKeyCooldownClearListener(providerName => {
+registerKeyCooldownClearListener((providerName, keyId) => {
   if (resettingState) return;
   if (providerName !== undefined && providerName !== MUSE_PROVIDER_ID) return;
   const now = Date.now();
-  persistedParks.clear();
-  authCooldownDigests.clear();
-  persistEpoch += 1;
   const configDir = getConfigDir();
-  if (hydratedConfigDir === configDir || existsSync(join(configDir, COOLDOWN_FILENAME))) {
+  const hasPersistedFile = existsSync(join(configDir, COOLDOWN_FILENAME));
+  if (keyId !== undefined) {
+    if (hydratedConfigDir !== configDir && hasPersistedFile) hydratePersistedCooldowns(now);
+    authCooldownDigests.delete(keyId);
+    if (!persistedParks.delete(keyId)) return;
+  } else {
+    persistedParks.clear();
+    authCooldownDigests.clear();
+  }
+  persistEpoch += 1;
+  if (hydratedConfigDir === configDir || hasPersistedFile) {
     hydratedConfigDir = configDir;
     void schedulePersistParks(now);
   }
