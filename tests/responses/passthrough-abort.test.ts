@@ -7,6 +7,7 @@ import { createPassthroughWebSearchBridgeStream, type PassthroughWebSearchBridge
 import { deliverPassthroughResponse } from "../../src/server/responses/passthrough-delivery";
 import { routedProviderConfig } from "../../src/router";
 import { createTestTranslatorBudget } from "../helpers/translator-budget";
+import { createTurnDispatchReceipt } from "../../src/lib/provider-admission-wait";
 
 const root = pathToFileURL(repoRoot() + "/");
 
@@ -840,6 +841,7 @@ describe("terminal repair ahead of the passthrough web-search bridge", () => {
       })) as unknown as typeof globalThis.fetch,
     } as never);
     const config = {
+      port: 0, defaultProvider: "bridge-test",
       providers: { "bridge-test": provider },
       maxUpstreamBodyBytes: 8 * 1024 * 1024,
     };
@@ -857,18 +859,18 @@ describe("terminal repair ahead of the passthrough web-search bridge", () => {
     const requestBindings = new WeakMap<object, unknown>();
     requestBindings.set(upstreamRequest, { kind: "api-key", provider });
 
-    globalThis.fetch = (async () => Response.json({
+    globalThis.fetch = Object.assign(async () => Response.json({
       results: [{ url: "https://example.com/release", title: "Release notes", content: "2.50.0 shipped" }],
-    })) as typeof globalThis.fetch;
+    }), { preconnect() {} });
     try {
       const response = await deliverPassthroughResponse(
         {
           logCtx: { model: "", provider: "" },
           config,
-          options: { responsesTerminalRepairScheduler: scheduler },
+          options: { responsesTerminalRepairScheduler: scheduler, dispatchReceipt: createTurnDispatchReceipt(), translatorBudget: createTestTranslatorBudget() },
           req: new Request("http://localhost/v1/responses", { method: "POST" }),
         },
-        { authCtx: { kind: "main", accountId: null } },
+        { authCtx: { kind: "main", accountId: null }, pendingHostAdmissionLease: null },
         {
           parsed: {
             modelId: "glm-4.7",
