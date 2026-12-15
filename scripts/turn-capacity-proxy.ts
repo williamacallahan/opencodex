@@ -1,4 +1,4 @@
-import { ADMISSION, HOST, MODEL, PROVIDER, TURN_ID_HEADER, UPSTREAM_KEY, externalMemoryLimit } from "./turn-capacity-workload";
+import { ADMISSION, HOST, MODEL, PROVIDER, SAMPLE_INTERVAL_MS, TURN_ID_HEADER, UPSTREAM_KEY, externalMemoryLimit } from "./turn-capacity-workload";
 
 // This entry point is private to the driver's owned subprocess. No argv/env URL is accepted.
 if (!process.send || process.argv.length !== 2 || process.env.OPENCODEX_API_AUTH_TOKEN !== ADMISSION) {
@@ -47,6 +47,7 @@ const { startServer } = await import("../src/server");
 const { createReadinessGate } = await import("../src/server/readiness");
 const { translatorObservedBufferSnapshot } = await import("../src/lib/translator-budget");
 const { getActiveTurnCount } = await import("../src/server/lifecycle");
+const { usageLedgerAppendFailureStats } = await import("../src/usage/ledger-append-accounting");
 const { inboundBodyBudget } = await import("../src/server/inbound-body-budget");
 
 saveConfig({
@@ -91,12 +92,12 @@ try {
     throw new Error("OpenCodex did not bind a distinct IPv4 loopback listener");
   }
   readinessGate.markReady();
-  const sample = (sampleId: number | null) => send({ kind: "sample", sampleId, rssBytes: process.memoryUsage.rss(), cpu: process.cpuUsage(),
+  const sample = (sampleId: number | null) => send({ kind: "sample", sampleId, capturedAt: Date.now(), rssBytes: process.memoryUsage.rss(), cpu: process.cpuUsage(),
     turns: getActiveTurnCount(), observedBytes: translatorObservedBufferSnapshot().currentBytes,
     reservedBytes: inboundBodyBudget.snapshot().reservedBytes });
   sampleNow = sample;
   send({ kind: "ready", port: server.port, externalMemoryLimitBytes: externalMemoryLimit() });
-  sampler = setInterval(() => sample(null), 1000);
+  sampler = setInterval(() => sample(null), SAMPLE_INTERVAL_MS);
   await new Promise<void>(resolve => {
     if (stopped.signal.aborted || !parentConnected) resolve();
     else stopped.signal.addEventListener("abort", () => resolve(), { once: true });
@@ -108,6 +109,12 @@ try {
     if (parentConnected) send({ kind: "stopping" });
   } finally {
     await server.stop(true);
+    // The last ledger write can fail during drain, after the driver's final RSS sample.
+    const failures = usageLedgerAppendFailureStats().count;
+    if (failures > 0) {
+      console.error(`Capacity trial lost ${failures} usage ledger append(s)`);
+      process.exitCode = 1;
+    }
   }
 }
 // startServer.stop has drained its listeners, workers, and ledger. Do not leave
