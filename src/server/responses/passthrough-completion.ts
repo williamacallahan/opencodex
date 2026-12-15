@@ -71,16 +71,17 @@ export function selectPassthroughResetResponse(
   logCtx: RequestLogContext,
   recover: ProtocolSafeResetRecovery,
   options: {
-    request: AdapterRequest;
+    requestUrl: string;
     config: Pick<OcxConfig, "stallTimeoutSec">;
     signal: AbortSignal;
     allowMissingContentType: boolean;
     delivery: ResetSelectionDelivery;
+    onSelectionSettled: () => void;
   },
 ): Promise<Response> {
-  const openGateway = options.request.url === "https://apis.opengateway.ai/v1/responses"
+  const openGateway = options.requestUrl === "https://apis.opengateway.ai/v1/responses"
     && response.status === 200 && response.body !== null;
-  const stallMs = resolveStallTimeoutMs(options.config.stallTimeoutSec, { localUpstream: isLocalUpstream(options.request.url) });
+  const stallMs = resolveStallTimeoutMs(options.config.stallTimeoutSec, { localUpstream: isLocalUpstream(options.requestUrl) });
   const protect = (source: Response): Response => {
     const guarded = guardResponseBodyInactivity(source, options.signal, stallMs).response;
     carryTranslatedMessagesHttpObservation(source, guarded);
@@ -105,7 +106,10 @@ export function selectPassthroughResetResponse(
     inspectionWindowMs: options.delivery === "direct-stream" ? DIRECT_RESET_INSPECTION_WINDOW_MS : undefined,
     signal: options.signal,
     maxSelectionMs: stallMs > 0 ? stallMs : undefined,
+    onSelectionSettled: options.onSelectionSettled,
     onCommit: (published, owner) => {
+      // A prelude can commit before any text; keep observing the same physical send after replay.
+      if (owner === "original") carryTranslatedMessagesHttpObservation(response, published);
       if (openGateway) guardedResetResponses.set(published, heldSince);
       if (options.delivery === "buffered-json") bufferedSelectionStarts.set(published, selectionStartedAt);
       bindPublishedMainQuotaDispatch(published, owner === "replacement" ? replacementOwner : originalOwner);

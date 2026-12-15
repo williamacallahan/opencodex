@@ -367,7 +367,7 @@ The library captures `startupOutboundProxyConfigured` at module evaluation, befo
 mutates proxy environment keys. Anthropic token-host DNS failure proves an unsent request
 only when both this immutable startup snapshot and the current environment are proxy-free.
 `src/server/responses/fetch-helpers.ts` routes the built-in HTTP executor through
-configured outbound fetch, preserving physical-send admission and dispatch override.
+configured outbound fetch, preserving physical-send admission and dispatch override. Only the selected direct Bun HTTP leaf can use the [bounded Responses JSON upload](byte-accounting.md); this optimization does not change the body representation used by SOCKS or custom executors.
 Native WebSocket selection stays on HTTP SSE while SOCKS5 is configured.
 Proxy-selected discovery peers remain unpinnable, and private destinations still
 require explicit private-network permission plus NO_PROXY before direct transport.

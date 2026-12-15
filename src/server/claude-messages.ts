@@ -281,15 +281,7 @@ import { anthropicNativePassthrough, singleCredentialToken } from "./anthropic-n
 import { restartCutAnswer } from "./restart-cut-answer";
 import { withRestartCutTail } from "./relay";
 import { dispatchReceiptOf, linkTurnCancellation } from "./lifecycle";
-import {
-  anthropicUsageToOcx,
-  estimateClaudeRequestTokens,
-  resolvePassthroughBodyGuard,
-  sanitizePassthroughToolCallIds,
-  tapAnthropicSseForLog,
-  type PassthroughBodyGuard,
-  type PassthroughCloseReason,
-} from "./messages-shared";
+import { estimateClaudeRequestTokens } from "./messages-shared";
 
 export {
   anthropicUsageToOcx,
@@ -1241,6 +1233,7 @@ async function handleClaudeMessagesWithBudget(
     inboundWire: "anthropic",
     ...(ingress.hybridMessages ? { hybridMessages: true } : {}),
     preParsedBody: internalBody,
+    ...(stream && !settledRoute?.combo && !directPlan ? { ownedMessagesBody: internalBody } : {}),
     preParsedBodyBytes,
     preParsedBodyCharged: true,
     // An explicit empty `tools` array is a deny-all declaration the translation drops with

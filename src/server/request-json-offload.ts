@@ -35,15 +35,21 @@ export type JsonParseReply =
   | { id: number; ok: true; result: JsonBodyParseResult }
   | { id: number; ok: false; unavailable?: true; error: { name: string; message: string; key?: string } };
 
+// The occupied slot must not keep the caller's body or promise alive after an abort.
 interface Job {
   id: number;
+  byteLength: number;
+  resolve: ((reply: JsonParseReply) => void) | undefined;
+  reject: ((reason: unknown) => void) | undefined;
+}
+
+interface QueuedBody {
+  job: Job;
   decoded: Uint8Array;
   request: JsonBodyParseRequest;
   signal: AbortSignal | undefined;
-  /** The caller was already answered (abort); the worker's reply, when it comes, is dropped unread. */
-  cancelled: boolean;
-  resolve(reply: JsonParseReply): void;
-  reject(reason: unknown): void;
+  previous: QueuedBody | undefined;
+  next: QueuedBody | undefined;
 }
 
 interface WorkerSlot {
@@ -58,9 +64,24 @@ let shutdownHookRegistered = false;
 let nextId = 0;
 let retryAt = 0;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
-/** Jobs waiting for an available worker slot. Held once (by their caller); copied only at dispatch. */
-const queue: Job[] = [];
+// A request can unlink its own body without shifting or scanning the FIFO.
+let queueHead: QueuedBody | undefined;
+let queueTail: QueuedBody | undefined;
 const stats = { offloaded: 0, inline: 0, posted: 0 };
+
+function unlink(body: QueuedBody): void {
+  if (body.previous) body.previous.next = body.next;
+  else if (queueHead === body) queueHead = body.next;
+  else return; // Already dispatched or rejected.
+  if (body.next) body.next.previous = body.previous;
+  else queueTail = body.previous;
+  body.previous = body.next = undefined;
+}
+
+function rejectJob(job: Job, reason: unknown): void {
+  job.reject?.(reason);
+  job.resolve = job.reject = undefined;
+}
 
 function activeInFlightCount(): number {
   let count = 0;
@@ -73,12 +94,17 @@ function activeInFlightCount(): number {
  * thread, jobs posted to workers, jobs currently running in workers, and jobs queued behind them.
  */
 export function offThreadParseStateForTests(): { offloaded: number; inline: number; posted: number; inFlight: number; queued: number } {
-  return { ...stats, inFlight: activeInFlightCount(), queued: queue.length };
+  let queued = 0;
+  for (let body = queueHead; body; body = body.next) queued++;
+  return { ...stats, inFlight: activeInFlightCount(), queued };
 }
 
 function rejectPendingQueue(reason: unknown): void {
-  const jobs = queue.splice(0);
-  for (const job of jobs) if (!job.cancelled) job.reject(reason);
+  while (queueHead) {
+    const body = queueHead;
+    unlink(body);
+    rejectJob(body.job, reason);
+  }
 }
 
 function stopWorkers(reason: unknown): void {
@@ -86,15 +112,13 @@ function stopWorkers(reason: unknown): void {
   slots.clear();
   if (idleTimer) clearTimeout(idleTimer);
   idleTimer = undefined;
-  const jobs = queue.splice(0);
+  rejectPendingQueue(reason);
   for (const slot of all) {
-    if (slot.current) {
-      jobs.push(slot.current);
-      slot.current = undefined;
-    }
+    const job = slot.current;
+    slot.current = undefined;
     slot.worker.terminate();
+    if (job) rejectJob(job, reason);
   }
-  for (const job of jobs) if (!job.cancelled) job.reject(reason);
 }
 
 function faultSlot(slot: WorkerSlot, reason: unknown): void {
@@ -103,7 +127,7 @@ function faultSlot(slot: WorkerSlot, reason: unknown): void {
   slot.worker.terminate();
   const dropped = slot.current;
   slot.current = undefined;
-  if (dropped && !dropped.cancelled) dropped.reject(reason);
+  if (dropped) rejectJob(dropped, reason);
   if (slots.size === 0) {
     retryAt = performance.now() + FAULT_BACKOFF_MS;
     rejectPendingQueue(reason);
@@ -115,9 +139,10 @@ function faultSlot(slot: WorkerSlot, reason: unknown): void {
 function armIdle(): void {
   if (idleTimer) clearTimeout(idleTimer);
   idleTimer = undefined;
-  if (activeInFlightCount() > 0 || queue.length > 0) return;
+  if (slots.size === 0) return;
+  for (const slot of slots) if (slot.current) return;
   idleTimer = setTimeout(() => {
-    if (activeInFlightCount() === 0 && queue.length === 0) stopWorkers(new Error("idle"));
+    if (!queueHead && activeInFlightCount() === 0) stopWorkers(new Error("idle"));
   }, IDLE_TERMINATE_MS);
   idleTimer.unref();
 }
@@ -131,11 +156,13 @@ function spawnSlot(): WorkerSlot | undefined {
     created.onmessage = (event: MessageEvent<JsonParseReply>) => {
       if (!slots.has(slot)) return;
       const job = slot.current;
-      if (!job || job.id !== event.data.id) return;
+      if (!job) return;
+      const reply = event.data;
+      if (job.id !== reply.id) return;
       slot.current = undefined;
       slot.jobsCompleted += 1;
-      slot.bytesParsed += job.decoded.byteLength;
-      if (!job.cancelled) job.resolve(event.data);
+      slot.bytesParsed += job.byteLength;
+      job.resolve?.(reply);
       // Retire saturated workers between jobs so JSC structured-clone arenas return to the OS.
       if (slot.jobsCompleted >= WORKER_RECYCLE_MAX_JOBS || slot.bytesParsed >= WORKER_RECYCLE_MAX_BYTES) {
         slots.delete(slot);
@@ -173,30 +200,30 @@ function nextFreeSlot(): WorkerSlot | undefined {
  * only on dispatch, so queued bodies are retained once (by their caller) and aborted jobs never post.
  */
 function pump(): void {
-  while (queue.length > 0) {
+  while (queueHead) {
     const target = nextFreeSlot();
     if (!target) {
       if (slots.size === 0) rejectPendingQueue(new Error("request json worker unavailable"));
-      break;
+      return;
     }
-    while (queue.length > 0) {
-      const job = queue.shift()!;
-      if (job.signal?.aborted) {
-        job.cancelled = true;
-        job.reject(job.signal.reason);
-        continue;
-      }
-      // An owned copy: the transfer detaches it, and the caller keeps the original for the fallback.
-      const bytes = new Uint8Array(job.decoded);
-      target.current = job;
-      try {
-        target.worker.postMessage({ id: job.id, bytes, request: job.request } satisfies JsonParseJob, [bytes.buffer]);
-        stats.posted++;
-        break;
-      } catch (error) {
-        target.current = undefined;
-        job.reject(error);
-      }
+    const body = queueHead;
+    unlink(body);
+    const { job, signal } = body;
+    if (signal?.aborted) {
+      rejectJob(job, signal.reason);
+      continue;
+    }
+    // An owned copy: the transfer detaches it, and the caller keeps the original for the fallback.
+    const bytes = new Uint8Array(body.decoded);
+    job.byteLength = bytes.byteLength;
+    target.current = job;
+    try {
+      target.worker.postMessage({ id: job.id, bytes, request: body.request } satisfies JsonParseJob, [bytes.buffer]);
+      stats.posted++;
+      if (!queueHead) return;
+    } catch (error) {
+      target.current = undefined;
+      rejectJob(job, error);
     }
   }
   armIdle();
@@ -229,20 +256,20 @@ export async function parseJsonBodyOffThread(
   let onAbort: (() => void) | undefined;
   try {
     const reply = await new Promise<JsonParseReply>((resolve, reject) => {
-      const job: Job = { id: ++nextId, decoded, request, signal, cancelled: false, resolve, reject };
+      const job: Job = { id: ++nextId, byteLength: 0, resolve, reject };
+      const body: QueuedBody = { job, decoded, request, signal, previous: queueTail, next: undefined };
       if (signal) {
         onAbort = () => {
-          job.cancelled = true;
-          const at = queue.indexOf(job);
-          if (at >= 0) queue.splice(at, 1);
-          reject(signal.reason);
-          // A job already on the worker finishes there; its reply is dropped and the next job waits for it.
-          armIdle();
+          unlink(body);
+          // An in-flight abort releases the waiter, but only the worker's reply releases the slot.
+          rejectJob(job, signal.reason);
         };
         signal.addEventListener("abort", onAbort, { once: true });
       }
       if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
-      queue.push(job);
+      if (queueTail) queueTail.next = body;
+      else queueHead = body;
+      queueTail = body;
       pump();
     });
     if (!reply.ok) {

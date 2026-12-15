@@ -7,29 +7,27 @@ import { createTranslatorBudget } from "../src/lib/translator-budget";
 import { startClient } from "./turn-capacity-http";
 import {
   ADMISSION, ANSWER_DELTA, LOAD_MS, MAX_EXTERNAL_MEMORY_BYTES, MAX_IN_FLIGHT, PILOT_MS, SMOKE_TURN_TIMEOUT_MS,
-  TURN_ID_PREFIX, TURN_TIMEOUT_MS, arrivals, expectedTextLength, externalMemoryLimit, firstAnswerDelta, preflight, preparePayloads, startFakeUpstream,
+  TURN_ID_PREFIX, TURN_TIMEOUT_MS, arrivals, expectedAnswer, externalMemoryLimit, firstAnswerDelta, fixtureResponseId,
+  coverage, field, isMode, messageSequence, nominalRpm, preflight, preparePayloads, SAMPLE_INTERVAL_MS, startFakeUpstream, trialRates, type MemorySample,
   type Behavior, type Mode, type Pattern, type Payload, type PayloadShape, type Scenario,
 } from "./turn-capacity-workload";
 
-const usage = `Usage: bun --no-env-file --no-install scripts/turn-capacity.ts smoke|pilot|10x|100x [steady|burst] [calibration|full-size]
+const usage = `Usage: bun --no-env-file --no-install scripts/turn-capacity.ts smoke|pilot|${Object.keys(trialRates).join("|")} [steady|burst] [calibration|full-size]
 Run only in a disposable environment with no network except loopback and no real home/config mounted.
 smoke: seven short contract cases, including one >4 MiB decoded request.
 pilot: 110 arrivals over eight seconds at the 10x pace, unscaled streams.
-10x: 826 arrivals in one minute. 100x: 8258 arrivals in one minute. burst moves arrivals from seconds 30–34 to second 30.
+Arrivals per minute: ${Object.entries(trialRates).map(([mode, rpm]) => `${mode}: ${rpm}`).join(", ")}.
+burst moves arrivals from seconds 30–34 to second 30.
 Calibration payloads are the default; full-size approximates the observed compressed Messages sizes.
 Full-rate and full-size trials require an externally enforced Linux memory limit of at most 4 GiB.
 The sampled RSS early-stop threshold is not memory containment.
 No external target, provider, trace, credential, or configuration inputs are accepted.`;
 
-function field(object: unknown, name: string): unknown {
-  return typeof object === "object" && object !== null && Object.hasOwn(object, name) ? Reflect.get(object, name) : undefined;
-}
-
 type ResultName = "success" | "expected429" | "expectedStreamError" | "expectedCancellation"
   | "unexpectedHttp" | "unexpectedStream" | "transport" | "timeout" | "interrupted";
 type Client = ReturnType<typeof startClient>;
 type Fixture = ReturnType<typeof startFakeUpstream>;
-type Result = { outcome: ResultName; status: number | null; socketMs: number | null; headersMs: number | null; firstUsefulMs: number | null; terminalMs: number };
+type Result = { started: number; outcome: ResultName; status: number | null; socketMs: number | null; headersMs: number | null; firstUsefulMs: number | null; terminalMs: number };
 const expectedOutcomes = new Set<ResultName>(["success", "expected429", "expectedStreamError", "expectedCancellation"]);
 
 async function readSmallJson(response: Response): Promise<unknown> {
@@ -68,7 +66,7 @@ async function driveTurn(client: Client, turnId: string, scenario: Scenario, pay
   let firstUsefulMs: number | null = null;
   let terminalEventMs: number | null = null;
   let translatorBudget: ReturnType<typeof createTranslatorBudget> | undefined;
-  const finish = (outcome: ResultName): Result => ({ outcome, status, socketMs, headersMs, firstUsefulMs, terminalMs: terminalEventMs ?? performance.now() - started });
+  const finish = (outcome: ResultName): Result => ({ started, outcome, status, socketMs, headersMs, firstUsefulMs, terminalMs: terminalEventMs ?? performance.now() - started });
   try {
     const response = await client.send(turnId, scenario, payload, signal, smoke ? 35 : 1150, () => { socketMs = performance.now() - started; });
     status = response.status;
@@ -91,16 +89,18 @@ async function driveTurn(client: Client, turnId: string, scenario: Scenario, pay
 
     let textLength = 0;
     const firstDelta = firstAnswerDelta(turnId);
+    const expectedText = expectedAnswer(behavior, firstDelta);
     let complete = 0;
     let failures = 0;
     let expectedFixtureErrors = 0;
-    let endTurn = false;
+    const acceptsMessage = route === "messages" ? messageSequence() : undefined;
     let validText = true;
     translatorBudget = createTranslatorBudget();
     for await (const event of decodeServerSentEvents(response.body, { signal, translatorBudget })) {
       if (event.data === "[DONE]") continue;
       const parsed: unknown = JSON.parse(event.data);
       const eventType = field(parsed, "type") ?? event.event;
+      if (event.event && event.event !== eventType) validText = false;
       const delta = field(parsed, "delta");
       const text = route === "responses" && eventType === "response.output_text.delta" ? delta
         : route === "messages" && eventType === "content_block_delta" && field(delta, "type") === "text_delta" ? field(delta, "text") : undefined;
@@ -115,8 +115,15 @@ async function driveTurn(client: Client, turnId: string, scenario: Scenario, pay
           return finish("expectedCancellation");
         }
       }
-      if (eventType === "message_delta" && field(delta, "stop_reason") === "end_turn") endTurn = true;
-      if ((route === "messages" && eventType === "message_stop" && endTurn)
+      if (acceptsMessage && !acceptsMessage(eventType, field(parsed, "index"), field(parsed, "content_block"), delta)) validText = false;
+      if (route === "responses" && eventType === "response.completed") {
+        const snapshot = field(parsed, "response");
+        const output = field(snapshot, "output");
+        const content = Array.isArray(output) && output.length === 1 ? field(output[0], "content") : undefined;
+        const answer = Array.isArray(content) && content.length === 1 ? field(content[0], "text") : undefined;
+        if (field(snapshot, "id") !== fixtureResponseId(turnId) || answer !== expectedText) validText = false;
+      }
+      if ((route === "messages" && eventType === "message_stop")
         || (route === "responses" && eventType === "response.completed" && field(field(parsed, "response"), "status") === "completed")) {
         complete++;
         terminalEventMs ??= performance.now() - started;
@@ -131,7 +138,7 @@ async function driveTurn(client: Client, turnId: string, scenario: Scenario, pay
       }
     }
     if (stop.aborted || deadline.aborted) return finish(stop.aborted ? "interrupted" : "timeout");
-    const fullText = validText && firstUsefulMs !== null && textLength === expectedTextLength(behavior, firstDelta);
+    const fullText = validText && firstUsefulMs !== null && textLength === expectedText.length;
     if (behavior === "streamError" && fullText && failures === 1 && expectedFixtureErrors === 1 && complete === 0) return finish("expectedStreamError");
     if (behavior !== "streamError" && behavior !== "cancel" && behavior !== "http429"
       && fullText && complete === 1 && failures === 0) return finish("success");
@@ -154,17 +161,22 @@ type Bucket = {
   scheduled: number; started: number; wireBytesOfferedToFetch: number; decodedBytesOfferedToFetch: number;
   outcomes: Partial<{ [Outcome in ResultName | "lateBeforeSend" | "clientCapacity" | "interruptedBeforeSend"]: number }>;
   headers: number[]; firstUsefulFromOffer: number[]; firstUsefulFromSend: number[]; terminalFromOffer: number[];
+  matchedStreams: number; matchedControls: number; firstUsefulExcess: number[]; terminalExcess: number[];
+  firstTransfer: number[]; terminalTransfer: number[];
 };
 const bucket = (): Bucket => ({
   scheduled: 0, started: 0, wireBytesOfferedToFetch: 0, decodedBytesOfferedToFetch: 0,
   outcomes: {}, headers: [], firstUsefulFromOffer: [], firstUsefulFromSend: [], terminalFromOffer: [],
+  matchedStreams: 0, matchedControls: 0, firstUsefulExcess: [], terminalExcess: [], firstTransfer: [], terminalTransfer: [],
 });
 function count<Label extends string>(counts: Partial<{ [Key in Label]: number }>, label: Label): void {
   counts[label] = (counts[label] ?? 0) + 1;
 }
-function summarize({ headers, firstUsefulFromOffer, firstUsefulFromSend, terminalFromOffer, ...counts }: Bucket) {
+function summarize({ headers, firstUsefulFromOffer, firstUsefulFromSend, terminalFromOffer, firstUsefulExcess, terminalExcess, firstTransfer, terminalTransfer, ...counts }: Bucket) {
   return { ...counts, headersMsFromSend: distribution(headers), firstUsefulMsFromOffer: distribution(firstUsefulFromOffer),
-    firstUsefulMsFromSend: distribution(firstUsefulFromSend), successTerminalMsFromOffer: distribution(terminalFromOffer) };
+    firstUsefulMsFromSend: distribution(firstUsefulFromSend), successTerminalMsFromOffer: distribution(terminalFromOffer),
+    fixtureToClientFirstMs: distribution(firstTransfer), fixtureToClientTerminalMs: distribution(terminalTransfer),
+    matchedStreamFirstUsefulExcessMsFromOffer: distribution(firstUsefulExcess), matchedStreamTerminalExcessMsFromOffer: distribution(terminalExcess) };
 }
 
 async function driveSchedule(client: Client, fixture: Fixture, mode: Mode, signal: AbortSignal, plan: ReturnType<typeof arrivals>, payloadFor: ReturnType<typeof preparePayloads>) {
@@ -218,6 +230,8 @@ async function driveSchedule(client: Client, fixture: Fixture, mode: Mode, signa
       if (result.socketMs !== null) socketWait.push(result.socketMs);
       if (!expectedOutcomes.has(result.outcome)) losses++;
       count(statuses, String(result.status ?? "noHeaders"));
+      const receipt = result.outcome === "success" && scenario.route !== "count" ? fixture.matchedCompletion(turnId) : undefined;
+      const fromOffer = result.started - due;
       for (const stats of buckets) {
         count(stats.outcomes, result.outcome);
         if (result.headersMs !== null) stats.headers.push(result.headersMs);
@@ -225,27 +239,37 @@ async function driveSchedule(client: Client, fixture: Fixture, mode: Mode, signa
           stats.firstUsefulFromOffer.push(late + result.firstUsefulMs);
           stats.firstUsefulFromSend.push(result.firstUsefulMs);
         }
-        if (result.outcome === "success") stats.terminalFromOffer.push(late + result.terminalMs);
+        if (result.outcome === "success") {
+          stats.terminalFromOffer.push(late + result.terminalMs);
+          if (scenario.route === "count") stats.matchedControls++;
+          else if (result.firstUsefulMs !== null && receipt && result.started + result.firstUsefulMs >= receipt.firstEnqueuedAt
+            && result.started + result.terminalMs >= receipt.terminalEnqueuedAt) {
+            stats.matchedStreams++;
+            stats.firstUsefulExcess.push(fromOffer + result.firstUsefulMs - receipt.plannedFirstMs);
+            stats.terminalExcess.push(fromOffer + result.terminalMs - receipt.plannedTerminalMs);
+            stats.firstTransfer.push(result.started + result.firstUsefulMs - receipt.firstEnqueuedAt);
+            stats.terminalTransfer.push(result.started + result.terminalMs - receipt.terminalEnqueuedAt);
+          }
+        }
       }
     }).finally(() => { active.delete(turn); });
     active.add(turn);
     activePeak = Math.max(activePeak, active.size);
   }
+  const elapsedOfferingMs = performance.now() - start;
   await Promise.all(active);
+  const elapsedWithDrainMs = performance.now() - start;
   return { totals: summarize(total), classes: Object.fromEntries([...classes].map(([name, stats]) => [name, summarize(stats)])),
+    elapsedOfferingMs, startedPerSecond: elapsedOfferingMs > 0 ? total.started * 1000 / elapsedOfferingMs : null,
+    matchedStreamingCompletionsPerSecondWithDrain: elapsedWithDrainMs > 0 ? total.matchedStreams * 1000 / elapsedWithDrainMs : null,
     offeredUpstream, startedUpstream, offeredUploadMix: uploads, losses, statuses, activePeak, maxLagMs, maxInFlight: MAX_IN_FLIGHT,
     launchDecisionLagMs: distribution(lag), clientSocketReadyMsFromLaunch: distribution(socketWait),
-    elapsedWithDrainMs: Math.round(performance.now() - start) };
+    elapsedWithDrainMs: Math.round(elapsedWithDrainMs) };
 }
-
-type MemorySample = {
-  elapsedMs: number; sampleId: number | null; proxyRssBytes: number; proxyCpuUserUs: number; proxyCpuSystemUs: number;
-  driverAndFixtureRssBytes: number; turns: number; observedBytes: number; reservedBytes: number;
-};
 
 async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
   const smoke = mode === "smoke";
-  const capacityTrial = mode === "10x" || mode === "100x";
+  const capacityTrial = mode !== "smoke" && mode !== "pilot";
   const requiresLimit = capacityTrial || shape === "full-size";
   const memoryLimit = externalMemoryLimit();
   if (requiresLimit && (memoryLimit === null || memoryLimit > MAX_EXTERNAL_MEMORY_BYTES)) {
@@ -265,7 +289,7 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
   process.once("SIGINT", interrupt);
   process.once("SIGTERM", interrupt);
   const memory: MemorySample[] = [];
-  const clock = performance.now();
+  const clock = Date.now();
   const ready = Promise.withResolvers<{ port: number; memoryLimit: number | null }>();
   let proxyReaped = true;
   try {
@@ -312,6 +336,12 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
           const observedBytes = field(message, "observedBytes");
           const reservedBytes = field(message, "reservedBytes");
           const sampleId = field(message, "sampleId");
+          const capturedAt = field(message, "capturedAt");
+          const receivedAt = Date.now();
+          if (typeof capturedAt !== "number" || !Number.isSafeInteger(capturedAt) || capturedAt > receivedAt || receivedAt - capturedAt > SAMPLE_INTERVAL_MS) {
+            abort.abort("Stale proxy memory measurement");
+            return;
+          }
           if (typeof rss !== "number" || typeof user !== "number" || typeof system !== "number"
             || typeof turns !== "number" || typeof observedBytes !== "number" || typeof reservedBytes !== "number"
             || (sampleId !== null && typeof sampleId !== "number")) {
@@ -319,9 +349,10 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
             return;
           }
           // Request a soft stop before more work is offered; the external memory limit contains the processes.
-          if (rss >= 3 * 1024 ** 3) abort.abort("Proxy reached the 3 GiB RSS early-stop threshold");
-          const sample = { elapsedMs: Math.round(performance.now() - clock), sampleId, proxyRssBytes: rss, turns, observedBytes, reservedBytes,
-            proxyCpuUserUs: user, proxyCpuSystemUs: system, driverAndFixtureRssBytes: process.memoryUsage.rss() };
+          const driverAndFixtureRssBytes = process.memoryUsage.rss();
+          if (rss + driverAndFixtureRssBytes >= 3 * 1024 ** 3) abort.abort("Aggregate reached the 3 GiB RSS early-stop threshold");
+          const sample = { elapsedMs: capturedAt - clock, receivedMs: receivedAt - clock, sampleId, proxyRssBytes: rss, turns, observedBytes, reservedBytes,
+            proxyCpuUserUs: user, proxyCpuSystemUs: system, driverAndFixtureRssBytes };
           memory.push(sample);
           if (pendingSample && pendingSample.id === sampleId) pendingSample.resolve(sample);
         },
@@ -376,9 +407,9 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
           }
         }
         const baseline = fake.snapshot();
-        const windowStartMs = Math.round(performance.now() - clock);
+        const windowStartMs = Date.now() - clock;
         const results = await driveSchedule(client, fake, mode, abort.signal, plan, payloadFor);
-        const drainedAtMs = Math.round(performance.now() - clock);
+        const drainedAtMs = Date.now() - clock;
         // A reply bearing this IPC request's ID is taken after client drain, not just received after it.
         const settleDeadline = performance.now() + 5000;
         let postDrainSample: MemorySample | null = null;
@@ -396,24 +427,26 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
         const receivedByBehavior = Object.fromEntries(Object.entries(observed.sends).map(([behavior, received]) => [behavior, received - (baseline.sends[behavior as Behavior] ?? 0)]));
         const correlation = fake.correlation();
         const sentAsPlanned = correlation.registered === correlation.receivedOnceWithExpectedOutcome
+          && correlation.missing === 0 && correlation.wrongOutcome === 0
           && correlation.duplicateIds === 0 && correlation.unregisteredIds === 0;
         const cancelledAtUpstream = observed.cancelled - baseline.cancelled;
         const failedAtUpstream = observed.injectedStreamErrors - baseline.injectedStreamErrors;
-        const memoryCovered = postDrainSample !== null;
-        const valid = !abort.signal.aborted && returnedToBaseline && results.losses === 0 && sentAsPlanned
+        const { covered, inWindowSamples, maxGapMs } = coverage(memory, windowStartMs, drainedAtMs);
+        const memoryCovered = covered && postDrainSample !== null;
+        const valid = memoryCovered && returnedToBaseline && results.losses === 0 && sentAsPlanned
+          && results.totals.matchedStreams + results.totals.matchedControls === (results.totals.outcomes.success ?? 0)
           && observed.refused === 0 && observed.exceptions === 0 && observed.active === 0
           && cancelledAtUpstream === (results.totals.outcomes.expectedCancellation ?? 0)
           && failedAtUpstream === (results.totals.outcomes.expectedStreamError ?? 0);
         summary = { valid, report: { mode, pattern, payloadShape: shape, offeredMessagesBytes, synthetic: true, capacityTrial,
-          interruption: abort.signal.reason ?? null,
-          nominalRpm: mode === "smoke" ? null : mode === "100x" ? 8258 : 826,
+          nominalRpm: mode === "smoke" ? null : nominalRpm(mode),
           nominalWindowMs: mode === "pilot" ? PILOT_MS : smoke ? null : LOAD_MS, ...results,
           upstream: { receivedByBehavior, sentAsPlanned, cancelledAtUpstream, failedAtUpstream, correlation, preflightTurns: preflight.length,
             fixtureExceptions: observed.exceptions, refused: observed.refused, peakActive: observed.peak, remainingActive: observed.active },
-          memory: { windowStartMs, drainedAtMs, memoryCovered, returnedToBaseline, idleBaseline, postDrainSample,
+          memory: { windowStartMs, drainedAtMs, memoryCovered, inWindowSamples, maxGapMs, returnedToBaseline, idleBaseline, postDrainSample,
             externalMemoryLimitBytes: memoryLimit, childExternalMemoryLimitBytes: proxyReady.memoryLimit,
-            proxyPeakRssBytes: memory.length ? Math.max(...memory.map(sample => sample.proxyRssBytes)) : null, samples: memory } } };
-        if (!valid) process.exitCode = 1;
+            aggregatePeakRssBytes: Math.max(...memory.map(sample => sample.proxyRssBytes + sample.driverAndFixtureRssBytes)),
+            proxyPeakRssBytes: Math.max(...memory.map(sample => sample.proxyRssBytes)), samples: memory } } };
       } finally {
         client?.stop();
         normalStop = true;
@@ -432,9 +465,12 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
           await Promise.race([exited, delay(3000, null, { ref: false })]);
         }
         const proxyStoppedCleanly = stopIpcSent && graceful === 0 && proxyEnteredShutdown;
-        if (summary) console.log(JSON.stringify({ ...summary.report, valid: summary.valid && proxyStoppedCleanly,
-          stopIpcSent, proxyEnteredShutdown, proxyStoppedCleanly, proxyReaped }));
-        if (!proxyStoppedCleanly) throw new Error("Owned OpenCodex did not stop cleanly within its cleanup deadline");
+        const valid = summary?.valid && proxyStoppedCleanly && !abort.signal.aborted;
+        if (!valid) process.exitCode = 1;
+        if (summary) console.log(JSON.stringify({ ...summary.report, valid, interruption: abort.signal.reason ?? null,
+          stopIpcSent, proxyEnteredShutdown, proxyStoppedCleanly, proxyExitCode: proxy.exitCode, proxyReaped }));
+        if (graceful === null) throw new Error("Owned OpenCodex exceeded its shutdown deadline");
+        if (!proxyStoppedCleanly) throw new Error(`Owned OpenCodex shutdown failed (exit ${graceful}, acknowledged: ${proxyEnteredShutdown})`);
       }
     } finally {
       await fake.stop();
@@ -450,7 +486,7 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
 
 const [mode, pattern = "steady", shape = "calibration", ...extra] = Bun.argv.slice(2);
 if (mode === "--help" && Bun.argv.length === 3) console.log(usage);
-else if ((mode === "smoke" || mode === "pilot" || mode === "10x" || mode === "100x")
+else if (isMode(mode)
   && (pattern === "steady" || pattern === "burst") && (shape === "calibration" || shape === "full-size") && extra.length === 0
   && (mode !== "smoke" || Bun.argv.length === 3) && (mode !== "pilot" || pattern === "steady")) {
   await main(mode, mode === "smoke" ? "burst" : pattern, shape);

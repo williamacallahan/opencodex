@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { codexWsUpstreamFetch } from "../../src/server/responses/ws-upstream";
-import { runOptionalShutdownHooks } from "../../src/lib/optional-shutdown-hooks";
+import { resetOptionalShutdownHooksForTests, runOptionalShutdownHooks } from "../../src/lib/optional-shutdown-hooks";
 import { CodexWsPool, codexWsPool } from "../../src/server/responses/codex-ws-pool";
 import { prepareCodexWsRequest } from "../../src/server/responses/codex-ws-request";
 import { createResponsesPassthroughAdapter } from "../../src/adapters/openai-responses";
@@ -53,7 +53,7 @@ function init(input = "first", signal?: AbortSignal): RequestInit {
     client_metadata: { thread_id: "fixture-thread", turn_id: "fixture-turn" } }) };
 }
 
-const fallback = (async () => { throw new Error("unexpected HTTP fallback"); }) as typeof fetch;
+const fallback = Object.assign(async () => { throw new Error("unexpected HTTP fallback"); }, { preconnect: fetch.preconnect });
 const request = (options = init(), guard?: (headers: Headers) => void) =>
   codexWsUpstreamFetch(URL, options, fallback, "1.4.0", undefined, guard);
 const drain = async (options = init()) => (await request(options)).text();
@@ -70,6 +70,7 @@ beforeEach(() => {
 
 afterEach(() => {
   runOptionalShutdownHooks();
+  resetOptionalShutdownHooksForTests();
   for (const socket of Socket.all) socket.close();
   Socket.all = [];
   Socket.onSend = socket => socket.complete();
@@ -256,21 +257,22 @@ test("uncorrelatable legacy response remains usable but never retained", async (
 test("bounded pool expires idle state, preserves active work, and drains on shutdown", async () => {
   let now = 0;
   const pool = new CodexWsPool({ now: () => now, idleMs: 30_000, maxAgeMs: 300_000, maxSessions: 2 });
+  const acquire = (key: string) => pool.acquire({ key, scope: key, routeTag: "fixture" }, "wss://fixture", {});
   try {
     expect(pool.snapshot()).toEqual({ size: 0, active: 0, timer: false });
-    const a = pool.acquire({ key: "a", scope: "a" }, "wss://fixture", {})!;
+    const a = acquire("a")!;
     await Promise.resolve(); a.release("a-response");
     now = 29_999; pool.sweep(); expect(a.closed).toBe(false);
     now = 30_000; pool.sweep(); expect(a.closed).toBe(true);
-    const b = pool.acquire({ key: "b", scope: "b" }, "wss://fixture", {})!;
+    const b = acquire("b")!;
     await Promise.resolve();
     now = 330_000; pool.sweep(); expect(b.closed).toBe(false);
     b.release("b-response"); expect(b.closed).toBe(true);
-    const c = pool.acquire({ key: "c", scope: "c" }, "wss://fixture", {})!;
-    const d = pool.acquire({ key: "d", scope: "d" }, "wss://fixture", {})!;
-    expect(pool.acquire({ key: "e", scope: "e" }, "wss://fixture", {})).toBeNull();
+    const c = acquire("c")!;
+    const d = acquire("d")!;
+    expect(acquire("e")).toBeNull();
     await Promise.resolve(); c.release("c-response");
-    const e = pool.acquire({ key: "e", scope: "e" }, "wss://fixture", {})!;
+    const e = acquire("e")!;
     expect(c.closed).toBe(true); expect(d.closed).toBe(false);
     pool.dispose(); expect(d.closed).toBe(true); expect(e.closed).toBe(true);
     expect(pool.snapshot()).toEqual({ size: 0, active: 0, timer: false });

@@ -6,11 +6,11 @@ import {
   createTranslatorBudget,
 } from "../../src/lib/translator-budget";
 
-function chunkedStream(chunks: string[]): ReadableStream<Uint8Array> {
+function chunkedStream(chunks: Array<string | Uint8Array>): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   return new ReadableStream({
     start(controller) {
-      for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+      for (const chunk of chunks) controller.enqueue(typeof chunk === "string" ? encoder.encode(chunk) : chunk);
       controller.close();
     },
   });
@@ -87,6 +87,50 @@ describe("text/event-stream decoder", () => {
 
     expect(records).toEqual([{ event: "custom", data: "payload" }]);
     expect("kind" in records[0]).toBe(false);
+  });
+
+  test("charges exact UTF-8 record bytes across byte splits and an incomplete EOF sequence", async () => {
+    const wire = new TextEncoder().encode(": 🙂\r\nevent: 한\r\ndata:  café\r\ndata:界");
+    const source = chunkedStream([...Array.from(wire, byte => Uint8Array.of(byte)), Uint8Array.of(0xf0, 0x9f)]);
+    const translatorBudget = createTranslatorBudget();
+    const records = decodeServerSentEvents(source, { includeComments: true, translatorBudget });
+    try {
+      expect(await records.next()).toEqual({ done: false, value: { kind: "comment", comment: "🙂" } });
+      // The record and the one-byte CR source chunk are live until the iterator resumes.
+      expect(translatorBudget.snapshot().currentBytes).toBe(5);
+      const payload = " café\n界�";
+      expect(await records.next()).toEqual({ done: false, value: { kind: "event", event: "한", data: payload } });
+      expect(translatorBudget.snapshot().currentBytes).toBe(Buffer.byteLength(`한${payload}`));
+      expect((await records.next()).done).toBe(true);
+      expect(translatorBudget.snapshot().currentBytes).toBe(0);
+    } finally {
+      await records.return(undefined);
+      translatorBudget.dispose();
+    }
+  });
+
+  test("admits an ignored field's UTF-8 overlap only after delivering the preceding record", async () => {
+    const field = "🙂".repeat(64);
+    const line = `${field}: ignored`;
+    const wire = `data: first\r\n\r\n${line}\n`;
+    const overlapBytes = Buffer.byteLength(wire) + Buffer.byteLength(line) + Buffer.byteLength(field);
+    for (const maxTurnBytes of [overlapBytes, overlapBytes - 1]) {
+      const translatorBudget = createTranslatorBudget({ maxTurnBytes });
+      const records = decodeServerSentEvents(chunkedStream([wire]), { translatorBudget });
+      try {
+        expect(await records.next()).toEqual({ done: false, value: { data: "first" } });
+        if (maxTurnBytes === overlapBytes) {
+          expect((await records.next()).done).toBe(true);
+          expect(translatorBudget.snapshot().highWaterBytes).toBe(overlapBytes);
+        } else {
+          await expect(records.next()).rejects.toMatchObject({ code: "translation_buffer_limit", limitBytes: maxTurnBytes });
+        }
+        expect(translatorBudget.snapshot().currentBytes).toBe(0);
+      } finally {
+        await records.return(undefined);
+        translatorBudget.dispose();
+      }
+    }
   });
 
   test("admits 17 MiB and exact 32 MiB logical events while accounting source/value overlap", async () => {

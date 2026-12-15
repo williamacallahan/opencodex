@@ -201,12 +201,35 @@ export function socks5ProxyFromEnv(env: ProxyEnvMap = process.env): string | und
  */
 export type ProxyCapableRequestInit = RequestInit & { proxy?: string | false };
 
+const startupFetch = globalThis.fetch;
+
+// Bun retains a buffered upload until the response ends. Give each authorized physical
+// send its own pull source so only the unsent part needs the original JSON string.
+function jsonUpload(text: string): ReadableStream<Uint8Array> {
+  let offset = 0;
+  return new ReadableStream({
+    pull(controller) {
+      let end = Math.min(text.length, offset + 64 * 1024);
+      // Never encode the halves of a non-BMP character independently.
+      const last = text.charCodeAt(end - 1);
+      if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--;
+      controller.enqueue(Buffer.from(text.slice(offset, end), "utf8"));
+      offset = end;
+      if (end === text.length) {
+        text = "";
+        controller.close();
+      }
+    },
+    cancel() { text = ""; },
+  });
+}
+
 export function configuredOutboundFetch(
   input: RequestInfo | URL,
   init?: RequestInit,
-  fallback?: typeof globalThis.fetch,
+  fallback?: typeof globalThis.fetch | "responses",
 ): Promise<Response> {
-  const base = fallback ?? (globalThis.fetch === installedFetch ? nativeFetch : globalThis.fetch);
+  const base = typeof fallback === "function" ? fallback : globalThis.fetch === installedFetch ? nativeFetch : globalThis.fetch;
   const explicitProxy = (init as ProxyCapableRequestInit | undefined)?.proxy;
   // An explicit `false` is a decision, so it also has to win over the installed SOCKS wrapper.
   // Reading it as "no string was supplied" would fall through to ALL_PROXY and send a request
@@ -233,6 +256,17 @@ export function configuredOutboundFetch(
   }
   if (proxy && (url.protocol === "http:" || url.protocol === "https:") && (explicitProxy !== undefined || !noProxyMatches(url))) {
     return socks5Fetch(input, init, proxy);
+  }
+  if (fallback === "responses" && base === startupFetch && explicitProxy === false
+    && url.protocol === "http:" && !(input instanceof Request) && !url.username && !url.password
+    && init?.method === "POST" && init.redirect === "manual" && !("protocol" in init)
+    && typeof init.body === "string" && init.body.length >= 1024 * 1024) {
+    const headers = new Headers(init.headers);
+    if (headers.get("content-type") === "application/json" && !headers.has("content-encoding")
+      && !headers.has("transfer-encoding") && !headers.has("content-length")) {
+      headers.set("content-length", String(Buffer.byteLength(init.body)));
+      return base(input, { ...init, headers, body: jsonUpload(init.body) });
+    }
   }
   return base!(input, init);
 }

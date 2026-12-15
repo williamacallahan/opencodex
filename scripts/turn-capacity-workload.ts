@@ -7,6 +7,26 @@ export const ADMISSION = "capacity-synthetic-admission";
 export const UPSTREAM_KEY = "capacity-synthetic-upstream";
 export const TURN_ID_HEADER = "x-client-request-id";
 export const MAX_EXTERNAL_MEMORY_BYTES = 4 * 1024 ** 3;
+export const SAMPLE_INTERVAL_MS = 250;
+
+export type MemorySample = {
+  elapsedMs: number; receivedMs: number; sampleId: number | null; proxyRssBytes: number; proxyCpuUserUs: number; proxyCpuSystemUs: number;
+  driverAndFixtureRssBytes: number; turns: number; observedBytes: number; reservedBytes: number;
+};
+
+export function coverage(samples: MemorySample[], start: number, end: number) {
+  let previous = start;
+  let maxGapMs = 0;
+  let inWindowSamples = 0;
+  for (const sample of samples) {
+    if (sample.sampleId !== null || sample.elapsedMs < start || sample.elapsedMs >= end) continue;
+    maxGapMs = Math.max(maxGapMs, sample.elapsedMs - previous);
+    previous = sample.elapsedMs;
+    inWindowSamples++;
+  }
+  maxGapMs = Math.max(maxGapMs, end - previous);
+  return { inWindowSamples, maxGapMs, covered: inWindowSamples > 0 && maxGapMs <= 4 * SAMPLE_INTERVAL_MS };
+}
 
 export function externalMemoryLimit(): number | null {
   const bytes = process.platform === "linux" ? process.constrainedMemory() : 0;
@@ -17,7 +37,14 @@ export const LOAD_MS = 60_000;
 export const TURN_TIMEOUT_MS = 55_000;
 export const SMOKE_TURN_TIMEOUT_MS = 10_000;
 
-export type Mode = "smoke" | "pilot" | "10x" | "100x";
+export const trialRates = { "10x": 826, "20x": 1652, "25x": 2065, "100x": 8258 } as const;
+export type Mode = "smoke" | "pilot" | keyof typeof trialRates;
+export function isMode(mode: string | undefined): mode is Mode {
+  return mode === "smoke" || mode === "pilot" || (mode !== undefined && Object.hasOwn(trialRates, mode));
+}
+export function nominalRpm(mode: Exclude<Mode, "smoke">): number {
+  return trialRates[mode === "pilot" ? "10x" : mode];
+}
 export const PILOT_MS = 8000;
 export type Pattern = "steady" | "burst";
 export type PayloadShape = "calibration" | "full-size";
@@ -51,7 +78,7 @@ export const preflight = smokeCases.slice(0, 2);
 
 export function arrivals(mode: Mode, pattern: Pattern): Arrival[] {
   if (mode === "smoke") return smokeCases.map((scenario, index) => ({ offsetMs: index < 3 ? index * 80 : 300, scenario }));
-  const rpm = mode === "100x" ? 8258 : 826;
+  const rpm = nominalRpm(mode);
   const offered = mode === "pilot" ? Math.floor(PILOT_MS * rpm / LOAD_MS) : rpm;
   let seed = 0x172b3e91;
   const draw = () => {
@@ -178,19 +205,50 @@ export const TURN_ID_PREFIX = "capacity-turn-";
 export const ANSWER_DELTA = "The synthetic request finished this step without external inference. ";
 export const UPSTREAM_STREAM_ERROR = { type: "server_error", code: "server_is_overloaded", message: "Synthetic provider overload" } as const;
 
+export function field(object: unknown, name: string): unknown {
+  return typeof object === "object" && object !== null && Object.hasOwn(object, name) ? Reflect.get(object, name) : undefined;
+}
+
+// This fixture emits one text block. A success must be consumable by a Messages client,
+// even if every answer byte and the upstream receipt would match without the block boundaries.
+export function messageSequence() {
+  let next = "message_start";
+  return (type: unknown, index: unknown, block: unknown, delta: unknown) => {
+    if (type === "ping") return next !== "finished";
+    if (type === "error") return next === "content_block_delta" || next === "content_block_stop" || next === "message_delta";
+    if (type === "content_block_stop" && next === "content_block_stop" && index === 0) next = "message_delta";
+    else if (type === "content_block_delta" && (next === type || next === "content_block_stop") && index === 0
+      && field(delta, "type") === "text_delta" && typeof field(delta, "text") === "string") next = "content_block_stop";
+    else if (type !== next) return false;
+    else if (type === "message_start") next = "content_block_start";
+    else if (type === "content_block_start" && index === 0 && field(block, "type") === "text" && field(block, "text") === "") next = "content_block_delta";
+    else if (type === "message_delta" && field(delta, "stop_reason") === "end_turn") next = "message_stop";
+    else if (type === "message_stop") next = "finished";
+    else return false;
+    return true;
+  };
+}
+
+export function fixtureResponseId(turnId: string): string {
+  return `resp_fixture_${turnId}`;
+}
+
 export function firstAnswerDelta(turnId: string): string {
   return `Fixture answer: ${turnId}. `;
 }
 
-export function expectedTextLength(behavior: Behavior, firstDelta: string): number {
-  return firstDelta.length + (STREAMS[behavior].deltas - 1) * ANSWER_DELTA.length;
+export function expectedAnswer(behavior: Behavior, firstDelta: string): string {
+  return firstDelta + ANSWER_DELTA.repeat(Math.max(0, STREAMS[behavior].deltas - 1));
 }
 
 const frame = (event: string, fields: object) =>
   encoder.encode(`event: ${event}\ndata: ${JSON.stringify({ type: event, ...fields })}\n\n`);
 
 type FixtureOutcome = "finished" | "cancelled" | "injectedStreamErrors" | "exceptions";
-type Receipt = { behavior: Behavior; state: "waiting" | "received" | "refused" | "http429" | FixtureOutcome; duplicated?: true };
+type Receipt = {
+  behavior: Behavior; state: "waiting" | "received" | "refused" | "http429" | FixtureOutcome; duplicated?: true;
+  firstEnqueuedAt?: number; terminalEnqueuedAt?: number;
+};
 
 export function startFakeUpstream(smoke: boolean, maxTurns: number) {
   const counters = { requests: 0, refused: 0, active: 0, peak: 0, finished: 0, cancelled: 0,
@@ -254,7 +312,7 @@ export function startFakeUpstream(smoke: boolean, maxTurns: number) {
         return Response.json({ error: { type: "rate_limit_error", code: "rate_limit_exceeded", message: "Synthetic upstream rate limit" } }, { status: 429, headers: { "retry-after": "1" } });
       }
       const firstDelta = firstAnswerDelta(turnId);
-      const id = `resp_fixture_${ordinal}`;
+      const id = fixtureResponseId(turnId);
       const itemId = `msg_fixture_${ordinal}`;
       const started = performance.now();
       const lifetime = new AbortController();
@@ -288,14 +346,16 @@ export function startFakeUpstream(smoke: boolean, maxTurns: number) {
             if (lifetime.signal.aborted) return;
             if (position <= spec.deltas) {
               controller.enqueue(frame("response.output_text.delta", { output_index: 0, content_index: 0, item_id: itemId, delta: position === 1 ? firstDelta : ANSWER_DELTA }));
+              if (position === 1) receipt.firstEnqueuedAt = performance.now();
             } else if (behavior === "streamError") {
               controller.enqueue(frame("response.failed", { response: { id, status: "failed", output: [], error: UPSTREAM_STREAM_ERROR } }));
               controller.close();
               finish("injectedStreamErrors");
             } else {
-              const text = firstDelta + ANSWER_DELTA.repeat(spec.deltas - 1);
+              const text = expectedAnswer(behavior, firstDelta);
               const output = [{ id: itemId, type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text, annotations: [] }] }];
               controller.enqueue(frame("response.completed", { response: { id, model: MODEL, status: "completed", output, usage: { input_tokens: 90, output_tokens: spec.deltas * 12, total_tokens: 90 + spec.deltas * 12 } } }));
+              receipt.terminalEnqueuedAt = performance.now();
               controller.close();
               finish("finished");
             }
@@ -319,6 +379,13 @@ export function startFakeUpstream(smoke: boolean, maxTurns: number) {
       receipts.set(turnId, { behavior, state: "waiting" });
     },
     snapshot: () => ({ ...counters, sends: { ...sends } }),
+    matchedCompletion(turnId: string) {
+      const receipt = receipts.get(turnId);
+      if (receipt?.state !== "finished" || receipt.duplicated || receipt.firstEnqueuedAt === undefined || receipt.terminalEnqueuedAt === undefined) return;
+      const spec = STREAMS[receipt.behavior];
+      return { firstEnqueuedAt: receipt.firstEnqueuedAt, terminalEnqueuedAt: receipt.terminalEnqueuedAt,
+        plannedFirstMs: spec.firstMs * scale, plannedTerminalMs: spec.doneMs * scale };
+    },
     correlation() {
       let missing = 0;
       let wrongOutcome = 0;

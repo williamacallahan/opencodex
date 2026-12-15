@@ -260,6 +260,8 @@ export interface HandleResponsesOptions {
   hybridMessages?: boolean;
   /** Already-constructed Responses body passed in-memory by a sibling surface or combo child. */
   preParsedBody?: unknown;
+  /** Exact private translation whose input may be detached after delivery and any reset selection. */
+  ownedMessagesBody?: object;
   /** Exact UTF-8 JSON byte size of {@link preParsedBody}, when already measured. */
   preParsedBodyBytes?: number;
   /** Memoized leaf-string JSON sizes shared from combo sizing onto concrete request preparation. */

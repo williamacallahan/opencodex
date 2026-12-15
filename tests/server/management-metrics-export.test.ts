@@ -1860,7 +1860,8 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
         await Bun.sleep(30);
         controller.enqueue(encoder.encode('data: {"type":"response.reasoning_summary_text.delta","delta":"thinking"}\n\n'));
         await Bun.sleep(30);
-        controller.enqueue(encoder.encode(responseSse({ terminal: "completed", output: "visible answer" }).split("\n\n").slice(1).join("\n\n")));
+        const answer = responseSse({ terminal: "completed", output: "visible answer" }).split("\n\n").slice(1).join("\n\n");
+        controller.enqueue(encoder.encode(guarded ? answer : answer.replace('"type":"response.output_text.delta",', "")));
         controller.close();
       } }), { headers: { "content-type": "text/event-stream" } });
     });
@@ -1878,7 +1879,7 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       expect(await response.text()).toContain('"text":"visible answer"');
       const row = await awaitBounded(finalized.promise, "translated Messages row did not finalize");
       const logs = await fetch(new URL("/api/logs", server.url), { headers: { "x-opencodex-api-key": ADMIN_TOKEN } });
-      const { logs: rows } = await logs.json() as { logs: Array<{ requestId: string; translatedMessagesTiming: { wire: string; physicalSendMs: number; upstreamHeadersMs: number; firstUpstreamEventMs: number; firstVisibleOutputMs: number } }> };
+      const { logs: rows } = await logs.json() as { logs: Array<{ requestId: string; translatedMessagesTiming: { wire: string; physicalSendMs: number; upstreamHeadersMs: number; firstUpstreamEventMs: number; firstUpstreamContentMs?: number; firstVisibleOutputMs: number } }> };
       const timing = rows.find(entry => entry.requestId === row.requestId)?.translatedMessagesTiming;
       if (!timing || row.firstOutputMs === undefined) throw new Error("translated Messages timings are absent");
       expect([response.headers.get("x-opencodex-request-id"), timing.wire]).toEqual([row.requestId, "http"]);
@@ -1886,6 +1887,7 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       expect(timing.firstUpstreamEventMs).toBeGreaterThan(timing.upstreamHeadersMs);
       expect(row.firstOutputMs).toBeGreaterThan(timing.firstUpstreamEventMs);
       expect(timing.firstVisibleOutputMs).toBeGreaterThan(row.firstOutputMs);
+      expect(timing.firstUpstreamContentMs).toBeGreaterThan(row.firstOutputMs);
     } finally { finalized.dispose(); await stopMetricsServer(server); }
   });
 

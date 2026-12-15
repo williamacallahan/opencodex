@@ -1,8 +1,8 @@
 import type { TurnStringSizes } from "./turn-string-sizes";
 import { TRANSLATOR_MAX_TURN_BYTES, TranslatorBudgetExceededError } from "./translator-budget";
 
-// Quotes, backslashes, controls and unpaired surrogates can expand under JSON encoding.
-const NEEDS_ESCAPING = /["\\\x00-\x1f\ud800-\udfff]/;
+// Count UTF-8 natively. JSON only adds bytes for escapes and unpaired surrogates.
+const NEEDS_ESCAPING = /["\\\x00-\x1f\ud800-\udfff]/g;
 
 /** Count a single quoted string. Only ingress supplies a table to populate. */
 export function jsonStringUtf8ByteLength(text: string, sizes?: TurnStringSizes): number {
@@ -11,14 +11,30 @@ export function jsonStringUtf8ByteLength(text: string, sizes?: TurnStringSizes):
 
 /** A bounded count stops at the first overflow; never cache a partial measurement. */
 function measureQuotedString(text: string, remaining: number, sizes?: TurnStringSizes): number {
-  if (text.length >= 512 && !NEEDS_ESCAPING.test(text)) {
-    const bytes = 2 + Buffer.byteLength(text, "utf8");
-    if (sizes?.admits(text)) sizes.store(text, bytes, text.length + 2);
-    return bytes;
-  }
   let escapeChars = 0;
   let bytes = 2;
-  for (let i = 0; i < text.length; i++) {
+  let start = 0;
+  // A single native scan still wins on a literal string near the budget. For
+  // mixed text use the scalar counter's first-overflow exit when the limit is tight.
+  if (text.length >= 512 && text.length * 3 + 2 > remaining) {
+    NEEDS_ESCAPING.lastIndex = 0;
+    if (!NEEDS_ESCAPING.test(text)) return 2 + Buffer.byteLength(text);
+  } else if (text.length >= 512) {
+    NEEDS_ESCAPING.lastIndex = 0;
+    // Skip whole runs between sparse escapes. On a surrogate or dense escapes,
+    // keep the scalar path for the suffix so pairs and lone halves stay exact.
+    while (NEEDS_ESCAPING.test(text)) {
+      const index = NEEDS_ESCAPING.lastIndex - 1;
+      const code = text.charCodeAt(index);
+      if (code >= 0xd800 || (start && index - start < 32)) break;
+      escapeChars += code < 32 && code !== 8 && code !== 9 && code !== 10 && code !== 12 && code !== 13 ? 5 : 1;
+      start = index + 1;
+      if (text.length + 2 + escapeChars > remaining) return text.length + 2 + escapeChars;
+    }
+    if (NEEDS_ESCAPING.lastIndex === 0) start = text.length;
+    bytes += escapeChars + Buffer.byteLength(start === text.length ? text : text.slice(0, start));
+  }
+  for (let i = start; i < text.length; i++) {
     const code = text.charCodeAt(i);
     if (code >= 0x20 && code < 0x80) {
       if (code === 0x22 || code === 0x5c) { bytes += 2; escapeChars++; } else bytes++;
