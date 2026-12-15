@@ -94,7 +94,8 @@ import type { OcxConfig } from "../types";
 import { logRequestBodyUploadTimeout, readBoundedJsonRequestBody, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyUploadTimeoutError, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError, DuplicateJsonKeyError } from "./request-decompress";
 import { claudeWireSessionId } from "../adapters/openai-responses/transport";
 import { callerSessionAlias, claudeTranscriptQualifier, EXTERNAL_SESSION_HEADERS, promotedCallerSession, scopedWireHash, safeCallerSessionId, withCallerSessionIdentity } from "./caller-session-identity";
-import { addFinalRequestLog, httpStatusForRequestLogTerminal, nextRequestLogId, recordFirstOutput, recordRequestBodyRead, type RequestLogContext } from "./request-log";
+import { addFinalRequestLog, addRequestLog, httpStatusForRequestLogTerminal, nextRequestLogId, recordFirstOutput, recordRequestBodyRead, type RequestLogContext, type RequestLogEntry } from "./request-log";
+import { TRANSLATED_MESSAGES_TIMING, TranslatedMessagesTiming, translatedMessagesTiming } from "./translated-messages-timing";
 import type { RequestMetricsRecorder } from "./request-metrics";
 import { requestWorkload } from "./request-attribution";
 import { admissionFields } from "./auth-cors";
@@ -1178,7 +1179,12 @@ async function handleClaudeMessagesWithBudget(
   // via the terminal callbacks; routed streams get the Responses-vocabulary log tap
   // BEFORE translation (the translated Anthropic stream has no response.completed
   // frame, so tapping it records a bogus 502 with no usage/cache detail).
-  const { finish: finalizeNativeLog, finished: originLogged } = createFinalRequestLog(logIds, logCtx);
+  const timing = stream && logIds ? new TranslatedMessagesTiming(logIds.start) : undefined;
+  const addTimedLog = timing ? (entry: RequestLogEntry) => {
+    const timedEntry = { ...entry, [TRANSLATED_MESSAGES_TIMING]: timing };
+    addRequestLog(timedEntry);
+  } : undefined;
+  const { finish: finalizeNativeLog, finished: originLogged } = createFinalRequestLog(logIds, logCtx, addTimedLog);
   const rememberCacheGroup = () => {
     if (claudeBridgePoolSession && servedCacheGroup) rememberServedClaudeCacheGroup(claudeBridgePoolSession, servedCacheGroup);
   };
@@ -1196,7 +1202,7 @@ async function handleClaudeMessagesWithBudget(
   linkTurnCancellation(turnCut, logIds?.turnAdmissionLease);
   const restartCutOf = () => restartCutAnswer({ callerSignal: req.signal, cutSignal: turnCut.signal,
     receipt: dispatchReceiptOf(logIds?.turnAdmissionLease), envelope: "anthropic" });
-  const upstream = await handleResponses(internalReq, {
+  const upstream = await translatedMessagesTiming.run(timing, handleResponses, internalReq, {
     ...buildClaudeReplayConfig(config),
     // Operator config wins; otherwise the caller's explicit TTLs (all 1h, or a pinned 5m) carry
     // over, and TTL-less breakpoints take the destination default.
@@ -1286,7 +1292,7 @@ async function handleClaudeMessagesWithBudget(
   if (nativeMessages && upstream.ok && settledRoute?.combo) return upstream;
   const jsonEncoding = !nativeMessages && upstream.ok && hasResponseMediaType(upstream.headers, "application/json")
     ? EncodedPrefixBody.forStream(logCtx, true) : undefined;
-  const response = logIds && !originLogged() ? responseWithDeferredRequestLog(upstream, logIds.requestId, logIds.start, logCtx) : upstream;
+  const response = logIds && !originLogged() ? responseWithDeferredRequestLog(upstream, logIds.requestId, logIds.start, logCtx, addTimedLog) : upstream;
   if (nativeMessages) return response;
 
   if (!response.ok) {
@@ -1384,6 +1390,7 @@ async function handleClaudeMessagesWithBudget(
       nativeReasoningSelector,
       nativeReasoningTagFor: blob => nativeReasoningTag(nativeReasoningMint.owner, blob),
       failureVerdictSink: stream ? undefined : failureVerdictSink, proxyErrorContext: logCtx,
+      onFirstVisibleOutput: timing?.visible,
       // Only a floor, and only for the first frame: an upstream that reports usage early wins
       // over it inside the translator, and the terminal `message_delta` carries the
       // authoritative count either way (#4857).

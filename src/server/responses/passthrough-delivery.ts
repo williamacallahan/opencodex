@@ -1,4 +1,5 @@
 import { confirmedResponsesEvent } from "../../responses/completion";
+import { translatedMessagesHttpEventObserver } from "../translated-messages-timing";
 import { OutboundPrefixDelivery, outboundPrefixResponses, type PrefixObservation, upstreamPrefixTerminal } from "../../usage/outbound-prefix";
 import { clientFacingModelText } from "../../lib/error-destination";
 import { resolveAdmissionModelScope } from "../admission-model-scope";
@@ -878,9 +879,12 @@ export async function deliverPassthroughResponse(
           signal: upstream.signal,
         })
         : passthroughSseBody;
-      // The repair and web-search bridge inspect their own raw inputs. Their rendered terminal is not evidence.
-      const inspected = originCompleted && !terminalRepairPolicy && !webSearchBridgePlan ? (payload: unknown) => {
-        if (confirmedResponsesEvent(payload)) originCompleted();
+      // Repair and search own their raw inputs. Their rendered events aren't provider timing evidence.
+      const inspectsRaw = !terminalRepairPolicy && !webSearchBridgePlan;
+      const observeUpstreamEvent = inspectsRaw && !streamOnlyBufferedJson ? translatedMessagesHttpEventObserver(upstreamResponse) : undefined;
+      const inspected = inspectsRaw && (originCompleted || observeUpstreamEvent) ? (payload: unknown) => {
+        observeUpstreamEvent?.(payload);
+        if (originCompleted && confirmedResponsesEvent(payload)) originCompleted();
         noteInspectedPayload(payload);
       } : noteInspectedPayload;
       // A rendered bridge heartbeat is not physical activity. Repair/search renew at their own raw reader.

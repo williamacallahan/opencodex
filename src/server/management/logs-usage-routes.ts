@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { translatedMessagesTimingFields } from "../translated-messages-timing";
 import { UsageColdReadPendingError } from "../../usage/cold-rebuild-slot";
 import { observedUsageRevision, observeUsageRevision } from "../../usage/revision-observation";
 import { carriedAcrossAdjacentCut, revisionBirthNs } from "../../usage/adjacent-cut-read";
@@ -155,7 +156,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
     // element INDEX into it. An explicit arrow keeps the default (decode rate included) and is
     // what /api/logs wants; /api/request-history opts out at its own call sites.
     const projectDiagnostics = upstreamDiagnosticLogProjection();
-    const logs = queried.logs.map(entry => requestLogDto(entry, { projectDiagnostics }));
+    const logs = queried.logs.map(entry => Object.assign(requestLogDto(entry, { projectDiagnostics }), translatedMessagesTimingFields(entry)));
     const poll = selectRequestLogPoll(logs, url.searchParams, cursor);
     return jsonResponse({
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,

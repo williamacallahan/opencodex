@@ -376,16 +376,16 @@ The label vocabularies are closed: protocol is `responses`, `chat`, `messages`, 
 is `completed`, `failed`, `incomplete`, or `aborted`; recovery is one of the coarse classes listed in
 `REQUEST_METRICS_RECOVERY_CLASSES`, and cause is one of the shared failure causes in
 `REQUEST_METRICS_FAILURE_CAUSES`, which aliases the dictionary rather than copying it. Each is the
-roster the exporter itself iterates. The count is
-deliberately not restated here: it was written as eight, a bounded label value was added, and the
-documentation then contradicted the output it describes. A
-logical request increments once, physical sends sum the finalized attempt counts, and each distinct
+roster the exporter itself iterates. That roster determines the number of labels.
+Each logical request increments once, physical sends sum the finalized attempt counts, and each distinct
 recovery kind already retained on an attempt contributes once to its coarse class. The Antigravity validation-refusal sibling resend records `oauth-account-403`, which Logs labels from the shared recovery roster. A Codex HTTP 402 account move records `oauth-account-402`, maps to `quota-exhausted` and the `quota` metric class, and has a localized Logs label; HTTP 429 remains a rate-limit recovery.
 `opencodex_request_failures_total` counts the cause the recorder derived and never re-derives one,
 and it labels a counter only: no histogram carries a cause. HTTP 200 never
 overrides a failed terminal event. Duration observes every valid finalized duration; TTFT observes
 only finite nonnegative first-output values, while `opencodex_ttft_missing_total` is the complementary
 denominator. The only account-specific metric label is the bounded Kiro opaque digest; no raw request, credential, account, provider, model, conversation, error, prompt, tool, body, header, or URL value enters a label or sample.
+
+For streaming Messages translated from Responses, the live `/api/logs` row can include `translatedMessagesTiming`. `attemptStartMs` reuses the start of the routed attempt. `physicalSendMs` marks dispatch to the HTTP executor or a successful WebSocket create-frame write; `upstreamHeadersMs` marks the HTTP executor returning headers and is absent on WebSocket turns. `firstUpstreamEventMs` marks the first parsed upstream Responses event on the observed response, excluding keepalives. Transport timings are projected only for a single recorded OpenAI Responses attempt and send. `firstVisibleOutputMs` marks proxy enqueue of the first nonempty answer-text delta or tool-use start; it excludes reasoning and protocol-only frames. It may arrive after upstream finalization, so read the full live log snapshot after consuming the response. These are request-relative proxy observations, not provider generation, socket delivery, or client receipt times. Unobserved phases are omitted; the existing `firstOutputMs`, aggregate TTFT, and durable usage rows are unchanged.
 
 For diagnosing upstream-shape / usage-extraction issues run `ocx debug usage on` (or set
 `OPENCODEX_USAGE_DEBUG=1` before start). The proxy then writes a rolling debug record per finalized

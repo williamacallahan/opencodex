@@ -1,6 +1,7 @@
 import { outboundPrefixResponses, bindOutboundPrefix, captureOutboundPrefix, upstreamPrefixTerminal, OutboundPrefixExchange, type OutboundPrefixContext } from "../../usage/outbound-prefix";
 import type { NativeResponseControl } from "./native-response-control";
 import { BEFORE_DISPATCH_COMMIT, DISPATCH_RECEIPT, dispatchReceiptOfInit, captureBeforeDispatchCommits, ownsDispatchReceipt, physicalAdmission, PHYSICAL_DISPATCH, PHYSICAL_DISPATCH_OBSERVATION, settlePhysicalDispatch, PROVIDER_HEADER_DEADLINE as HEADER_DEADLINE, type ProviderHeaderDeadline as HeaderDeadline } from "../../lib/provider-admission-wait";
+import { carryTranslatedMessagesHttpObservation, translatedMessagesTiming } from "../translated-messages-timing";
 import { isCodexWsUpstreamResponse } from "./codex-ws-response-evidence";
 import type { CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
 import type { Server } from "bun";
@@ -102,7 +103,8 @@ export function physicalSendGuardInit(guard: (destination: string, headers: Head
   return { [PHYSICAL_SEND_GUARD]: guard };
 }
 const PREFIX_CONTEXT = Symbol("outbound-prefix-context");
-type PrefixRequestInit = RequestInit & { [PREFIX_CONTEXT]?: OutboundPrefixContext; [PHYSICAL_DISPATCH_OBSERVATION]?: () => void };
+type PhysicalAttemptContext = OutboundPrefixContext & { activeAttemptStartedAt?: number };
+type PrefixRequestInit = RequestInit & { [PREFIX_CONTEXT]?: PhysicalAttemptContext; [PHYSICAL_DISPATCH_OBSERVATION]?: () => void };
 
 /** Chain after credential and budget admission. A transport-owned queue calls this same commit after pacing. */
 function observeDispatch(init: PrefixRequestInit, observe: () => void): PrefixRequestInit {
@@ -285,6 +287,7 @@ export function sendWithConnectionPolicy(
     && Buffer.byteLength(body, "utf8") >= 1024 * 1024;
   const prefix = (init as PrefixRequestInit | undefined)?.[PREFIX_CONTEXT];
   const exchange = !rewriteDone && prefix ? new OutboundPrefixExchange(prefix) : undefined;
+  const messagesTiming = exchange ? translatedMessagesTiming.getStore() : undefined;
   const physicalInit: PrefixRequestInit = {
     ...init,
     ...(compressed ? { body: compressed.body } : largeCodexBody ? { body: Buffer.from(body, "utf8") } : {}),
@@ -322,7 +325,11 @@ export function sendWithConnectionPolicy(
     // A transport that owns its own queue (or a nested checked executor) still has its final handoff
     // ahead; it receives the receipt on the init and commits there.
     if (!queued) dispatchReceiptOfInit(init)?.commit();
+    const timedSend = !queued && prefix?.activeAttempt?.adapter === "openai-responses" && wireInit.method === "POST"
+      ? messagesTiming?.send("http") : undefined;
+    if (timedSend) messagesTiming?.attemptStarted(prefix?.activeAttemptStartedAt);
     return physicalFetch(input, wireInit).then(response => {
+      if (timedSend) messagesTiming?.httpHeaders(response, timedSend);
       const quotaCooldownAt = activeEgress
         ? observeProviderResponseQuotaHeaders(
           activeEgress.providerName,
@@ -353,7 +360,7 @@ export const codexWsExecutorBinding = (execute: unknown): CodexWsExecutor | unde
   typeof execute === "function" ? codexWsExecutors.get(execute) : undefined;
 
 export interface ProviderFetchOptions {
-  prefixContext?: OutboundPrefixContext;
+  prefixContext?: PhysicalAttemptContext;
   /** The admitted turn's receipt, committed at the final physical handoff; absent for work that is not a turn. */
   dispatchReceipt?: TurnDispatchReceipt;
   accountAutoPause?: (name: string, provider: OcxProviderConfig, headers: Headers) => AccountAutoPauseObserver | undefined;
@@ -571,6 +578,7 @@ export function providerFetch(
       const binding: CodexWsExecutor = { provider, http: markEgressTransparentExecutor(fallback) };
       const wsSend = codexWsExecutor((url: Parameters<typeof globalThis.fetch>[0], wsInit?: RequestInit) => {
         const exchange = options.prefixContext && new OutboundPrefixExchange(options.prefixContext);
+        const messagesTiming = exchange ? translatedMessagesTiming.getStore() : undefined;
         const send = () => codexWsUpstreamFetch(String(url), {
           ...withAdvisoryTurnState(wsInit ?? init).init,
           ...(options.dispatchReceipt ? { [DISPATCH_RECEIPT]: options.dispatchReceipt } : {}),
@@ -581,8 +589,11 @@ export function providerFetch(
         }, fallback, runtime, options.onCodexWsQuota, wsBeforeDispatch, options.nativeControl,
         async () => { (await waitForPacing(init?.signal ?? undefined))?.release(); }, notifyOnce,
         options.preOutputRefusalHold, options.onContinuationDispatch, provider.headers, (text, successor) => {
-          if (!successor) return exchange?.dispatched(text, String(url), (wsInit ?? init)?.signal, "input");
           const ctx = options.prefixContext;
+          if (!successor) {
+            messagesTiming?.attemptStarted(ctx?.activeAttemptStartedAt);
+            return exchange?.dispatched(text, String(url), (wsInit ?? init)?.signal, "input");
+          }
           if (!ctx?.activeAttempt) return undefined;
           bindOutboundPrefix(ctx.activeAttempt, captureOutboundPrefix(ctx.outboundPrefixTranscript, text, "input", ctx.outboundPrefixSignal));
           return upstreamPrefixTerminal(ctx.activeAttempt);
@@ -657,7 +668,8 @@ export function providerFetch(
       // queued wait already resolved; refuse before the send receipt is committed.
       init?.signal?.throwIfAborted();
       const response = await unpaced(input, init, reacquirePacing);
-      return trackProviderRequestSlotBody(slot, response);
+      const paced = trackProviderRequestSlotBody(slot, response);
+      return paced === response ? response : carryTranslatedMessagesHttpObservation(response, paced);
     } catch (error) {
       slot?.release();
       throw error;

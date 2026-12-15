@@ -21,6 +21,7 @@ import { carryProviderResponseProvenance } from "../../providers/request-pacing"
 import { carryResponseToolOwnership } from "./response-tool-ownership";
 import { attachCredentialMask, carryCredentialMask, combineCredentialMasks, physicalCredentialMasks, type CredentialMask } from "../../lib/outbound-credential-registry";
 import { createSseInspector, isNativePassthroughSseResponse } from "../relay";
+import { translatedMessagesHttpEventObserver } from "../translated-messages-timing";
 import { sseDataPayload } from "../sse-payload-rewrite";
 import { MAX_CLIENT_SSE_FRAME_BYTES } from "../sse-frame-buffer";
 import { REQUIRED_TOOL_CONTRACT_CODE } from "../../lib/errors";
@@ -609,6 +610,7 @@ export async function preflightComboStreamResponse(
     const wait = Math.min(options.reserveQuotaHold.maxMs, options.reserveQuotaHold.until - Date.now());
     holdDeadline = new Promise(resolve => { holdTimer = setTimeout(() => resolve("hold-expired"), Math.max(0, wait)); });
   }
+  const observeUpstreamEvent = translatedMessagesHttpEventObserver(response);
   const inspector = createSseInspector({
     logCtx,
     onFrame: frame => {
@@ -631,6 +633,7 @@ export async function preflightComboStreamResponse(
       quotaStatus = undefined;
     },
     onParsedPayload: payload => {
+      observeUpstreamEvent?.(payload);
       if (terminalStatus !== undefined || outputCommitted) return;
       if (retryableTerminalPayload && retryableTerminalPayload.type !== "error") return;
       if (!reserveQuota && retryableTerminalPayload?.type === "error") {

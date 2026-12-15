@@ -1,4 +1,5 @@
 import { confirmedResponsesEvent } from "../../responses/completion";
+import { translatedMessagesTiming } from "../translated-messages-timing";
 import type { PrefixObservation } from "../../usage/outbound-prefix";
 import { codexAuthRejection } from "../../codex/quota-rejection";
 import type { CodexWsAuthRejection } from "./codex-ws-wire";
@@ -240,6 +241,8 @@ function runCodexWsExchange({
     let pings = 0;
     let pongs = 0;
     let sentAt: number | null = null;
+    const messagesTiming = translatedMessagesTiming.getStore();
+    let timedSend: ReturnType<NonNullable<typeof messagesTiming>["send"]>;
     let confirmSent: PrefixObservation | undefined;
     let firstFrameAt: number | null = null;
     let firstResponseAt: number | null = null;
@@ -718,6 +721,7 @@ function runCodexWsExchange({
         resolve(sseFallback(url, takeFallbackInit()));
         return;
       }
+      timedSend = messagesTiming?.send("websocket");
       confirmSent = onAcceptedFrame?.(outboundFrame, false);
       if (!metadata) commitResponse();
       else if (!responseCommitted && !terminal) {
@@ -791,6 +795,7 @@ function runCodexWsExchange({
           if (nativeControl) steeringEnded = nativeControl.observe(normalized.payload);
           else correlation?.accept(normalized.payload);
         } catch (error) { failStream(error); return; }
+        if (timedSend && type !== "response.heartbeat") { messagesTiming?.event(timedSend); timedSend = undefined; }
         const holdOpen = holdEnabled && sent && !responseCommitted;
         const acceptedId = refusalResponseId;
         if (refusalEligible && metadata && (normalized.payload.response !== undefined || normalized.payload.response_id !== undefined

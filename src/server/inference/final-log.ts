@@ -1,4 +1,4 @@
-import { addFinalRequestLog, type FinalRequestLogMeta, type RequestLogContext } from "../request-log";
+import { addFinalRequestLog, type FinalRequestLogMeta, type RequestLogContext, type RequestLogEntry } from "../request-log";
 
 /** The request-row identity an ingress hands down; absent when nothing records the request. */
 export interface FinalRequestLogIds {
@@ -26,6 +26,7 @@ export interface FinalRequestLog {
 export function createFinalRequestLog(
   logIds: FinalRequestLogIds | undefined,
   logCtx: RequestLogContext,
+  addLog?: (entry: RequestLogEntry) => void,
 ): FinalRequestLog {
   let done = false, originStatus: number | undefined;
   return {
@@ -34,7 +35,7 @@ export function createFinalRequestLog(
       if (done) return;
       done = true;
       if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, status, originStatus === undefined ? meta
-        : { ...meta, terminalStatus: meta?.terminalStatus ?? (status < 400 ? "completed" : "failed") }, undefined, originStatus);
+        : { ...meta, terminalStatus: meta?.terminalStatus ?? (status < 400 ? "completed" : "failed") }, addLog, originStatus);
     },
     finished: () => done,
   };

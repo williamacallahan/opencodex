@@ -1854,6 +1854,43 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
     }
   });
 
+  test("translated Messages logs separate upstream headers and prelude from useful output", async () => {
+    installUpstream(originalFetch, async () => {
+      await Bun.sleep(30);
+      const encoder = new TextEncoder();
+      return new Response(new ReadableStream<Uint8Array>({ async start(controller) {
+        await Bun.sleep(30);
+        controller.enqueue(encoder.encode(responseSse()));
+        await Bun.sleep(30);
+        controller.enqueue(encoder.encode('data: {"type":"response.reasoning_summary_text.delta","delta":"thinking"}\n\n'));
+        await Bun.sleep(30);
+        controller.enqueue(encoder.encode(responseSse({ terminal: "completed", output: "visible answer" }).split("\n\n").slice(1).join("\n\n")));
+        controller.close();
+      } }), { headers: { "content-type": "text/event-stream" } });
+    });
+    saveConfig(runtimeConfig("openai-responses"));
+    const server = startMetricsServer();
+    const finalized = nextFinalRequestLog(entry => entry.inboundProtocol === "messages");
+    try {
+      const response = await fetch(new URL("/v1/messages", server.url), {
+        method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+        body: JSON.stringify({ model: "fixture/metrics-model", max_tokens: 100, messages: [{ role: "user", content: "hello" }], stream: true }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain('"text":"visible answer"');
+      const row = await awaitBounded(finalized.promise, "translated Messages row did not finalize");
+      const logs = await fetch(new URL("/api/logs", server.url), { headers: { "x-opencodex-api-key": ADMIN_TOKEN } });
+      const { logs: rows } = await logs.json() as { logs: Array<{ requestId: string; translatedMessagesTiming: { wire: string; physicalSendMs: number; upstreamHeadersMs: number; firstUpstreamEventMs: number; firstVisibleOutputMs: number } }> };
+      const timing = rows.find(entry => entry.requestId === row.requestId)?.translatedMessagesTiming;
+      if (!timing || row.firstOutputMs === undefined) throw new Error("translated Messages timings are absent");
+      expect([response.headers.get("x-opencodex-request-id"), timing.wire]).toEqual([row.requestId, "http"]);
+      expect(timing.upstreamHeadersMs).toBeGreaterThan(timing.physicalSendMs);
+      expect(timing.firstUpstreamEventMs).toBeGreaterThan(timing.upstreamHeadersMs);
+      expect(row.firstOutputMs).toBeGreaterThan(timing.firstUpstreamEventMs);
+      expect(timing.firstVisibleOutputMs).toBeGreaterThan(row.firstOutputMs);
+    } finally { finalized.dispose(); await stopMetricsServer(server); }
+  });
+
   test("disabled live server exposes no metrics owner and returns authenticated 404", async () => {
     saveConfig(runtimeConfig("openai-responses", false));
     const server = startMetricsServer();
