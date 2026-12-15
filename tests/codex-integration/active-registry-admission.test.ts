@@ -254,35 +254,56 @@ describe("active registry admission", () => {
     expect(attachedReleases).toBe(1);
   });
 
-  test("a completed child keeps its parent admitted and cannot cancel the next child", () => {
-    const before = activeRegistryMetrics().activeTurns;
-    const lease = tryAdmitTurn()!;
-    const parent = new AbortController();
-    const first = new AbortController();
-    const next = new AbortController();
-    let released = 0;
-    lease.attach({ release() { released += 1; } });
-    try {
-      registerTurn(parent, lease);
-      registerTurn(first, lease);
-      unregisterTurn(first);
-      expect(activeRegistryMetrics().activeTurns.active).toBe(before.active + 1);
-      expect(released).toBe(0);
-      registerTurn(next, lease);
-      expect(next.signal.aborted).toBe(false);
-      first.abort(new Error("late cleanup of completed child"));
-      unregisterTurn(first);
-      expect(parent.signal.aborted).toBe(false);
-      expect(next.signal.aborted).toBe(false);
-      expect(activeRegistryMetrics().activeTurns.active).toBe(before.active + 1);
-      unregisterTurn(next);
-      expect(released).toBe(0);
-      unregisterTurn(parent);
-      expect(released).toBe(1);
-      expect(activeRegistryMetrics().activeTurns.active).toBe(before.active);
-      expect(activeRegistryMetrics().activeTurns.releaseMisses).toBe(before.releaseMisses);
-    } finally { lease.release(); }
-  });
+  // #7095: completing a relay detaches only that controller. A late abort
+  // cannot cancel a successor, but cancelling a live owner ends the whole turn.
+  for (const finish of ["parent first", "child first", "cancel parent", "cancel child"]) {
+    test(`one admission survives completed relays until the live owners settle: ${finish}`, () => {
+      for (let completed = 0; completed <= 3; completed++) {
+        const before = activeRegistryMetrics().activeTurns;
+        const lease = tryAdmitTurn()!;
+        const parent = new AbortController();
+        const retired = Array.from({ length: completed }, () => new AbortController());
+        const child = new AbortController();
+        let released = 0;
+        lease.attach({ release() { released += 1; } });
+        try {
+          registerTurn(parent, lease);
+          for (const relay of retired) {
+            registerTurn(relay, lease);
+            unregisterTurn(relay);
+            expect(activeRegistryMetrics().activeTurns.active).toBe(before.active + 1);
+            expect(released).toBe(0);
+          }
+          registerTurn(child, lease);
+          expect(child.signal.aborted).toBe(false);
+          if (finish === "cancel parent" || finish === "cancel child") {
+            const reason = new Error("turn superseded");
+            (finish === "cancel parent" ? parent : child).abort(reason);
+            expect(parent.signal.reason).toBe(reason);
+            expect(child.signal.reason).toBe(reason);
+            for (const relay of retired) expect(relay.signal.aborted).toBe(false);
+          } else {
+            for (const relay of retired) {
+              relay.abort(new Error("late cleanup"));
+              unregisterTurn(relay);
+            }
+            expect(parent.signal.aborted).toBe(false);
+            expect(child.signal.aborted).toBe(false);
+            expect(activeRegistryMetrics().activeTurns.active).toBe(before.active + 1);
+            unregisterTurn(finish === "parent first" ? parent : child);
+            expect(activeRegistryMetrics().activeTurns.active).toBe(before.active + 1);
+            expect(released).toBe(0);
+            unregisterTurn(finish === "parent first" ? child : parent);
+          }
+          expect(released).toBe(1);
+          expect(activeRegistryMetrics().activeTurns.active).toBe(before.active);
+          unregisterTurn(parent);
+          unregisterTurn(child);
+          expect(activeRegistryMetrics().activeTurns.releaseMisses).toBe(before.releaseMisses);
+        } finally { lease.release(); }
+      }
+    });
+  }
 
   test("registering the same sole controller twice still releases on its one completion", () => {
     const before = activeRegistryMetrics().activeTurns;
@@ -294,31 +315,6 @@ describe("active registry admission", () => {
       unregisterTurn(controller);
       expect(activeRegistryMetrics().activeTurns.active).toBe(before.active);
       unregisterTurn(controller);
-      expect(activeRegistryMetrics().activeTurns.releaseMisses).toBe(before.releaseMisses);
-    } finally { lease.release(); }
-  });
-
-  test("parent cancellation after child completion still releases and aborts the active child", () => {
-    const before = activeRegistryMetrics().activeTurns;
-    const lease = tryAdmitTurn()!;
-    const parent = new AbortController();
-    const completed = new AbortController();
-    const pending = new AbortController();
-    const reason = new Error("parent turn superseded");
-    let released = 0;
-    lease.attach({ release() { released += 1; } });
-    try {
-      registerTurn(parent, lease);
-      registerTurn(completed, lease);
-      unregisterTurn(completed);
-      registerTurn(pending, lease);
-      parent.abort(reason);
-      expect(pending.signal.reason).toBe(reason);
-      expect(completed.signal.aborted).toBe(false);
-      expect(released).toBe(1);
-      expect(activeRegistryMetrics().activeTurns.active).toBe(before.active);
-      unregisterTurn(parent);
-      unregisterTurn(pending);
       expect(activeRegistryMetrics().activeTurns.releaseMisses).toBe(before.releaseMisses);
     } finally { lease.release(); }
   });
