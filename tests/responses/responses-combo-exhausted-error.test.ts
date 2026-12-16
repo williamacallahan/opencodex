@@ -19,6 +19,7 @@ import { normalizeMessagesProxyRefusal } from "../../src/lib/messages-error-body
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { createTurnDispatchReceipt } from "../../src/lib/provider-admission-wait";
+import * as upstreamRetry from "../../src/lib/upstream-retry";
 
 /**
  * A spent primary followed by a fallback that refuses its own credential or plan must surface
@@ -548,6 +549,62 @@ describe("zero-attempt combo refusal names why each target was excluded", () => 
       expect(warnings.some(line => line.includes("level=warn local refusal") && line.includes(`reason=${logReason}`))).toBe(true);
       expect(warnings.some(line => line.includes("upstream failure"))).toBe(false);
     } finally { warn.mockRestore(); }
+  });
+
+  test("after a wait, Messages reports the next eligible target's cooldown", async () => {
+    let now = Date.now();
+    const clock = spyOn(Date, "now").mockImplementation(() => now);
+    const primary = { provider: "primary", model: "model-primary" };
+    coolComboTarget("fan", primary, { retryAfter: "1", status: 429, now });
+    coolComboTarget("fan", { provider: "fallback", model: "model-fallback" }, { retryAfter: "10", status: 429, now });
+    const sleep = spyOn(upstreamRetry, "sleepWithAbort").mockImplementation(async ms => {
+      now += ms;
+      coolComboTarget("fan", primary, { retryAfter: "20", status: 429, now });
+    });
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const reject = (): never => { throw new Error("all targets remain cooling"); };
+    globalThis.fetch = Object.assign(async () => reject(), { preconnect: reject });
+    const cfg: OcxConfig = { ...config, claudeCode: { enabled: true },
+      combos: { fan: { ...config.combos!.fan!, waitForCooldownMs: 1_000 } } };
+    const requestId = crypto.randomUUID();
+    try {
+      const response = await handleClaudeMessages(new Request("http://localhost/v1/messages", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "combo/fan", messages: [{ role: "user", content: "hello" }], max_tokens: 16 }),
+      }), cfg, { model: "", provider: "" }, { requestId, start: now });
+      expect(response.status).toBe(529);
+      expect(response.headers.get("retry-after")).toBe("9");
+      expect(await response.text()).toContain("retry in ~9s");
+      expect(getRequestLogEntries().find(row => row.requestId === requestId)).toMatchObject({
+        localTerminalReason: "combo-selection-cooldown", failureCause: "transport-unsent",
+      });
+    } finally { warn.mockRestore(); sleep.mockRestore(); clock.mockRestore(); }
+  });
+
+  test("a compatible metered target without consent cannot hide a mandatory tool refusal", async () => {
+    const reject = (): never => { throw new Error("no target may send this mandatory tool choice"); };
+    globalThis.fetch = Object.assign(async () => reject(), { preconnect: reject });
+    const cfg: OcxConfig = {
+      ...config,
+      providers: {
+        primary: { ...config.providers.primary!, adapter: "openai-responses", baseUrl: "https://api.meta.ai/v1" },
+        fallback: { ...config.providers.fallback!, adapter: "openai-responses" },
+      },
+      combos: { fan: { strategy: "failover", targets: [
+        { provider: "primary", model: "model-primary" },
+        { provider: "fallback", model: "model-fallback", metered: true },
+      ] } },
+    };
+    const response = await handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "combo/fan", input: "hello", tool_choice: "required",
+        tools: [{ type: "function", name: "lookup", parameters: { type: "object", properties: {} } }] }),
+    }), cfg, { model: "", provider: "" });
+    expect(response.status).toBe(503);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.get("retry-after")).toBeNull();
+    expect(await response.json()).toMatchObject({ error: { code: "combo_unavailable",
+      message: "No available targets for combo; targets cannot preserve mandatory tool_choice" } });
   });
 
   test("Chat does not invite retry when the proxy has no enabled provider", async () => {

@@ -1,5 +1,5 @@
 import { admittedLane, loopbackAdmission } from "../helpers/combo-recall-admission";
-import { afterAll, afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import { nativeChatSse } from "../../src/server/chat-native-sse";
 import { handleChatCompletions } from "../../src/server/chat-completions";
 import { foldChatCompletion } from "../../src/protocols/encoders/chat";
@@ -13,9 +13,13 @@ const releaseSpendHome = acquireOwnedSpendHome();
 afterAll(() => releaseSpendHome());
 // Failed upstream attempts print their warnings, each combo hop and transient retry its own line, and every served request its cache line.
 const logs = captureConsoleEachTest(["info", "warn"]);
+let expectedLocalRefusal: string | undefined;
+beforeEach(() => { expectedLocalRefusal = undefined; });
 afterEach(() => {
+  expect(logs.lines("warn").filter(line => line.startsWith("[opencodex] level=warn local refusal ")))
+    .toEqual(expectedLocalRefusal ? [expectedLocalRefusal] : []);
   expect(unexpectedLines(logs.lines("info"), [/^\[opencodex\] level=info event=prompt_cache\.outcome provider_name=("")?[\w-]* /])).toEqual([]);
-  expect(unexpectedLines(logs.lines("warn"), [
+  expect(unexpectedLines(logs.lines("warn").filter(line => line !== expectedLocalRefusal), [
     /^\[opencodex\] level=warn upstream failure request=\S+ caller=\S+ route=\S+ attempt=\d+ provider=\S+ model=\S+ status=\d+ type=\S+ code=\S+ cause=\S+ final=\d+/,
     /^\[combo\] combo \d+: target \d+ \(fixture\) failed with \d+ after \d+ms: [a-z_]+$/,
     /^\[upstream-retry\] transient 500 \(127\.0\.0\.1:\d+\) — retrying \(\d+\/\d+\)$/,
@@ -131,7 +135,7 @@ for (const stream of [false]) test(`native buffered JSON preserves choice repres
 for (const mode of ["json-error", "transport"] as const) test(`native upstream ${mode} normalizes body`, async () => {
   const config: OcxConfig = { port: 0, defaultProvider: "fixture", providers: { fixture: { adapter: "openai-chat", baseUrl: "http://127.0.0.1:1/v1", allowPrivateNetwork: true, authMode: "key", apiKey: KEY } } };
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async () => { if (mode === "transport") throw new Error(`fixture read failed ${KEY}`); return Response.json({ error: { message: KEY, status: 502, type: KEY, code: KEY } }); }) as typeof fetch;
+  globalThis.fetch = Object.assign(async () => { if (mode === "transport") throw new Error(`fixture read failed ${KEY}`); return Response.json({ error: { message: KEY, status: 502, type: KEY, code: KEY } }); }, { preconnect: originalFetch.preconnect });
   try {
     const response = await handleChatCompletions(new Request("http://localhost/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "fixture/model", messages: [{ role: "user", content: "hi" }] }) }), config, { model: "", provider: "" });
     expect(response.status).toBe(502);
@@ -147,7 +151,7 @@ test("cached disabled-catalog preflight normalizes a zero-send combo failure", a
   setCachedCatalogForTests(parseCatalogBuffer(encodeMessage(1, Buffer.concat([encodeString(1, KEY), encodeString(22, "fixture-model"), encodeVarintField(4, 1)])), KEY, host));
   const originalFetch = globalThis.fetch;
   let sends = 0;
-  globalThis.fetch = (async () => { sends++; throw new Error("Unexpected network call"); }) as typeof fetch;
+  globalThis.fetch = Object.assign(async () => { sends++; throw new Error("Unexpected network call"); }, { preconnect: originalFetch.preconnect });
   try {
     const config: OcxConfig = { port: 0, defaultProvider: "fixture", providers: { fixture: { adapter: "devin", baseUrl: host, authMode: "key", apiKey: KEY, models: ["fixture-model"], liveModels: false } }, combos: { fixture: { strategy: "failover", targets: [{ provider: "fixture", model: "fixture-model" }] } } };
     const response = await handleChatCompletions(new Request("http://localhost/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "combo/fixture", messages: [{ role: "user", content: "hi" }] }) }), config, { model: "", provider: "" });
@@ -603,6 +607,8 @@ for (const error of [null, undefined]) test(`empty choice error retains ordinary
   const base = await collectChatCompletion(bytes(ordinary), "fixture", createTestTranslatorBudget());
   const actual = await collectChatCompletion(bytes(output), "fixture", createTestTranslatorBudget());
   expect(actual.choices).toEqual(base.choices);
+  expect(Array.isArray(actual.choices)).toBe(true);
+  if (!Array.isArray(actual.choices)) throw new Error("Expected completion choices");
   expect(actual.choices[0].message.content).toBe("normal answer");
 });
 
@@ -780,7 +786,7 @@ for (const buffered of [false, true]) test(`bridge undeclared refusal uses proxy
   const events: AdapterEvent[] = [{ type: "tool_call_start", id: "call_fixture", name: KEY }, { type: "done" }];
   const replay = async function* () { yield* events; };
   const options = { translatorBudget: createTestTranslatorBudget(), declaredToolNames: new Set<string>() };
-  const text = buffered ? JSON.stringify(await buildResponseJSON(events, "fixture", options))
+  const text = buffered ? JSON.stringify(buildResponseJSON(events, "fixture", options))
     : await new Response(bridgeToResponsesSSE(replay(), "fixture", undefined, undefined, undefined, undefined, 2_000, options)).text();
   const payloads = buffered ? [JSON.parse(text)] : text.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
   const failure = payloads.find(value => value.error || value.response?.error);
@@ -899,12 +905,15 @@ for (const stream of [false, true]) for (const slot of ["userinfo", "path", "que
     clearComboSelectionState(); clearComboTargetCooldowns();
     const model = slot === "userinfo" ? `https://${KEY}@provider.example/model` : slot === "query" ? `https://provider.example/model?key=${KEY}` : `https://provider.example/${KEY}`;
     const provider = slot === "provider" ? `https://${KEY}@provider.example` : "missing";
-    const config: OcxConfig = { port: 0, providers: {}, combos: { bounded: { strategy: "failover", targets: [{ provider, model }] } } };
+    const config: OcxConfig = { port: 0, defaultProvider: "", providers: {}, combos: { bounded: { strategy: "failover", targets: [{ provider, model }] } } };
     const requestId = crypto.randomUUID();
+    expectedLocalRefusal = `[opencodex] level=warn local refusal request=${requestId} caller=unknown route=unknown status=503 reason=combo-selection-provider-unavailable`;
     const response = await handleChatCompletions(new Request("http://localhost/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "combo/bounded", stream, messages: [{ role: "user", content: "hi" }] }) }), config, { model: "", provider: "" }, { requestId, start: Date.now() });
     expect(response.status).toBe(503);
     const text = await response.text(); const payload = JSON.parse(text);
-    expect(payload.error.type).toBe("server_error"); expect(payload.error.code).toBe("server_is_overloaded");
+    expect(payload.error.type).toBe("server_error"); expect(payload.error.code).toBe("combo_unavailable");
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.get("retry-after")).toBeNull();
     expect(text).not.toContain(KEY);
     expect(payload.error.message).toContain("target 1");
     const rows = getRequestLogEntries().filter(row => row.requestId === requestId);
@@ -986,7 +995,7 @@ for (const surface of ["responses", "chat-buffered", "chat-stream"]) test(`Comma
 
 test("Chat request read failures use a fixed local diagnostic", async () => {
   const req = new Request("http://localhost/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, body: new ReadableStream({ start(controller) { controller.error(new Error(KEY)); } }), duplex: "half" } as RequestInit);
-  const response = await handleChatCompletions(req, { port: 0, providers: {} }, { model: "", provider: "" });
+  const response = await handleChatCompletions(req, { port: 0, defaultProvider: "", providers: {} }, { model: "", provider: "" });
   expect(response.status).toBe(400); const text = await response.text(); const payload = JSON.parse(text);
   expect(payload.error.type).toBe("invalid_request_error"); expect(payload.error.code).toBeNull(); expect(payload.error.message).toBe("Invalid JSON body");
   expect(text).not.toContain(KEY);
@@ -1005,7 +1014,7 @@ async function assertPersistedRefusal(requestId: string, status: number, expecte
 
 for (const stream of [false, true]) test(`policy alias refusal uses the client selector stream=${stream}`, async () => {
   const { getRequestLogEntries } = await import("../../src/server/request-log");
-  const config: OcxConfig = { port: 0, providers: { fixture: { adapter: "openai-chat", baseUrl: "https://provider.example/v1", disabled: true } }, routingProfiles: { [KEY]: { alias: "client-policy", candidates: [{ provider: "fixture", model: "model" }] } } };
+  const config: OcxConfig = { port: 0, defaultProvider: "fixture", providers: { fixture: { adapter: "openai-chat", baseUrl: "https://provider.example/v1", disabled: true } }, routingProfiles: { [KEY]: { alias: "client-policy", candidates: [{ provider: "fixture", model: "model" }] } } };
   const requestId = crypto.randomUUID();
   const response = await handleChatCompletions(new Request("http://localhost/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "client-policy", stream, messages: [{ role: "user", content: "hi" }] }) }), config, { model: "", provider: "" }, { requestId, start: Date.now() });
   expect(response.status).toBe(404); const text = await response.text(); const payload = JSON.parse(text);
@@ -1044,8 +1053,9 @@ for (const stream of [false, true]) for (const endpoint of ["responses", "compac
   let sends = 0;
   const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { sends++; return Response.json({ error: { message: "fixture input too large", type: "invalid_request_error", code: "context_length_exceeded" } }, { status: 413 }); } });
   try {
-    const config: OcxConfig = { port: 0, providers: { fixture: { adapter: "openai-responses", authMode: "key", apiKey: "synthetic", baseUrl: `${upstream.url}v1`, allowPrivateNetwork: true } }, combos: { [KEY]: { strategy: endpoint === "responses" ? "jev" : "failover", targets: [{ provider: "fixture", model: "model" }] } }, compactionRouting: { model: `combo/${KEY}` } };
-    config.providers.jev = { adapter: "jev-decision", apiKey: "synthetic", baseUrl: "https://api.typesafe.ai/v1/systemone", fetch: (async () => Response.json({ answers: { route: { choice: "fixture/model:none" } } })) as typeof fetch };
+    const config: OcxConfig = { port: 0, defaultProvider: "fixture", providers: { fixture: { adapter: "openai-responses", authMode: "key", apiKey: "synthetic", baseUrl: `${upstream.url}v1`, allowPrivateNetwork: true } }, combos: { [KEY]: { strategy: endpoint === "responses" ? "jev" : "failover", targets: [{ provider: "fixture", model: "model" }] } }, compactionRouting: { model: `combo/${KEY}` } };
+    const jevProvider = { adapter: "jev-decision", apiKey: "synthetic", baseUrl: "https://api.typesafe.ai/v1/systemone", fetch: Object.assign(async () => Response.json({ answers: { route: { choice: "fixture/model:none" } } }), { preconnect: globalThis.fetch.preconnect }) };
+    config.providers.jev = jevProvider;
     config.providers.fixture!.reasoningEfforts = [];
     const requestId = crypto.randomUUID(); const ctx = { model: "", provider: "" };
     if (endpoint === "compact-recall") {
@@ -1098,7 +1108,7 @@ for (const slot of ["combo", "model", "url"] as const) test(`combo service diagn
   try {
     const combo = slot === "combo" ? KEY : "bounded-diagnostics";
     const model = slot === "url" ? `https://${KEY}@provider.example/model?key=${KEY}` : slot === "model" ? KEY : "model";
-    const config: OcxConfig = { port: 0, providers: { fixture: { adapter: "openai-responses", authMode: "key", apiKey: "synthetic", baseUrl: `${upstream.url}v1`, allowPrivateNetwork: true } }, combos: { [combo]: { strategy: "failover", targets: [{ provider: "fixture", model }] } } };
+    const config: OcxConfig = { port: 0, defaultProvider: "fixture", providers: { fixture: { adapter: "openai-responses", authMode: "key", apiKey: "synthetic", baseUrl: `${upstream.url}v1`, allowPrivateNetwork: true } }, combos: { [combo]: { strategy: "failover", targets: [{ provider: "fixture", model }] } } };
     const response = await handleResponses(new Request("http://localhost/v1/responses", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: `combo/${combo}`, input: "hi" }) }), config, { model: "", provider: "" });
     expect(response.status).toBe(500); const payload = await response.json(); expect(payload.error).toBeDefined(); expect(payload.error.type).toBe("server_error"); expect(payload.error.code).toBe("upstream_server_error");
     expect(output.some(line => line.includes("failed with 500"))).toBe(true);
@@ -1113,7 +1123,7 @@ for (const stream of [false, true]) test(`concrete compaction overflow uses the 
   const { getRequestLogEntries } = await import("../../src/server/request-log");
   const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { return Response.json({ error: { message: "fixture context overflow" } }, { status: 413 }); } });
   try {
-    const config: OcxConfig = { port: 0, providers: { fixture: { adapter: "openai-responses", authMode: "key", apiKey: "synthetic", baseUrl: `${upstream.url}v1`, allowPrivateNetwork: true } }, compactionRouting: { model: `fixture/${KEY}` } };
+    const config: OcxConfig = { port: 0, defaultProvider: "fixture", providers: { fixture: { adapter: "openai-responses", authMode: "key", apiKey: "synthetic", baseUrl: `${upstream.url}v1`, allowPrivateNetwork: true } }, compactionRouting: { model: `fixture/${KEY}` } };
     const requestId = crypto.randomUUID(); const ctx = { model: "", provider: "" };
     const response = await handleResponses(new Request("http://localhost/v1/responses", { method: "POST", headers: { "content-type": "application/json", "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction", compaction: { trigger: "manual" } }) }, body: JSON.stringify({ model: "client-model", stream, input: [{ type: "compaction_trigger" }] }) }), config, ctx);
     expect(response.status).toBe(stream ? 200 : 413);
@@ -1144,7 +1154,7 @@ for (const mode of ["wait", "last-resort", "reprobe"] as const) test(`combo cool
   clearComboSelectionState(); clearComboTargetCooldowns();
   const model = `https://${KEY}@provider.example/${KEY}?key=${KEY}`;
   const target = { provider: "fixture", model };
-  const config: OcxConfig = { port: 0, providers: { fixture: { adapter: "openai-chat", baseUrl: "https://provider.example/v1" } }, combos: { [KEY]: { strategy: "failover", targets: [target, ...(mode === "last-resort" ? [{ provider: "fixture", model: "backup", lastResort: true }] : [])], ...(mode === "last-resort" ? { cooldownWaitPolicy: "before-last-resort" } : {}), ...(mode === "reprobe" ? { cooldownReprobe: { enabled: true, intervalMs: 1000 } } : {}) } } };
+  const config: OcxConfig = { port: 0, defaultProvider: "fixture", providers: { fixture: { adapter: "openai-chat", baseUrl: "https://provider.example/v1" } }, combos: { [KEY]: { strategy: "failover", targets: [target, ...(mode === "last-resort" ? [{ provider: "fixture", model: "backup", lastResort: true }] : [])], ...(mode === "last-resort" ? { cooldownWaitPolicy: "before-last-resort" } : {}), ...(mode === "reprobe" ? { cooldownReprobe: { enabled: true, intervalMs: 1000 } } : {}) } } };
   const now = Date.now(); coolComboTarget(KEY, target, { now, cooldownMs: 10 });
   const output: string[] = []; const warn = console.warn;
   console.warn = (...args) => { output.push(args.join(" ")); };
@@ -1164,7 +1174,7 @@ for (const surface of ["chat", "claude", "compact", "native-messages"] as const)
   const { getRequestLogEntries } = await import("../../src/server/request-log");
   const native = surface === "native-messages";
   const selector = surface === "compact" || native ? "fixture/client-model" : `fixture/${"x".repeat(130)}${KEY}`;
-  const config: OcxConfig = { port: 0, providers: { fixture: { adapter: native ? "anthropic" : "openai-responses", authMode: "key", apiKey: "synthetic", baseUrl: native ? "https://api.anthropic.com" : "https://provider.example/v1" } }, apiKeys: [{ id: "scope-order", name: "scope", key: "synthetic-scope-order", createdAt: "2026-01-01T00:00:00Z", ...(native ? { allowedModels: [`fixture/${KEY}`] } : { allowedProviders: ["other"] }) }], ...(surface === "compact" ? { compactionRouting: { model: `fixture/${KEY}` } } : {}), ...(native ? { blockedModelRedirects: { "client-model": KEY }, protocols: { rollout: { managedMessagesNative: true } } } : {}) };
+  const config: OcxConfig = { port: 0, defaultProvider: "fixture", providers: { fixture: { adapter: native ? "anthropic" : "openai-responses", authMode: "key", apiKey: "synthetic", baseUrl: native ? "https://api.anthropic.com" : "https://provider.example/v1" } }, apiKeys: [{ id: "scope-order", name: "scope", key: "synthetic-scope-order", createdAt: "2026-01-01T00:00:00Z", ...(native ? { allowedModels: [`fixture/${KEY}`] } : { allowedProviders: ["other"] }) }], ...(surface === "compact" ? { compactionRouting: { model: `fixture/${KEY}` } } : {}), ...(native ? { blockedModelRedirects: { "client-model": KEY }, protocols: { rollout: { managedMessagesNative: true } } } : {}) };
   const requestId = crypto.randomUUID(); const ctx = { model: "", provider: "" };
   const admission = { kind: "configured" as const, keyId: "scope-order", source: "bearer" as const };
   const req = new Request("http://localhost/v1/fixture", { method: "POST", headers: { "content-type": "application/json", "anthropic-beta": "advisor-tool-2026-03-01" }, body: JSON.stringify({ model: selector, stream: false, max_tokens: 16, ...(surface === "compact" ? { input: [] } : { messages: [{ role: "user", content: "hi" }] }), ...(native ? { tools: [{ type: "advisor_20260301", name: "advisor", model: "other" }] } : {}) }) });
@@ -1182,7 +1192,7 @@ test("streaming memory admission projects the final request row", async () => {
   const { handleResponses } = await import("../../src/server/responses");
   const { responseWithDeferredRequestLog } = await import("../../src/server/relay");
   const { getRequestLogEntries } = await import("../../src/server/request-log");
-  const config: OcxConfig = { port: 0, providers: { fixture: { adapter: "openai-responses", authMode: "key", apiKey: "synthetic", baseUrl: "https://provider.example/v1", contextWindow: 16 } }, memoryModels: { extract: { model: `fixture/${KEY}` } } };
+  const config: OcxConfig = { port: 0, defaultProvider: "fixture", providers: { fixture: { adapter: "openai-responses", authMode: "key", apiKey: "synthetic", baseUrl: "https://provider.example/v1", contextWindow: 16 } }, memoryModels: { extract: { model: `fixture/${KEY}` } } };
   const requestId = crypto.randomUUID(); const ctx = { model: "", provider: "" };
   const response = await handleResponses(new Request("http://localhost/v1/responses", { method: "POST", headers: { "content-type": "application/json", "x-codex-turn-metadata": JSON.stringify({ request_kind: "memory", thread_source: "memory_consolidation" }) }, body: JSON.stringify({ model: "client-model", stream: true, input: "a".repeat(4000) }) }), config, ctx);
   expect(response.status).toBe(200); const text = await responseWithDeferredRequestLog(response, requestId, Date.now(), ctx).text();
@@ -1196,7 +1206,7 @@ for (const combo of [false, true]) for (const capped of [false, true]) test(`inp
   const { handleResponses } = await import("../../src/server/responses");
   const { clearComboSelectionState, clearComboTargetCooldowns } = await import("../../src/combos");
   clearComboSelectionState(); clearComboTargetCooldowns();
-  const config: OcxConfig = { port: 0, providers: { fixture: { adapter: "openai-responses", authMode: "key", apiKey: "synthetic", baseUrl: "https://provider.example/v1", contextWindow: 100, ...(capped ? { modelMaxInputTokens: { model: 16 } } : {}) } }, ...(combo ? { combos: { bounded: { strategy: "failover", targets: [{ provider: "fixture", model: "model" }] } } } : {}) };
+  const config: OcxConfig = { port: 0, defaultProvider: "fixture", providers: { fixture: { adapter: "openai-responses", authMode: "key", apiKey: "synthetic", baseUrl: "https://provider.example/v1", contextWindow: 100, ...(capped ? { modelMaxInputTokens: { model: 16 } } : {}) } }, ...(combo ? { combos: { bounded: { strategy: "failover", targets: [{ provider: "fixture", model: "model" }] } } } : {}) };
   const response = await handleResponses(new Request("http://localhost/v1/responses", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: combo ? "combo/bounded" : "fixture/model", input: "a".repeat(4000), ...(combo ? { max_output_tokens: 8 } : {}) }) }), config, { model: "", provider: "" });
   expect(response.status).toBe(413); const body = await response.json(); expect(body.error.type).toBe("invalid_request_error"); expect(body.error.code).toBe(combo ? "context_length_exceeded" : "input_admission_refused");
   expect(body.error.message).toContain(capped ? "input limit" : "context window");
@@ -1212,7 +1222,7 @@ test("combo outbound-size diagnostics use the original client label", async () =
   const output: string[] = []; const warn = console.warn;
   console.warn = (...args) => { output.push(args.join(" ")); };
   try {
-    const config: OcxConfig = { port: 0, maxUpstreamBodyBytes: 1, providers: { fixture: { adapter: "openai-responses", authMode: "key", apiKey: "synthetic", baseUrl: "https://provider.example/v1" } }, combos: { bounded: { strategy: "failover", targets: [{ provider: "fixture", model: KEY }] } } };
+    const config: OcxConfig = { port: 0, defaultProvider: "fixture", maxUpstreamBodyBytes: 1, providers: { fixture: { adapter: "openai-responses", authMode: "key", apiKey: "synthetic", baseUrl: "https://provider.example/v1" } }, combos: { bounded: { strategy: "failover", targets: [{ provider: "fixture", model: KEY }] } } };
     const response = await handleResponses(new Request("http://localhost/v1/responses", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "combo/bounded", input: "hi" }) }), config, { model: "", provider: "" });
     expect(response.status).toBe(413); const body = await response.json(); expect(body.error.type).toBe("upstream_error"); expect(body.error.code).toBe("upstream_error");
     expect(output.some(line => line.includes("refused an oversized outbound body"))).toBe(true);
@@ -1227,7 +1237,7 @@ test("committed combo failure keeps the original model in its request row", asyn
   clearComboSelectionState(); clearComboTargetCooldowns();
   const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { let next = 0; return new Response(new ReadableStream({ async pull(controller) { if (next++ === 0) controller.enqueue(new TextEncoder().encode("event: response.output_text.delta\n" + frame({ type: "response.output_text.delta", delta: "fixture output", item_id: "msg_fixture", output_index: 0, content_index: 0 }))); else { await Bun.sleep(10); controller.enqueue(new TextEncoder().encode("event: response.failed\n" + frame({ type: "response.failed", response: { status: "failed", model: "model", output: [], error: { type: "server_error", code: "upstream_server_error", message: "fixture failed" } } }))); controller.close(); } } }), { headers: { "content-type": "text/event-stream" } }); } });
   try {
-    const config: OcxConfig = { port: 0, providers: { fixture: { adapter: "openai-responses", authMode: "key", apiKey: "synthetic", baseUrl: `${upstream.url}v1`, allowPrivateNetwork: true } }, combos: { [KEY]: { strategy: "failover", targets: [{ provider: "fixture", model: "model" }] } } };
+    const config: OcxConfig = { port: 0, defaultProvider: "fixture", providers: { fixture: { adapter: "openai-responses", authMode: "key", apiKey: "synthetic", baseUrl: `${upstream.url}v1`, allowPrivateNetwork: true } }, combos: { [KEY]: { strategy: "failover", targets: [{ provider: "fixture", model: "model" }] } } };
     const requestId = crypto.randomUUID(); const ctx = { model: "", provider: "" };
     const response = await handleResponses(new Request("http://localhost/v1/responses", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: `combo/${KEY}`, stream: true, input: "hi" }) }), config, ctx, { clientModelLabel: (await import("../../src/lib/error-destination")).clientFacingModelLabel("client-model") });
     expect(response.status).toBe(200); const text = await response.text();

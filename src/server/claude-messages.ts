@@ -4,7 +4,7 @@ import { projectLocalModelRefusalLog } from "./request-log-failure-detail";
 import { NativeHarnessRefusal, nativeHarnessOnly, nativeHarnessVendorForName } from "../lib/native-harness";
 import { AmbiguousModelIdError } from "../providers/slug-codec";
 import { ownedDisabledModelResponse, normalizeMessagesProxyRefusal, ownedAnthropicErrorPayload, ownedAnthropicErrorResponse, messagesOverflowPresentation, messagesRelayedOverflowPresentation } from "../lib/messages-error-body";
-import { CLAUDE_CONTEXT_OVERFLOW_MESSAGE, isProxyError, markProxyError, carryProxyError, attachComboFailureEvidence, comboFailureEvidence, rememberRestartRefusalDelivered } from "../lib/client-error-body";
+import { CLAUDE_CONTEXT_OVERFLOW_MESSAGE, isProxyError, markProxyError, carryProxyError, attachComboFailureEvidence, comboFailureEvidence, proxyErrorPresentation, rememberRestartRefusalDelivered } from "../lib/client-error-body";
 import type { MessagesFailureVerdictSink } from "../claude/failure-verdict";
 import { clientFacingModelLabel, clientFacingModelText } from "../lib/error-destination";
 import { GATEWAY_IDENTITY_HEADERS, forwardedClientHeaderValueAllowed } from "../lib/provider-client-headers";
@@ -161,6 +161,7 @@ export interface ClaudeIngressOptions {
   requestMetricsRecorder?: RequestMetricsRecorder;
   hybridMessages?: boolean;
   onHybridLane?: (lane: "strict" | "bridge", req: Request) => Response | void;
+  countLog?: import("./workflow-refusal").WorkflowRefusalLog;
   /** A hybrid count reuses the body already read under the Messages budget. */
   parsedBody?: Rec;
 }
@@ -1390,6 +1391,10 @@ async function handleClaudeMessagesWithBudget(
       status: outStatus,
       headers: outHeaders,
     });
+    // The status changes on purpose. Preserve only our combo presentation so its wait matches Retry-After.
+    if (outStatus === 529 && response.status === 503 && proxyErrorPresentation(response) === "combo") {
+      markProxyError(out, "combo");
+    }
     return attachComboFailureEvidence(carryProxyError(response, carryReplayRefusal(response, out)), legacyBody);
   }
 
@@ -1623,11 +1628,11 @@ async function handleClaudeCountTokensInner(
   const disabled = claudeInboundDisabled(config);
   if (disabled) return disabled;
   if ((ingress.hybridMessages && !ingress.parsedBody) || (!ingress.hybridMessages && config.claudeCode?.strictPassthrough !== undefined && config.claudeCode.strictPassthrough !== false)) {
-    const start = Date.now();
-    return handleClaudeMessages(req, config, {
+    const start = ingress.countLog?.start ?? Date.now();
+    return handleClaudeMessages(req, config, ingress.countLog?.logCtx ?? {
       model: "unknown", provider: "unknown", inboundProtocol: "messages", route: ingress.hybridMessages ? "/hybrid/v1/messages/count_tokens" : ingress.claudeIntercept ? "/claude/v1/messages/count_tokens" : (ingress.strictMessages || new URL(req.url, "http://localhost").pathname.startsWith("/strict/")) ? "/strict/v1/messages/count_tokens" : "/v1/messages/count_tokens",
       ...(ingress.admission ? admissionFields(ingress.admission) : {}), ...(ingress.requestMetricsRecorder ? { requestMetricsRecorder: ingress.requestMetricsRecorder } : {}),
-    }, { requestId: nextRequestLogId(start), start, turnAdmissionLease: ingress.turnAdmissionLease, admission: ingress.admission }, requestPolicy, ingress);
+    }, { requestId: ingress.countLog?.requestId ?? nextRequestLogId(start), start, turnAdmissionLease: ingress.turnAdmissionLease, admission: ingress.admission }, requestPolicy, ingress);
   }
   const cc = claudeCodeForIngress(config.claudeCode, ingress.claudeIntercept === true);
 
@@ -1636,7 +1641,9 @@ async function handleClaudeCountTokensInner(
   try {
     body = ingress.parsedBody ?? await readAnthropicBody(req, translatorBudget, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes));
   } catch (err) {
-    if (err instanceof RequestBodyUploadTimeoutError) { logRequestBodyUploadTimeout("claude-messages", err); return anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "timeout_error"); }
+    if (err instanceof RequestBodyUploadTimeoutError) {
+      return translationFailure(err, ingress.countLog?.logCtx ?? { model: "unknown", provider: "unknown" }, ingress.countLog);
+    }
     if (req.signal.aborted) return anthropicErrorResponse(499, "Client cancelled request", "api_error");
     if (err instanceof DesktopModelMappingUnavailableError) return desktopMappingUnavailableResponse(err);
     if (err instanceof AnthropicRequestError) return anthropicErrorResponse(400, isProxyError(err) ? err.message : "Invalid JSON body");

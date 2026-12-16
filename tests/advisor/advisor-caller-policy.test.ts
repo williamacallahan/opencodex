@@ -7,7 +7,7 @@ import { advisorBaseUrl, consultAdvisor } from "../../src/advisor/consult";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { clearComboSelectionState, clearComboTargetCooldowns } from "../../src/combos";
 import { noteSubagentModelFailure, resetSubagentModelFallbackStateForTests } from "../../src/codex/subagent-model-fallback";
-import type { OcxConfig, OcxProviderConfig } from "../../src/types";
+import type { OcxConfig } from "../../src/types";
 import { setAdvisorPlanFactory } from "../../src/server/responses/advisor-plan-slot";
 import { createAdvisorRuntimePlan } from "../../src/advisor/runtime";
 import { ADVISOR_ADMISSION_POLICY_HEADER, readAdvisorAdmissionPolicy, registerAdvisorAdmissionPolicy } from "../../src/server/advisor-admission-scope";
@@ -24,8 +24,10 @@ let release: (() => void) | undefined;
 // Refused and failed consultations are the point of these cases; each prints its combo hops, its
 // upstream failure warnings, and one advisor line, and every request ends with its cache line.
 const logs = captureConsoleEachTest(["info", "warn"]);
+let expectedLocalRefusals: string[] = [];
 const advisorLines = (): string[] => [...logs.lines("info"), ...logs.lines("warn")].filter(line => line.startsWith("[advisor] consultation "));
 beforeEach(() => {
+  expectedLocalRefusals = [];
   release = acquireOwnedSpendHome();
   clearComboSelectionState();
   clearComboTargetCooldowns();
@@ -41,7 +43,9 @@ afterEach(() => {
     /^\[opencodex\] level=info event=prompt_cache\.outcome provider_name=(combo|primary) /,
     /^\[advisor\] consultation ok trigger=preflight worker=m advisor=(combo\/(inner|outer)|primary\/m) durationMs=\d+ usage=in=\d+ out=\d+$/,
   ])).toEqual([]);
-  expect(unexpectedLines(logs.lines("warn"), [
+  const local = logs.lines("warn").filter(line => line.startsWith("[opencodex] level=warn local refusal "));
+  expect(local).toEqual(expectedLocalRefusals);
+  expect(unexpectedLines(logs.lines("warn").filter(line => !local.includes(line)), [
     /^\[advisor\] consultation failed trigger=preflight worker=m advisor=(combo\/(inner|outer)|primary\/m) durationMs=\d+ error=advisor HTTP (404|503)$/,
     /^\[combo\] combo \d+: target \d+ \(expert\) failed with 404 after \d+ms: model_unavailable$/,
     /^\[opencodex\] level=warn upstream failure request=(policy-consult-\d+|forged-paid-policy) caller=unknown route=unknown attempt=\d+ provider=(combo|primary|expert) model=\S+ status=(404|503) /,
@@ -63,10 +67,10 @@ function fixture(kind: "metered" | "fallback", variant: Variant, consent = false
   const calls: string[] = [];
   let consults = 0;
   let token: string | null = null;
-  const provider = (id: string): OcxProviderConfig => ({
-    adapter: "openai-chat", apiKey: "fixture-key", baseUrl: `https://${id}.test/v1`,
+  const provider = (id: string) => ({
+    adapter: "openai-chat" as const, apiKey: "fixture-key", baseUrl: `https://${id}.test/v1`,
     models: ["m", "primary", "backup"], liveModels: false, reasoningEfforts: ["low", "high"],
-    fetch: (async (_input, init) => {
+    fetch: Object.assign(async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       const headers = new Headers(init?.headers);
       expect(headers.has(ADVISOR_ADMISSION_POLICY_HEADER)).toBe(false);
       expect(headers.has(ADVISOR_INTERNAL_CAPABILITY_HEADER)).toBe(false);
@@ -76,7 +80,7 @@ function fixture(kind: "metered" | "fallback", variant: Variant, consent = false
         return Response.json({ error: { message: "fixture unavailable model", code: "model_not_found" } }, { status: 404 });
       }
       return answer(init, variant === "nested" && id === "expert" ? '{"choice":"free/m:high"}' : "fixture advice");
-    }) as typeof fetch,
+    }, { preconnect: originalFetch.preconnect }),
   });
   const config: OcxConfig = {
     port: 10100, defaultProvider: "worker",
@@ -142,6 +146,7 @@ async function run(f: ReturnType<typeof fixture>, direct = false, collapsed = fa
 for (const variant of ["combo", "nested", "collapsed"] as const) {
   test(`caller without paid opt-in: ${variant} makes zero metered sends`, async () => {
     const f = fixture("metered", variant);
+    if (variant === "combo") expectedLocalRefusals = ["[opencodex] level=warn local refusal request=policy-consult-1 caller=unknown route=unknown status=503 reason=combo-selection-provider-unavailable"];
     expect(await run(f)).toBe(200);
     expect(f.consults()).toBe(1);
     expect(f.calls.filter(call => call.startsWith("expert/"))).toEqual([]);
@@ -175,6 +180,7 @@ for (const kind of ["metered", "fallback"] as const) {
   for (const mutation of ["broadened", "deleted"] as const) {
     test(`captured caller ${kind} limits survive ${mutation} live config`, async () => {
       const f = fixture(kind, "combo");
+      if (kind === "metered") expectedLocalRefusals = ["[opencodex] level=warn local refusal request=policy-consult-1 caller=unknown route=unknown status=503 reason=combo-selection-provider-unavailable"];
       setAdvisorPlanFactory(f.config, async input => {
         if (mutation === "deleted") f.config.apiKeys = f.config.apiKeys!.filter(key => key.id !== "caller");
         else f.config.apiKeys![1]!.allowMeteredComboTargets = true;
@@ -190,6 +196,7 @@ for (const kind of ["metered", "fallback"] as const) {
   }
   test(`host ${kind} limits also apply to a consenting caller`, async () => {
     const f = fixture(kind, "combo", true);
+    if (kind === "metered") expectedLocalRefusals = ["[opencodex] level=warn local refusal request=policy-consult-1 caller=unknown route=unknown status=503 reason=combo-selection-provider-unavailable"];
     if (kind === "metered") f.config.apiKeys![0]!.allowMeteredComboTargets = false;
     else f.config.fallback!.devices!.host = { model: false };
     expect(await run(f)).toBe(200);
@@ -229,16 +236,16 @@ for (const failure of ["network", "cancelled"] as const) {
   test(`the policy registry releases a ${failure} consultation`, async () => {
     let token: string | null = null;
     const controller = new AbortController();
-    globalThis.fetch = (async (_input, init) => {
+    globalThis.fetch = Object.assign(async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       token = new Headers(init?.headers).get(ADVISOR_ADMISSION_POLICY_HEADER);
       expect(readAdvisorAdmissionPolicy(token, internalCallCapability())).toBeDefined();
       if (failure === "cancelled") controller.abort();
       throw new Error("fixture connection failure");
-    }) as typeof fetch;
+    }, { preconnect: originalFetch.preconnect });
     const outcome = await consultAdvisor({
       parsed: parseRequest({ model: "worker/m", input: "fixture" }),
       workerIdentity: "worker/m", advisorModel: "expert/m", reason: "manual",
-    }, {}, "high", 5_000, controller.signal, "http://localhost");
+    }, { port: 0 }, "high", 5_000, controller.signal, "http://localhost");
     expect(outcome.ok).toBe(false);
     if (failure === "cancelled") expect(outcome.cancelled).toBe(true);
     expect(token).toBeTruthy();
@@ -295,7 +302,7 @@ test("registry revokes an aborted consultation before fetch settles", async () =
   const pending = consultAdvisor({
     parsed: parseRequest({ model: "worker/m", input: "fixture" }),
     workerIdentity: "worker/m", advisorModel: "expert/m", reason: "manual",
-  }, {}, "high", 5_000, controller.signal, "http://localhost");
+  }, { port: 0 }, "high", 5_000, controller.signal, "http://localhost");
   expect(readAdvisorAdmissionPolicy(token, internalCallCapability())).toBeDefined();
   controller.abort();
   expect(readAdvisorAdmissionPolicy(token, internalCallCapability())).toBeUndefined();
@@ -315,6 +322,7 @@ test("unkeyed caller combo opt-in remains required behind a consenting host key"
 });
 
 test("a live permissive policy token cannot grant an external caller paid consent", async () => {
+  expectedLocalRefusals = ["[opencodex] level=warn local refusal request=forged-paid-policy caller=unknown route=unknown status=503 reason=combo-selection-provider-unavailable"];
   const f = fixture("metered", "combo");
   const registration = registerAdvisorAdmissionPolicy(captureAdmissionPolicy({}, undefined));
   try {

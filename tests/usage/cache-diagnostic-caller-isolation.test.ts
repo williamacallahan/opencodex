@@ -31,7 +31,7 @@ import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-con
 const captured = captureConsoleEachTest(["debug", "log", "info", "warn", "error"]);
 const OPERATOR_LINES = [
   /^\[opencodex\] level=info event=prompt_cache\.outcome /,
-  /^\[opencodex\] level=info event=prompt_cache\.prefix request_id=ocx-[a-f0-9]+ (?:outbound_items=\d+ )?outbound_prefix=(?:first|match|changed|shorter|truncated|uncomparable)$/,
+  /^\[opencodex\] level=info event=prompt_cache\.prefix request_id=ocx-[a-f0-9]+ (?:outbound_items=\d+ )?outbound_prefix=(?:first|match|shorter|truncated|uncomparable|changed(?: inbound_prefix=(?:match|changed|shorter|uncomparable))?)$/,
 ];
 const expectedFailedTurns: RegExp[] = [];
 afterEach(() => {
@@ -473,8 +473,9 @@ describe("cache diagnostic authenticated caller isolation", () => {
     ["missing reason", undefined, undefined, null, complete, incomplete, failed],
     ["adapter EOF", "adapter_eof", undefined, { code: "adapter_eof" }, complete, incomplete, failed],
   ] as const;
-  for (const [index, kind] of (["completed", "incomplete", "failed"] as const).entries()) {
-    test.each(profiles)(`typed and name-only response.${kind} agree for %s`, async (_label, reason, code, detail, ...expected) => {
+  for (const kind of ["completed", "incomplete", "failed"] as const) {
+    test.each(profiles)(`typed and name-only response.${kind} agree for %s`, async (_label, reason, code, detail, success, cutoff, failure) => {
+      const expected = { completed: success, incomplete: cutoff, failed: failure }[kind];
       const response = { status: kind, output: [], usage: completed.response.usage,
         ...(reason && { incomplete_details: { reason } }),
         ...(code !== undefined && { error: { ...(code && { code }), message: "Try again later" } }) };
@@ -504,7 +505,7 @@ describe("cache diagnostic authenticated caller isolation", () => {
               expect(captured.lines("warn").filter(line => warning.test(line))).toHaveLength(1);
             }
           }
-          const expectedRow = [...expected[index], expected[index][0] === 200 ? null : providerRequestId, detail];
+          const expectedRow = [...expected, expected[0] === 200 ? null : providerRequestId, detail];
           expect(outcomes).toEqual([expectedRow, expectedRow]);
         }
       } finally { setRelayPlatformForTests(undefined); }
@@ -892,7 +893,7 @@ describe("cache diagnostic authenticated caller isolation", () => {
     const upstream = new ReadableStream<Uint8Array>({ pull(controller) { controller.error(new Error("synthetic body reset")); } }, { highWaterMark: 0 });
     const response = responseWithDeferredRequestLog(new Response(upstream, { headers: { "content-type": "text/plain" } }),
       crypto.randomUUID(), Date.now(), { model: "model", provider: "fixture", activeAttempt: attempt }, () => {});
-    if (ending === "reset") await expect(response.text()).rejects.toThrow("synthetic body reset");
+    if (ending === "reset") expect(await response.text().catch((error: unknown) => error)).toEqual(new Error("synthetic body reset"));
     else await response.body!.cancel();
     expect(latestPrefix()).toBeUndefined();
     const next = {};

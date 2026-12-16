@@ -323,8 +323,8 @@ export class NativeComboWsEvidence {
 
   warningSuffix(stage: CodexWsStageRecord): string {
     const { prefix } = this;
-    if (prefix.kind !== "terminal" || prefix.opener !== this.semanticCommit || prefix.terminal !== stage.terminalEvent
-      || stage.requestBytes !== null) return "";
+    // Only successfully enqueued frames reach observe(). Request size is also present on a genuine error terminal.
+    if (prefix.kind !== "terminal" || prefix.opener !== this.semanticCommit || prefix.terminal !== stage.terminalEvent) return "";
     const event = prefix.opener === "empty_reasoning_item" ? "response.output_item.added" : "response.in_progress";
     const item = prefix.opener === "empty_reasoning_item" ? "reasoning" : "none";
     return ` ws_commit_event=${event} ws_commit_item=${item} ws_commit_reason=${prefix.opener} ws_terminal_event=${prefix.terminal}`;

@@ -2,13 +2,29 @@ import { describe, expect, test } from "bun:test";
 import { CodexWsMetadata } from "../../src/server/responses/codex-ws-metadata";
 import { isSafeResponseHeader, normalizeSafeResponseHeader, safeResponseHeaders } from "../../src/server/safe-response-headers";
 import { resolveTurnStateHandle } from "../../src/server/turn-state-handles";
-import { buildWsErrorFrame } from "../../src/server/ws-bridge";
+import { buildWsErrorFrame, sendResponseToWebSocket, type WsData } from "../../src/server/ws-bridge";
+import { comboUnavailableResponse } from "../../src/server/responses/core-errors";
+import type { ServerWebSocket } from "bun";
 
 // A provider key with no recognizable prefix, so pattern-based redaction cannot spot it.
 const PROVIDER_KEY = "zq7Vb2LmN4pX9tR1sK8wD3fH6jY0cA5e";
 const NUMERIC_KEY = "73915028461739205817";
 
 describe("response metadata headers are allowlisted by name and rebuilt by contract", () => {
+  test("WebSocket preserves local permanent combo retry advice but rejects upstream spoofing", async () => {
+    const frames: Array<{ status: number; headers: Record<string, string> }> = [];
+    const socket = { readyState: 1, send(payload: string) { frames.push(JSON.parse(payload)); return 1; } } as unknown as ServerWebSocket<WsData>;
+    const local = comboUnavailableResponse("No target available", { noRetry: true });
+    await sendResponseToWebSocket(socket, local, () => true);
+    const upstream = Response.json({ error: { code: "combo_unavailable", message: "No target available" } }, {
+      status: 503, headers: { "x-should-retry": "false", "x-ratelimit-remaining": "7" },
+    });
+    await sendResponseToWebSocket(socket, upstream, () => true);
+    expect(frames[0]?.status).toBe(503);
+    expect(frames[0]?.headers["x-should-retry"]).toBe("false");
+    expect(frames[1]?.headers).toEqual({ "x-ratelimit-remaining": "7" });
+  });
+
   test("unlisted names never pass, whatever their prefix", () => {
     const out = safeResponseHeaders(new Headers({
       "x-ratelimit-secret": PROVIDER_KEY, "x-ratelimit-fixture-1": "1", "x-codex-private-token": PROVIDER_KEY,

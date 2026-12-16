@@ -326,7 +326,9 @@ eligible deadline the picker already found. A held conversation owner and a know
 also carry local evidence. If every provider is missing, disabled, opted out or requires metered
 consent the caller lacks, or no enabled target can preserve mandatory
 `tool_choice`, the local 503 carries `x-should-retry: false` instead of unrelated retry advice. This
-client advice is not a non-replayable attempt marker and does not alter fallback or affinity.
+client advice is not a non-replayable attempt marker and does not alter fallback or affinity. The Responses
+WebSocket error frame preserves this instruction only for the proxy-owned combo refusal; an upstream
+header cannot supply it.
 Coverage: `tests/responses/responses-combo-exhausted-error.test.ts`.
 
 ## Local workflow send refusals

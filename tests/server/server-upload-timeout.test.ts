@@ -124,15 +124,14 @@ describe("data-plane JSON upload timeouts and pre-body-read idleTimeout disable"
           timeoutCause?: string; elapsedMs?: number; wireBytes?: number; request?: string; stage?: string;
         };
         expect(detail.stage).toBe("wire");
-        if (route.path !== "/v1/messages/count_tokens") {
-          expect(getRequestLogEntries()[0]).toMatchObject({
-            status: 408, terminalSource: "synthetic", failureCause: "transport-unsent",
-            localTerminalReason: "request_body_upload_timeout",
-          });
-          expect(snapshotRuntimeTelemetryCounters().upstreamFailures).toEqual(before);
-          expect(logs.lines("warn").some(line => line.includes("upstream failure"))).toBe(false);
-        }
-        if (route.path === "/v1/messages") {
+        expect(getRequestLogEntries()[0]).toMatchObject({
+          status: 408, terminalSource: "synthetic", failureCause: "transport-unsent",
+          localTerminalReason: "request_body_upload_timeout", errorCode: "request_body_upload_timeout",
+        });
+        expect(snapshotRuntimeTelemetryCounters().upstreamFailures).toEqual(before);
+        expect(logs.lines("warn").some(line => line.includes("upstream failure"))).toBe(false);
+        if (route.label === "claude-messages") {
+          expect(getRequestLogEntries().filter(row => row.requestId === detail.request)).toHaveLength(1);
           expect(detail.request).toMatch(/^ocx-[a-f0-9]{32}$/);
           expect(answer.requestId).toBe(detail.request);
         }

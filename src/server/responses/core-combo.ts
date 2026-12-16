@@ -559,6 +559,7 @@ export async function executeComboResponses(
   const payloadEligible = (target: (typeof combo.targets)[number]): boolean =>
     comboPayloadReadable || !unreadableEncryptedAgentTask || canDecryptUnreadableAgentTask(target);
   const meteredAllowed = admissionMayUseMeteredComboTargets(config, options.admission, combo);
+  const callerAllowsMetering = (target: (typeof combo.targets)[number]): boolean => meteredAllowed || !target.metered;
   const museToolEligible = (target: (typeof combo.targets)[number]): boolean => {
     if (!hasMandatoryToolChoice(body)) return true;
     try {
@@ -578,12 +579,12 @@ export async function executeComboResponses(
     }
   };
   const onlyMuseToolIncompatible = (): boolean => {
-    const enabled = combo.targets.filter(target => isAutoRolloverProviderEnabled(config.providers[target.provider]));
-    return enabled.length > 0 && enabled.every(target => !museToolEligible(target));
+    const admitted = combo.targets.filter(target => callerAllowsMetering(target) && isAutoRolloverProviderEnabled(config.providers[target.provider]));
+    return admitted.length > 0 && admitted.every(target => !museToolEligible(target));
   };
   // Recovery can replace unreadable encrypted input, but cannot relax other admission checks.
   const recoveryEligible = (target: (typeof combo.targets)[number]): boolean =>
-    (meteredAllowed || !target.metered)
+    callerAllowsMetering(target)
     && (combo.strategy !== "jev" || target.provider !== JEV_PROVIDER_ID)
     && museToolEligible(target)
     && reasoningReplayEligible(target)
@@ -621,7 +622,7 @@ export async function executeComboResponses(
       const route = scopedRoute(target);
       if (route?.staticPolicy.model.adapter !== "openai-responses" || !handleOwner.permitsProvider(route.providerName)) return false;
     }
-    if (!((meteredAllowed || !target.metered) && targetEligible(target))) return false;
+    if (!targetEligible(target)) return false;
     const primary = combo.targets[0];
     if (!failoverOrder || !primary || targetKey(primary) === targetKey(target)) return true;
     // The same resolved ends the proactive hop guard below uses, so an unresolvable (disabled) primary keeps its selector.
@@ -769,11 +770,12 @@ export async function executeComboResponses(
       allowCooldownReprobe: boundTargetKey ? false : pickOptions.allowCooldownReprobe,
       routeConcreteModel,
       // Every pick, including recovery, keeps metered targets away from callers that may not spend on them.
-      eligible: target => (!boundTargetKey || targetKey(target) === boundTargetKey) && (meteredAllowed || !target.metered)
+      eligible: target => (!boundTargetKey || targetKey(target) === boundTargetKey) && callerAllowsMetering(target)
         && (pickOptions.eligible?.(target) ?? true),
       waitForCooldownMs: pickOptions.waitForCooldownMs ?? combo.waitForCooldownMs,
       abortSignal: options.abortSignal,
-      onEligibleCooldownBeyondWait: expiry => { eligibleCooldownExpiry = expiry; },
+      onEligibleCooldownBeyondWait: logCtx.attempts?.length || options.dispatchReceipt?.mayHaveSent !== false
+        ? undefined : expiry => { eligibleCooldownExpiry = expiry; },
     });
   };
   const callerOrdinaryLunaAuth = hasCallerOrdinaryLunaAuth(req.headers, config, options);

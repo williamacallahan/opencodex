@@ -1534,11 +1534,15 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           return withCors(anthropicErrorResponse(403, "cross-origin data-plane request blocked", "permission_error"), req, policy);
         }
         const start = Date.now(), requestId = nextRequestLogId(start), logCtx: RequestLogContext = { model: "unknown", provider: "unknown", ...requestMetricsLogContext, ...admissionFields(admission), inboundProtocol: "messages", route: `${strictMessagesPath ? "/strict" : hybridMessagesPath ? "/hybrid" : ingress === "claude-intercept" ? "/claude" : ""}/v1/messages/count_tokens` };
-        return runAdmittedHttpTurn(messagesReq, policy, async (turnAdmissionLease) => { disableResponsesRequestTimeout(req, requestServer); return withCors(
-          await handleClaudeCountTokens(messagesReq, messagesConfig, policy, { claudeIntercept: ingress === "claude-intercept", hybridMessages: hybridMessagesPath, strictMessages: strictMessagesPath, admission, turnAdmissionLease, ...requestMetricsLogContext }),
-          req,
-          policy,
-        ); }, { requestId, start, logCtx }, { envelope: "anthropic" });
+        const countLog = { requestId, start, logCtx };
+        return runAdmittedHttpTurn(messagesReq, policy, async turnAdmissionLease => {
+          disableResponsesRequestTimeout(req, requestServer);
+          const response = await handleClaudeCountTokens(messagesReq, messagesConfig, policy, {
+            claudeIntercept: ingress === "claude-intercept", hybridMessages: hybridMessagesPath, strictMessages: strictMessagesPath,
+            admission, turnAdmissionLease, countLog, ...requestMetricsLogContext,
+          });
+          return withCors(response, req, policy);
+        }, countLog, { envelope: "anthropic" });
       }
 
       if (messagesPath === "/v1/messages" && req.method === "POST") {

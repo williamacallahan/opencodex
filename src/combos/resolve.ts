@@ -753,16 +753,19 @@ export async function pickComboTargetWithWait(
     eligible: customEligible,
     now: clock,
   });
-  if (pick || remainingWaitMs <= 0 || options.abortSignal?.aborted) return pick;
+  if (pick || options.abortSignal?.aborted) return pick;
+  if (remainingWaitMs <= 0 && (spentWaitMs === 0 || !options.onEligibleCooldownBeyondWait)) return null;
+  const earliestEligibleCooldown = (combo: NormalizedComboConfig, at: number) => earliestComboCooldown(
+    comboId,
+    combo.targets.filter(target => targetProviderIsUsable(config, target, at)
+      && !excluded.has(targetKey(target))
+      && isComboTargetInCooldown(comboId, target, at)
+      && (customEligible?.(target) ?? true)),
+    at,
+  );
   const combo = getCombo(config, comboId);
   if (!combo) throw new UnknownComboError(comboId);
-  const waitingTargets = combo.targets.filter(target =>
-    targetProviderIsUsable(config, target, clock)
-    && !excluded.has(targetKey(target))
-    && isComboTargetInCooldown(comboId, target, clock)
-    && (customEligible?.(target) ?? true),
-  );
-  const earliest = earliestComboCooldown(comboId, waitingTargets, clock);
+  const earliest = earliestEligibleCooldown(combo, clock);
   if (earliest === undefined) return null;
   const delay = earliest.expiry - clock;
   if (delay > remainingWaitMs) {
@@ -783,16 +786,24 @@ export async function pickComboTargetWithWait(
   }
   if (options.abortSignal?.aborted) return null;
   // Management updates can delete or rename the combo while this request sleeps.
-  if (!getCombo(config, comboId)) return null;
-  return pickComboTarget(config, comboId, {
+  const currentCombo = getCombo(config, comboId);
+  if (!currentCombo) return null;
+  const waitedAt = clock + delay;
+  const waited = pickComboTarget(config, comboId, {
     routeConcreteModel: options.routeConcreteModel,
     exclude: excluded,
     allowCooldownReprobe: false,
     allowReserveCooldownRelease: options.allowReserveCooldownRelease,
     cooldownReprobeTargets,
-    now: clock + delay,
+    now: waitedAt,
     eligible: customEligible,
   });
+  if (!waited && options.onEligibleCooldownBeyondWait) {
+    // A concurrent refusal may have replaced the cooldown while this request waited.
+    const current = earliestEligibleCooldown(currentCombo, waitedAt);
+    if (current) options.onEligibleCooldownBeyondWait(current.expiry);
+  }
+  return waited;
 }
 
 export function reconcileComboRotationState(context: GenerationContext): number {
