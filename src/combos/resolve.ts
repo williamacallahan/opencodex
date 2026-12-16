@@ -76,26 +76,30 @@ export function comboTargetLogLabel(config: OcxConfig, comboId: string, target: 
 
 export type ComboExclusionReasons = string & { readonly [exclusionBrand]: true };
 
+export interface ComboExclusionEvidence {
+  allProvidersUnavailable: boolean;
+  cooldownUntil?: number;
+}
+
 export class NoAvailableComboTargetsError extends Error {
   readonly code = "combo_unavailable";
 
-  constructor(readonly comboId: string, readonly reasons?: ComboExclusionReasons) {
+  constructor(readonly comboId: string, readonly reasons?: ComboExclusionReasons, readonly exclusionEvidence?: ComboExclusionEvidence) {
     super(`No available targets for combo${reasons ? ` (${reasons})` : ""}`);
     this.name = "NoAvailableComboTargetsError";
   }
 }
 
+type ProviderExclusionReason = "provider missing" | "provider disabled" | "provider auto-rollover disabled" | "quota exhausted";
+
 type ComboExclusionReason =
-  | "provider missing"
-  | "provider disabled"
-  | "provider auto-rollover disabled"
-  | "quota exhausted"
+  | ProviderExclusionReason
   | "cooldown"
   | "ineligible for this request"
   | "reserve-cooldown"
   | "reserve-unavailable";
 
-function providerExclusionReason(config: OcxConfig, target: OcxComboTarget, now: number): ComboExclusionReason | undefined {
+function providerExclusionReason(config: OcxConfig, target: OcxComboTarget, now: number): ProviderExclusionReason | undefined {
   const provider = Object.hasOwn(config.providers, target.provider) ? config.providers[target.provider] : undefined;
   if (!provider) return "provider missing";
   if (provider.disabled === true) return "provider disabled";
@@ -112,7 +116,7 @@ function targetProviderIsUsable(config: OcxConfig, target: OcxComboTarget, now: 
 /** True when the picker can never select this target because its provider is missing, disabled, or opted out of auto rollover. */
 export function comboTargetProviderUnconfigured(config: OcxConfig, target: OcxComboTarget): boolean {
   const reason = providerExclusionReason(config, target, Date.now());
-  return reason === "provider missing" || reason === "provider disabled" || reason === "provider auto-rollover disabled";
+  return reason !== undefined && reason !== "quota exhausted";
 }
 
 /**
@@ -131,19 +135,26 @@ export function comboTargetSkipTrigger(
  * Why each target of a combo cannot be picked right now, for a zero-attempt refusal. Only the
  * target index, validated provider label and a closed exclusion reason are named.
  */
-export function comboExclusionReasons(
+export function describeComboExclusions(
   config: OcxConfig,
   comboId: string,
   eligible?: (target: NormalizedComboTarget) => boolean,
   now = Date.now(),
   targetReasonOverride?: Readonly<{ targetKey: string; reason: "reserve-cooldown" | "reserve-unavailable" }>,
-): ComboExclusionReasons {
+  selection?: { meteredAllowed: boolean; checkCooled?: boolean },
+): { reasons: ComboExclusionReasons; evidence: ComboExclusionEvidence } {
   const targets = getCombo(config, comboId)?.targets ?? [];
+  let allProvidersUnavailable = targets.length > 0;
+  let cooldownUntil: number | undefined;
   const reasons = targets.flatMap((target, index) => {
-    let reason = providerExclusionReason(config, target, now);
+    const providerReason = providerExclusionReason(config, target, now);
+    const notAdmitted = target.metered && selection?.meteredAllowed === false;
+    allProvidersUnavailable &&= notAdmitted || (providerReason !== undefined && providerReason !== "quota exhausted");
+    let reason: ComboExclusionReason | undefined = notAdmitted ? "ineligible for this request" : providerReason;
     const cooldown = reason ? undefined : earliestComboCooldown(comboId, [target], now);
-    if (cooldown) reason = "cooldown";
-    if (!reason && eligible) {
+    // Zero-wait selection skips the eligibility predicate for cooling targets. Only check
+    // it when producing the refusal, never on a successful request or after a wait scan.
+    if (!reason && eligible && (!cooldown || selection?.checkCooled)) {
       try {
         if (!eligible(target)) reason = "ineligible for this request";
       } catch {
@@ -151,12 +162,23 @@ export function comboExclusionReasons(
         reason = "ineligible for this request";
       }
     }
+    if (!reason && cooldown) {
+      cooldownUntil = Math.min(cooldownUntil ?? cooldown.expiry, cooldown.expiry);
+      reason = "cooldown";
+    }
     if (!reason && targetReasonOverride?.targetKey === targetKey(target)) {
       reason = targetReasonOverride.reason;
     }
     return reason ? [`target ${index + 1} (${errorDestinationText(providerErrorDestinationLabel(target.provider))}): ${reason}`] : [];
   }).join("; ");
-  return `${targets.length} target${targets.length === 1 ? "" : "s"}${reasons ? `; ${reasons}` : ""}` as ComboExclusionReasons;
+  return {
+    reasons: `${targets.length} target${targets.length === 1 ? "" : "s"}${reasons ? `; ${reasons}` : ""}` as ComboExclusionReasons,
+    evidence: { allProvidersUnavailable, cooldownUntil },
+  };
+}
+
+export function comboExclusionReasons(...args: Parameters<typeof describeComboExclusions>): ComboExclusionReasons {
+  return describeComboExclusions(...args).reasons;
 }
 
 /** Capture usable providers' quota cooldowns; request eligibility is deferred to exhaustion. */
@@ -638,6 +660,7 @@ export async function pickComboTargetWithWait(
     cooldownReprobeTargets?: Iterable<readonly [string, number]>;
     now?: number;
     sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+    onEligibleCooldownBeyondWait?: (expiry: number) => void;
   },
 ): Promise<ComboPick | null> {
   const now = options.now ?? Date.now();
@@ -742,7 +765,10 @@ export async function pickComboTargetWithWait(
   const earliest = earliestComboCooldown(comboId, waitingTargets, clock);
   if (earliest === undefined) return null;
   const delay = earliest.expiry - clock;
-  if (delay > remainingWaitMs) return null;
+  if (delay > remainingWaitMs) {
+    options.onEligibleCooldownBeyondWait?.(earliest.expiry);
+    return null;
+  }
   // The expiry computation above is the single source of truth for the wait budget.
   // Its target preserves configured order for ties.
   const target = earliest.target;
@@ -814,6 +840,9 @@ export function tryPickComboModel(config: OcxConfig, modelId: string, preview = 
   if (!comboId) return null;
   if (!getCombo(config, comboId)) throw new UnknownComboError(comboId);
   const picked = pickComboTarget(config, comboId, { preview, allowCooldownReprobe: false, routeConcreteModel: lookup });
-  if (!picked) throw new NoAvailableComboTargetsError(comboId, comboExclusionReasons(config, comboId));
+  if (!picked) {
+    const { reasons, evidence } = describeComboExclusions(config, comboId);
+    throw new NoAvailableComboTargetsError(comboId, reasons, evidence);
+  }
   return picked;
 }

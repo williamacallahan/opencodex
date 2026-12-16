@@ -76,7 +76,7 @@ export async function handleSearch(
   try {
     body = await readJsonRequestBody(req, undefined, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes));
   } catch (err) {
-    return decodeRequestErrorResponse(err, "search");
+    return decodeRequestErrorResponse(err, "search", logCtx);
   }
   const model = (body as { model?: unknown } | null)?.model;
   if (typeof model === "string" && model) logCtx.model = model;

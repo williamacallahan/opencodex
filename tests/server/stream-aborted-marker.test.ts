@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -95,14 +95,22 @@ describe("streamAborted marker (codex-router #139)", () => {
     expect(attempt.streamAborted).toBe(true);
 
     // Finalize exactly like the native-passthrough terminal path in index.ts.
-    addFinalRequestLog(
-      "ocx-stream-aborted-e2e",
-      Date.now(),
-      logCtx,
-      httpStatusForRequestLogTerminal("failed", logCtx),
-      { terminalStatus: "failed", closeReason: "terminal" },
-      addRequestLog,
-    );
+    const warn = spyOn(console, "warn");
+    try {
+      addFinalRequestLog(
+        "ocx-stream-aborted-e2e",
+        Date.now(),
+        logCtx,
+        httpStatusForRequestLogTerminal("failed", logCtx),
+        { terminalStatus: "failed", closeReason: "terminal" },
+        addRequestLog,
+      );
+      const failure = warn.mock.calls.find(([line]) => String(line).includes("ocx-stream-aborted-e2e"));
+      expect(failure?.[0]).toContain("relay_failure=body-read-rejected");
+      expect(failure?.[0]).not.toContain("socket reset");
+    } finally {
+      warn.mockRestore();
+    }
     const [row] = readUsageEntries();
     expect(row?.status).toBe(502);
     expect(row?.attempts?.[0]?.status).toBe(502);
@@ -156,7 +164,7 @@ describe("streamAborted marker (codex-router #139)", () => {
       () => { cancels += 1; },
       logCtx,
     );
-    await expect(new Response(relayed).text()).rejects.toThrow("socket reset");
+    expect(await new Response(relayed).text().catch((error: unknown) => error)).toMatchObject({ message: "socket reset" });
     expect(terminals).toEqual(["incomplete"]);
     expect(cancels).toBe(0);
     expect(attempt.streamAborted).toBe(true);

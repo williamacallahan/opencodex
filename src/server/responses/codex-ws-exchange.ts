@@ -936,12 +936,11 @@ function runCodexWsExchange({
         terminal = true;
         cleanup();
         try { controller.close(); } catch { /* already closed */ }
-        // Refresh the success record with the final counters: the commit-time
-        // snapshot predates every relayed event, and the record is more useful
-        // when it says what the exchange actually delivered. Still no byte
-        // count — the happy path never pays it.
+        // Refresh the committed record with final counters. Explicit failures keep the
+        // same create-frame size as transport failures, not the provider's error-frame size.
         if (committedResponse) {
-          markCodexWsStage(committedResponse, stageRecord(null));
+          markCodexWsStage(committedResponse, terminalEvent === "error" || terminalEvent === "response.failed"
+            ? failureStage() : stageRecord(null));
         }
         if (flushAdvisoryTurnState && pendingTurnState !== undefined) {
           metadataContext?.onTurnState?.(pendingTurnState);

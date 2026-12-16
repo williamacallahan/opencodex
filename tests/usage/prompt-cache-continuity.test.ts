@@ -74,13 +74,17 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
 
   test("a turn that reads almost nothing of the previous prompt reports the lost tokens and that the tool list changed", () => {
     promptCacheOutcomeLine(turn({ prompt: 108_997, cached: 58_112 }), context(shape("a".repeat(16))));
-    const broken = promptCacheOutcomeLine(turn({ prompt: 136_167, cached: 0, startMinute: 1 }), context(shape("b".repeat(16))));
+    const broken = promptCacheOutcomeLine(turn({ prompt: 136_167, cached: 0, startMinute: 1,
+      outboundPrefix: { items: 20, verdict: "changed", inbound: "match" },
+    }), context(shape("b".repeat(16))));
     expect(outcome(broken)).toBe("reuse/token_continuity");
     // 108,997 rounded down to the provider's 128-token cache step.
     expect(field(broken, "expected_cached_tokens")).toBe("108928");
     expect(field(broken, "lost_cached_tokens")).toBe("108928");
     expect(field(broken, "break_cause")).toBe("tools_changed");
-    expect(broken).toMatch(/key_hash=[0-9a-f]{16}$/);
+    expect(field(broken, "key_hash")).toMatch(/^[0-9a-f]{16}$/);
+    expect(field(broken, "outbound_prefix")).toBe("changed");
+    expect(field(broken, "inbound_prefix")).toBe("match");
   });
 
   test("a partial read loses the rest, and the cause names what the request's opening changed", () => {
@@ -482,14 +486,13 @@ describe("Codex pool routing account_move_cause attribution", () => {
   const poolConfig: OcxConfig = {
     port: 0,
     defaultProvider: "openai",
-    codexRoutingStrategy: "round-robin",
     upstreamFailoverThreshold: 1,
     codexAccounts: [
-      { id: "acct-a", email: "a@example.com", logLabel: "pa11111", addedAt: "2026-11-01T00:00:00.000Z" },
-      { id: "acct-b", email: "b@example.com", logLabel: "pb22222", addedAt: "2026-11-01T00:00:00.000Z" },
+      { id: "acct-a", email: "a@example.com", logLabel: "pa11111", isMain: false },
+      { id: "acct-b", email: "b@example.com", logLabel: "pb22222", isMain: false },
     ],
-    providers: { openai: { adapter: "openai-responses", authMode: "pool" } },
-  } as unknown as OcxConfig;
+    providers: { openai: { adapter: "openai-responses", authMode: "forward", codexAccountMode: "pool", baseUrl: "https://chatgpt.com/backend-api/codex" } },
+  };
 
   const saveCred = (id: string) => saveCodexAccountCredential(id, {
     accessToken: `access-${id}`, refreshToken: `refresh-${id}`, expiresAt: Date.now() + 60 * 60_000, chatgptAccountId: `org-${id}`,
@@ -512,7 +515,7 @@ describe("Codex pool routing account_move_cause attribution", () => {
     saveCred("acct-b");
   });
 
-  afterEach(async () => {
+  afterEach(() => {
     clearThreadAccountMap();
     clearCodexUpstreamHealth();
     clearPoolRotationState();
@@ -520,7 +523,7 @@ describe("Codex pool routing account_move_cause attribution", () => {
     clearAccountNeedsReauth("acct-a");
     clearAccountNeedsReauth("acct-b");
     if (prevHome === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = prevHome;
-    await removeTreeWithRetry(home);
+    removeTreeWithRetry(home);
   });
 
   test("Codex 429 release logs pool_usage_limit while 401 reauth keeps credential_changed", () => {
@@ -638,17 +641,10 @@ describe("Codex pool routing account_move_cause attribution", () => {
     recordCodexUpstreamOutcome(poolConfig, homeId, 200, { threadId: "thread-retry-home", now: T0 + 4_000 });
     const steadyHome = resolveCodexAccountForThreadDetailed("thread-retry-home", poolConfig, T0 + 5_000);
     expect(steadyHome).toMatchObject({ status: "selected", accountId: homeId });
-    if (steadyHome.status === "selected") expect(steadyHome.affinity.returnedFromDetourAccountId).toBeUndefined();
+    if (steadyHome.status === "selected") expect(steadyHome.affinity?.returnedFromDetourAccountId).toBeUndefined();
 
     // Reserve non-probe 429 (ownsLease false) still records quota seat release for cross-thread moves.
-    const reserveCfg: OcxConfig = {
-      ...poolConfig,
-      codexAccounts: [
-        { id: "acct-a", email: "a@example.com", logLabel: "pa11111", addedAt: "2026-11-01T00:00:00.000Z" },
-        { id: "acct-b", email: "b@example.com", logLabel: "pb22222", addedAt: "2026-11-01T00:00:00.000Z" },
-      ],
-    };
-    const resBind = resolveCodexAccountForThreadDetailed("thread-res-a", reserveCfg, T0, "reserve", { poolCapacity: "reserve" });
+    const resBind = resolveCodexAccountForThreadDetailed("thread-res-a", poolConfig, T0, "reserve", { poolCapacity: "reserve" });
     expect(resBind.status).toBe("selected");
     const firstRes = resBind.status === "selected" ? resBind.accountId : "";
     const otherRes = firstRes === "acct-a" ? "acct-b" : "acct-a";
@@ -658,7 +654,7 @@ describe("Codex pool routing account_move_cause attribution", () => {
       provider: `openai-${firstLabel}`, startMinute: 0, prompt: 70_000, cached: 0, conversationId: "conv-res",
     }), { ...context(shape("a"), firstLabel) });
 
-    recordCodexUpstreamOutcome(reserveCfg, firstRes, 429, {
+    recordCodexUpstreamOutcome(poolConfig, firstRes, 429, {
       threadId: "thread-res-other",
       now: T0 + 20_000,
       poolReserve: true,

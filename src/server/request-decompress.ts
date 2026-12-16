@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { brotliDecompress, gunzip, inflateRaw, inflate, zstdDecompress } from "node:zlib";
 import { promisify } from "node:util";
 import { recordBodyPhase } from "../lib/runtime-telemetry-store";
+import type { RequestLogContext } from "./request-log";
 import type { TranslatorBudget } from "../lib/translator-budget";
 import type { TurnStringSizes } from "../lib/turn-string-sizes";
 import { createInboundBodyBudget, DEFAULT_CONCURRENT_INBOUND_BODY_BYTES, INBOUND_BODY_QUEUE_TIMEOUT_MS, takeAdmittedHttpBody, updateInboundBodyReservation, type InboundBodyLease } from "./inbound-body-budget";
@@ -130,7 +131,15 @@ export class RequestBodyUploadTimeoutError extends Error {
 }
 
 /** Emit one single-line redacted warning for a data-plane JSON upload deadline refusal. */
-export function logRequestBodyUploadTimeout(label: string, error: RequestBodyUploadTimeoutError, requestId?: string): void {
+export function logRequestBodyUploadTimeout(
+  label: string, error: RequestBodyUploadTimeoutError, logCtx?: RequestLogContext, requestId?: string,
+): void {
+  // Only a failure of this inbound read proves the turn was never sent. An origin 408 does not.
+  if (logCtx && !logCtx.activeAttempt && !logCtx.attempts?.length && !logCtx.sentProvider && logCtx.firstOutputMs === undefined) {
+    logCtx.terminalSource = "synthetic";
+    logCtx.errorCode = logCtx.localTerminalReason = "request_body_upload_timeout";
+    logCtx.causeHint = "transport-unsent";
+  }
   console.warn(`[${label}] request body upload timeout ${JSON.stringify({
     timeoutCause: error.causeKind,
     elapsedMs: error.elapsedMs,

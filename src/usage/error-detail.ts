@@ -26,7 +26,7 @@ export const LOG_ERROR_CODES: ReadonlySet<string> = new Set([
   "subscription_required", "server_is_overloaded", "invalid_request_error", "upstream_error", REASONING_LOOP_ERROR_CODE,
   // local refusals and proxy decisions
   "server_busy", "server_shutdown", "unsupported_feature", "usage_limit_reached", "account_quota_retry", "account_refusal_retry", "undeclared_tool_call", "outbound_body_too_large",
-  "codex_no_account", "upstream_reset_replay_refused", "memory_model_target_unavailable",
+  "codex_no_account", "combo_unavailable", "request_body_upload_timeout", "upstream_reset_replay_refused", "memory_model_target_unavailable",
   "intercept_target_unavailable", "observation_barrier_timeout", "claude_thread_unsupported",
   "claude_compatibility_configuration", "claude_compatibility_unsupported",
   "unsupported_credential_domain", "unsupported_synthetic_selector", "unsupported_shadow_rewrite",

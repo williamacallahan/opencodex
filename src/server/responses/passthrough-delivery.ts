@@ -4,6 +4,7 @@ import { OutboundPrefixDelivery, outboundPrefixResponses, type PrefixObservation
 import { clientFacingModelText } from "../../lib/error-destination";
 import { resolveAdmissionModelScope } from "../admission-model-scope";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";
+import { noteAttemptRelayFailure } from "../request-log-terminal-status";
 import { carryPolicyCandidateRefusal } from "./policy-request-scope";
 import { markProxyError, rememberProxyErrorMessage, rememberRestartRefusalDelivered, rememberProviderTerminalObserved, carryProxyError, OPENAI_ERROR_TYPES, OPENAI_ERROR_CODES } from "../../lib/client-error-body";
 import { releaseRequestOwnedMainOnOutcome, isKeyedRequestOwnedMain } from "../../codex/request-owned-affinity";
@@ -1387,8 +1388,9 @@ export async function deliverPassthroughResponse(
           ...(clientBlockRewrite
             ? { rewriteBlocks: clientBlockRewrite }
             : {}),
-          onSynthetic: (kind, reason) => {
+          onSynthetic: (kind, reason, point) => {
             if (!reportNativeTerminal) return;
+            if (point) noteAttemptRelayFailure(logCtx.activeAttempt, point);
             logCtx.terminalSource = "synthetic";
             if (kind === "failed" && reason !== "upstream_error") {
               logCtx.transportPhase = "mid_stream";

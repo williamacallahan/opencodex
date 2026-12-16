@@ -11,6 +11,8 @@ import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { beforeEach, afterEach, describe, expect, test } from "bun:test";
 import { stabilizeClaudeInstructionsForPromptCache } from "../../src/claude/inbound-cache-stabilize";
 import { anthropicToResponsesTranslation } from "../../src/claude/inbound";
+import { captureClaudeInboundPrefix } from "../../src/server/claude-request-shape";
+import { bindOutboundPrefix, captureOutboundPrefix, outboundTranscript, settleOutboundPrefix, upstreamPrefixTerminal } from "../../src/usage/outbound-prefix";
 
 const TASKCREATE_NUDGE = [
   "The task tools haven't been used recently. If you're working on tasks that would benefit from tracking, consider using TaskCreate to add them.",
@@ -59,8 +61,9 @@ function translateHarness(system: string, metadata?: { user_id: string }) {
   );
 }
 
-function userTurns(body: { input: unknown }) {
-  return body.input as Array<Record<string, unknown>>;
+function userTurns(body: ReturnType<typeof anthropicToResponsesTranslation>["body"]): unknown[] {
+  if (!Array.isArray(body.input)) throw new Error("Expected translated input items");
+  return body.input;
 }
 
 describe("stabilizeClaudeInstructionsForPromptCache", () => {
@@ -305,6 +308,21 @@ describe("anthropicToResponsesTranslation cache-stabilize wire-in", () => {
     ]);
   });
 
+  test("matching inbound messages do not cover a changed system block that becomes an outbound item", () => {
+    const transcript = outboundTranscript("synthetic-principal", crypto.randomUUID(), "anthropic");
+    const messages = [{ role: "user", content: "hi" }];
+    const send = (notice: string) => {
+      const raw = { model: "m", messages, system: [{ type: "text", text: `Stay stable.\n\n${notice}` }] };
+      const { body } = anthropicToResponsesTranslation(raw, { stabilizePromptCache: true });
+      const attempt = {};
+      bindOutboundPrefix(attempt, captureOutboundPrefix(transcript, JSON.stringify(body), "input"));
+      upstreamPrefixTerminal(attempt)?.();
+      return settleOutboundPrefix(attempt, undefined, captureClaudeInboundPrefix(transcript, raw.messages));
+    };
+    expect(send(TASKCREATE_NUDGE)).toEqual({ items: 2, verdict: "first" });
+    expect(send(TASKCREATE_NUDGE_CC_2_1_263)).toEqual({ items: 2, verdict: "changed", inbound: "match" });
+  });
+
   test("opted-in peel does not require metadata.user_id", () => {
     const latest = footer(14_980_071);
     const { body } = translateHarness(["You are Claude Code.", latest].join("\n\n"));
@@ -429,10 +447,12 @@ describe("Messages operator opt-in at the outbound boundary", () => {
         output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
         usage: { input_tokens: 2, output_tokens: 1, total_tokens: 3 } });
     }) as typeof fetch;
-    const config = {
+    const config: OcxConfig = {
+      port: 0,
+      defaultProvider: "prefix",
       providers: { prefix: { adapter: "openai-responses", authMode: "key", baseUrl: "https://prefix.example/v1", apiKey: "test-key", models: ["m"] } },
       ...(enabled === undefined ? {} : { claudeCode: { stabilizePromptCache: enabled } }),
-    } as OcxConfig;
+    };
     const response = await handleClaudeMessages(new Request("http://localhost/v1/messages", {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "prefix/m", max_tokens: 32, system,

@@ -194,7 +194,7 @@ export async function handleOllamaGeneration(
     chat = ollamaToChat(kind, await readJsonRequestBody(req, budget, limit, wireBytes => recordRequestBodyRead(logCtx, wireBytes)));
   } catch (error) {
     if (error instanceof RequestBodyUploadTimeoutError) {
-      logRequestBodyUploadTimeout("ollama", error);
+      logRequestBodyUploadTimeout("ollama", error, logCtx, ids.requestId);
       return failBeforeInner(ids, logCtx, 408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE);
     }
     if (req.signal.aborted) return failBeforeInner(ids, logCtx, 499, "request cancelled");

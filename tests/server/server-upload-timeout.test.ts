@@ -4,7 +4,8 @@ import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveConfig } from "../../src/config";
-import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
+import { snapshotRuntimeTelemetryCounters } from "../../src/lib/runtime-telemetry-store";
+import { addFinalRequestLog, clearRequestLogsForTests, getRequestLogEntries, nextRequestLogId } from "../../src/server/request-log";
 import { readJsonRequestBody, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyUploadTimeoutError, setRequestBodyUploadTimeoutsForTests } from "../../src/server/request-decompress";
 import * as timeouts from "../../src/server/responses/fetch-helpers";
 import type { OcxConfig } from "../../src/types";
@@ -19,7 +20,8 @@ const logs = captureConsoleEachTest(["info", "warn", "error"]);
 const ALLOWED_LOGS = [
   /^\[(?:responses|responses-compact|chat-completions|claude-messages|messages-native|ollama)\] request body upload timeout \{/,
   /^\[opencodex\] level=info event=prompt_cache\.outcome /,
-  /^\[opencodex\] level=warn upstream failure /,
+  /^\[opencodex\] level=warn local refusal .* status=408 reason=request_body_upload_timeout$/,
+  /^\[opencodex\] level=warn upstream failure .* status=408 .* final=408$/,
   /^\[local-control\] socket path is too long; ocx link status will use the TCP listener$/,
 ];
 afterEach(() => {
@@ -80,6 +82,7 @@ describe("data-plane JSON upload timeouts and pre-body-read idleTimeout disable"
   ] as const) {
     test(`${route.path} disables Bun idleTimeout before body read and returns logged 408 on stalled upload`, async () => {
       setRequestBodyUploadTimeoutsForTests(250, 70);
+      const before = snapshotRuntimeTelemetryCounters().upstreamFailures.map(row => ({ ...row }));
       const realDisable = timeouts.disableResponsesRequestTimeout;
       let timeoutDisabledBeforeEnd = false;
       const timeoutSpy = spyOn(timeouts, "disableResponsesRequestTimeout").mockImplementation((req, server) => {
@@ -121,6 +124,14 @@ describe("data-plane JSON upload timeouts and pre-body-read idleTimeout disable"
           timeoutCause?: string; elapsedMs?: number; wireBytes?: number; request?: string; stage?: string;
         };
         expect(detail.stage).toBe("wire");
+        if (route.path !== "/v1/messages/count_tokens") {
+          expect(getRequestLogEntries()[0]).toMatchObject({
+            status: 408, terminalSource: "synthetic", failureCause: "transport-unsent",
+            localTerminalReason: "request_body_upload_timeout",
+          });
+          expect(snapshotRuntimeTelemetryCounters().upstreamFailures).toEqual(before);
+          expect(logs.lines("warn").some(line => line.includes("upstream failure"))).toBe(false);
+        }
         if (route.path === "/v1/messages") {
           expect(detail.request).toMatch(/^ocx-[a-f0-9]{32}$/);
           expect(answer.requestId).toBe(detail.request);
@@ -134,6 +145,17 @@ describe("data-plane JSON upload timeouts and pre-body-read idleTimeout disable"
       }
     });
   }
+
+  test("a provider 408 without an attempt row is not evidence of an unsent upload", () => {
+    const upstreamCount = () => snapshotRuntimeTelemetryCounters().upstreamFailures.reduce((sum, row) => sum + row.count, 0);
+    const before = upstreamCount();
+    addFinalRequestLog(nextRequestLogId(), Date.now(), {
+      provider: "anthropic", model: "claude-sonnet-4-5", terminalSource: "upstream",
+    }, 408, { closeReason: "non_stream" });
+    expect(getRequestLogEntries()[0]?.failureCause).not.toBe("transport-unsent");
+    expect(upstreamCount()).toBe(before + 1);
+    expect(logs.lines("warn").some(line => line.includes("upstream failure"))).toBe(true);
+  });
 
   test("/v1/responses enforces total upload deadline when a slow trickle avoids chunk-idle", async () => {
     setRequestBodyUploadTimeoutsForTests(120, 500);

@@ -4,9 +4,12 @@ const MAX_TRANSCRIPTS = 4096;
 const MAX_PENDING = 4096;
 const MAX_WIRE_BYTES = 4 * 1024 * 1024;
 const RESERVATION_MS = 30 * 60_000;
-export type OutboundPrefixResult = { items?: number; verdict: "first" | "match" | "changed" | "shorter" | "truncated" | "uncomparable" };
+type PrefixMatch = "match" | "changed" | "shorter" | "uncomparable";
+export type OutboundPrefixResult = { items?: number; verdict: PrefixMatch | "first" | "truncated"; inbound?: PrefixMatch };
 export interface OutboundPrefixContext { activeAttempt?: { adapter: string }; outboundPrefixTranscript?: string; outboundPrefixSignal?: AbortSignal }
-interface Prior { shape: string; items: number; digest: string; truncated: boolean }
+interface InputDigest { items: number; digest: string }
+export interface InboundPrefix { transcript: string; prior?: InputDigest; current?: InputDigest; checkpoint?: string }
+interface Prior extends InputDigest { shape: string; truncated: boolean; inbound?: InputDigest }
 interface Fingerprint extends Prior { checkpoints: ReadonlyMap<number, string> }
 interface Generation { retired?: boolean; live: number; confirmed: number; prior?: Prior; possible: Map<number, number> }
 interface Receipt { transcript?: string; generation?: Generation; sequence: number; fingerprint?: Fingerprint; released?: boolean; truncated?: boolean; inspectedItems?: number; expires?: number; idleBucket?: number; client?: OutboundPrefixDelivery; onRelease?: () => void; upstreamCompleted?: boolean; detach?: () => void }
@@ -25,15 +28,17 @@ export function orderedWireField(adapter: string, url: string): OrderedField | u
     default: return undefined;
   }
 }
+function compareInput(sent: InputDigest, prior: InputDigest, checkpoint: string | undefined): PrefixMatch {
+  if (sent.items < prior.items) return "shorter";
+  if (prior.items === 0) return "match";
+  const prefix = sent.items === prior.items ? sent.digest : checkpoint;
+  return prefix === undefined ? "uncomparable" : prefix === prior.digest ? "match" : "changed";
+}
 function compare(sent: Fingerprint, prior?: Prior): OutboundPrefixResult["verdict"] {
   if (sent.truncated || prior?.truncated) return "truncated";
   if (!prior) return "first";
   if (sent.shape !== prior.shape) return "changed";
-  if (sent.items < prior.items) return "shorter";
-  if (prior.items === 0) return "match";
-  const prefix = sent.items === prior.items ? sent.digest : sent.checkpoints.get(prior.items);
-  if (prefix === undefined) return "uncomparable"; // Predecessor was not tracked across an eviction.
-  return prefix === prior.digest ? "match" : "changed";
+  return compareInput(sent, prior, sent.checkpoints.get(prior.items));
 }
 // The object identity is the transcript generation. Recreating an evicted key cannot revive its old receipts.
 const history = new Map<string, Generation>();
@@ -107,6 +112,12 @@ let sequence = 0;
 /** The bridge identity already distinguishes the actual Claude agent, even when a fork shares its parent's cache key. */
 export function outboundTranscript(principal: string | undefined, thread: string | undefined, protocol: string, parent?: string): string | undefined {
   return principal && thread ? Bun.SHA256.hash(JSON.stringify([principal, protocol, parent, thread]), "hex") : undefined;
+}
+
+/** Record one inbound checkpoint, against the committed physical predecessor at ingress. */
+export function captureInboundPrefix(transcript: string, fingerprint: (priorItems: number | undefined, limits: { items: number; bytes: number }) => Pick<InboundPrefix, "current" | "checkpoint">): InboundPrefix {
+  const prior = history.get(transcript)?.prior?.inbound;
+  return { transcript, prior, ...fingerprint(prior?.items, { items: MAX_ITEMS, bytes: MAX_WIRE_BYTES }) };
 }
 
 // Called on serialized JSON, not on untrusted inbound JSON. Jump over strings natively: a tool result
@@ -371,16 +382,15 @@ export class OutboundPrefixDelivery {
 
   get rejected(): boolean { return this.delivered === false; }
 
-  settle(sent: Receipt): OutboundPrefixResult | Promise<OutboundPrefixResult> {
+  settle(sent: Receipt, inbound?: InboundPrefix): OutboundPrefixResult | Promise<OutboundPrefixResult> {
     if (this.delivered !== undefined || !sent.generation || !sent.upstreamCompleted) {
-      return settleReceipt(sent, this.delivered === true);
+      return settleReceipt(sent, this.delivered === true, inbound);
     }
-    // The winning receipt still belongs to the bounded lease table. Abort, expiry, or eviction
-    // releases this wait even if nobody ever reads or cancels the client stream.
+    // Abort, expiry, or eviction releases the winning receipt even without a client read.
     this.watch(sent);
     if (sent.released) return settleReceipt(sent, false);
     return new Promise(resolve => {
-      this.waiting = completed => { sent.onRelease = undefined; resolve(settleReceipt(sent, completed)); };
+      this.waiting = completed => { sent.onRelease = undefined; resolve(settleReceipt(sent, completed, inbound)); };
       sent.onRelease = () => this.finish(false);
     });
   }
@@ -416,16 +426,16 @@ export class EncodedPrefixBody {
 }
 
 export function settleOutboundPrefix(attempt: object): OutboundPrefixResult | undefined;
-export function settleOutboundPrefix(attempt: object, delivery: OutboundPrefixDelivery | undefined): OutboundPrefixResult | Promise<OutboundPrefixResult> | undefined;
-export function settleOutboundPrefix(attempt: object, delivery?: OutboundPrefixDelivery) {
+export function settleOutboundPrefix(attempt: object, delivery: OutboundPrefixDelivery | undefined, inbound?: InboundPrefix): OutboundPrefixResult | Promise<OutboundPrefixResult> | undefined;
+export function settleOutboundPrefix(attempt: object, delivery?: OutboundPrefixDelivery, inbound?: InboundPrefix) {
   const sent = pending.get(attempt);
   if (!sent) return undefined;
   pending.delete(attempt); // The finalizer can discard every other send without discarding this winner.
-  return delivery ? delivery.settle(sent) : settleReceipt(sent, true);
+  return delivery ? delivery.settle(sent, inbound) : settleReceipt(sent, true, inbound);
 }
 
 /** Only a comparable, confirmed physical winner installs or refreshes committed history. */
-function settleReceipt(sent: Receipt, delivered: boolean): OutboundPrefixResult {
+function settleReceipt(sent: Receipt, delivered: boolean, inbound?: InboundPrefix): OutboundPrefixResult {
   const { transcript, generation, fingerprint } = sent;
   const valid = delivered && sent.upstreamCompleted && !sent.released && !generation?.retired && sent.expires !== undefined && !expired(sent, performance.now());
   releaseOutboundPrefix(sent);
@@ -437,8 +447,13 @@ function settleReceipt(sent: Receipt, delivered: boolean): OutboundPrefixResult 
   const { shape, items, digest, truncated } = fingerprint;
   const verdict = compare(fingerprint, prior);
   if (verdict === "uncomparable") return { items, verdict };
+  const source = inbound?.transcript === transcript ? inbound.current : undefined;
+  const inboundVerdict = verdict === "changed" && inbound
+    ? source && inbound.prior && inbound.prior === prior?.inbound
+      ? compareInput(source, inbound.prior, inbound.checkpoint) : "uncomparable"
+    : undefined;
   generation.confirmed = sent.sequence;
-  generation.prior = { shape, items, digest, truncated };
+  generation.prior = { shape, items, digest, truncated, inbound: source };
   history.delete(transcript); history.set(transcript, generation);
   if (history.size > MAX_TRANSCRIPTS) {
     const [key, retired] = history.entries().next().value!;
@@ -450,7 +465,7 @@ function settleReceipt(sent: Receipt, delivered: boolean): OutboundPrefixResult 
     if (order > sent.sequence) break;
     const lease = leases.get(order); if (lease) releaseOutboundPrefix(lease);
   }
-  return { items, verdict };
+  return { items, verdict, ...(inboundVerdict === undefined ? {} : { inbound: inboundVerdict }) };
 }
 
 /** One transport invocation can bind only its own admitted send and successful response. */

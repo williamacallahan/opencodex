@@ -52,6 +52,10 @@ const UPSTREAM_REQUEST_ID_HEADERS = [
 
 // Per-attempt upstream request ids and deferred response headers live out-of-band so
 // usage rows never store unvetted headers and HTTP 200 responses skip credential disk scans.
+const attemptRelayFailures = new WeakMap<object, import("./relay").RelayFailurePoint>();
+export function noteAttemptRelayFailure(attempt: object | undefined, point: import("./relay").RelayFailurePoint): void {
+  if (attempt) attemptRelayFailures.set(attempt, point);
+}
 const attemptUpstreamRequestIds = new WeakMap<object, string>();
 const pendingUpstreamResponseHeaders = new WeakMap<object, Headers>();
 
@@ -196,6 +200,7 @@ export function transferAttemptUpstreamState(fromAttempt: object, toAttempt: obj
 /** Drop prior response headers and request id on an attempt reused for another physical send. */
 export function clearAttemptUpstreamState(attempt: object | undefined): void {
   if (!attempt) return;
+  attemptRelayFailures.delete(attempt);
   pendingUpstreamResponseHeaders.delete(attempt);
   attemptUpstreamRequestIds.delete(attempt);
 }
@@ -291,6 +296,22 @@ type FailedAttemptView = Pick<PersistedUsageAttempt, "ordinal" | "provider" | "m
 
 const FAILURE_CAUSES: ReadonlySet<string> = new Set(REQUEST_FAILURE_CAUSES);
 
+const selectionReasons = [
+  "combo-selection-provider-unavailable", "combo-selection-owner-cooldown", "combo-selection-owner-unavailable",
+  "combo-selection-required-tools", "combo-selection-cooldown", "combo-selection-reserve-cooldown",
+  "combo-selection-reserve-unavailable", "combo-selection-no-selectable-target",
+] as const;
+export type ComboSelectionRefusalReason = typeof selectionReasons[number];
+type UnsentRefusal = ComboSelectionRefusalReason | "request_body_upload_timeout";
+
+/** Only the local producer can stamp this reason. Never infer non-execution from a status or origin code. */
+export function unsentRefusal(status: number, ctx: Pick<import("./request-log").RequestLogContext,
+  "terminalSource" | "localTerminalReason" | "attempts" | "activeAttempt" | "sentProvider" | "firstOutputMs">): UnsentRefusal | undefined {
+  if (ctx.terminalSource !== "synthetic" || ctx.attempts?.length || ctx.activeAttempt || ctx.sentProvider || ctx.firstOutputMs !== undefined) return;
+  if (status === 408 && ctx.localTerminalReason === "request_body_upload_timeout") return ctx.localTerminalReason;
+  if (status === 503) return selectionReasons.find(reason => reason === ctx.localTerminalReason);
+}
+
 /**
  * One warning per failed attempt, written by the final request log owner so every transport
  * reaches it. A client abort (499) is not an upstream failure. Emits only credential-vetted
@@ -315,6 +336,7 @@ export function warnUpstreamFailures(input: {
   /** Vetted upstream request id recorded on each attempt, by attempt index. */
   attemptUpstreamRequestId?: (index: number) => string | undefined;
   diagnostics: UpstreamErrorDiagnostics;
+  unsent?: UnsentRefusal | undefined;
   /** The request's attribution, for the synthetic attempt of a request that recorded none. */
   failureCause?: RequestFailureCause | undefined;
   /** The row's final error code: a held quota refusal captures no upstream diagnostics, so only this names it. */
@@ -328,6 +350,10 @@ export function warnUpstreamFailures(input: {
       ? value
       : undefined;
   const hasAttempts = (input.attempts?.length ?? 0) > 0;
+  if (!hasAttempts && input.unsent) {
+    console.warn(`[opencodex] level=warn local refusal request=${attributionLabel(input.requestId, snapshot)} caller=${caller} route=${route} status=${input.finalStatus} reason=${attributionLabel(input.unsent, snapshot)}`);
+    return;
+  }
   const attempts: readonly FailedAttemptView[] = hasAttempts
     ? input.attempts!
     : [{ ordinal: 0, provider: input.provider, model: input.model, status: input.finalStatus, failureCause: input.failureCause }];
@@ -357,11 +383,12 @@ export function warnUpstreamFailures(input: {
     const upstreamRequestId = safeUpstreamRequestId(input.attemptUpstreamRequestId?.(index))
       ?? (!hasAttempts && index === lastIndex ? terminalUpstreamRequestId : undefined);
     const refusal = input.localRefusals?.[index];
+    const relayFailure = attemptRelayFailures.get(attempt);
     const validCause = FAILURE_CAUSES.has(attempt.failureCause as string) ? attempt.failureCause : undefined;
     if (failed && attempt !== input.preservedSuccessfulAttempt) {
       recordUpstreamFailure(refusal?.provider ?? attempt.provider, attempt.status >= 100 ? attempt.status : undefined, validCause);
     }
-    console.warn(`[opencodex] level=warn upstream failure request=${attributionLabel(input.requestId, snapshot)} caller=${caller} route=${route} attempt=${attempt.ordinal} provider=${attributionLabel(refusal?.provider ?? attempt.provider, snapshot)} model=${attributionLabel(attempt.model, snapshot)} status=${attempt.status >= 100 ? attempt.status : "unknown"} type=${type ?? "unknown"} code=${code ?? "unknown"} cause=${validCause ?? "unknown"}${refusal ? ` local=${refusal.code}` : ""} final=${input.finalStatus}${upstreamRequestId ? ` upstream_request_id=${upstreamRequestId}` : ""}${comboAttemptWarningSuffix(attempt)}${index === lastIndex ? oauthLoginField(input.diagnostics.oauthLoginProvider) : ""}${wsCommit}`);
+    console.warn(`[opencodex] level=warn upstream failure request=${attributionLabel(input.requestId, snapshot)} caller=${caller} route=${route} attempt=${attempt.ordinal} provider=${attributionLabel(refusal?.provider ?? attempt.provider, snapshot)} model=${attributionLabel(attempt.model, snapshot)} status=${attempt.status >= 100 ? attempt.status : "unknown"} type=${type ?? "unknown"} code=${code ?? "unknown"} cause=${validCause ?? "unknown"}${refusal ? ` local=${refusal.code}` : ""} final=${input.finalStatus}${upstreamRequestId ? ` upstream_request_id=${upstreamRequestId}` : ""}${comboAttemptWarningSuffix(attempt)}${index === lastIndex ? oauthLoginField(input.diagnostics.oauthLoginProvider) : ""}${wsCommit}${relayFailure ? ` relay_failure=${relayFailure}` : ""}`);
   });
 }
 

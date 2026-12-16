@@ -1,5 +1,5 @@
 import { hasResponseMediaType } from "../lib/http-response-semantics";
-import { EncodedPrefixBody } from "../usage/outbound-prefix";
+import { EncodedPrefixBody, outboundTranscript } from "../usage/outbound-prefix";
 import { projectLocalModelRefusalLog } from "./request-log-failure-detail";
 import { NativeHarnessRefusal, nativeHarnessOnly, nativeHarnessVendorForName } from "../lib/native-harness";
 import { AmbiguousModelIdError } from "../providers/slug-codec";
@@ -40,7 +40,8 @@ import {
   planMessagesAntigravityDirect,
   type MessagesDirectPlan,
 } from "./messages-antigravity-direct";
-import { claudeRequestShape } from "./claude-request-shape";
+import { permanentComboRefusal } from "./responses/core-errors";
+import { captureClaudeInboundPrefix, claudeRequestShape } from "./claude-request-shape";
 import { agentServingThreadKey } from "../oauth/session-affinity-key";
 import { rememberServedClaudeCacheGroup, resolveClaudeFork, servedClaudeCacheGroup } from "./claude-fork-session";
 import { AnthropicRequestError, callerCacheRetention, claudeCodeAgentId, claudeCacheGroupKey, claudeSessionKeyHash, DesktopModelMappingUnavailableError, extractOcxEffortDirective, extractOcxRouteDirective, fitNativeReasoningReplayToBudget, nativeAnthropicProjection, resolveInboundModel, type ClaudeCacheKeySource } from "../claude/inbound";
@@ -324,7 +325,15 @@ export async function handleClaudeMessages(
 
 /** The client answer for a Messages body the translation (or the direct decode) refused. */
 function translationFailure(err: unknown, logCtx: RequestLogContext, logIds: { requestId: string; start: number } | undefined, aborted = false): Response {
-  if (err instanceof RequestBodyUploadTimeoutError) { logRequestBodyUploadTimeout("claude-messages", err, logIds?.requestId); if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 408, { closeReason: "non_stream" }); return anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "timeout_error"); }
+  if (err instanceof RequestBodyUploadTimeoutError) {
+    logRequestBodyUploadTimeout("claude-messages", err, logCtx, logIds?.requestId);
+    const response = anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "timeout_error");
+    if (logIds) {
+      addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 408, { closeReason: "non_stream" });
+      response.headers.set("x-opencodex-request-id", logIds.requestId);
+    }
+    return response;
+  }
   if (aborted) {
     if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 499, { closeReason: "client_cancel" });
     return anthropicErrorResponse(499, "Client cancelled request", "api_error");
@@ -443,7 +452,7 @@ async function handleClaudeMessagesWithBudget(
       hybridBody = body;
     } catch (error) {
       if (error instanceof DuplicateJsonKeyError) hybridRefusalMessage = `Hybrid Messages body is invalid: ${error.message}`;
-      if (error instanceof RequestBodyUploadTimeoutError) { logRequestBodyUploadTimeout("claude-messages", error, logIds?.requestId); const response = anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "timeout_error"); if (logIds) { addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 408, { closeReason: "non_stream" }); response.headers.set("x-opencodex-request-id", logIds.requestId); } return response; }
+      if (error instanceof RequestBodyUploadTimeoutError) return translationFailure(error, logCtx, logIds);
       if (req.signal.aborted) {
         if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 499, { closeReason: "client_cancel" });
         const response = anthropicErrorResponse(499, "Client cancelled request", "api_error");
@@ -1099,6 +1108,12 @@ async function handleClaudeMessagesWithBudget(
   }
 
   const headers = new Headers({ "content-type": "application/json" });
+  const replayPrincipalId = resolveContextPrincipal(req, config, logIds?.admission);
+  if (claudeBridgePoolSession && isRec(anthropicBody)) {
+    logCtx.inboundPrefix = captureClaudeInboundPrefix(
+      outboundTranscript(replayPrincipalId, claudeBridgePoolSession, "anthropic"), anthropicBody.messages,
+    );
+  }
   let trustedClaudeMainAuth: { authorization: string; chatgptAccountId?: string } | undefined;
   for (const name of FORWARD_HEADERS) {
     // The caller's bearer is the proxy admission token (ocx claude placeholder), never a
@@ -1221,7 +1236,7 @@ async function handleClaudeMessagesWithBudget(
     ...(admission ? { admission } : {}),
     advisorAdmissionPolicy,
     // The translated request never forwards the caller credential; resolve the principal first.
-    replayPrincipal: { clientPrincipalId: resolveContextPrincipal(req, config, logIds?.admission) },
+    replayPrincipal: { clientPrincipalId: replayPrincipalId },
     ...(logIds?.turnAdmissionLease ? { turnAdmissionLease: logIds.turnAdmissionLease } : {}),
     abortSignal: req.signal,
     promptCacheKeyIsSharedCohort: cacheKeySource === "system",
@@ -1323,7 +1338,9 @@ async function handleClaudeMessagesWithBudget(
       }
     } catch { /* keep fallback message */ }
     const upstreamRetryAfter = response.headers.get("retry-after");
-    const retryAfter = replayRefusal || contextError
+    const retryForbidden = response.headers.get(REPLAY_REFUSAL_NO_RETRY_HEADER) === REPLAY_REFUSAL_NO_RETRY_VALUE;
+    const permanentSelection = permanentComboRefusal(response, originalCode);
+    const retryAfter = replayRefusal || contextError || permanentSelection
       ? undefined
       : resolveClientRetryAfter({
           status: response.status,
@@ -1345,7 +1362,7 @@ async function handleClaudeMessagesWithBudget(
       && message === CODEX_MAIN_PROFILE_MAINTENANCE_MESSAGE;
     // The undeclared-tool guard's refusal is deterministic: the same request produces the
     // same verdict, so it must not arrive as a retryable overload like a transient 5xx.
-    const transient = !replayRefusal && !nativeMainFence && !contextError && !catalogRefusal
+    const transient = !replayRefusal && !permanentSelection && !nativeMainFence && !contextError && !catalogRefusal
       && originalCode !== REASONING_LOOP_ERROR_CODE && isTransientUpstreamStatus(response.status);
     const outStatus = replayRefusal
       ? REPLAY_REFUSED_STATUS
@@ -1355,7 +1372,7 @@ async function handleClaudeMessagesWithBudget(
     if (clientRetryAfter) outHeaders.set("Retry-After", clientRetryAfter);
     else if (transient) outHeaders.set("Retry-After", "2");
     if (replayRefusal) applyReplayRefusalClientHeaders(outHeaders);
-    else if (response.headers.get(REPLAY_REFUSAL_NO_RETRY_HEADER) === REPLAY_REFUSAL_NO_RETRY_VALUE) {
+    else if (retryForbidden) {
       outHeaders.set(REPLAY_REFUSAL_NO_RETRY_HEADER, REPLAY_REFUSAL_NO_RETRY_VALUE);
     }
     const decidedCode = replayRefusal ? UPSTREAM_RESET_REPLAY_REFUSED_CODE : contextError ? "context_length_exceeded" : catalogRefusal ? UNDECLARED_TOOL_CALL_ERROR_CODE : originalCode === REASONING_LOOP_ERROR_CODE ? originalCode : undefined;

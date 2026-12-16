@@ -34,6 +34,7 @@ import { Buffer } from "node:buffer";
 import {
   adapterEofIncompleteFrame,
   type CodexSafetyBufferingFilterOptions,
+  type RelayFailurePoint,
   createSseTerminalOutputBoundary,
   doneFrame,
   failedTailFrame,
@@ -42,9 +43,7 @@ import {
   terminalStatusFromSsePayload,
 } from "./relay";
 import {
-  nextSseBlock,
   payloadRewriteAsBlockRewrite,
-  replaceSseDataPayload,
   sseDataPayload,
   type SseBlockRewrite,
   type SsePayloadRewrite,
@@ -77,7 +76,7 @@ export type EagerRelayHooks = {
   /** True once inspection has reported a protocol terminal (inspector.reported). */
   sawTerminal: () => boolean;
   /** Record a synthetic terminal (caller decides incomplete vs failed-502). */
-  onSynthetic: (kind: "incomplete" | "failed", reason?: "upstream_error") => void;
+  onSynthetic: (kind: "incomplete" | "failed", reason?: "upstream_error", point?: RelayFailurePoint) => void;
   /** Client cancelled and NO terminal arrived within the drain bounds. */
   onClientCancel: () => void;
   /** Exactly once, after the producer fully stops (unregisterTurn parity). */
@@ -301,7 +300,6 @@ export function relaySseEagerBounded(
   };
   let queuedBytes = 0;
   let cancelled = false;
-  let done = false;
   let drainedBytes = 0;
   let drainDeadline = Number.POSITIVE_INFINITY;
   // Pause gate: resolved by client pull, client cancel, or upstream abort so a
@@ -362,6 +360,8 @@ export function relaySseEagerBounded(
   const producer = async () => {
     let syntheticKind: "incomplete" | "failed" | null = null;
     let syntheticReason: "upstream_error" | undefined;
+    let failurePoint: RelayFailurePoint | undefined;
+    let reading = false;
     let deliveryFallbackSent = false;
     let priorRewriteFailure = false;
     let priorRewriteError: unknown;
@@ -378,7 +378,9 @@ export function relaySseEagerBounded(
     else upstream.signal.addEventListener("abort", wakeParkedRead, { once: true });
     try {
       for (;;) {
+        reading = true;
         const result = await reader.read();
+        reading = false;
         const { done: upstreamDone, value } = result;
         if (clientGoneSignal?.aborted) markClientGone();
         // A chunk that already settled is INSPECTED before abort is honored. A read
@@ -399,6 +401,7 @@ export function relaySseEagerBounded(
               const rewritten = rewriteOutbound(boundedTail);
               clientTail = joinUint8Arrays(rewritten, flushRewriteTail());
             } catch (error) {
+              failurePoint = "local-processing";
               rewriteFailed = true;
               rewriteError = error;
               clientTail = new Uint8Array(0);
@@ -503,6 +506,7 @@ export function relaySseEagerBounded(
         }
       }
     } catch (err) {
+      failurePoint = reading ? "body-read-rejected" : "local-processing";
       if (clientGoneSignal?.aborted) markClientGone();
       // Upstream read failure. Distinguish genuine mid-stream reset from
       // abort-driven teardown (shutdown/cancel-expiry) — audit M3.
@@ -606,8 +610,7 @@ export function relaySseEagerBounded(
         delivered = true; hooks.onDeliveredTerminal?.(syntheticKind ?? "failed");
       }
       if (syntheticKind && canDeliver()) {
-        if (syntheticReason === undefined) hooks.onSynthetic(syntheticKind);
-        else hooks.onSynthetic(syntheticKind, syntheticReason);
+        hooks.onSynthetic(syntheticKind, syntheticReason, failurePoint);
       }
       if (cancelled && !hooks.sawTerminal()) {
         // Finalize transport telemetry before the cancellation hook persists its usage row.

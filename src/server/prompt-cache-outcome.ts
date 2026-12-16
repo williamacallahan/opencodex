@@ -297,7 +297,8 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
 
 function prefixFields(result?: OutboundPrefixResult): string {
   if (!result) return "";
-  return (result.items === undefined ? "" : ` outbound_items=${result.items}`) + ` outbound_prefix=${result.verdict}`;
+  return (result.items === undefined ? "" : ` outbound_items=${result.items}`) + ` outbound_prefix=${result.verdict}`
+    + (result.inbound === undefined ? "" : ` inbound_prefix=${result.inbound}`);
 }
 
 export function logPromptCacheOutcome(input: PromptCacheOutcomeInput, logCtx: RequestLogContext,

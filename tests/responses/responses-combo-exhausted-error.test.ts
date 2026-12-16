@@ -9,7 +9,9 @@ import { createTranslatorBudget } from "../../src/lib/translator-budget";
 import { jsonUtf8Bytes } from "../../src/lib/json-byte-size";
 import { createProtocolEnvelope } from "../../src/protocols/envelope";
 import { createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
-import { addFinalRequestLog, inspectResponseLogJson } from "../../src/server/request-log";
+import { addFinalRequestLog, getRequestLogEntries, inspectResponseLogJson } from "../../src/server/request-log";
+import { handleChatCompletions } from "../../src/server/chat-completions";
+import { handleClaudeMessages } from "../../src/server/claude-messages";
 import type { RequestLogContext } from "../../src/server/request-log";
 import { comboUnavailableResponse } from "../../src/server/responses/core-errors";
 import { markProxyError } from "../../src/lib/client-error-body";
@@ -481,15 +483,87 @@ describe("combo exhaustion reports the primary's quota refusal", () => {
     }
   });
 
-  test("a fallback 5xx is still the answer", async () => {
-    upstream(502, "bad gateway");
-    const response = await handleResponses(request(), config, { model: "", provider: "" } as RequestLogContext);
-    expect(response.status).toBe(502);
+  test.each([502, 503])("a provider's fallback %i remains an attempted failure", async (status) => {
+    const hosts = upstream(status, "provider unavailable");
+    const log: RequestLogContext = { model: "", provider: "" };
+    const response = await handleResponses(request(), config, log);
+    expect(response.status).toBe(status);
+    expect(await response.text()).toContain("provider unavailable");
+    expect(hosts.at(-1)).toBe("fallback.example");
+    expect(log.attempts?.at(-1)).toMatchObject({ provider: "fallback", status });
+    expect(log.attempts?.at(-1)?.sendCount).toBeGreaterThan(0);
+    expect(log.localTerminalReason).toBeUndefined();
   });
 });
 
 describe("zero-attempt combo refusal names why each target was excluded", () => {
   afterEach(() => clearCachedProviderQuotas());
+
+  test.each(["provider-unavailable", "eligible-cooldown", "zero-wait", "metered-only"] as const)("Messages logs a local %s decision with only proven retry advice", async (mode) => {
+    const permanent = mode === "provider-unavailable" || mode === "metered-only";
+    const logReason = permanent ? "combo-selection-provider-unavailable" : "combo-selection-cooldown";
+    const cfg: OcxConfig = {
+      ...config,
+      claudeCode: { ...config.claudeCode, enabled: true },
+      combos: { fan: { strategy: "failover", waitForCooldownMs: mode === "eligible-cooldown" ? 100 : 0, targets: [
+        { provider: "primary", model: "model-primary", metered: mode === "metered-only" },
+        { provider: "fallback", model: "model-fallback" },
+      ] } },
+      providers: {
+        ...config.providers,
+        primary: { ...config.providers.primary!, autoRollover: mode !== "provider-unavailable" },
+        fallback: { ...config.providers.fallback!, autoRollover: false },
+      },
+    };
+    coolComboTarget("fan", { provider: "primary", model: "model-primary" }, { retryAfter: "120", status: 429 });
+    coolComboTarget("fan", { provider: "fallback", model: "model-fallback" }, { retryAfter: "5", status: 429 });
+    const reject = (): never => { throw new Error("selection refusal cannot send"); };
+    globalThis.fetch = Object.assign(async () => reject(), { preconnect: reject });
+    const req = new Request("http://localhost/v1/messages", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "combo/fan", messages: [{ role: "user", content: "hello" }], max_tokens: 16 }),
+    });
+    const requestId = crypto.randomUUID();
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const response = await handleClaudeMessages(req, cfg, { model: "", provider: "" }, { requestId, start: Date.now() });
+      if (permanent) {
+        expect(response.status).toBe(503);
+        expect(response.headers.get("x-should-retry")).toBe("false");
+        expect(response.headers.get("retry-after")).toBeNull();
+        expect(await response.text()).not.toContain("retry in");
+      } else {
+        expect(response.status).toBe(529);
+        expect(Number(response.headers.get("retry-after"))).toBeGreaterThan(110);
+        expect(await response.json()).toMatchObject({ error: { type: "overloaded_error" } });
+      }
+      const row = getRequestLogEntries().find(entry => entry.requestId === requestId);
+      expect(row).toMatchObject({ status: 503, terminalSource: "synthetic", errorCode: "combo_unavailable",
+        localTerminalReason: logReason, failureCause: permanent ? "local-refusal" : "transport-unsent" });
+      expect(row?.attempts).toBeUndefined();
+      expect(row?.upstreamCondition).toBeUndefined();
+      expect(row?.upstreamErrorType).toBeUndefined();
+      expect(row?.upstreamErrorCode).toBeUndefined();
+      const warnings = warn.mock.calls.map(([line]) => String(line)).filter(line => line.includes(requestId));
+      expect(warnings.some(line => line.includes("level=warn local refusal") && line.includes(`reason=${logReason}`))).toBe(true);
+      expect(warnings.some(line => line.includes("upstream failure"))).toBe(false);
+    } finally { warn.mockRestore(); }
+  });
+
+  test("Chat does not invite retry when the proxy has no enabled provider", async () => {
+    const cfg: OcxConfig = { ...config, providers: {
+      primary: { ...config.providers.primary!, autoRollover: false },
+      fallback: { ...config.providers.fallback!, autoRollover: false },
+    } };
+    const response = await handleChatCompletions(new Request("http://localhost/v1/chat/completions", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "combo/fan", messages: [{ role: "user", content: "hello" }] }),
+    }), cfg, { model: "", provider: "" });
+    expect(response.status).toBe(503);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.get("retry-after")).toBeNull();
+    expect((await response.json()).error.code).toBe("combo_unavailable");
+  });
 
   test("missing, disabled, quota-spent, cooling and request-ineligible targets each carry a reason", async () => {
     setCachedProviderQuotaForTests("spent", { updatedAt: Date.now(), weeklyPercent: 100 } as ProviderQuota);

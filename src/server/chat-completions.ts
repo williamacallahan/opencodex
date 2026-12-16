@@ -4,6 +4,7 @@ import { projectLocalModelRefusalLog } from "./request-log-failure-detail";
 import { carryWorkflowRefusal } from "./workflow-refusal";
 import { clientFacingModelLabel, clientFacingModelText, type ClientFacingModelLabel } from "../lib/error-destination";
 import { wasAccountAutoPaused } from "../lib/account-auto-pause-response";
+import { permanentComboRefusal } from "./responses/core-errors";
 import { ownedChatErrorPayload, isProxyError, LOCAL_CHAT_ERROR_MESSAGES, markProxyError } from "../lib/client-error-body";
 import { NativeHarnessRefusal, nativeHarnessOnly, nativeHarnessVendorForName } from "../lib/native-harness";
 import { deliverableResponsesJson } from "../responses/completion";
@@ -234,7 +235,7 @@ async function handleChatCompletionsWithBudget(
     chatBody = normalizeChatImageParts(rawBody);
   } catch (err) {
     if (err instanceof RequestBodyUploadTimeoutError) {
-      logRequestBodyUploadTimeout("chat-completions", err);
+      logRequestBodyUploadTimeout("chat-completions", err, logCtx, logIds?.requestId);
       if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 408, { closeReason: "non_stream" });
       return chatCompletionsErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "request_timeout", "request_timeout");
     }
@@ -768,7 +769,10 @@ async function handleChatCompletionsWithBudget(
     // Not the status -- a refusal and a real rate limit are both 429, which is the whole
     // reason this surface used to report one as the other.
     const replayRefusal = isReplayRefusalResponse(upstream) || isReplayRefusalCode(upstreamCode);
-    if (isCyberPolicyCode(upstreamCode) || classified.code === CYBER_POLICY_ERROR_CODE) {
+    const permanentSelection = permanentComboRefusal(upstream, upstreamCode);
+    if (permanentSelection) {
+      classified.code = "combo_unavailable";
+    } else if (isCyberPolicyCode(upstreamCode) || classified.code === CYBER_POLICY_ERROR_CODE) {
       classified.code = CYBER_POLICY_ERROR_CODE;
       classified.type = cyberPolicyErrorType(upstreamType);
     } else if (replayRefusal) {
@@ -798,7 +802,8 @@ async function handleChatCompletionsWithBudget(
     const status = isCyberPolicyCode(classified.code) ? 400
       : replayRefusal ? REPLAY_REFUSED_STATUS
       : upstream.status;
-    const retryAfter = isCyberPolicyCode(classified.code) || replayRefusal || upstreamCode === REASONING_LOOP_ERROR_CODE
+    const noRetry = permanentSelection || replayRefusal || upstreamCode === REASONING_LOOP_ERROR_CODE;
+    const retryAfter = isCyberPolicyCode(classified.code) || noRetry
       ? undefined
       : resolveClientRetryAfter({
         status: upstream.status,
@@ -824,7 +829,7 @@ async function handleChatCompletionsWithBudget(
       headers: {
         "Content-Type": "application/json",
         ...(formatClientRetryAfter(retryAfter) ? { "Retry-After": formatClientRetryAfter(retryAfter)! } : {}),
-        ...(replayRefusal || upstreamCode === REASONING_LOOP_ERROR_CODE ? REPLAY_REFUSAL_CLIENT_HEADERS : {}),
+        ...(noRetry ? REPLAY_REFUSAL_CLIENT_HEADERS : {}),
       },
     });
     if (replayRefusal) retainReplayRefusal(rewritten);
