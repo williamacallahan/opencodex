@@ -302,7 +302,7 @@ keep-alive socket eviction (`DEFAULT_AGY_IDLE_SOCKET_TIMEOUT_MS`), enforces sepa
 200-second generation / 30-second non-generation RPC (`DEFAULT_AGY_RPC_HEADER_TIMEOUT_MS`) response-header deadlines (`AgyUpstreamSendError`), and decodes nothing. Compressed ingress payloads
 for the one-pass body scan (`scanAgyBody` with SIMD `Buffer.indexOf` string skipping: routing project, agy session, and single-pass `model` / duplicate-`model`; the trajectory UUID is preferred and the decimal `request.sessionId` is used only when no trajectory id is present) and relayed quota
 answers decode asynchronously via promisified `node:zlib` helpers. Caught transport errors on send and mid-stream body reads emit a single-line JSON redacted
-`[agy-passthrough] upstream failure` warning (recording `phase`, `code`, `syscall`, sanitized
+`[agy-passthrough] upstream failure` warning (recording the same hub-generated `request` id as the local refusal, `phase`, `code`, `syscall`, sanitized
 `message`, `reusedSocket`, and `elapsedMs`, omitting clean client-aborted streams); non-cancelled pre-header
 send failures return HTTP 503 while client-cancelled ones return HTTP 499. Once a response has
 started, a forced hub drain is recorded as a shutdown, not a Google failure or a caller cancellation;

@@ -324,7 +324,7 @@ export async function handleClaudeMessages(
 
 /** The client answer for a Messages body the translation (or the direct decode) refused. */
 function translationFailure(err: unknown, logCtx: RequestLogContext, logIds: { requestId: string; start: number } | undefined, aborted = false): Response {
-  if (err instanceof RequestBodyUploadTimeoutError) { logRequestBodyUploadTimeout("claude-messages", err); if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 408, { closeReason: "non_stream" }); return anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "timeout_error"); }
+  if (err instanceof RequestBodyUploadTimeoutError) { logRequestBodyUploadTimeout("claude-messages", err, logIds?.requestId); if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 408, { closeReason: "non_stream" }); return anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "timeout_error"); }
   if (aborted) {
     if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 499, { closeReason: "client_cancel" });
     return anthropicErrorResponse(499, "Client cancelled request", "api_error");
@@ -443,7 +443,7 @@ async function handleClaudeMessagesWithBudget(
       hybridBody = body;
     } catch (error) {
       if (error instanceof DuplicateJsonKeyError) hybridRefusalMessage = `Hybrid Messages body is invalid: ${error.message}`;
-      if (error instanceof RequestBodyUploadTimeoutError) { logRequestBodyUploadTimeout("claude-messages", error); const response = anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "timeout_error"); if (logIds) { addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 408, { closeReason: "non_stream" }); response.headers.set("x-opencodex-request-id", logIds.requestId); } return response; }
+      if (error instanceof RequestBodyUploadTimeoutError) { logRequestBodyUploadTimeout("claude-messages", error, logIds?.requestId); const response = anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "timeout_error"); if (logIds) { addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 408, { closeReason: "non_stream" }); response.headers.set("x-opencodex-request-id", logIds.requestId); } return response; }
       if (req.signal.aborted) {
         if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 499, { closeReason: "client_cancel" });
         const response = anthropicErrorResponse(499, "Client cancelled request", "api_error");

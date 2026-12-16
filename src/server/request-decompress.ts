@@ -122,6 +122,7 @@ export class RequestBodyUploadTimeoutError extends Error {
     readonly causeKind: RequestBodyUploadTimeoutCause,
     readonly elapsedMs: number,
     readonly wireBytes: number,
+    readonly stage: "wire" | "identity-admission" | "parse-admission" = "wire",
   ) {
     super(`Request body upload timed out (${causeKind}) after ${elapsedMs}ms`);
     this.name = "RequestBodyUploadTimeoutError";
@@ -129,11 +130,13 @@ export class RequestBodyUploadTimeoutError extends Error {
 }
 
 /** Emit one single-line redacted warning for a data-plane JSON upload deadline refusal. */
-export function logRequestBodyUploadTimeout(label: string, error: RequestBodyUploadTimeoutError): void {
+export function logRequestBodyUploadTimeout(label: string, error: RequestBodyUploadTimeoutError, requestId?: string): void {
   console.warn(`[${label}] request body upload timeout ${JSON.stringify({
     timeoutCause: error.causeKind,
     elapsedMs: error.elapsedMs,
     wireBytes: error.wireBytes,
+    stage: error.stage,
+    request: requestId && /^ocx-[0-9a-f]{32}$/.test(requestId) ? requestId : undefined,
   })}`);
 }
 
@@ -268,7 +271,8 @@ async function readRequestBodyBytesCapped(
   };
   const triggerUploadTimeout = (causeKind: RequestBodyUploadTimeoutCause): void => {
     if (aborted || uploadTimeoutError !== undefined) return;
-    uploadTimeoutError = new RequestBodyUploadTimeoutError(causeKind, Math.max(0, Date.now() - startedAt), retainedBytes);
+    uploadTimeoutError = new RequestBodyUploadTimeoutError(causeKind, Math.max(0, Date.now() - startedAt), retainedBytes,
+      waitingForInput ? "identity-admission" : "wire");
     cancel(uploadTimeoutError);
   };
   const armIdleTimer = (): void => {
@@ -542,7 +546,7 @@ export async function readBoundedJsonRequestBody(
     const start = performance.now();
     const lease = await identityUploads.acquire(Math.min(maxBytes, identityUploads.capacity()), signal);
     admissionMs = performance.now() - start;
-    if (!lease) throw new RequestBodyUploadTimeoutError("total", admissionMs, 0);
+    if (!lease) throw new RequestBodyUploadTimeoutError("total", admissionMs, 0, "identity-admission");
     uploadLease = lease;
     if (measureBodyPhases) recordBodyPhase("identity_wait", lease.grantedAt - start);
     readSignal.throwIfAborted();
@@ -573,7 +577,7 @@ export async function readBoundedJsonRequestBody(
       const lease = await parseInputs.acquire(Math.min(inputBytes, parseInputs.capacity()), readSignal, INBOUND_BODY_QUEUE_TIMEOUT_MS, rawBytes);
       const resumed = performance.now();
       admissionMs += resumed - start;
-      if (!lease) throw new RequestBodyUploadTimeoutError("total", admissionMs, rawBytes);
+      if (!lease) throw new RequestBodyUploadTimeoutError("total", admissionMs, rawBytes, "parse-admission");
       parseLease = lease;
       if (measureBodyPhases) {
         recordBodyPhase("parse_wait", lease.grantedAt - start);

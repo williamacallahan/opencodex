@@ -96,8 +96,8 @@ combo headroom preservation.
 without allocating encoded byte arrays solely to count them. The wire buffer grows geometrically, stopping at a valid declared size to avoid a final whole-upload copy. A declaration cannot increase allocation or override the actual wire limit; the reader still checks every chunk through EOF. It also enforces
 bounded upload deadlines (`DEFAULT_REQUEST_BODY_UPLOAD_TIMEOUT_MS` 120 s total and
 `DEFAULT_REQUEST_BODY_CHUNK_IDLE_TIMEOUT_MS` 60 s between chunks, matching `/agy` and staying inside
-the 240 s hub shutdown drain), raising `RequestBodyUploadTimeoutError` (logged once without body
-bytes and mapped to HTTP 408 `request_timeout` while keeping client aborts as 499) so admitted
+the 240 s hub shutdown drain), raising `RequestBodyUploadTimeoutError` (logged once without content,
+with `wire`, `identity-admission` or `parse-admission` identifying where the deadline fired and the hub-generated request id on translated Messages turns; mapped to HTTP 408 `request_timeout` while keeping client aborts as 499) so admitted
 data-plane routes (`/v1/responses`, `/v1/responses/compact`, `/v1/messages`, `/v1/messages/count_tokens`,
 `/v1/chat/completions`) disable Bun's raw `idleTimeout` before body reads without risking unbounded
 turn-slot occupancy or unlogged socket kills (`tests/server/server-upload-timeout.test.ts`). Parsed-body accounting still uses

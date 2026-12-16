@@ -1352,6 +1352,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
 
     const failLog = (defaultPhase: "unknown" | "body", error: unknown, reusedSocket?: boolean) => logPassthroughUpstreamFailure({
       prefix: "[agy-passthrough]",
+      requestId,
       targetKey: "method",
       target: parts.method,
       account: logCtx.accountLogLabel,

@@ -74,6 +74,7 @@ describe("data-plane JSON upload timeouts and pre-body-read idleTimeout disable"
   for (const route of [
     { path: "/v1/responses", label: "responses", partial: '{"model":"openai/gpt-test","input":"secret-cellular-upload' },
     { path: "/v1/responses/compact", label: "responses-compact", partial: '{"model":"openai/gpt-test","input":[{"role":"user","content":"secret-cellular-upload' },
+    { path: "/v1/messages", label: "claude-messages", partial: '{"model":"openai/gpt-test","messages":[{"role":"user","content":"secret-cellular-upload' },
     { path: "/v1/messages/count_tokens", label: "claude-messages", partial: '{"model":"anthropic/claude-sonnet-4-5","messages":[{"role":"user","content":"secret-cellular-upload' },
     { path: "/v1/chat/completions", label: "chat-completions", partial: '{"model":"openai/gpt-test","messages":[{"role":"user","content":"secret-cellular-upload' },
   ] as const) {
@@ -86,7 +87,7 @@ describe("data-plane JSON upload timeouts and pre-body-read idleTimeout disable"
         return realDisable(req, server);
       });
       try {
-        const answer = await new Promise<{ status: number; text: string }>((resolve) => {
+        const answer = await new Promise<{ status: number; text: string; requestId?: string | string[] }>((resolve) => {
           const outgoing = request({
             host: "127.0.0.1",
             port: proxy!.port,
@@ -101,7 +102,7 @@ describe("data-plane JSON upload timeouts and pre-body-read idleTimeout disable"
             let text = "";
             message.setEncoding("utf8");
             message.on("data", chunk => { text += chunk; });
-            message.on("end", () => resolve({ status: message.statusCode ?? 0, text }));
+            message.on("end", () => resolve({ status: message.statusCode ?? 0, text, requestId: message.headers["x-opencodex-request-id"] }));
           });
           outgoing.on("error", () => {
             // Peer closing after sending 408 may emit EPIPE/ECONNRESET on the unfinished request stream.
@@ -117,8 +118,13 @@ describe("data-plane JSON upload timeouts and pre-body-read idleTimeout disable"
         const warnLine = logs.lines("warn").find(line => line.startsWith(`[${route.label}] request body upload timeout `));
         expect(warnLine).toBeDefined();
         const detail = JSON.parse(warnLine!.slice(`[${route.label}] request body upload timeout `.length)) as {
-          timeoutCause?: string; elapsedMs?: number; wireBytes?: number;
+          timeoutCause?: string; elapsedMs?: number; wireBytes?: number; request?: string; stage?: string;
         };
+        expect(detail.stage).toBe("wire");
+        if (route.path === "/v1/messages") {
+          expect(detail.request).toMatch(/^ocx-[a-f0-9]{32}$/);
+          expect(answer.requestId).toBe(detail.request);
+        }
         expect(detail.timeoutCause).toBe("body-idle");
         expect(detail.wireBytes).toBeGreaterThan(0);
         expect(warnLine).not.toContain("secret-cellular-upload");

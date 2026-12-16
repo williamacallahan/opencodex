@@ -39,6 +39,7 @@ import { clearAccountQuotaCache, recordPassiveAccountQuota } from "../../src/pro
 import { AGY_CACHE_LIFETIME_MS } from "../../src/server/agy-passthrough-accounts";
 
 type UpstreamFailureLogFields = {
+  request?: unknown;
   method?: unknown;
   rpcPath?: unknown;
   account?: unknown;
@@ -87,6 +88,7 @@ afterEach(() => {
 });
 
 const hubKey = `ocx_data_${"c".repeat(40)}`;
+const fixtureKey = () => ({ id: "k1", key: hubKey, name: "fixture", createdAt: "2026-01-01T00:00:00.000Z" });
 const agyAgent = "antigravity/cli/1.5.12 (aidev_client; os_type=linux; arch=x64; cl=1; auth_method=consumer)";
 
 describe("agy passthrough resilience and zero-AST parsing", () => {
@@ -204,7 +206,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     const config: OcxConfig = {
       port: 0,
       defaultProvider: "google-antigravity",
-      apiKeys: [{ id: "k1", key: hubKey }],
+      apiKeys: [fixtureKey()],
       nativeHarnessOnly: true,
       providers: {
         "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${deadPort}`, allowPrivateNetwork: true },
@@ -249,6 +251,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       expect(refusalLine).toBeDefined();
       const refusal = JSON.parse(refusalLine!.slice(refusalMarker.length)) as { request?: unknown; reason?: unknown; stage?: unknown };
       expect(refusal.reason).toBe("upstream-unreachable");
+      expect(detail.request).toBe(refusal.request);
       expect(refusal.stage).toBe("post-admission");
       expect(res.headers.get("x-opencodex-request-id")).toBe(String(refusal.request));
       // A refused connect cannot prove Google never saw the request, and nothing aborted it.
@@ -267,7 +270,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     const config: OcxConfig = {
       port: 0,
       defaultProvider: "google-antigravity",
-      apiKeys: [{ id: "k1", key: hubKey }],
+      apiKeys: [fixtureKey()],
       nativeHarnessOnly: true,
       providers: {
         "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
@@ -486,7 +489,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     const config: OcxConfig = {
       port: 0,
       defaultProvider: "google-antigravity",
-      apiKeys: [{ id: "k1", key: hubKey }],
+      apiKeys: [fixtureKey()],
       nativeHarnessOnly: true,
       providers: {
         "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${port}`, allowPrivateNetwork: true },
@@ -656,7 +659,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     const config: OcxConfig = {
       port: 0,
       defaultProvider: "google-antigravity",
-      apiKeys: [{ id: "k1", key: hubKey }],
+      apiKeys: [fixtureKey()],
       nativeHarnessOnly: true,
       providers: {
         "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
@@ -732,7 +735,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     const config: OcxConfig = {
       port: 0,
       defaultProvider: "google-antigravity",
-      apiKeys: [{ id: "k1", key: hubKey }],
+      apiKeys: [fixtureKey()],
       nativeHarnessOnly: true,
       providers: {
         "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
@@ -806,7 +809,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     const config: OcxConfig = {
       port: 0,
       defaultProvider: "google-antigravity",
-      apiKeys: [{ id: "k1", key: hubKey }],
+      apiKeys: [fixtureKey()],
       nativeHarnessOnly: true,
       providers: {
         "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
@@ -915,7 +918,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     const config: OcxConfig = {
       port: 0,
       defaultProvider: "google-antigravity",
-      apiKeys: [{ id: "k1", key: hubKey }],
+      apiKeys: [fixtureKey()],
       nativeHarnessOnly: true,
       providers: {
         "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
@@ -966,7 +969,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     const config: OcxConfig = {
       port: 0,
       defaultProvider: "google-antigravity",
-      apiKeys: [{ id: "k1", key: hubKey }],
+      apiKeys: [fixtureKey()],
       nativeHarnessOnly: true,
       providers: { "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: "http://127.0.0.1:1", allowPrivateNetwork: true } },
     };
@@ -1011,7 +1014,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     const config: OcxConfig = {
       port: 0,
       defaultProvider: "google-antigravity",
-      apiKeys: [{ id: "k1", key: hubKey }],
+      apiKeys: [fixtureKey()],
       nativeHarnessOnly: true,
       providers: {
         "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
@@ -1087,7 +1090,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     const config: OcxConfig = {
       port: 0,
       defaultProvider: "google-antigravity",
-      apiKeys: [{ id: "k1", key: hubKey }],
+      apiKeys: [fixtureKey()],
       nativeHarnessOnly: true,
       providers: {
         "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
@@ -1149,15 +1152,17 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       expires: 1,
       accountId: "acct-shared-a",
       projectId: "proj-shared",
-    }, { accountId: acctA!.id });
+    });
+    expect(getAccountSet("google-antigravity")!.accounts.find(row => row.id === acctA!.id)?.credential.expires).toBe(1);
     recordPassiveAccountQuota("google-antigravity", acctB!.id, {
+      updatedAt: Date.now(),
       customWindows: [{ label: "Gemini 5h", percent: 45, resetAt: Date.now() + 3_600_000 }],
     }, captureConfigGeneration(), antigravityLoginIdentity(acctB!.id, acctB!.credential!));
 
     const config: OcxConfig = {
       port: 0,
       defaultProvider: "google-antigravity",
-      apiKeys: [{ id: "k1", key: hubKey }],
+      apiKeys: [fixtureKey()],
       nativeHarnessOnly: true,
       providers: {
         "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
@@ -1256,7 +1261,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     const config: OcxConfig = {
       port: 0,
       defaultProvider: "google-antigravity",
-      apiKeys: [{ id: "k1", key: hubKey }],
+      apiKeys: [fixtureKey()],
       nativeHarnessOnly: true,
       providers: {
         "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
@@ -1349,7 +1354,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     const config: OcxConfig = {
       port: 0,
       defaultProvider: "google-antigravity",
-      apiKeys: [{ id: "k1", key: hubKey }],
+      apiKeys: [fixtureKey()],
       nativeHarnessOnly: true,
       providers: {
         "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
@@ -1446,7 +1451,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     const config: OcxConfig = {
       port: 0,
       defaultProvider: "google-antigravity",
-      apiKeys: [{ id: "k1", key: hubKey }],
+      apiKeys: [fixtureKey()],
       nativeHarnessOnly: true,
       providers: {
         "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
@@ -1516,7 +1521,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     const config: OcxConfig = {
       port: 0,
       defaultProvider: "google-antigravity",
-      apiKeys: [{ id: "k1", key: hubKey }],
+      apiKeys: [fixtureKey()],
       nativeHarnessOnly: true,
       providers: {
         "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
@@ -1615,7 +1620,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       expires: now - 60_000,
       accountId: "acct-shared-a",
       projectId: "proj-shared",
-    }, { accountId: acctA.id });
+    });
     const latestA = getAccountSet("google-antigravity")!.accounts.find(row => row.id === acctA.id)!;
 
     globalThis.fetch = (async () => {
@@ -1644,7 +1649,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     const config: OcxConfig = {
       port: 0,
       defaultProvider: "google-antigravity",
-      apiKeys: [{ id: "k1", key: hubKey }],
+      apiKeys: [fixtureKey()],
       nativeHarnessOnly: true,
       providers: {
         "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
@@ -1739,7 +1744,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
     const config: OcxConfig = {
       port: 0,
       defaultProvider: "google-antigravity",
-      apiKeys: [{ id: "k1", key: hubKey }],
+      apiKeys: [fixtureKey()],
       nativeHarnessOnly: true,
       providers: {
         "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
@@ -1824,7 +1829,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       fetch: req => onFetch(req, req.headers.get("authorization") ?? ""),
     });
     const config: OcxConfig = {
-      port: 0, defaultProvider: "google-antigravity", apiKeys: [{ id: "k1", key: hubKey }], nativeHarnessOnly: true,
+      port: 0, defaultProvider: "google-antigravity", apiKeys: [fixtureKey()], nativeHarnessOnly: true,
       providers: { "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true } },
     };
     saveConfig(config);
@@ -1955,7 +1960,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       await saveCredential("google-antigravity", {
         access: "synthetic-a-expired", refresh: "synthetic-a-refresh", expires: Date.now() - 60_000,
         accountId: "acct-shared-a", projectId: "proj-shared",
-      }, { accountId: fx.acctA.id });
+      });
       globalThis.fetch = (async () => { throw new Error("simulated refresh rejection for acct-a"); }) as unknown as typeof fetch;
       rotateGenericOAuthAccountOn429(fx.config, "google-antigravity", fx.acctB.id, "30", Date.now(), "gemini-3.8-flash", false);
       mode = "ok";

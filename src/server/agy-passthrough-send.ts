@@ -272,6 +272,7 @@ export function createSettledPassthroughBody(options: SettledPassthroughBodyOpti
 }
 
 export interface UpstreamFailureLogContext {
+  readonly requestId?: string;
   readonly prefix: string;
   readonly targetKey: "method" | "rpcPath" | "path";
   readonly target: string;
@@ -289,6 +290,7 @@ export function logPassthroughUpstreamFailure(ctx: UpstreamFailureLogContext, er
   const upstreamErr = error instanceof AgyUpstreamSendError ? error : undefined;
   const detail = describeUpstreamTransportError(error);
   const common = {
+    request: ctx.requestId,
     account: ctx.account ?? null,
     phase: upstreamErr?.phase ?? (ctx.cancelled ? "aborted" : ctx.defaultPhase),
     code: upstreamErr?.code ?? detail.code,
