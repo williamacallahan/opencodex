@@ -1,15 +1,18 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, jest, test } from "bun:test";
 import { gzipSync } from "node:zlib";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
 import { TurnStringSizes } from "../../src/lib/turn-string-sizes";
 import { decodeRequestBody, DuplicateJsonKeyError, MAX_DECOMPRESSED_BODY_BYTES, readBoundedJsonRequestBody } from "../../src/server/request-decompress";
-import { resetOptionalShutdownHooksForTests, runOptionalShutdownHooks } from "../../src/lib/optional-shutdown-hooks";
+import { didRunOptionalShutdownHooks, resetOptionalShutdownHooksForTests, runOptionalShutdownHooks } from "../../src/lib/optional-shutdown-hooks";
 import { parseJsonBodyBytes } from "../../src/server/json-body-parse";
-import { createInboundBodyBudget } from "../../src/server/inbound-body-budget";
+import { createInboundBodyBudget, INBOUND_BODY_QUEUE_TIMEOUT_MS } from "../../src/server/inbound-body-budget";
+import { requestPreparationMetrics, MAX_CONFIGURABLE_INBOUND_BODY_BYTES, RequestBodyUploadTimeoutError, setRequestBodyUploadTimeoutsForTests } from "../../src/server/request-decompress";
 import { OFF_THREAD_PARSE_MIN_BYTES, offThreadParseStateForTests as offThreadParseStats, parseJsonBodyOffThread, setOffThreadWorkerLimitForTests, type JsonParseJob, type JsonParseReply } from "../../src/server/request-json-offload";
 
 const MAX = 64 * 1024 * 1024;
 const parseOptions = { allowEmpty: false, rejectDuplicateTopLevelKeys: false, collectSizes: false };
+// A preceding lifecycle test may have shut down its proxy, including the process-wide worker pool.
+beforeAll(() => { if (didRunOptionalShutdownHooks()) resetOptionalShutdownHooksForTests(); });
 afterAll(() => { runOptionalShutdownHooks(); resetOptionalShutdownHooksForTests(); });
 
 /** Stop the worker through the shutdown hook, then let a new one start. */
@@ -165,6 +168,35 @@ describe("large JSON request bodies parse off the serving thread", () => {
       await Promise.all([first.result, second.result]);
     }
   });
+
+  for (const queue of ["identity", "parse"] as const) {
+    test(`an expired ${queue} reservation reports its own stage, not a stalled wire`, async () => {
+      const controller = new AbortController();
+      const input = queue === "identity" ? new Uint8Array(OFF_THREAD_PARSE_MIN_BYTES).fill(32) : gzipSync(Buffer.from('"ok"'));
+      const readBody = () => readBoundedJsonRequestBody(post(input, queue === "parse" ? { "content-encoding": "gzip" } : {}),
+        MAX_CONFIGURABLE_INBOUND_BODY_BYTES, undefined, { offThread: true, signal: controller.signal }).catch(error => error);
+      // Let both readers reach admission before the native codec can finish on a later event-loop turn.
+      jest.useFakeTimers();
+      setRequestBodyUploadTimeoutsForTests(2 * INBOUND_BODY_QUEUE_TIMEOUT_MS, 2 * INBOUND_BODY_QUEUE_TIMEOUT_MS);
+      const holder = readBody(), waiter = readBody();
+      try {
+        const depth = () => requestPreparationMetrics()[`${queue}_queued_requests`];
+        for (let step = 0; step < 40 && depth() === 0; step++) await Promise.resolve();
+        expect(depth()).toBe(1);
+        jest.advanceTimersByTime(INBOUND_BODY_QUEUE_TIMEOUT_MS + 1);
+        expect(depth()).toBe(0);
+        const error = await waiter;
+        expect(error).toBeInstanceOf(RequestBodyUploadTimeoutError);
+        expect(error).toMatchObject({ stage: `${queue}-admission` });
+      } finally {
+        setRequestBodyUploadTimeoutsForTests(undefined);
+        jest.useRealTimers();
+        controller.abort();
+        await Promise.all([holder, waiter]);
+        await until(() => requestPreparationMetrics().codec_active === 0);
+      }
+    });
+  }
 
   test("a worker stopped mid-job falls back to the serving thread with the same result", async () => {
     const large = new TextEncoder().encode(JSON.stringify(messagesBody(8 * 1024 * 1024)));

@@ -35,7 +35,7 @@ import { clearPoolSeatReleases, poolSeatReleaseAt } from "../../src/lib/pool-sea
 import { captureConfigGeneration } from "../../src/lib/state-store-sweeper";
 import { oauthAccountLogLabel } from "../../src/codex/account-label";
 import { antigravityLoginIdentity } from "../../src/providers/antigravity-quota-identity";
-import { clearAccountQuotaCache, recordPassiveAccountQuota } from "../../src/providers/quota";
+import { clearAccountQuotaCache, getCachedProviderAccountQuota, recordPassiveAccountQuota } from "../../src/providers/quota";
 import { AGY_CACHE_LIFETIME_MS } from "../../src/server/agy-passthrough-accounts";
 
 type UpstreamFailureLogFields = {
@@ -89,7 +89,13 @@ afterEach(() => {
 
 const hubKey = `ocx_data_${"c".repeat(40)}`;
 const fixtureKey = () => ({ id: "k1", key: hubKey, name: "fixture", createdAt: "2026-01-01T00:00:00.000Z" });
-const agyAgent = "antigravity/cli/1.5.12 (aidev_client; os_type=linux; arch=x64; cl=1; auth_method=consumer)";
+function fixtureConfig(baseUrl: string): OcxConfig {
+  return {
+    port: 0, defaultProvider: "google-antigravity", apiKeys: [fixtureKey()], nativeHarnessOnly: true,
+    providers: { "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl, allowPrivateNetwork: true } },
+  };
+}
+const agyAgent ="antigravity/cli/1.5.12 (aidev_client; os_type=linux; arch=x64; cl=1; auth_method=consumer)";
 
 describe("agy passthrough resilience and zero-AST parsing", () => {
   let home: string;
@@ -267,15 +273,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       port: 0,
       fetch: () => new Response('{"candidates":[]}', { status: 200, headers: { "content-type": "application/json" } }),
     });
-    const config: OcxConfig = {
-      port: 0,
-      defaultProvider: "google-antigravity",
-      apiKeys: [fixtureKey()],
-      nativeHarnessOnly: true,
-      providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
-      },
-    };
+    const config = fixtureConfig(upstream.url.origin);
     saveConfig(config);
     bindNativeHarnessConfig(config);
     try {
@@ -656,15 +654,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
         });
       },
     });
-    const config: OcxConfig = {
-      port: 0,
-      defaultProvider: "google-antigravity",
-      apiKeys: [fixtureKey()],
-      nativeHarnessOnly: true,
-      providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
-      },
-    };
+    const config = fixtureConfig(upstream.url.origin);
     saveConfig(config);
     bindNativeHarnessConfig(config);
     const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
@@ -732,15 +722,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
         });
       },
     });
-    const config: OcxConfig = {
-      port: 0,
-      defaultProvider: "google-antigravity",
-      apiKeys: [fixtureKey()],
-      nativeHarnessOnly: true,
-      providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
-      },
-    };
+    const config = fixtureConfig(upstream.url.origin);
     saveConfig(config);
     bindNativeHarnessConfig(config);
     const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
@@ -806,15 +788,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
         return new Response('{"error":"non-503"}', { status: mode === "status-500" ? 500 : 502 });
       },
     });
-    const config: OcxConfig = {
-      port: 0,
-      defaultProvider: "google-antigravity",
-      apiKeys: [fixtureKey()],
-      nativeHarnessOnly: true,
-      providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
-      },
-    };
+    const config = fixtureConfig(upstream.url.origin);
     saveConfig(config);
     bindNativeHarnessConfig(config);
     const makeReq = (signal?: AbortSignal) => new Request(`http://localhost/agy/v1internal:generateContent`, {
@@ -915,15 +889,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       port: 0,
       fetch: () => new Response('{"candidates":[]}', { status: 200, headers: { "content-type": "application/json" } }),
     });
-    const config: OcxConfig = {
-      port: 0,
-      defaultProvider: "google-antigravity",
-      apiKeys: [fixtureKey()],
-      nativeHarnessOnly: true,
-      providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
-      },
-    };
+    const config = fixtureConfig(`http://127.0.0.1:${upstream.port}`);
     saveConfig(config);
     bindNativeHarnessConfig(config);
 
@@ -1011,15 +977,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       port: 0,
       fetch: () => new Response('{"candidates":[]}', { status: 200, headers: { "content-type": "application/json" } }),
     });
-    const config: OcxConfig = {
-      port: 0,
-      defaultProvider: "google-antigravity",
-      apiKeys: [fixtureKey()],
-      nativeHarnessOnly: true,
-      providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
-      },
-    };
+    const config = fixtureConfig(`http://127.0.0.1:${upstream.port}`);
     saveConfig(config);
     bindNativeHarnessConfig(config);
     setAgyUploadDeadlineMsForTests(250);
@@ -1087,15 +1045,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       port: 0,
       fetch: () => new Response('{"candidates":[]}', { status: 200, headers: { "content-type": "application/json" } }),
     });
-    const config: OcxConfig = {
-      port: 0,
-      defaultProvider: "google-antigravity",
-      apiKeys: [fixtureKey()],
-      nativeHarnessOnly: true,
-      providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
-      },
-    };
+    const config = fixtureConfig(`http://127.0.0.1:${upstream.port}`);
     saveConfig(config);
     bindNativeHarnessConfig(config);
     setAgyMaxConcurrentUploadsForTests(1);
@@ -1154,22 +1104,14 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       projectId: "proj-shared",
     });
     expect(getAccountSet("google-antigravity")!.accounts.find(row => row.id === acctA!.id)?.credential.expires).toBe(1);
+    const config = fixtureConfig(`http://127.0.0.1:${upstream.port}`);
+    saveConfig(config);
+    bindNativeHarnessConfig(config);
     recordPassiveAccountQuota("google-antigravity", acctB!.id, {
       updatedAt: Date.now(),
       customWindows: [{ label: "Gemini 5h", percent: 45, resetAt: Date.now() + 3_600_000 }],
     }, captureConfigGeneration(), antigravityLoginIdentity(acctB!.id, acctB!.credential!));
-
-    const config: OcxConfig = {
-      port: 0,
-      defaultProvider: "google-antigravity",
-      apiKeys: [fixtureKey()],
-      nativeHarnessOnly: true,
-      providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
-      },
-    };
-    saveConfig(config);
-    bindNativeHarnessConfig(config);
+    expect(getCachedProviderAccountQuota("google-antigravity", acctB!.id)?.customWindows?.[0]?.percent).toBe(45);
     clearRequestLogsForTests();
     try {
       const response = await handleAgyPassthrough(new Request(`http://localhost/agy/v1internal:generateContent`, {
@@ -1258,15 +1200,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       port: 0,
       fetch: () => new Response('{"cloudaicompanionProject":"proj-shared"}', { status: 200, headers: { "content-type": "application/json" } }),
     });
-    const config: OcxConfig = {
-      port: 0,
-      defaultProvider: "google-antigravity",
-      apiKeys: [fixtureKey()],
-      nativeHarnessOnly: true,
-      providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
-      },
-    };
+    const config = fixtureConfig(`http://127.0.0.1:${upstream.port}`);
     saveConfig(config);
     bindNativeHarnessConfig(config);
     setAgyMaxConcurrentUploadsForTests(1);
@@ -1351,15 +1285,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
         return new Response('{"candidates":[]}', { status: 200, headers: { "content-type": "application/json" } });
       },
     });
-    const config: OcxConfig = {
-      port: 0,
-      defaultProvider: "google-antigravity",
-      apiKeys: [fixtureKey()],
-      nativeHarnessOnly: true,
-      providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: `http://127.0.0.1:${upstream.port}`, allowPrivateNetwork: true },
-      },
-    };
+    const config = fixtureConfig(`http://127.0.0.1:${upstream.port}`);
     saveConfig(config);
     bindNativeHarnessConfig(config);
     try {
@@ -1448,15 +1374,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
         );
       },
     });
-    const config: OcxConfig = {
-      port: 0,
-      defaultProvider: "google-antigravity",
-      apiKeys: [fixtureKey()],
-      nativeHarnessOnly: true,
-      providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
-      },
-    };
+    const config = fixtureConfig(upstream.url.origin);
     saveConfig(config);
     bindNativeHarnessConfig(config);
     const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
@@ -1518,15 +1436,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
         );
       },
     });
-    const config: OcxConfig = {
-      port: 0,
-      defaultProvider: "google-antigravity",
-      apiKeys: [fixtureKey()],
-      nativeHarnessOnly: true,
-      providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
-      },
-    };
+    const config = fixtureConfig(upstream.url.origin);
     saveConfig(config);
     bindNativeHarnessConfig(config);
     const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
@@ -1646,15 +1556,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
         );
       },
     });
-    const config: OcxConfig = {
-      port: 0,
-      defaultProvider: "google-antigravity",
-      apiKeys: [fixtureKey()],
-      nativeHarnessOnly: true,
-      providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
-      },
-    };
+    const config = fixtureConfig(upstream.url.origin);
     saveConfig(config);
     bindNativeHarnessConfig(config);
     const gen = captureConfigGeneration();
@@ -1741,15 +1643,7 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
         );
       },
     });
-    const config: OcxConfig = {
-      port: 0,
-      defaultProvider: "google-antigravity",
-      apiKeys: [fixtureKey()],
-      nativeHarnessOnly: true,
-      providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream.url.origin, allowPrivateNetwork: true },
-      },
-    };
+    const config = fixtureConfig(upstream.url.origin);
     saveConfig(config);
     bindNativeHarnessConfig(config);
     const gen = captureConfigGeneration();
