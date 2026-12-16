@@ -1124,6 +1124,24 @@ export async function preparePassthroughExchange(
     const consoleGoUploadRetryGuard: { attempted: boolean } = { attempted: false };
     const rateLimitPolicy = rateLimitRetryPolicyFor(route.provider);
     let rateLimitRetries = 0;
+    // Build on each authorized send: both the selected account and the request can change between attempts.
+    const retryExecutor = (onPhysicalDispatch: Parameters<typeof recordPhysicalSend>[0]) =>
+      providerFetch(route.provider, options.codexWsRuntimeIdentity, {
+        dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
+        nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
+          && responseEffects.plaintextV2AgentMessageToolNames.size === 0
+          ? options.nativeControl : undefined,
+        dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
+        onPhysicalDispatch: recordPhysicalSend(onPhysicalDispatch),
+        providerName: route.providerName,
+        modelId: route.modelId,
+        onResponseHeaders,
+        onContinuationDispatch,
+        accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
+        onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
+        beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
+          ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
+      });
     const rebuildAndRefetch = async (
       recovery: AttemptRecoveryKind,
       preserveFailureResponse?: Response,
@@ -1191,22 +1209,7 @@ export async function preparePassthroughExchange(
             }
             noteAttemptSend(innerRecovery ?? recovery);
             return fetchWithHeaderTimeout(request.url, passthroughFetchInit(innerRecovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-              providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
-                nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
-                  && responseEffects.plaintextV2AgentMessageToolNames.size === 0
-                  ? options.nativeControl : undefined,
-                dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
-                onPhysicalDispatch: recordPhysicalSend(recoveryAccounting.onPhysicalDispatch),
-                providerName: route.providerName,
-                modelId: route.modelId,
-                onResponseHeaders,
-                onContinuationDispatch,
-                accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
-                onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
-                beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
-                  ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
-              }),
+              retryExecutor(recoveryAccounting.onPhysicalDispatch),
               route.provider.authMode === "forward")
               .then(adoptObservedResponse);
           },
@@ -1485,22 +1488,7 @@ export async function preparePassthroughExchange(
           recovery => {
             noteAttemptSend(recovery ?? "oauth-401");
             return fetchWithHeaderTimeout(request.url, passthroughFetchInit(recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-              providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
-                nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
-                  && responseEffects.plaintextV2AgentMessageToolNames.size === 0
-                  ? options.nativeControl : undefined,
-                dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
-                onPhysicalDispatch: recordPhysicalSend(oauthReplayAccounting.onPhysicalDispatch),
-                providerName: route.providerName,
-                modelId: route.modelId,
-                onResponseHeaders,
-                onContinuationDispatch,
-                accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
-                onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
-                beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
-                  ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
-              }),
+              retryExecutor(oauthReplayAccounting.onPhysicalDispatch),
               route.provider.authMode === "forward")
               .then(adoptObservedResponse);
           },
@@ -1621,22 +1609,7 @@ export async function preparePassthroughExchange(
                 // recoveries keep their own label (recovery is provided for those).
                 noteAttemptSend(recovery ?? "rate-limit-429");
                 return fetchWithHeaderTimeout(request.url, passthroughFetchInit(recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-                  providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                    dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
-                    nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
-                      && responseEffects.plaintextV2AgentMessageToolNames.size === 0
-                      ? options.nativeControl : undefined,
-                    dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
-                    onPhysicalDispatch: recordPhysicalSend(failoverAccounting.onPhysicalDispatch),
-                    providerName: route.providerName,
-                    modelId: route.modelId,
-                    onResponseHeaders,
-                    onContinuationDispatch,
-                    accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
-                    onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
-                    beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
-                      ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
-                  }),
+                  retryExecutor(failoverAccounting.onPhysicalDispatch),
                   route.provider.authMode === "forward")
                   .then(adoptObservedResponse);
               },
