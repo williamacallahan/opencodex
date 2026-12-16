@@ -335,6 +335,7 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
           const turns = field(message, "turns");
           const observedBytes = field(message, "observedBytes");
           const reservedBytes = field(message, "reservedBytes");
+          const preparationBytes = field(message, "preparationBytes");
           const sampleId = field(message, "sampleId");
           const capturedAt = field(message, "capturedAt");
           const receivedAt = Date.now();
@@ -344,7 +345,7 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
           }
           if (typeof rss !== "number" || typeof user !== "number" || typeof system !== "number"
             || typeof turns !== "number" || typeof observedBytes !== "number" || typeof reservedBytes !== "number"
-            || (sampleId !== null && typeof sampleId !== "number")) {
+            || typeof preparationBytes !== "number" || (sampleId !== null && typeof sampleId !== "number")) {
             abort.abort("Incomplete proxy measurement");
             return;
           }
@@ -352,8 +353,9 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
           const driverAndFixtureRssBytes = process.memoryUsage.rss();
           if (rss + driverAndFixtureRssBytes >= 3 * 1024 ** 3) abort.abort("Aggregate reached the 3 GiB RSS early-stop threshold");
           const sample = { elapsedMs: capturedAt - clock, receivedMs: receivedAt - clock, sampleId, proxyRssBytes: rss, turns, observedBytes, reservedBytes,
-            proxyCpuUserUs: user, proxyCpuSystemUs: system, driverAndFixtureRssBytes };
+            proxyCpuUserUs: user, proxyCpuSystemUs: system, driverAndFixtureRssBytes, preparationBytes };
           memory.push(sample);
+          if (sampleId === 0 && proxyEnteredShutdown) proxy.send("sampled");
           if (pendingSample && pendingSample.id === sampleId) pendingSample.resolve(sample);
         },
       });
@@ -391,7 +393,7 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
         })]);
         if (requiresLimit && proxyReady.memoryLimit !== memoryLimit) throw new Error("OpenCodex child did not report the driver's external memory limit");
         const idleBaseline = await requestSample(performance.now() + 3000);
-        if (!idleBaseline || idleBaseline.turns !== 0 || idleBaseline.reservedBytes !== 0) {
+        if (!idleBaseline || idleBaseline.turns !== 0 || idleBaseline.reservedBytes !== 0 || idleBaseline.preparationBytes !== 0) {
           throw new Error("Could not establish the idle OpenCodex baseline before preflight");
         }
         client = startClient(proxyReady.port);
@@ -419,7 +421,7 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
           if (!sample) break;
           postDrainSample = sample;
           returnedToBaseline = sample.turns === idleBaseline.turns && sample.reservedBytes === idleBaseline.reservedBytes
-            && sample.observedBytes === idleBaseline.observedBytes && fake.active === 0;
+            && sample.preparationBytes === 0 && sample.observedBytes === idleBaseline.observedBytes && fake.active === 0;
           if (returnedToBaseline) break;
           await delay(Math.max(0, Math.min(250, settleDeadline - performance.now())));
         }
@@ -445,8 +447,8 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
             fixtureExceptions: observed.exceptions, refused: observed.refused, peakActive: observed.peak, remainingActive: observed.active },
           memory: { windowStartMs, drainedAtMs, memoryCovered, inWindowSamples, maxGapMs, returnedToBaseline, idleBaseline, postDrainSample,
             externalMemoryLimitBytes: memoryLimit, childExternalMemoryLimitBytes: proxyReady.memoryLimit,
-            aggregatePeakRssBytes: Math.max(...memory.map(sample => sample.proxyRssBytes + sample.driverAndFixtureRssBytes)),
-            proxyPeakRssBytes: Math.max(...memory.map(sample => sample.proxyRssBytes)), samples: memory } } };
+            get aggregatePeakRssBytes() { return Math.max(...memory.map(sample => sample.proxyRssBytes + sample.driverAndFixtureRssBytes)); },
+            get proxyPeakRssBytes() { return Math.max(...memory.map(sample => sample.proxyRssBytes)); }, samples: memory } } };
       } finally {
         client?.stop();
         normalStop = true;
@@ -465,7 +467,9 @@ async function main(mode: Mode, pattern: Pattern, shape: PayloadShape) {
           await Promise.race([exited, delay(3000, null, { ref: false })]);
         }
         const proxyStoppedCleanly = stopIpcSent && graceful === 0 && proxyEnteredShutdown;
-        const valid = summary?.valid && proxyStoppedCleanly && !abort.signal.aborted;
+        const finalSample = memory.find(sample => sample.sampleId === 0);
+        const valid = summary?.valid && proxyStoppedCleanly && !abort.signal.aborted && finalSample?.preparationBytes === 0
+          && finalSample.turns === 0 && finalSample.reservedBytes === 0 && finalSample.observedBytes === 0;
         if (!valid) process.exitCode = 1;
         if (summary) console.log(JSON.stringify({ ...summary.report, valid, interruption: abort.signal.reason ?? null,
           stopIpcSent, proxyEnteredShutdown, proxyStoppedCleanly, proxyExitCode: proxy.exitCode, proxyReaped }));

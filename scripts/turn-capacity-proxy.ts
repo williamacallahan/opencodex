@@ -7,8 +7,9 @@ if (!process.send || process.argv.length !== 2 || process.env.OPENCODEX_API_AUTH
 const send = process.send.bind(process);
 const stopped = new AbortController();
 const stop = () => stopped.abort();
+const finalSampleRead = Promise.withResolvers<void>();
 let parentConnected = true;
-process.once("disconnect", () => { parentConnected = false; stop(); });
+process.once("disconnect", () => { parentConnected = false; finalSampleRead.resolve(); stop(); });
 process.once("SIGINT", stop);
 process.once("SIGTERM", stop);
 
@@ -18,6 +19,7 @@ let announced = false;
 let sampleNow: ((sampleId: number) => void) | undefined;
 process.on("message", (command: unknown) => {
   if (command === "stop") { stop(); return; }
+  if (command === "sampled" && stopped.signal.aborted) { finalSampleRead.resolve(); return; }
   if (!announced) {
     clearTimeout(announcementTimer);
     if (typeof command !== "object" || command === null
@@ -49,6 +51,7 @@ const { translatorObservedBufferSnapshot } = await import("../src/lib/translator
 const { getActiveTurnCount } = await import("../src/server/lifecycle");
 const { usageLedgerAppendFailureStats } = await import("../src/usage/ledger-append-accounting");
 const { inboundBodyBudget } = await import("../src/server/inbound-body-budget");
+const { requestPreparationBytes } = await import("../src/server/request-decompress");
 
 saveConfig({
   port: 0,
@@ -94,7 +97,7 @@ try {
   readinessGate.markReady();
   const sample = (sampleId: number | null) => send({ kind: "sample", sampleId, capturedAt: Date.now(), rssBytes: process.memoryUsage.rss(), cpu: process.cpuUsage(),
     turns: getActiveTurnCount(), observedBytes: translatorObservedBufferSnapshot().currentBytes,
-    reservedBytes: inboundBodyBudget.snapshot().reservedBytes });
+    reservedBytes: inboundBodyBudget.snapshot().reservedBytes, preparationBytes: requestPreparationBytes() });
   sampleNow = sample;
   send({ kind: "ready", port: server.port, externalMemoryLimitBytes: externalMemoryLimit() });
   sampler = setInterval(() => sample(null), SAMPLE_INTERVAL_MS);
@@ -103,18 +106,22 @@ try {
     else stopped.signal.addEventListener("abort", () => resolve(), { once: true });
   });
 } finally {
-  clearInterval(sampler);
-  sampleNow = undefined;
   try {
     if (parentConnected) send({ kind: "stopping" });
-  } finally {
     await server.stop(true);
+    if (parentConnected && sampleNow) {
+      sampleNow(0);
+      await finalSampleRead.promise;
+    }
     // The last ledger write can fail during drain, after the driver's final RSS sample.
     const failures = usageLedgerAppendFailureStats().count;
     if (failures > 0) {
       console.error(`Capacity trial lost ${failures} usage ledger append(s)`);
       process.exitCode = 1;
     }
+  } finally {
+    clearInterval(sampler);
+    sampleNow = undefined;
   }
 }
 // startServer.stop has drained its listeners, workers, and ledger. Do not leave

@@ -463,9 +463,13 @@ async function decodeCompressedBody(raw: Uint8Array, encoding: string, maxBytes:
   return assertBodySizeWithinLimit(decoded, maxBytes);
 }
 
-// Unlike the raised-upload budget this covers only the lifetime of a parse input.
-// Reserve its worst case before growing it, then charge its actual size until parsing ends.
+// An unfinished upload must not occupy space needed to inflate a completed request.
+const identityUploads = createInboundBodyBudget(DEFAULT_CONCURRENT_INBOUND_BODY_BYTES, MAX_ACTIVE_TURNS);
 const parseInputs = createInboundBodyBudget(DEFAULT_CONCURRENT_INBOUND_BODY_BYTES, MAX_ACTIVE_TURNS);
+
+export function requestPreparationBytes(): number {
+  return identityUploads.snapshot().reservedBytes + parseInputs.snapshot().reservedBytes;
+}
 
 /**
  * Parse a bounded JSON request body, transparently decoding compressed payloads.
@@ -508,14 +512,15 @@ export async function readBoundedJsonRequestBody(
   const coding = encoding?.trim().toLowerCase();
   const compressed = !!coding && coding !== "identity";
   const workerEligible = options?.offThread && maxBytes >= OFF_THREAD_PARSE_MIN_BYTES;
+  let uploadLease: InboundBodyLease | undefined;
   let parseLease: InboundBodyLease | undefined;
   let admissionMs = 0;
-  const reserve = async (signal: AbortSignal) => {
+  const reserveUpload = async (signal: AbortSignal) => {
     const start = performance.now();
-    const lease = await parseInputs.acquire(Math.min(maxBytes, parseInputs.capacity()), signal);
+    const lease = await identityUploads.acquire(Math.min(maxBytes, identityUploads.capacity()), signal);
     admissionMs = performance.now() - start;
     if (!lease) throw new RequestBodyUploadTimeoutError("total", admissionMs, 0);
-    parseLease = lease;
+    uploadLease = lease;
     readSignal.throwIfAborted();
   };
   let releaseRaw: (() => void) | undefined;
@@ -530,7 +535,7 @@ export async function readBoundedJsonRequestBody(
     try {
       const receiveStarted = measureBodyPhases ? performance.now() : 0;
       raw = await readRequestBodyBytesCapped(req.body, maxBytes, declaredLength, readSignal,
-        workerEligible && !compressed ? reserve : undefined);
+        workerEligible && !compressed ? reserveUpload : undefined);
       if (measureBodyPhases) recordBodyPhase("wire_receive", performance.now() - receiveStarted - admissionMs);
     } finally {
       releaseReservation?.();
@@ -538,7 +543,17 @@ export async function readBoundedJsonRequestBody(
     assertBodySizeWithinLimit(raw, maxBytes, "observed_wire_lower_bound");
     const rawBytes = raw.byteLength;
     releaseRaw = budget?.observeAcceptedRequestCopy(rawBytes);
-    if (workerEligible && compressed) await reserve(readSignal);
+    if (workerEligible && (compressed || uploadLease)) {
+      const start = performance.now();
+      const inputBytes = compressed ? maxBytes : rawBytes;
+      const lease = await parseInputs.acquire(Math.min(inputBytes, parseInputs.capacity()), readSignal);
+      admissionMs += performance.now() - start;
+      if (!lease) throw new RequestBodyUploadTimeoutError("total", admissionMs, rawBytes);
+      parseLease = lease;
+      uploadLease?.release();
+      uploadLease = undefined;
+      readSignal.throwIfAborted();
+    }
     const decodeStarted = measureBodyPhases ? performance.now() : 0;
     decoded = await decodeRequestBody(raw, encoding, maxBytes, readSignal, () => {
       const lease = parseLease;
@@ -617,6 +632,7 @@ export async function readBoundedJsonRequestBody(
     options?.onRead?.(rawBytes);
     return parsed;
   } finally {
+    uploadLease?.release();
     parseLease?.release();
     releaseText?.();
     releaseDecoded?.();

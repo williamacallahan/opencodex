@@ -151,8 +151,11 @@ describe("large JSON request bodies parse off the serving thread", () => {
     try {
       await Promise.all([first.reading, second.reading]);
       const waiting = hold(third.signal);
-      const tiny = await decodeRequestBody(gzipSync(Buffer.from("ok")), "gzip");
-      expect(new TextDecoder().decode(tiny)).toBe("ok");
+      for (const [coding, wire] of [["gzip", gzipSync(Buffer.from('"ok"'))], ["zstd", Bun.zstdCompressSync(Buffer.from('"ok"'))]] as const) {
+        const tiny = await readBoundedJsonRequestBody(post(Uint8Array.from(wire), { "content-encoding": coding }),
+          MAX_DECOMPRESSED_BODY_BYTES, undefined, { offThread: true, signal: AbortSignal.timeout(1000) });
+        expect(tiny).toBe("ok");
+      }
       expect(waiting.pulls()).toBe(1);
       third.abort(new Error("queued upload cancelled"));
       expect(await waiting.result).toBe(third.signal.reason);

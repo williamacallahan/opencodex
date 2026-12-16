@@ -11,7 +11,7 @@ export const SAMPLE_INTERVAL_MS = 250;
 
 export type MemorySample = {
   elapsedMs: number; receivedMs: number; sampleId: number | null; proxyRssBytes: number; proxyCpuUserUs: number; proxyCpuSystemUs: number;
-  driverAndFixtureRssBytes: number; turns: number; observedBytes: number; reservedBytes: number;
+  driverAndFixtureRssBytes: number; turns: number; observedBytes: number; reservedBytes: number; preparationBytes: number;
 };
 
 export function coverage(samples: MemorySample[], start: number, end: number) {
