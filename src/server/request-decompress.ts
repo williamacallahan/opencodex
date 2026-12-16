@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { recordBodyPhase } from "../lib/runtime-telemetry-store";
 import type { TranslatorBudget } from "../lib/translator-budget";
 import type { TurnStringSizes } from "../lib/turn-string-sizes";
-import { createInboundBodyBudget, DEFAULT_CONCURRENT_INBOUND_BODY_BYTES, takeAdmittedHttpBody, updateInboundBodyReservation, type InboundBodyLease } from "./inbound-body-budget";
+import { createInboundBodyBudget, DEFAULT_CONCURRENT_INBOUND_BODY_BYTES, INBOUND_BODY_QUEUE_TIMEOUT_MS, takeAdmittedHttpBody, updateInboundBodyReservation, type InboundBodyLease } from "./inbound-body-budget";
 import { MAX_ACTIVE_TURNS } from "../lib/admission";
 import { assertNoDuplicateTopLevelKey, DuplicateJsonKeyError } from "./json-body-parse";
 import { serializedJsonByteLength } from "./json-serialized-bytes";
@@ -367,13 +367,16 @@ export const MAX_CONCURRENT_DECODES = 6;
 let activeDecodeJobs = 0;
 const pendingDecodeQueue = new Set<() => void>();
 
-function acquireDecodeSlot(signal?: AbortSignal): Promise<void> {
+function acquireDecodeSlot(signal?: AbortSignal, measure = false): Promise<void> {
   if (activeDecodeJobs < MAX_CONCURRENT_DECODES) {
     activeDecodeJobs += 1;
+    if (measure) recordBodyPhase("codec_wait", 0);
     return Promise.resolve();
   }
+  const queuedAt = measure ? performance.now() : 0;
   return new Promise<void>((resolve, reject) => {
     const admit = () => {
+      if (measure) recordBodyPhase("codec_wait", performance.now() - queuedAt);
       signal?.removeEventListener("abort", cancel);
       resolve();
     };
@@ -399,10 +402,11 @@ function runDecodeJob(
   signal: AbortSignal | undefined,
   decode: (input: Uint8Array) => Promise<Uint8Array>,
   takeCancelledLease?: () => InboundBodyLease | undefined,
+  measure = false,
 ): Promise<Uint8Array> {
   signal?.throwIfAborted();
   const run = (async (): Promise<Uint8Array> => {
-    await acquireDecodeSlot(signal);
+    await acquireDecodeSlot(signal, measure);
     try {
       signal?.throwIfAborted();
       return await decode(raw);
@@ -433,10 +437,11 @@ export async function decodeRequestBody(
   maxBytes: number = MAX_DECOMPRESSED_BODY_BYTES,
   signal?: AbortSignal,
   takeCancelledLease?: () => InboundBodyLease | undefined,
+  measure = false,
 ): Promise<Uint8Array> {
   const encoding = (contentEncoding ?? "").trim().toLowerCase();
   if (encoding === "" || encoding === "identity") return assertBodySizeWithinLimit(raw, maxBytes);
-  return runDecodeJob(raw, signal, input => decodeCompressedBody(input, encoding, maxBytes), takeCancelledLease);
+  return runDecodeJob(raw, signal, input => decodeCompressedBody(input, encoding, maxBytes), takeCancelledLease, measure);
 }
 
 async function decodeCompressedBody(raw: Uint8Array, encoding: string, maxBytes: number): Promise<Uint8Array> {
@@ -467,8 +472,26 @@ async function decodeCompressedBody(raw: Uint8Array, encoding: string, maxBytes:
 const identityUploads = createInboundBodyBudget(DEFAULT_CONCURRENT_INBOUND_BODY_BYTES, MAX_ACTIVE_TURNS);
 const parseInputs = createInboundBodyBudget(DEFAULT_CONCURRENT_INBOUND_BODY_BYTES, MAX_ACTIVE_TURNS);
 
+export function requestPreparationMetrics() {
+  const identity = identityUploads.snapshot();
+  const parse = parseInputs.snapshot();
+  const { queuedBytes, waitingWireBytes } = parseInputs.queueBytes();
+  return {
+    identity_reserved_bytes: identity.reservedBytes,
+    identity_queued_requests: identity.queuedRequests,
+    identity_queued_bytes: identityUploads.queueBytes().queuedBytes,
+    parse_reserved_bytes: parse.reservedBytes,
+    parse_queued_requests: parse.queuedRequests,
+    parse_queued_bytes: queuedBytes,
+    parse_waiting_wire_bytes: waitingWireBytes,
+    codec_active: activeDecodeJobs,
+    codec_queued: pendingDecodeQueue.size,
+  };
+}
+
 export function requestPreparationBytes(): number {
-  return identityUploads.snapshot().reservedBytes + parseInputs.snapshot().reservedBytes;
+  const preparation = requestPreparationMetrics();
+  return preparation.identity_reserved_bytes + preparation.parse_reserved_bytes;
 }
 
 /**
@@ -521,6 +544,7 @@ export async function readBoundedJsonRequestBody(
     admissionMs = performance.now() - start;
     if (!lease) throw new RequestBodyUploadTimeoutError("total", admissionMs, 0);
     uploadLease = lease;
+    if (measureBodyPhases) recordBodyPhase("identity_wait", lease.grantedAt - start);
     readSignal.throwIfAborted();
   };
   let releaseRaw: (() => void) | undefined;
@@ -546,10 +570,15 @@ export async function readBoundedJsonRequestBody(
     if (workerEligible && (compressed || uploadLease)) {
       const start = performance.now();
       const inputBytes = compressed ? maxBytes : rawBytes;
-      const lease = await parseInputs.acquire(Math.min(inputBytes, parseInputs.capacity()), readSignal);
-      admissionMs += performance.now() - start;
+      const lease = await parseInputs.acquire(Math.min(inputBytes, parseInputs.capacity()), readSignal, INBOUND_BODY_QUEUE_TIMEOUT_MS, rawBytes);
+      const resumed = performance.now();
+      admissionMs += resumed - start;
       if (!lease) throw new RequestBodyUploadTimeoutError("total", admissionMs, rawBytes);
       parseLease = lease;
+      if (measureBodyPhases) {
+        recordBodyPhase("parse_wait", lease.grantedAt - start);
+        recordBodyPhase("parse_resume", resumed - lease.grantedAt);
+      }
       uploadLease?.release();
       uploadLease = undefined;
       readSignal.throwIfAborted();
@@ -559,7 +588,7 @@ export async function readBoundedJsonRequestBody(
       const lease = parseLease;
       parseLease = undefined;
       return lease;
-    });
+    }, measureBodyPhases);
     parseLease?.shrink(decoded.byteLength);
     // The wire read honors the signal only while reading; a request cancelled during the decode
     // must not go on to be parsed and admitted.

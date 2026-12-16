@@ -128,6 +128,8 @@ worker stopped mid-job, abort of a job in flight, and abort of a queued job that
 
 The runtime exporter aggregates completed JSON body phases for admitted HTTP inference requests without request, model, or user labels. Each transport request can contribute only once; synthetic policy retries and WebSocket turns do not count as HTTP uploads. Wire receive includes stream wait, content decode includes compressed-body queueing and decompression (identity bodies have no sample), and JSON preparation includes parse-input admission wait, UTF-8 decoding, parsing, sizing, worker queueing and IPC. Aborted or failed unfinished phases produce no sample. These are wall-clock durations, not CPU attribution.
 
+Diagnostic histograms are components of the existing phases, not extra elapsed time. `identity_wait` and `parse_wait` end at the actual admission grant; `parse_resume` spans that grant to resuming the reader. `codec_wait` ends at codec admission. Each records only grants for admitted HTTP bodies. Waiting allowances are not memory usage: `parse_waiting_wire_bytes` measures already received bytes in the parse queue, while `identity_queued_bytes` and `parse_queued_bytes` sum requested reservations. Grants, aborts and timeouts remove the exact waiter from the ordered set without scanning other bodies.
+
 `tests/usage/request-decompress.test.ts` covers exact accounting across codecs and Unicode/numeric
 normalization, UTF-8 counting without encoded copies, release after malformed or optional empty input,
 and serialized-length parity with `JSON.stringify` including nesting it cannot walk.

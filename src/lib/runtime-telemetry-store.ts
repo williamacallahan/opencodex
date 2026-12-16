@@ -53,7 +53,9 @@ export const STORAGE_WRITE_DURATION_BUCKETS_SECONDS = Object.freeze([
   0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5,
 ] as const);
 
-export const BODY_PHASES = Object.freeze(["wire_receive", "content_decode", "json_prepare"] as const);
+export const BODY_PHASES = Object.freeze([
+  "wire_receive", "content_decode", "json_prepare", "identity_wait", "parse_wait", "parse_resume", "codec_wait",
+] as const);
 export type BodyPhase = typeof BODY_PHASES[number];
 
 export const MEMORY_SEGMENTS = Object.freeze([
@@ -159,7 +161,9 @@ function createStorageFailureMap(): Record<StorageWriteStore, number> {
 }
 
 function createBodyPhaseHistograms(): Record<BodyPhase, MutableHistogram> {
-  return { wire_receive: createHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS.length), content_decode: createHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS.length), json_prepare: createHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS.length) };
+  const phases = {} as Record<BodyPhase, MutableHistogram>;
+  for (const phase of BODY_PHASES) phases[phase] = createHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS.length);
+  return phases;
 }
 let bodyPhaseDuration = createBodyPhaseHistograms();
 let eventLoopDelay = createHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS.length);
@@ -278,12 +282,10 @@ export function snapshotRuntimeTelemetryCounters(): RuntimeTelemetryCountersSnap
     || a.statusClass.localeCompare(b.statusClass)
     || a.cause.localeCompare(b.cause)
   ));
+  const phases = {} as Record<BodyPhase, BoundedHistogramSnapshot>;
+  for (const phase of BODY_PHASES) phases[phase] = cloneHistogram(bodyPhaseDuration[phase]);
   return {
-    bodyPhaseDuration: {
-      wire_receive: cloneHistogram(bodyPhaseDuration.wire_receive),
-      content_decode: cloneHistogram(bodyPhaseDuration.content_decode),
-      json_prepare: cloneHistogram(bodyPhaseDuration.json_prepare),
-    },
+    bodyPhaseDuration: phases,
     eventLoopDelay: cloneHistogram(eventLoopDelay),
     eventLoopStallsTotal,
     storageWriteDuration: durationCopy,

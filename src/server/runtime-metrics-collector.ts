@@ -23,6 +23,7 @@ import { usageLedgerUnderPressure } from "../usage/ledger-admission";
 import { remainingAgyHoldSeconds } from "./agy-passthrough-accounts";
 import { isMuseAccountInCooldown } from "./muse-passthrough-keys";
 import { inboundBodyBudget } from "./inbound-body-budget";
+import { requestPreparationMetrics } from "./request-decompress";
 import {
   getActiveTurnCount,
   MAX_ACTIVE_SESSION_LANES,
@@ -139,6 +140,7 @@ export function createRuntimeMetricsCollector(
       bodyAdmissionInUseBytes: bodyBudget.reservedBytes,
       bodyAdmissionLimitBytes: inboundBodyBudget.capacity(),
       bodyAdmissionRejectionsTotal: inboundBodyBudget.rejectedCount(),
+      preparation: requestPreparationMetrics(),
       memoryBytes: {
         rss: mem.rss,
         heap_used: mem.heapUsed,

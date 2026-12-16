@@ -39,7 +39,7 @@ import {
   resetRuntimeTelemetryForTests,
   snapshotRuntimeTelemetryCounters,
 } from "../../src/lib/runtime-telemetry-store";
-import { captureConfigGeneration, reconcileStateGeneration, resetStateStoreSweeperForTests } from "../../src/lib/state-store-sweeper";
+import { captureConfigGeneration, reconcileStateGeneration } from "../../src/lib/state-store-sweeper";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
 import { anthropicAffinityDigest, AnthropicSessionAffinityStore } from "../../src/oauth/anthropic-session-affinity-store";
 import { getAccountSet, saveCredential } from "../../src/oauth/store";
@@ -65,7 +65,7 @@ import { createRequestMetricsOwner, REQUEST_METRICS_PROTOCOLS } from "../../src/
 import { createRuntimeMetricsCollector } from "../../src/server/runtime-metrics-collector";
 import type { AdapterEvent, OcxConfig } from "../../src/types";
 
-const ALLOY_METRIC_ALLOWLIST = /^(up|opencodex_(logical_requests|physical_sends|recoveries|request_failures|ttft_missing|upstream_failures|body_admission_rejections|event_loop_stalls|response_spill_events|storage_write_failures)_total|opencodex_(request_duration|ttft|event_loop_delay|storage_write_duration|quota_store_commit|body_wire_receive|body_content_decode|body_json_prepare)_seconds_(bucket|count|sum)|opencodex_metrics_process_start_time_seconds|opencodex_gate_(available|waiting|oldest_wait_seconds)|opencodex_active_(turns|turns_limit|session_lanes|session_lanes_limit)|opencodex_body_admission_(in_use|limit)_bytes|opencodex_memory_bytes|opencodex_response_state_(entries|bytes)|opencodex_usage_ledger_under_pressure|opencodex_pool_accounts)$/;
+const ALLOY_METRIC_ALLOWLIST = /^(up|opencodex_(logical_requests|physical_sends|recoveries|request_failures|ttft_missing|upstream_failures|body_admission_rejections|event_loop_stalls|response_spill_events|storage_write_failures)_total|opencodex_(request_duration|ttft|event_loop_delay|storage_write_duration|quota_store_commit|body_wire_receive|body_content_decode|body_json_prepare)_seconds_(bucket|count|sum)|opencodex_metrics_process_start_time_seconds|opencodex_gate_(available|waiting|oldest_wait_seconds)|opencodex_active_(turns|turns_limit|session_lanes|session_lanes_limit)|opencodex_body_admission_(in_use|limit)_bytes|opencodex_body_(identity|parse)_(reserved_bytes|queued_requests|queued_bytes)|opencodex_body_parse_waiting_wire_bytes|opencodex_body_codec_(active|queued)|opencodex_body_(identity_wait|parse_wait|codec_wait|parse_resume)_seconds_(bucket|count|sum)|opencodex_memory_bytes|opencodex_response_state_(entries|bytes)|opencodex_usage_ledger_under_pressure|opencodex_pool_accounts)$/;
 const ALLOY_LABEL_ALLOWLIST = new Set([
   "protocol",
   "result",
@@ -95,7 +95,6 @@ const previousCodexHome = process.env.CODEX_HOME;
 afterEach(() => {
   resetRuntimeTelemetryForTests();
   resetCodexModelEntitlementCacheForTests();
-  resetStateStoreSweeperForTests();
   resetAgyAccountState();
   resetKeyCooldownsForTests();
   bindNativeHarnessConfig(null);
@@ -115,6 +114,7 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
     tempDirs.push(home);
     process.env.OPENCODEX_HOME = home;
 
+    resetRuntimeTelemetryForTests();
     recordEventLoopTick(1_250, true);
     recordStorageWrite("config", 5, false);
     recordStorageWrite("spend_journal", 2, true);
@@ -130,7 +130,7 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
 
     const output = metrics.snapshot();
     expect(output).not.toContain("private-canary-provider");
-    for (const phase of ["wire_receive", "content_decode", "json_prepare"]) {
+    for (const phase of ["wire_receive", "content_decode", "json_prepare", "identity_wait", "parse_wait", "parse_resume", "codec_wait"]) {
       expect(sampleValue(output, `opencodex_body_${phase}_seconds_count`)).toBe(0);
       const lines = output.split("\n").filter(line => line.startsWith(`opencodex_body_${phase}_seconds_`));
       expect(lines.every(line => !line.includes("{") || /^.*_bucket\{le="[^"]+"\} /.test(line))).toBe(true);
@@ -261,8 +261,8 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
     let toolFirstOutput = 0;
     async function* toolOnlyEvents(): AsyncIterable<AdapterEvent> {
       yield { type: "tool_call_start", id: "call_1", name: "read_file" };
-      yield { type: "tool_call_delta", id: "call_1", arguments: "{}" };
-      yield { type: "tool_call_end", id: "call_1" };
+      yield { type: "tool_call_delta", arguments: "{}" };
+      yield { type: "tool_call_end" };
       yield { type: "done", usage: { inputTokens: 10, outputTokens: 5 } };
     }
     const bridged = bridgeToResponsesSSE(toolOnlyEvents(), "gpt-5.4", undefined, undefined, undefined, undefined, 2_000, {
@@ -290,7 +290,8 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
 
     setWarmModelsPayloadBytes(config, "v1-models", bytes, 11_000);
     expect(getWarmModelsPayloadBytes(config, "v1-models", 11_500)).toEqual(bytes);
-    reconcileStateGeneration({ config, home, codexHome });
+    reconcileStateGeneration({ generation: 0, providerNames: new Set(Object.keys(config.providers)),
+      comboIds: new Set(), comboTargets: new Set(), codexAccountIds: new Set(), oauthAccountKeys: new Set(), configRoots: new Set([home]) });
     expect(getWarmModelsPayloadBytes(config, "v1-models", 11_600)).toBeNull();
 
     setWarmModelsPayloadBytes(config, "v1-models", bytes, 12_000);
@@ -320,7 +321,7 @@ describe("runtime telemetry allowlist and load-hardening boundaries", () => {
     ]);
     expect(text).toContain("tok-23 ");
     expect(text).toContain("event: message_stop");
-    expect(budget.currentBytes).toBe(0);
+    expect(budget.snapshot().currentBytes).toBe(0);
   });
 
   test("pinnedHttpGet scopes keep-alive sockets by pinned IP so same host never reuses another IP", async () => {

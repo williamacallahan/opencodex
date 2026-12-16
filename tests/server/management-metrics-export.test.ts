@@ -492,7 +492,7 @@ describe("request metrics aggregation", () => {
     // which is the failure mode this repository keeps hitting in merges.
     const perHistogram = (bounds: readonly number[]): number => bounds.length + 1 + 2;
     const cells = REQUEST_METRICS_PROTOCOLS.length * REQUEST_METRICS_RESULTS.length;
-    const runtimeScalars = 9; // turns/limit, lanes/limit, body in-use/limit/rejections, loop stalls, ledger pressure
+    const runtimeScalars = 9 + 2 * 3 + 1 + 2; // existing gauges, two byte queues, waiting wire bytes and codec slots
     expect(samples).toHaveLength(
       cells
       + REQUEST_METRICS_PROTOCOLS.length
