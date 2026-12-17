@@ -554,10 +554,12 @@ describe("resolveMatchedPrice", () => {
       // source for the direct Meta provider.
       "meta-model/muse-spark-1.3",
       "meta-model/muse-spark-1.3-contributor",
+      "meta-model/muse-ember-1.1",
       // meta-muse reaches the same endpoint with the CLI credential; overlays resolve by
       // exact provider id, so it needs its own rows or its cost column stays empty.
       "meta-muse/muse-spark-1.3",
       "meta-muse/muse-spark-1.3-contributor",
+      "meta-muse/muse-ember-1.1",
       "google-antigravity/gemini-3.8-flash-high",
       "google/gemini-3.8-flash",
       "google/gemini-4-argon",
@@ -706,6 +708,26 @@ describe("resolveMatchedPrice", () => {
       cost4: { input: 1.5, output: 7.5, cacheRead: 0.15, cacheWrite: 0 },
       status: "verified",
     });
+    const expectedEmber = { input: 0.07, output: 0.35, cacheRead: 0.002, cacheWrite: 0 };
+    expect(resolveMatchedPrice("meta-model", "muse-ember-1.1")).toMatchObject({
+      cost4: expectedEmber,
+      source: "expected",
+      status: "verified",
+      verifiedAt: "2026-12-13",
+    });
+    expect(resolveMatchedPrice("meta-muse", "muse-ember-1.1")).toMatchObject({
+      cost4: expectedEmber,
+      source: "expected",
+      status: "verified-derived",
+      verifiedAt: "2026-12-13",
+    });
+    const emberEstimate = estimateRequestCost({
+      provider: "meta-model",
+      model: "muse-ember-1.1",
+      usage: { inputTokens: 1_000_000, outputTokens: 1_000_000, cacheReadInputTokens: 500_000 },
+      usageStatus: "reported",
+    });
+    expect(emberEstimate?.cost.total).toBeCloseTo(0.035 + 0.35 + 0.001, 12);
     // GLM overlays: every surface resolves the verified z.ai list price as a
     // derived estimate, including the bracket-alias and the native-VLM Flash row.
     for (const [provider, modelId, cost4] of [
