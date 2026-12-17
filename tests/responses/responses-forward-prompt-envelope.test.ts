@@ -133,6 +133,55 @@ describe("canonical ChatGPT forward prompt envelope", () => {
     expect(folded.input).toEqual([bundle, developer, user]);
   });
 
+  test("places opening-turn developer messages ahead of opening user messages while keeping later reminders chronological", () => {
+    const bundle = { type: "additional_tools", role: "developer", tools: [] };
+    const baseline = { type: "message", role: "developer", content: [{ type: "input_text", text: "Baseline" }] };
+    const env = { type: "message", role: "developer", content: [{ type: "input_text", text: "# Environment\nSkills list" }] };
+    const user = { type: "message", role: "user", content: [{ type: "input_text", text: "Check package.json" }] };
+    const call = { type: "function_call", call_id: "call_1", name: "Glob", arguments: "{}" };
+    const output = { type: "function_call_output", call_id: "call_1", output: "package.json" };
+    const midReminder = { type: "message", role: "developer", content: [{ type: "input_text", text: "Mid-turn reminder" }] };
+
+    // Turn 1: [bundle, user, developer(# Env)] -> [bundle, developer(instructions), developer(# Env), user]
+    const turn1 = outboundBody(canonicalForward, {
+      model: "gpt-6.2-astra",
+      instructions: "Baseline",
+      input: [bundle, user, env],
+    }, true);
+    expect(turn1.instructions).toBeUndefined();
+    expect(turn1.input).toEqual([bundle, baseline, env, user]);
+
+    // Turn 2 with a mid-conversation developer reminder keeps the exact Turn 1 prefix and leaves the reminder in place.
+    const turn2 = outboundBody(canonicalForward, {
+      model: "gpt-6.2-astra",
+      instructions: "Baseline",
+      input: [bundle, user, env, call, output, midReminder],
+    }, true);
+    expect(turn2.input).toEqual([bundle, baseline, env, user, call, output, midReminder]);
+    expect((turn2.input as unknown[]).slice(0, (turn1.input as unknown[]).length)).toEqual(turn1.input);
+
+    // Works even when top-level instructions are absent or contain only a dynamic notice.
+    const noInstructions = outboundBody(canonicalForward, {
+      model: "gpt-6.2-astra",
+      input: [bundle, user, env],
+    }, true);
+    expect(noInstructions.input).toEqual([bundle, env, user]);
+
+    // Native Responses callers and non-canonical keyed destinations keep their original order.
+    const native = outboundBody(canonicalForward, {
+      model: "gpt-6.2-astra",
+      instructions: "Baseline",
+      input: [bundle, user, env],
+    });
+    expect(native.input).toEqual([bundle, user, env]);
+    const keyed = outboundBody({ ...canonicalForward, baseUrl: "https://api.openai.com/v1", authMode: "key" }, {
+      model: "gpt-6.2-astra",
+      instructions: "Baseline",
+      input: [bundle, user, env],
+    }, true);
+    expect(keyed.input).toEqual([bundle, user, env]);
+  });
+
   test("a translated request to the codex-lb relay moves instructions behind its opening tool bundle", () => {
     const relay: OcxProviderConfig = { adapter: "openai-responses", baseUrl: "https://lb.example.test/backend-api/codex", apiKey: "k" };
     const developer = { type: "message", role: "developer", content: [{ type: "input_text", text: "Baseline" }] };
@@ -159,6 +208,11 @@ describe("canonical ChatGPT forward prompt envelope", () => {
     const toolsOnly = outboundBody(relay, { model: "gpt-6.2-sol", instructions: "Baseline", tools, input: [user] }, true);
     expect(toolsOnly.instructions).toBe("");
     expect(toolsOnly.input).toEqual([bundle, developer, user]);
+    // Opening-turn developer messages behind the user message also move ahead of it on the relay.
+    const env = { type: "message", role: "developer", content: [{ type: "input_text", text: "# Environment" }] };
+    const withOpeningDev = outboundBody(relay, { model: "gpt-6.2-astra", instructions: "Baseline", tools, input: [bundle, user, env] }, true);
+    expect(withOpeningDev.instructions).toBe("");
+    expect(withOpeningDev.input).toEqual([bundle, developer, env, user]);
     // A native Responses caller and a keyed destination that is not the relay keep their envelope.
     const native = outboundBody(relay, { model: "gpt-6.2-sol", instructions: "Baseline", input: [bundle, user] });
     expect(native.instructions).toBe("Baseline");

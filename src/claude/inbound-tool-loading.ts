@@ -107,12 +107,17 @@ export function appendLoadedToolDefinitions(body: Rec, raw: Rec): Rec {
   // pool and codex-lb) and only later loads were append-only. A constant empty bundle from the first
   // request settles that layout before anything is cached: the first load then read 99.1%. It is
   // sent even while nothing is hidden, so a deferred tool declared later finds the layout settled.
+  // Place each loaded bundle immediately before its matching `function_call_output` rather than
+  // after it: the ChatGPT backend fails to cache a trailing `role: "developer"` item at the end of
+  // `input` (measured live on gpt-6.2-astra: 3,221 uncached tokens trailing vs 3 before the output,
+  // while the loaded tool remains immediately callable on the same turn).
   const input: unknown[] = [{ type: "additional_tools", role: "developer", tools: [] }];
   for (const item of body.input) {
+    if (isRec(item) && item.type === "function_call_output" && typeof item.call_id === "string") {
+      const tools = additions.get(item.call_id);
+      if (tools) input.push({ type: "additional_tools", role: "developer", tools });
+    }
     input.push(item);
-    if (!isRec(item) || item.type !== "function_call_output" || typeof item.call_id !== "string") continue;
-    const tools = additions.get(item.call_id);
-    if (tools) input.push({ type: "additional_tools", role: "developer", tools });
   }
   return {
     ...body,

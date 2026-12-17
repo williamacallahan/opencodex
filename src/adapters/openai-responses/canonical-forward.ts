@@ -176,15 +176,65 @@ export function stringInputAsMessages(text: string): unknown[] {
   return [{ type: "message", role: "user", content: [{ type: "input_text", text }] }];
 }
 
+function isOpeningTurnRole(item: unknown, role: "developer" | "user"): boolean {
+  return (
+    isPlainObject(item)
+    && (item.type === undefined || item.type === "message")
+    && item.role === role
+  );
+}
+
 /**
- * Send a translated request's top-level `instructions` as the leading `developer` message instead.
+ * Keep opening `developer` messages before opening `user` messages within the initial turn
+ * (everything before the first assistant, reasoning, tool, or later-turn item).
+ *
+ * The ChatGPT backend does not reuse KV cache across a trailing `role: "developer"` item at the
+ * end of `input`: once turn 2 appends assistant/tool items after it, the entire trailing developer
+ * block misses cache (~11.5k–18k tokens on Claude Code's turn-1 `role: "system"` environment/skills
+ * message; measured live on gpt-6.2-astra: 4,010 uncached tokens trailing vs 3 when placed before
+ * the user message). Stopping at the first non-opening item keeps later mid-conversation developer
+ * reminders chronological so they never mutate the cached prefix.
+ */
+function partitionOpeningTurnMessages(input: unknown[], opening: number): {
+  developers: unknown[];
+  users: unknown[];
+  restStart: number;
+  reordered: boolean;
+} {
+  let restStart = opening;
+  const developers: unknown[] = [];
+  const users: unknown[] = [];
+  let sawUser = false;
+  let reordered = false;
+  while (restStart < input.length) {
+    const item = input[restStart];
+    if (isOpeningTurnRole(item, "developer")) {
+      if (sawUser) reordered = true;
+      developers.push(item);
+      restStart++;
+    } else if (isOpeningTurnRole(item, "user")) {
+      sawUser = true;
+      users.push(item);
+      restStart++;
+    } else {
+      break;
+    }
+  }
+  return { developers, users, restStart, reordered };
+}
+
+/**
+ * Send a translated request's top-level `instructions` as the leading `developer` message instead,
+ * and place any opening-turn `developer` messages ahead of the opening `user` message.
  *
  * GPT-6.2 renders `instructions` after `input`, past every cache breakpoint, so the ChatGPT backend
  * bills that text uncached on every turn. Measured on gpt-6.2-sol with a 2.7K-token system text: a
  * growing conversation paid 2,681 uncached tokens per turn with `instructions` and 121 with the
  * leading developer message (2,685 and 125 behind an opening `additional_tools` bundle, where a
  * bundle loaded on a later turn still read the whole earlier prompt from cache); gpt-6.1-terra and
- * gpt-6-luna cache both layouts alike.
+ * gpt-6-luna cache both layouts alike. Moving opening-turn `developer` messages before the opening
+ * `user` message likewise avoids ending turn 1 on a `developer` item, which the ChatGPT backend
+ * fails to cache into turn 2 (measured on gpt-6.2-astra: 4,010 uncached tokens vs 3).
  *
  * Only a request this proxy translated from Messages or Chat Completions is rewritten: the proxy
  * authored that layout. A native Responses caller keeps its envelope, because a native WebSocket
@@ -196,16 +246,23 @@ export function stringInputAsMessages(text: string): unknown[] {
  * survived, the order Codex itself sends.
  */
 export function hoistCanonicalForwardInstructions(raw: unknown, normalize: (body: unknown) => unknown): unknown {
-  if (!isPlainObject(raw) || typeof raw.instructions !== "string" || raw.instructions === "") return normalize(raw);
+  if (!isPlainObject(raw)) return normalize(raw);
+  const rawInstructions = typeof raw.instructions === "string" && raw.instructions !== "" ? raw.instructions : undefined;
   // Claude Code can end its system text with notices that change every turn (a token countdown, a
   // task nudge). Those stay in `instructions`, after `input`: at the head of the cached opening one
   // changed digit would make the upstream re-read the whole conversation.
-  const instructions = stabilizeClaudeInstructionsForPromptCache(raw.instructions).instructions;
-  const changing = raw.instructions.slice(instructions.length).trim();
-  if (instructions === "") return normalize(raw);
-  const { instructions: _moved, ...rest } = raw;
-  const body = normalize(changing === "" ? rest : { ...rest, instructions: changing });
-  if (!isPlainObject(body) || !Array.isArray(body.input)) return normalize(raw);
+  const instructions = rawInstructions !== undefined
+    ? stabilizeClaudeInstructionsForPromptCache(rawInstructions).instructions
+    : "";
+  const changing = rawInstructions !== undefined ? rawInstructions.slice(instructions.length).trim() : "";
+  const hasStableInstructions = instructions !== "";
+  let source: unknown = raw;
+  if (hasStableInstructions) {
+    const { instructions: _moved, ...rest } = raw;
+    source = changing === "" ? rest : { ...rest, instructions: changing };
+  }
+  const body = normalize(source);
+  if (!isPlainObject(body) || !Array.isArray(body.input)) return hasStableInstructions ? normalize(raw) : body;
   const input: unknown[] = body.input;
   let opening = 0;
   while (opening < input.length) {
@@ -213,12 +270,18 @@ export function hoistCanonicalForwardInstructions(raw: unknown, normalize: (body
     if (!isPlainObject(item) || item.type !== "additional_tools") break;
     opening++;
   }
+  const { developers, users, restStart, reordered } = partitionOpeningTurnMessages(input, opening);
+  if (!hasStableInstructions && !reordered) return body;
   return {
     ...body,
     input: [
       ...input.slice(0, opening),
-      { type: "message", role: "developer", content: [{ type: "input_text", text: instructions }] },
-      ...input.slice(opening),
+      ...(hasStableInstructions
+        ? [{ type: "message", role: "developer", content: [{ type: "input_text", text: instructions }] }]
+        : []),
+      ...developers,
+      ...users,
+      ...input.slice(restStart),
     ],
   };
 }

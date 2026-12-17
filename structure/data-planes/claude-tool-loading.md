@@ -29,7 +29,9 @@ concrete route, by its own physical provider and model, so each failover leg pro
 original catalog on its own; policy-owned requests are excluded. Rebuilt requests project afresh,
 and cache diagnostics follow the projected body identity. An alternate-account retry of the same turn is projected like the first send. Currently declared unused deferred
 functions stay out of that outbound initial catalog before discovery; successful discovery places
-them into developer-role `additional_tools` after the matching result. Replay preserves that
+them into developer-role `additional_tools` immediately before the matching result so the turn ends
+on `function_call_output` rather than a trailing `developer` item (which the ChatGPT backend fails
+to cache into the next turn). Replay preserves that
 position; no session cache or new inferred capability is created. Every projected request also opens
 its input with one constant empty `additional_tools` item, loaded or not: the ChatGPT backend lays a
 prompt out differently once any such item exists, so without the opening item the first load re-reads
