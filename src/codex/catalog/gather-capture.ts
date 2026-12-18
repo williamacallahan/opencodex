@@ -465,12 +465,13 @@ export function captureGatherFlight(
   const providerAuthOutcomes: CatalogGatherProviderAuthOutcome[] = [];
   const authResolver = createAuthResolver(providerAuthOutcomes);
   const comboTargetsByProvider = configuredComboTargetModelsByProvider(config);
+  const harnessOnly = nativeHarnessOnly() || config.nativeHarnessOnly === true;
   const providers = Object.entries(config.providers)
     // A decision service (canonical TypeSafe or a self-hosted `jev-decision` row) owns no model
     // transport: never probe its endpoint for /models and never publish its model id as routable.
     .filter(([, provider]) => provider.disabled !== true && provider.adapter !== "jev-decision")
     // Under nativeHarnessOnly a Cloud Code, Mistral Vibe, or Meta Muse row lists nothing from hub discovery.
-    .filter(([name, provider]) => !(nativeHarnessOnly()
+    .filter(([name, provider]) => !(harnessOnly
       && (effectiveGoogleMode(name, provider) === "cloud-code-assist" || nativeHarnessVendorForName(name) !== undefined)))
     .map(([name, provider]) => captureProviderGather(
       name,

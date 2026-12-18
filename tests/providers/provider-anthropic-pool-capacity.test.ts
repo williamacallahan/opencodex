@@ -370,6 +370,8 @@ test("setup-token pool accounts survive idle age and restart hydration with obse
     expect(report?.aggregation).toMatchObject({
       includedAccounts: 2,
       staleQuotaAccounts: 0,
+      partialWindowAccounts: 0,
+      incomplete: false,
       currentAccount: { quota: { weeklyPercent: 60 } },
     });
     const guiReports = freshQuotaReportsFromResponse([report], now);
@@ -390,7 +392,7 @@ test("setup-token pool accounts survive idle age and restart hydration with obse
       return result.pool.providers.find(row => row.provider === "anthropic")?.pooled.windows;
     };
     const observedAt = new Date(now - 2 * 60 * 60_000).toISOString();
-    expect(report?.quota.fiveHourPercent).toBe(45);
+    expect(report?.quota.fiveHourPercent).toBe(22.5);
     expect((await sharedWindows())?.map(({ id, usedPercent, observedAt }) => [id, usedPercent, observedAt]).sort())
       .toEqual([["5h", report?.quota.fiveHourPercent, observedAt], ["weekly", report?.quota.weeklyPercent, observedAt]]);
     await setActiveAccount("anthropic", setupIds[0]!);
@@ -462,4 +464,55 @@ test("large prompt and Fable placements bypass sticky active seat under threshol
   });
   expect(fablePick.accountId).toBe(b);
   expect(fablePick.reason).toBe("lowest-usage");
+});
+
+test("seats eligible for no 5-hour limit count as 0% 5h usage in mixed pools and emit no 5h bar when all exempt", async () => {
+  const { readQuotaPool } = await import("../../src/quota-pool/assemble");
+  const { ensureQuotaPoolIdentity } = await import("../../src/quota-pool/identity");
+  const [a, b, c] = ids as [string, string, string];
+  const now = Date.now();
+  const weeklyReset = now + 48 * 3_600_000;
+  // Mixed pool: only `a` carries a 5-hour limit (at 100%); `b` and `c` are 5h-exempt.
+  globalThis.fetch = (async () => new Response(null, { status: 503 })) as typeof fetch;
+  setCachedProviderAccountQuotaForTests("anthropic", a, {
+    fiveHourPercent: 100, fiveHourResetAt: now + 3_600_000, weeklyPercent: 25, weeklyResetAt: weeklyReset, updatedAt: now,
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", b, {
+    weeklyPercent: 20, weeklyResetAt: weeklyReset, updatedAt: now,
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", c, {
+    weeklyPercent: 100, weeklyResetAt: weeklyReset, updatedAt: now,
+  });
+  const mixed = await fetchAnthropicQuota("anthropic", config(true));
+  expect(mixed?.quota.fiveHourPercent).toBeCloseTo(100 / 3, 5);
+  expect(mixed?.quota.weeklyPercent).toBeCloseTo((25 + 20 + 100) / 3, 5);
+  expect(mixed?.aggregation).toMatchObject({
+    includedAccounts: 3,
+    excludedAccounts: 0,
+    partialWindowAccounts: 0,
+    incomplete: false,
+    fiveHour: { includedAccounts: 3, excludedAccounts: 0, incomplete: false },
+  });
+  ensureQuotaPoolIdentity();
+  const mixedPool = await readQuotaPool(config(true));
+  expect(mixedPool.ok).toBe(true);
+  if (mixedPool.ok) {
+    const pooled = mixedPool.pool.providers.find(row => row.provider === "anthropic")?.pooled.windows ?? [];
+    expect(pooled.find(window => window.id === "5h")?.usedPercent).toBeCloseTo(100 / 3, 5);
+  }
+
+  // When every seat is 5h-exempt, neither capacity nor pooled windows invent a 5h bar.
+  setCachedProviderAccountQuotaForTests("anthropic", a, {
+    weeklyPercent: 25, weeklyResetAt: weeklyReset, updatedAt: now + 1,
+  });
+  const allExempt = await fetchAnthropicQuota("anthropic", config(true));
+  expect(allExempt?.quota.fiveHourPercent).toBeUndefined();
+  expect(allExempt?.aggregation?.fiveHour).toBeUndefined();
+  expect(allExempt?.aggregation?.incomplete).toBe(false);
+  const exemptPool = await readQuotaPool(config(true));
+  expect(exemptPool.ok).toBe(true);
+  if (exemptPool.ok) {
+    const pooled = exemptPool.pool.providers.find(row => row.provider === "anthropic")?.pooled.windows ?? [];
+    expect(pooled.some(window => window.id === "5h")).toBe(false);
+  }
 });

@@ -89,7 +89,7 @@ export function anthropicUsageBuckets(body: Record<string, unknown>): {
       const flag = row.is_active;
       if (flag !== undefined && typeof flag !== "boolean") familyEnumeration = false;
       if (toFiniteNumber(row.percent) === undefined) { familyEnumeration = false; continue; }
-      if (window === "5h" && body.five_hour === null && flag !== true) continue;
+      if (window === "5h" && (body.five_hour === null ? flag !== true : body.five_hour === undefined && flag === false)) continue;
       selected.set(window, { window, row, percentField: "percent" });
       continue;
     }

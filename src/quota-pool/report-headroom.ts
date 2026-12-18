@@ -10,7 +10,7 @@ import { CODEX_CAPACITY_MAX_QUOTA_AGE_MS, type CodexCapacityWindowAggregation } 
 import { providerLabel, type ProviderQuotaReport } from "../providers/quota/report-cache";
 import type { QuotaPool, QuotaPoolProvider } from "./contract";
 import { antigravitySharedBlock } from "./headroom";
-import { current } from "./pooled";
+import { current, effectiveWindowMaxAgeMs } from "./pooled";
 
 const FABLE_SCOPE = "family:fable";
 
@@ -20,6 +20,7 @@ export function antigravityDashboardReport(
   now: number,
   maxAgeMs = CODEX_CAPACITY_MAX_QUOTA_AGE_MS,
   staleAccountRefs?: ReadonlySet<string>,
+  retainUntilResetMaxAgeMs?: number,
 ): ProviderQuotaReport | undefined {
   if (entry.accounts.length === 0) return undefined;
   const windows = entry.pooled.windows.filter(window => window.usedPercent !== undefined && isAntigravityGeminiWindow(window));
@@ -46,8 +47,9 @@ export function antigravityDashboardReport(
         validUntil = Math.min(validUntil, blockReset);
       }
       const aggregate = contributions.get(window.id);
-      if (!aggregate || window.usedPercent === undefined || !current(window, now, maxAgeMs)) continue;
-      const observationExpires = Date.parse(window.observedAt) + maxAgeMs + 1;
+      if (!aggregate || window.usedPercent === undefined || !current(window, now, maxAgeMs, retainUntilResetMaxAgeMs)) continue;
+      const boundMs = effectiveWindowMaxAgeMs(window, maxAgeMs, retainUntilResetMaxAgeMs);
+      const observationExpires = Date.parse(window.observedAt) + boundMs + 1;
       const resetMs = window.resetsAt ? Date.parse(window.resetsAt) : Infinity;
       validUntil = Math.min(validUntil, observationExpires, Number.isFinite(resetMs) ? resetMs : Infinity);
       includedWindows++;
@@ -122,7 +124,7 @@ export function antigravityDashboardReport(
       staleQuotaAccounts,
       missingQuotaAccounts,
       partialWindowAccounts,
-      incomplete: excludedAccounts > 0 || partialWindowAccounts > 0,
+      incomplete: excludedAccounts > 0,
       customWindows,
     },
   };

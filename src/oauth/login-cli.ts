@@ -17,6 +17,7 @@ import { configuredAdminToken } from "../lib/admin-secrets";
 import { codexAccountNamespaceProviderCollisionError } from "../codex/account-namespace-match";
 import { assertAnthropicInstanceLoginConfig } from "./store-anthropic-instance";
 import { reportOAuthLoginError } from "./login-cli-errors";
+import { claimNativeHarnessPolicy, nativeHarnessOnly } from "../lib/native-harness";
 
 /**
  * Seams a test drives in place of a browser, a terminal and a real provider. Production passes
@@ -194,41 +195,49 @@ async function handleCodeLogin(name: string, deps: LoginCliDeps): Promise<void> 
 }
 
 export async function handleOAuthLogin(name: string, deps: LoginCliDeps = {}, opts: LoginCliOptions = {}): Promise<void> {
-  if (name === "anthropic2") assertAnthropicInstanceLoginConfig(loadConfig(), name);
-  if (opts.codeMode) return handleCodeLogin(name, deps);
-  const login = deps.runLogin ?? runLogin;
-  const launch = deps.openUrl ?? openUrl;
-  const browser = createBrowserLaunchReport(deps.warn);
-  await withPrompt(deps.ask, async (ask) => {
-    await login(name, {
-      onAuth: ({ url, instructions }) => {
-        if (!url) {
+  const config = loadConfig();
+  if (name === "anthropic2") assertAnthropicInstanceLoginConfig(config, name);
+  const releasePolicy = !nativeHarnessOnly() && config.nativeHarnessOnly === true
+    ? claimNativeHarnessPolicy(config)
+    : undefined;
+  try {
+    if (opts.codeMode) return await handleCodeLogin(name, deps);
+    const login = deps.runLogin ?? runLogin;
+    const launch = deps.openUrl ?? openUrl;
+    const browser = createBrowserLaunchReport(deps.warn);
+    await withPrompt(deps.ask, async (ask) => {
+      await login(name, {
+        onAuth: ({ url, instructions }) => {
+          if (!url) {
+            if (instructions) console.log(instructions);
+            return;
+          }
+          console.log(`\n🔐 Opening browser for ${name} login...\n${url}\n`);
           if (instructions) console.log(instructions);
-          return;
-        }
-        console.log(`\n🔐 Opening browser for ${name} login...\n${url}\n`);
-        if (instructions) console.log(instructions);
-        // The controller does not await onAuth, so the launcher's answer cannot be reported from
-        // here — this returns long before it arrives. It reports itself instead, and the one
-        // thing that could collide with it waits below (#5261).
-        browser.track(launch(url));
-      },
-      onProgress: (m) => console.log(`   ${m}`),
-      onManualCodeInput: async () => {
-        // "or wait for browser" is a lie if nothing opened, and a warning printed after readline
-        // has drawn the prompt lands on the line the user is typing on.
-        await browser.settled();
-        return await ask("Paste redirect URL or code (or wait for browser): ");
-      },
-    });
-  }).catch(reportOAuthLoginError);
-  // A device or polling provider never prompts, so nothing above waited on the launcher. It is
-  // still owed an answer before this claims the login worked.
-  await browser.settled();
-  const reload = await notifyRunningProxyAfterOAuthLogin(name);
-  console.log(`\n✅ Logged in to ${name}. Try: ocx sync`);
-  for (const line of modelSelectionGuidance(name)) console.log(line);
-  warnIfLiveReloadSkipped(reload);
+          // The controller does not await onAuth, so the launcher's answer cannot be reported from
+          // here — this returns long before it arrives. It reports itself instead, and the one
+          // thing that could collide with it waits below (#5261).
+          browser.track(launch(url));
+        },
+        onProgress: (m) => console.log(`   ${m}`),
+        onManualCodeInput: async () => {
+          // "or wait for browser" is a lie if nothing opened, and a warning printed after readline
+          // has drawn the prompt lands on the line the user is typing on.
+          await browser.settled();
+          return await ask("Paste redirect URL or code (or wait for browser): ");
+        },
+      });
+    }).catch(reportOAuthLoginError);
+    // A device or polling provider never prompts, so nothing above waited on the launcher. It is
+    // still owed an answer before this claims the login worked.
+    await browser.settled();
+    const reload = await notifyRunningProxyAfterOAuthLogin(name);
+    console.log(`\n✅ Logged in to ${name}. Try: ocx sync`);
+    for (const line of modelSelectionGuidance(name)) console.log(line);
+    warnIfLiveReloadSkipped(reload);
+  } finally {
+    releasePolicy?.();
+  }
 }
 
 export function providerConfigFromKeyLoginProvider(def: KeyLoginProvider, key: string, baseUrlOverride?: string): OcxProviderConfig {

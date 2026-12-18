@@ -48,9 +48,10 @@ export function accountHeadroom(
   observed: readonly QuotaPoolWindow[],
   now: number,
   maxAgeMs = CODEX_CAPACITY_MAX_QUOTA_AGE_MS,
+  retainUntilResetMaxAgeMs?: number,
 ):
   Pick<QuotaPoolAccount, "remainingPercent" | "familyRemainingPercent"> {
-  const windows = observed.filter(window => current(window, now, maxAgeMs));
+  const windows = observed.filter(window => current(window, now, maxAgeMs, retainUntilResetMaxAgeMs));
   const gating = windows.filter(window => gates(provider, window)).map(left).filter((value): value is number => value !== undefined);
   const blocked = provider === ANTIGRAVITY_OAUTH_STORE_KEY && observed.some(window => antigravitySharedBlock(window, now) !== undefined);
   const remainingPercent = blocked ? 0 : gating.length > 0 ? Math.min(...gating) : undefined;

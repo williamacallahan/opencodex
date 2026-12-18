@@ -364,6 +364,7 @@ export async function fetchAnthropicQuota(
       paused: row.paused === true,
       needsReauth: row.needsReauth === true,
       passive: row.credential.refresh === "",
+      fiveHourOptional: true,
       quota: getCachedProviderAccountQuota(instance, row.id),
     }));
     const activeIndex = roster.accounts.findIndex(row => row.id === roster.activeAccountId && !row.paused && !row.needsReauth);

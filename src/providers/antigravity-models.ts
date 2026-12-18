@@ -113,7 +113,8 @@ const ANTIGRAVITY_WIRE_IDS_BY_PICKER_MODEL: Record<string, string[]> = Object.en
   return out;
 }, {});
 
-const ANTIGRAVITY_DISCOVERY_EFFORTS = ["low", "medium", "high"] as const;
+const ANTIGRAVITY_CORE_DISCOVERY_EFFORTS = ["low", "medium", "high"] as const;
+const ANTIGRAVITY_DISCOVERY_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
 type AntigravityDiscoveryEffort = typeof ANTIGRAVITY_DISCOVERY_EFFORTS[number];
 type AntigravityEffortWireModelIds = Partial<Record<AntigravityDiscoveryEffort, string>>;
 
@@ -144,11 +145,11 @@ function pickerModelIdForDiscoveredWireId(
     if (isKnownAntigravityPickerModelId(baseId)) return baseId;
   }
 
-  const effortMatch = /^(.*)-(low|medium|high)$/.exec(wireId);
+  const effortMatch = /^(.*)-(low|medium|high|xhigh)$/.exec(wireId);
   if (effortMatch) {
     const baseId = effortMatch[1]!;
     if (isValidModelDiscoveryModelId(baseId)
-      && ANTIGRAVITY_DISCOVERY_EFFORTS.every(effort => available.has(`${baseId}-${effort}`))) {
+      && ANTIGRAVITY_CORE_DISCOVERY_EFFORTS.every(effort => available.has(`${baseId}-${effort}`))) {
       return baseId;
     }
     // A shared display label must not collapse an incomplete family or rename its wire tier.
@@ -178,7 +179,7 @@ function pickerModelIdForDiscoveredWireId(
  * Publishing it as its own row is what breaks effort selection.
  */
 function collapsesIntoKnownPickerModel(candidateId: string): boolean {
-  const effortMatch = /^(.*)-(low|medium|high)$/.exec(candidateId);
+  const effortMatch = /^(.*)-(low|medium|high|xhigh)$/.exec(candidateId);
   const baseId = effortMatch?.[1];
   return baseId !== undefined && isKnownAntigravityPickerModelId(baseId);
 }
@@ -259,7 +260,7 @@ const ANTIGRAVITY_THOUGHT_LEVEL_REQUIRED_SUFFIX_MODELS = new Set([GEMINI_ARGON])
 function suffixThoughtLevel(wireModelId: string, includeThoughts: boolean | undefined): string | undefined {
   if (!includeThoughts) return undefined;
   for (const base of ANTIGRAVITY_THOUGHT_LEVEL_REQUIRED_SUFFIX_MODELS) {
-    for (const tier of ANTIGRAVITY_DISCOVERY_EFFORTS) {
+    for (const tier of ANTIGRAVITY_CORE_DISCOVERY_EFFORTS) {
       if (wireModelId === `${base}-${tier}`) return tier;
     }
   }
@@ -283,11 +284,13 @@ function completeDiscoveredEffortWireModelIds(
 
   if (!isValidModelDiscoveryModelId(pickerId)) return undefined;
   const suffixEffortMap: AntigravityEffortWireModelIds = {};
-  for (const effort of ANTIGRAVITY_DISCOVERY_EFFORTS) {
+  for (const effort of ANTIGRAVITY_CORE_DISCOVERY_EFFORTS) {
     const wireId = `${pickerId}-${effort}`;
     if (!available.has(wireId)) return undefined;
     suffixEffortMap[effort] = wireId;
   }
+  const xhighWireId = `${pickerId}-xhigh`;
+  if (available.has(xhighWireId)) suffixEffortMap.xhigh = xhighWireId;
   return suffixEffortMap;
 }
 
@@ -516,8 +519,13 @@ export function registerAntigravityDiscoveredWireModels(
     if (!isModelCacheGenerationCurrent(generation.provider, generation.cacheGeneration)) return;
     const families: Record<string, AntigravitySuffixMap> = Object.create(null);
     for (const model of models) {
-      if (ANTIGRAVITY_DISCOVERY_EFFORTS.every(effort => model.effortWireModelIds?.[effort] === `${model.id}-${effort}`)) {
-        families[model.id] = { low: `${model.id}-low`, medium: `${model.id}-medium`, high: `${model.id}-high` };
+      if (ANTIGRAVITY_CORE_DISCOVERY_EFFORTS.every(effort => model.effortWireModelIds?.[effort] === `${model.id}-${effort}`)) {
+        families[model.id] = {
+          low: `${model.id}-low`,
+          medium: `${model.id}-medium`,
+          high: `${model.id}-high`,
+          ...(model.effortWireModelIds?.xhigh === `${model.id}-xhigh` ? { xhigh: `${model.id}-xhigh` } : {}),
+        };
       }
     }
     writeAntigravityWireSnapshot(key, { version: 1, provider: generation.provider, families });
@@ -575,6 +583,9 @@ function discoveredAntigravityEffortWireModelId(
   const effortMap = discoveredAntigravityMapping(baseUrl)?.effortModels.get(modelId);
   if (!effortMap) return undefined;
 
+  if ((effort === "xhigh" || effort === "max" || effort === "ultra") && effortMap.xhigh) {
+    return effortMap.xhigh;
+  }
   const requestedEffort = effort ? resolveAntigravityThinkingLevel(effort) : undefined;
   if (requestedEffort && isAntigravityDiscoveryEffort(requestedEffort) && effortMap[requestedEffort]) {
     return effortMap[requestedEffort];

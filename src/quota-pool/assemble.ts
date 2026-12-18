@@ -40,6 +40,7 @@ import { ANTIGRAVITY_OAUTH_STORE_KEY } from "../providers/antigravity-quota-iden
 import { isAntigravityArgonSummaryLabel, isAntigravityGeminiWindow } from "../providers/antigravity-window-family";
 import { ARGON_POOL_MODEL_ID } from "../providers/quota/antigravity";
 import { DISK_MAX_AGE_MS } from "../providers/account-quota-disk";
+import { PASSIVE_OBSERVATION_MAX_AGE_MS } from "../providers/quota-wire";
 import { hasCodexPoolProvider, heldProviderQuotaReports, type ProviderQuotaReport } from "../providers/quota/report-cache";
 import { CODEX_LB_USAGE_SOURCE } from "../providers/quota-types";
 import {
@@ -64,7 +65,7 @@ import {
   type QuotaPoolWindow,
 } from "./contract";
 import { quotaPoolAccountRef, readQuotaPoolIdentity, type QuotaPoolIdentity } from "./identity";
-import { pooledWindows, type PooledAccountInput } from "./pooled";
+import { pooledWindows, current, type PooledAccountInput } from "./pooled";
 import { codexCapacityWeight, retainsPassiveCapacityQuota } from "../providers/codex-capacity";
 import { configuredAnthropicInstance } from "../providers/anthropic-instance";
 import { isAnthropicPoolEnabledFor } from "../oauth/anthropic-pool-config";
@@ -292,8 +293,12 @@ function oauthAccounts(identity: QuotaPoolIdentity, provider: string, now: numbe
     const quota = agyOnly ? observedAntigravityAccountQuota(row.id, row.credential) : getCachedProviderAccountQuota(provider, row.id);
     const entry = accountQuotaCache.get(accountCacheKey(provider, row.id));
     const observed = quota ? providerQuotaWindows(quota, "measured", now, agyOnly) : [];
-    const windows = agyOnly && quota && now - quota.updatedAt > DISK_MAX_AGE_MS
-      ? observed.filter(window => antigravitySharedBlock(window, now) !== undefined) : observed;
+    const ageMs = quota ? now - quota.updatedAt : 0;
+    const windows = !agyOnly || !quota || ageMs <= DISK_MAX_AGE_MS
+      ? observed
+      : ageMs <= PASSIVE_OBSERVATION_MAX_AGE_MS
+        ? observed.filter(window => antigravitySharedBlock(window, now) !== undefined || window.resetsAt !== undefined)
+        : observed.filter(window => antigravitySharedBlock(window, now) !== undefined);
     const shown = displayLabel(row.alias, row.credential.email, false);
     const account: QuotaPoolAccount = {
       provider,
@@ -309,7 +314,9 @@ function oauthAccounts(identity: QuotaPoolIdentity, provider: string, now: numbe
     const retainSharedQuota = anthropic !== undefined && estimateEligible && row.credential.refresh === ""
       && quota !== null && retainsPassiveCapacityQuota(quota, now);
     return { account, pool: { eligible: row.paused !== true && row.needsReauth !== true, weight: 1, windows,
-      ...(agyOnly ? { maxAgeMs: DISK_MAX_AGE_MS } : {}), retainSharedQuota, estimateEligible } };
+      ...(agyOnly ? { maxAgeMs: DISK_MAX_AGE_MS, retainUntilResetMaxAgeMs: PASSIVE_OBSERVATION_MAX_AGE_MS } : {}),
+      ...(anthropic !== undefined ? { fiveHourOptional: true } : {}),
+      retainSharedQuota, estimateEligible } };
   });
 }
 
@@ -396,9 +403,11 @@ async function assemble(config: OcxConfig, identity: QuotaPoolIdentity, deps: Qu
       ? pooledWindows(rows.map(row => row.pool), now)
       : report ? providerQuotaWindows(report.quota, reportSource(report), now) : [];
     // Capacity left is a routing fact: an account automatic routing never picks has none to offer.
-    const headroomMaxAgeMs = name === ANTIGRAVITY_OAUTH_STORE_KEY && hasPassiveAccountQuota(name) ? DISK_MAX_AGE_MS : undefined;
+    const agyPassive = name === ANTIGRAVITY_OAUTH_STORE_KEY && hasPassiveAccountQuota(name);
+    const headroomMaxAgeMs = agyPassive ? DISK_MAX_AGE_MS : undefined;
+    const retainUntilResetMaxAgeMs = agyPassive ? PASSIVE_OBSERVATION_MAX_AGE_MS : undefined;
     for (const row of rows) {
-      if (row.pool.eligible) Object.assign(row.account, accountHeadroom(name, row.account.windows, now, headroomMaxAgeMs));
+      if (row.pool.eligible) Object.assign(row.account, accountHeadroom(name, row.account.windows, now, headroomMaxAgeMs, retainUntilResetMaxAgeMs));
     }
     const pooled: QuotaPoolProvider["pooled"] = { windows };
     const next = nextResetAt(windows);
@@ -430,7 +439,8 @@ export function stalePassiveAntigravityAccountRefs(now: number): Promise<Readonl
       if (row.paused === true || row.needsReauth === true) continue;
       const quota = observedAntigravityAccountQuota(row.id, row.credential);
       if (!quota || now - quota.updatedAt <= DISK_MAX_AGE_MS) continue;
-      if (providerQuotaWindows(quota, "measured", now, true).some(isAntigravityGeminiWindow)) {
+      const gemini = providerQuotaWindows(quota, "measured", now, true).filter(isAntigravityGeminiWindow);
+      if (gemini.length > 0 && !gemini.some(window => current(window, now, DISK_MAX_AGE_MS, PASSIVE_OBSERVATION_MAX_AGE_MS))) {
         refs.add(quotaPoolAccountRef(identity, ANTIGRAVITY_OAUTH_STORE_KEY, row.id));
       }
     }
@@ -458,6 +468,7 @@ export async function mergeAntigravityPoolQuotaReports(
       reportTs,
       DISK_MAX_AGE_MS,
       await stalePassiveAntigravityAccountRefs(reportTs),
+      PASSIVE_OBSERVATION_MAX_AGE_MS,
     );
     if (report) reports.push(report);
   }

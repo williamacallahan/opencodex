@@ -252,3 +252,30 @@ test("overlapping families project only the original selection in either order",
     expect(antigravityFamilyDisabled(config, rows[0]!, ordered)).toBe(false);
   }
 });
+
+test("4-rung xhigh families collapse all 4 wire rows into one public model", () => {
+  const xhighFamily: AntigravityEffortFamilyRow = {
+    provider,
+    id: "gemini-4-neon",
+    antigravityEffortWireModelIds: {
+      low: "gemini-4-neon-low",
+      medium: "gemini-4-neon-medium",
+      high: "gemini-4-neon-high",
+      xhigh: "gemini-4-neon-xhigh",
+    },
+  };
+  expect(antigravityEffortFamilyIds(xhighFamily)).toEqual([
+    "gemini-4-neon-low",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-high",
+    "gemini-4-neon-xhigh",
+  ]);
+  const collapsed = collapseAntigravityPublicModels([
+    xhighFamily,
+    { provider, id: "gemini-4-neon-low" },
+    { provider, id: "gemini-4-neon-medium" },
+    { provider, id: "gemini-4-neon-high" },
+    { provider, id: "gemini-4-neon-xhigh" },
+  ]);
+  expect(collapsed).toEqual([xhighFamily]);
+});

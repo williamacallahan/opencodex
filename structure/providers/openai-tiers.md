@@ -369,7 +369,7 @@ Regression coverage lives in `tests/codex-integration/codex-quota-parser-parity.
 `tests/codex-integration/main-account-hard-lock-policy.test.ts`,
 `tests/usage/quota-reset-observation.test.ts`, and `tests/usage/quota-reset-seen-store.test.ts`.
 
-Codex display estimates (`src/providers/codex-capacity.ts`) count `self_serve_business_prolite` as five Standard seats and `promax` at Pro's weight of 20, based on measured weekly request spend. Unknown plans count at the baseline and appear in `unknownPlanAccounts` unless given an explicit weight.
+Codex display estimates (`src/providers/codex-capacity.ts`) count `self_serve_business_prolite` as five Standard seats and `promax` at Pro's weight of 20, based on measured weekly request spend (`fiveHourOptional: true` allows Anthropic seats with a current weekly bar and no 5-hour limit to count as 0% toward pooled 5-hour capacity when other pooled seats carry a 5-hour bar, without marking the estimate partial). Unknown plans count at the baseline and appear in `unknownPlanAccounts` unless given an explicit weight.
 The dashboard estimate, account fallback, and cache key omit `selectionExcludedReason` rows without discarding their account readings. The estimate cannot change routing or create a missing five-hour window.
 [`GET /api/quota-pool`](../quota-pool.md#pooled-windows) uses the same `codexCapacityWeight` table.
 

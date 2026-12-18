@@ -538,6 +538,11 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       : UNKNOWN_USAGE_SCORE;
   }
 
+  /** A seat with a measured weekly bar and no 5-hour bar has no 5-hour limit applied. */
+  function fiveHourExempt(accountId: string): boolean {
+    return !fiveHourKnown(accountId) && weeklyKnown(accountId);
+  }
+
   function exhausted5h(accountId: string): boolean {
     return fiveHourKnown(accountId) && fiveHourScore(accountId) >= 100;
   }
@@ -546,7 +551,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     if (model) return hasKnownUsage(config, accountId) || anthropicModelWeeklyPercent(getCachedProviderAccountQuota(PROVIDER, accountId), model) !== undefined;
     const window = anthropicQuotaWindow(anthropicAccountPoolConfig(config));
     switch (window) {
-      case "five-hour": return fiveHourKnown(accountId);
+      case "five-hour": return fiveHourKnown(accountId) || weeklyKnown(accountId);
       case "weekly": return weeklyKnown(accountId);
       case "max-utilization": return fiveHourKnown(accountId) || weeklyKnown(accountId);
     }
@@ -567,7 +572,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     }
     const window = anthropicQuotaWindow(anthropicAccountPoolConfig(config));
     switch (window) {
-      case "five-hour": return fiveHourScore(accountId);
+      case "five-hour": return fiveHourKnown(accountId) ? fiveHourScore(accountId) : weeklyScore(accountId);
       case "weekly": return weeklyScore(accountId);
       case "max-utilization": {
         const scores = [
@@ -858,7 +863,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
         accountId,
         hasKnownUsage: known || unusedSetupToken,
         score: unusedSetupToken ? 0 : usageScore(config, accountId, model, true),
-        fiveHourTieBreak: window === "five-hour" || unusedSetupToken ? 0 : fiveHourScore(accountId),
+        fiveHourTieBreak: window === "five-hour" || unusedSetupToken || fiveHourExempt(accountId) ? 0 : fiveHourScore(accountId),
         // Every window EXCEPT the legacy five-hour default is an explicit opt-in, so
         // known-before-unknown applies to all of them and to none of the default path.
         knownFirst: window !== "five-hour",

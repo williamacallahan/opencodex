@@ -431,3 +431,23 @@ test("a relayed reading older than a stored reset grant keeps that grant", async
     weeklyPercent: 50, resetGrant: { remainingCount: 1, observedAt: grantObservedAt },
   });
 });
+
+test("a relayed weekly-only observation clears a previously cached fiveHourPercent when 5h no longer applies", async () => {
+  const now = Date.now();
+  const weeklyResetAt = now + 20 * HOUR;
+  setCachedProviderAccountQuotaForTests("anthropic", "spent-seat", {
+    fiveHourPercent: 85,
+    fiveHourResetAt: now + HOUR,
+    weeklyPercent: 40,
+    weeklyResetAt,
+    updatedAt: now - 10 * 60_000,
+  });
+
+  expect((await relay([{ email: SPENT, observedAt: now - 60_000, weeklyPercent: 42, weeklyResetAt }])).statuses)
+    .toEqual(["recorded"]);
+
+  const updated = getCachedProviderAccountQuota("anthropic", "spent-seat");
+  expect(updated).toMatchObject({ weeklyPercent: 42, weeklyResetAt });
+  expect(updated?.fiveHourPercent).toBeUndefined();
+  expect(updated?.fiveHourResetAt).toBeUndefined();
+});

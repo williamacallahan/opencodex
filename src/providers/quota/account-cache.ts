@@ -403,7 +403,13 @@ function normalizeUtilizationFraction(value: string | null): number | undefined 
 }
 
 /** Merge one reading into the account's row, keeping every window the reading does not name. */
-function mergeAnthropicObservedQuota(instance: AnthropicInstanceId, accountId: string, key: string, observed: ProviderQuota) {
+function mergeAnthropicObservedQuota(
+  instance: AnthropicInstanceId,
+  accountId: string,
+  key: string,
+  observed: ProviderQuota,
+  clearAbsentFiveHour = false,
+) {
   // Hydrate before writing, for the same reason `recordPassiveAccountQuota` does: this write
   // arrives unprompted, and `persistAccountQuotaCache` serializes the whole map. Landing before
   // any reader has hydrated would persist this single row and erase every other provider's saved row.
@@ -416,9 +422,14 @@ function mergeAnthropicObservedQuota(instance: AnthropicInstanceId, accountId: s
   // older relayed reading is current, and judging it as of that reading would drop it as future-dated.
   const now = Date.now();
   const previousNormalized = normalizeAnthropicQuota(previous?.quota, now);
+  // A complete shared reading that omits `fiveHourPercent` proves no 5-hour limit applies now;
+  // clear any prior 5h bars so an account newly exempt from 5h does not keep stale 5h pressure.
+  const base = clearAbsentFiveHour && previousNormalized && observed.weeklyPercent !== undefined && observed.fiveHourPercent === undefined
+    ? (({ fiveHourPercent: _pct, fiveHourResetAt: _reset, ...rest }) => rest)(previousNormalized)
+    : previousNormalized;
   const resetGrant = pickNewerResetGrant(previousNormalized?.resetGrant, observed.resetGrant);
   const nextQuota = normalizeAnthropicQuota({
-    ...previousNormalized, ...observed,
+    ...base, ...observed,
     ...(resetGrant ? { resetGrant } : {}),
     ...(observed.customWindows ? { customWindows: mergeAnthropicFamilyWindows(previous?.quota?.customWindows, observed.customWindows) } : {}),
   }, now);
@@ -448,7 +459,7 @@ export function recordAnthropicAccountQuotaObservation(
   if (!mayCommitAccountQuotaKey(key, writerGeneration)) return false;
   const stored = getCachedProviderAccountQuota(instance, accountId);
   if (stored && stored.updatedAt >= observed.updatedAt) return false;
-  mergeAnthropicObservedQuota(instance, accountId, key, observed);
+  mergeAnthropicObservedQuota(instance, accountId, key, observed, true);
   lastPersistedAnthropicHeaderQuota.delete(key);
   persistAccountQuotaCache();
   return true;

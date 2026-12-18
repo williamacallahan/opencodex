@@ -26,9 +26,11 @@ import { credentialGeneration, getAccountSet, listAccounts, mergeAccountCredenti
 import { eligibleFailoverAccounts, genericAccountCooldownRemainingMs, genericFailoverRetryAfterSeconds } from "../oauth/generic-account-failover";
 import { classifyModelFamilyForQuota } from "../oauth/account-quota-rank";
 import { ANTIGRAVITY_OAUTH_STORE_KEY, antigravityLoginIdentity } from "../providers/antigravity-quota-identity";
-import { isAntigravityGeminiWindow } from "../providers/antigravity-window-family";
+import { isAntigravityArgonSummaryLabel, isAntigravityGeminiWindow } from "../providers/antigravity-window-family";
 import { DISK_MAX_AGE_MS } from "../providers/account-quota-disk";
+import { ARGON_POOL_MODEL_ID } from "../providers/quota/antigravity";
 import { observedAntigravityAccountQuota } from "../providers/quota/account-cache";
+import { PASSIVE_OBSERVATION_MAX_AGE_MS } from "../providers/quota-wire";
 import type { ProviderQuotaWindow } from "../providers/quota-types";
 import {
   AGY_CACHE_LIFETIME_MS,
@@ -92,6 +94,12 @@ const SERVING_NOW_MS = 10 * 60_000;
  * ponytail: fixed margin; becomes a setting if an operator needs to tune it.
  */
 const BALANCE_MARGIN_PERCENT = 10;
+/**
+ * Soft-drain ceiling for non-sticky warm sessions: once an account reaches 98% of its live
+ * Gemini budget and an eligible same-project peer has at least `BALANCE_MARGIN_PERCENT` more
+ * headroom, rotate before hitting a mid-turn HTTP 429.
+ */
+export const AGY_SOFT_DRAIN_PERCENT = 98;
 /**
  * The longest a used-up account is held out of rotation. After it the account is eligible again but still ranks
  * full until a newer reading shows capacity or its spent window resets (user order 2026-11-29: never assume an
@@ -268,10 +276,24 @@ function spentGeminiFamily(window: ProviderQuotaWindow, now: number): boolean {
 }
 
 /**
+ * Un-elapsed (`resetAt > now`) whole-family or Argon summary Gemini windows are retained up to
+ * `PASSIVE_OBSERVATION_MAX_AGE_MS` because cumulative quota cannot fall before the reset time;
+ * resetless windows count for `DISK_MAX_AGE_MS` (6h) unless spent.
+ */
+function retainedGeminiWindow(window: ProviderQuotaWindow, ageMs: number, now: number): boolean {
+  if (!liveGeminiWindow(window, now)) return false;
+  if (ageMs <= DISK_MAX_AGE_MS || spentGeminiFamily(window, now)) return true;
+  return ageMs <= PASSIVE_OBSERVATION_MAX_AGE_MS
+    && window.resetAt !== undefined
+    && window.resetAt > now
+    && (window.modelId === undefined || (window.modelId === ARGON_POOL_MODEL_ID && isAntigravityArgonSummaryLabel(window.label)));
+}
+
+/**
  * An account's most-used current Gemini window (excluding Claude windows and stale readings),
- * from agy's own reading of the slot's current sign-in. A reading counts for the routing horizon
- * (six hours); a spent window counts until it resets or a newer reading replaces it, because an
- * account nobody uses gets no newer reading and would otherwise look unused and draw every new caller.
+ * from agy's own reading of the slot's current sign-in. Readings with `resetAt > now` stay as a
+ * floor until their reset (bounded by `PASSIVE_OBSERVATION_MAX_AGE_MS`); resetless readings
+ * count for `DISK_MAX_AGE_MS` (6 hours) or until replaced if spent.
  * A quota refusal with no newer reading counts as full until Google's stated delay passes.
  * An account with neither counts as unused, so it is chosen and agy reads it next.
  */
@@ -285,8 +307,7 @@ function bindingUsage(
   if (activeRefusal(accountId, quota, now)) return 100;
   if (!quota) return 0;
   const age = now - quota.updatedAt;
-  return (quota.customWindows ?? []).reduce((most, window) => liveGeminiWindow(window, now)
-    && (spentGeminiFamily(window, now) || age <= DISK_MAX_AGE_MS)
+  return (quota.customWindows ?? []).reduce((most, window) => retainedGeminiWindow(window, age, now)
     // A single spent model window (e.g. Argon 100%) still ranks higher for balancing,
     // but only whole-family buckets (`modelId === undefined`) may reach 100 (spent).
     ? Math.max(most, window.modelId !== undefined ? Math.min(window.percent, 99) : window.percent) : most, 0);
@@ -482,6 +503,11 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     const nonSpent = stickyOnly ? pool.filter(id => !isSpent(id)) : pool;
     return leastUsed(nonSpent.length > 0 ? nonSpent : pool, now, rosterById);
   };
+  const softDrainTarget = (currentId: string, candidates: readonly string[]): string | undefined => {
+    if (stickyOnly || bindingUsage(currentId, now, rosterById) < AGY_SOFT_DRAIN_PERCENT) return undefined;
+    const nextId = rebalancedAccount(currentId, candidates.filter(id => id !== currentId), now, rosterById);
+    return nextId !== currentId ? nextId : undefined;
+  };
 
   if (request.project !== undefined) {
     const owners = roster.filter(row => projectOf(row) === request.project);
@@ -490,9 +516,18 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     const eligibleOwners = eligible.filter(id => ownerIds.has(id));
     const eligibleOwnerSet = new Set(eligibleOwners);
 
-    // Keep warm session conversations pinned to their owner while usable and eligible, without touching caller affinity.
+    // Keep warm session conversations pinned to their owner while usable and eligible, without touching caller affinity,
+    // except pre-429 soft drain when nearing exhaustion with a healthier same-project owner available.
     if (pinned && warmPinned && !exhaustedWithAlternate(pinned.accountId, eligibleOwners)
       && (eligibleOwnerSet.has(pinned.accountId) || (eligibleOwners.length === 0 && ownerIds.has(pinned.accountId) && usable(pinned.accountId)))) {
+      const drained = eligibleOwnerSet.has(pinned.accountId) ? softDrainTarget(pinned.accountId, eligibleOwners) : undefined;
+      if (drained !== undefined) {
+        const returnedFrom = consumeDetour(digest, pinned.accountId);
+        recordPoolSeatRelease(oauthAccountLogLabel(pinned.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
+        request.onDecision?.({ poolMove: { fromAccountId: returnedFrom ?? pinned.accountId, cause: "pool_usage_limit" } });
+        sessionAffinity.set(digest!, drained, accountSet, now);
+        return { kind: "account", accountId: drained };
+      }
       sessionAffinity.set(digest!, pinned.accountId, accountSet, now);
       const returnedFromDetourAccountId = peekDetour(digest, pinned.accountId);
       request.onDecision?.({ warmPinned: true, ...(returnedFromDetourAccountId ? { returnedFromDetourAccountId } : {}) });
@@ -568,6 +603,17 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     if (pinned && (warmPinned || !request.mayRotate)
       && !(request.mayRotate && exhaustedWithAlternate(pinned.accountId, eligible))
       && (request.mayRotate ? eligibleSet.has(pinned.accountId) : usable(pinned.accountId))) {
+      if (request.mayRotate) {
+        const sameProject = sameProjectEligible(pinned.accountId, rosterById, eligible);
+        const drained = softDrainTarget(pinned.accountId, sameProject);
+        if (drained !== undefined) {
+          const returnedFrom = consumeDetour(digest, pinned.accountId);
+          recordPoolSeatRelease(oauthAccountLogLabel(pinned.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
+          request.onDecision?.({ poolMove: { fromAccountId: returnedFrom ?? pinned.accountId, cause: "pool_usage_limit" } });
+          sessionAffinity.set(digest, drained, accountSet, now);
+          return { kind: "account", accountId: drained };
+        }
+      }
       sessionAffinity.set(digest, pinned.accountId, accountSet, now);
       const returnedFromDetourAccountId = peekDetour(digest, pinned.accountId);
       if (warmPinned || returnedFromDetourAccountId) {
@@ -657,7 +703,10 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
   return { kind: "account", accountId };
 }
 
-/** Held or spent accounts whose recheck interval has elapsed, oldest-read first. */
+/**
+ * Held or spent accounts whose recheck interval has elapsed (oldest-read first), else active seats
+ * whose quota reading aged past `DISK_MAX_AGE_MS` while serving agy traffic.
+ */
 function dueAgyRecheckAccounts(
   roster: readonly ReturnType<typeof listAccounts>[number][],
   rosterById: ReadonlyMap<string, ReturnType<typeof listAccounts>[number]>,
@@ -665,10 +714,19 @@ function dueAgyRecheckAccounts(
 ): ReturnType<typeof listAccounts>[number][] {
   // Last read is the later of this process's last recheck and the account's saved reading, so the order survives a restart.
   const lastRead = (id: string) => Math.max(lastRecheck.get(id) ?? 0, observedAntigravityAccountQuota(id)?.updatedAt ?? 0);
-  return roster.filter(row => row.paused !== true && row.needsReauth !== true
+  const tier1 = roster.filter(row => row.paused !== true && row.needsReauth !== true
     && (bindingUsage(row.id, now, rosterById) >= 100 || remainingAgyHoldSeconds(row.id, now) !== undefined)
     && now - lastRead(row.id) >= SPENT_RECHECK_MS - recheckStaggerMs(row.id))
     .sort((a, b) => lastRead(a.id) - lastRead(b.id));
+  if (tier1.length > 0) return tier1;
+  return roster.filter(row => {
+    if (row.paused === true || row.needsReauth === true) return false;
+    const quota = observedAntigravityAccountQuota(row.id, row.credential);
+    if (!quota) return false;
+    const served = agyServing(row.id, now);
+    if (!served || served.lastAt <= quota.updatedAt) return false;
+    return now - lastRead(row.id) >= DISK_MAX_AGE_MS;
+  }).sort((a, b) => lastRead(a.id) - lastRead(b.id));
 }
 
 /** Read-only check sharing `chooseAgyRecheckAccount`'s predicate without mutating recheck runs. */

@@ -1776,4 +1776,74 @@ describe("agy pass-through public HTTP lane", () => {
     expect((await loadCall()).status).toBe(200);
     expect(calls.at(-1)?.headers.get("authorization")).toBe(`Bearer ${controlPool.acctB.credential.access}`);
   });
+
+  test("unspent future-reset Gem (Weekly) readings stay in balancing past 6 hours and non-sticky warm sessions soft-drain at >=98%", async () => {
+    await launch();
+    const { chooseAgyAccount } = await import("../../src/server/agy-passthrough-accounts");
+    const { recordPassiveAccountQuota } = await import("../../src/providers/quota/account-cache");
+    const { antigravityLoginIdentity } = await import("../../src/providers/antigravity-quota-identity");
+    const { acctA, acctB } = await isolateSharedProjectPool();
+    const now = Date.now();
+    const recordWeekly = (row: typeof acctA, percent: number, ageMs: number) => {
+      const latest = getAccountSet("google-antigravity")!.accounts.find(a => a.id === row.id)!;
+      recordPassiveAccountQuota("google-antigravity", row.id, {
+        customWindows: [{ label: "Gem (Weekly)", percent, resetAt: now + 48 * 3_600_000 }],
+        updatedAt: now - ageMs,
+      }, Number.MAX_SAFE_INTEGER, antigravityLoginIdentity(row.id, latest.credential));
+    };
+
+    // 7h-old unspent 85% weekly reading still outranks 50% fresh reading (is NOT reset to 0% unused).
+    recordWeekly(acctA, 85, 7 * 3_600_000);
+    recordWeekly(acctB, 50, 1_000);
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "retain-7h", mayRotate: false }, now))
+      .toEqual({ kind: "account", accountId: acctB.id });
+
+    // Non-sticky warm session drains at >=98% onto an emptier same-project owner, while writeTrajectoryAcls stays put.
+    const session = "77777777-7777-4777-8777-777777777777";
+    recordWeekly(acctA, 15, 0);
+    recordWeekly(acctB, 60, 0);
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "soft-drain", mayRotate: false, session }, now))
+      .toEqual({ kind: "account", accountId: acctA.id });
+
+    recordWeekly(acctA, 98, 0);
+    recordWeekly(acctB, 25, 0);
+    expect(chooseAgyAccount({ project: undefined, callerKey: "soft-drain", mayRotate: false, session }, now + 10_000))
+      .toEqual({ kind: "account", accountId: acctA.id });
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "soft-drain", mayRotate: false, session }, now + 11_000))
+      .toEqual({ kind: "account", accountId: acctB.id });
+  });
+
+  test("tier-2 rechecks refresh active stale (>6h) seats after tier-1 spent/held seats and ignore idle seats", async () => {
+    await launch();
+    const { chooseAgyRecheckAccount, isAgyRecheckDue, noteAgySent } = await import("../../src/server/agy-passthrough-accounts");
+    const { recordPassiveAccountQuota } = await import("../../src/providers/quota/account-cache");
+    const { antigravityLoginIdentity } = await import("../../src/providers/antigravity-quota-identity");
+    const rows = getAccountSet("google-antigravity")!.accounts;
+    const acctA = rows[0]!;
+    const acctB = rows[1]!;
+    const now = Date.now();
+    const recordWeekly = (row: typeof acctA, percent: number, ageMs: number) => recordPassiveAccountQuota("google-antigravity", row.id,
+      { customWindows: [{ label: "Gem (Weekly)", percent, resetAt: now + 48 * 3_600_000 }], updatedAt: now - ageMs },
+      Number.MAX_SAFE_INTEGER, antigravityLoginIdentity(row.id, row.credential));
+
+    // >6h idle seat: no recheck due.
+    recordWeekly(acctA, 60, 7 * 3_600_000);
+    recordWeekly(acctB, 50, 1_000);
+    expect(isAgyRecheckDue(now)).toBe(false);
+    expect(chooseAgyRecheckAccount({ project: undefined, runId: "idle-7h" }, now).kind).toBe("recheck-idle");
+
+    // Seat served traffic AFTER its >6h quota reading: tier-2 recheck becomes due.
+    noteAgySent(acctA.id, antigravityLoginIdentity(acctA.id, acctA.credential), now - 60_000);
+    expect(isAgyRecheckDue(now)).toBe(true);
+
+    // Tier-1 spent seat (past SPENT_RECHECK_MS) still wins priority over tier-2 stale-active seat.
+    recordWeekly(acctB, 100, 9 * 3_600_000);
+    expect(chooseAgyRecheckAccount({ project: undefined, runId: "tier1-first" }, now))
+      .toEqual({ kind: "account", accountId: acctB.id });
+
+    // Next run picks tier-2 stale-active seat acctA, then suppresses repeats for 6 hours.
+    expect(chooseAgyRecheckAccount({ project: undefined, runId: "tier2-second" }, now + 1_000))
+      .toEqual({ kind: "account", accountId: acctA.id });
+    expect(chooseAgyRecheckAccount({ project: undefined, runId: "tier2-third" }, now + 2_000).kind).toBe("recheck-idle");
+  });
 });

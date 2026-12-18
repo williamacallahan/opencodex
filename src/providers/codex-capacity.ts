@@ -72,6 +72,8 @@ export interface CodexCapacityAccount {
   needsReauth?: boolean;
   /** True when readings come passively from in-band response headers (no polling probe). */
   passive?: boolean;
+  /** True when an absent 5-hour window means no 5-hour limit applies (e.g. Claude 5h-exempt seats). */
+  fiveHourOptional?: boolean;
   quota: CodexCapacityQuota | null;
 }
 
@@ -249,6 +251,7 @@ export function aggregateCodexPoolCapacity(
   } : undefined;
   const windows = new Map<string, MutableWindow>();
   const included = new Set<CodexCapacityAccount>();
+  const includedWeights = new Map<CodexCapacityAccount, number>();
   const contributions = new Map<CodexCapacityAccount, Set<string>>();
   let unknownPlanAccounts = 0;
   let missingQuotaAccounts = 0;
@@ -297,7 +300,21 @@ export function aggregateCodexPoolCapacity(
     }
     if (contributed) {
       included.add(account);
+      includedWeights.set(account, weight);
       contributions.set(account, contributionKeys);
+    }
+  }
+
+  // Seats eligible for no 5-hour limit report weekly/monthly without fiveHourPercent; when another
+  // seat in the pool still carries a 5-hour cap, those exempt seats carry 0% 5h pressure instead of
+  // marking the pool partial or inflated to the constrained subset's percentage.
+  if (windows.has("fiveHour")) {
+    for (const [account, weight] of includedWeights) {
+      if (account.fiveHourOptional !== true) continue;
+      const keys = contributions.get(account)!;
+      if (keys.has("fiveHour") || (!keys.has("weekly") && !keys.has("monthly"))) continue;
+      addWindow(windows, "fiveHour", weight, 0, undefined, account.quota!.updatedAt);
+      keys.add("fiveHour");
     }
   }
 

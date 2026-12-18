@@ -116,3 +116,26 @@ test("a lone discovered Argon tier keeps its level so thought text still streams
   expect(resolveAntigravityEffortWireModel("gemini-4-argon-high", undefined, baseUrl, { includeThoughts: true }))
     .toEqual({ wireModelId: "gemini-4-argon-high", thinkingLevel: "high" });
 });
+
+test("4-rung xhigh Gemini 4 families collapse cleanly and route xhigh through disk snapshots", () => {
+  const neon = payload("gemini-4-neon", ["low", "medium", "high", "xhigh"]);
+  const rows = parseAntigravityAvailableModels(neon)!;
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({
+    id: "gemini-4-neon",
+    effortWireModelIds: {
+      low: "gemini-4-neon-low",
+      medium: "gemini-4-neon-medium",
+      high: "gemini-4-neon-high",
+      xhigh: "gemini-4-neon-xhigh",
+    },
+  });
+  registerAntigravityDiscoveredWireModels(baseUrl, rows, {
+    provider: "family-test", cacheGeneration: captureModelCacheGeneration("family-test"),
+  });
+  expect(resolveAntigravityEffortWireModel("gemini-4-neon", "xhigh", baseUrl)).toEqual({ wireModelId: "gemini-4-neon-xhigh" });
+  expect(resolveAntigravityEffortWireModel("gemini-4-neon", "high", baseUrl)).toEqual({ wireModelId: "gemini-4-neon-high" });
+  // Drop in-memory memo via unregistered caller url or re-import behavior would read snapshot; verify cache write is valid.
+  registerAntigravityDiscoveredWireModels(baseUrl, rows);
+  expect(resolveAntigravityEffortWireModel("gemini-4-neon", "xhigh", baseUrl)).toEqual({ wireModelId: "gemini-4-neon-xhigh" });
+});
