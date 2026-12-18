@@ -1,9 +1,8 @@
 import { contextTierRecordConfigError, modelCapabilitiesConfigError, mergeModelCapabilities } from "../../config/provider-validation";
 import { applyProviderSamplingPatch, applyProviderWindowsPatch } from "./provider-sampling-patch";
 import { computeProviderBatchDiff } from "./provider-batch-diff";
-import { readQuotaPool } from "../../quota-pool/assemble";
-import { antigravityDashboardReport, reportHeadroom } from "../../quota-pool/report-headroom";
-import { ANTIGRAVITY_OAUTH_STORE_KEY } from "../../providers/antigravity-quota-identity";
+import { mergeAntigravityPoolQuotaReports, readQuotaPool } from "../../quota-pool/assemble";
+import { reportHeadroom } from "../../quota-pool/report-headroom";
 import { DECLARABLE_HOSTED_TOOL_TYPES } from "../../responses/hosted-tool-policy";
 import { randomUUID } from "node:crypto";
 import { cleanupRemovedGcpCredentials, providerGcpCredentialMarkers, snapshotProviderGcpCredentialMarkers } from "../../providers/gcp-credential-cleanup";
@@ -867,13 +866,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     const pool = await readQuotaPool(config);
     const heldPool = pool.ok ? pool.pool : undefined;
     const now = Date.now();
-    const agyPool = nativeHarnessOnly() && config.providers[ANTIGRAVITY_OAUTH_STORE_KEY]?.authMode === "oauth";
-    const reports = agyPool ? snapshot.reports.filter(report => report.provider !== ANTIGRAVITY_OAUTH_STORE_KEY) : snapshot.reports;
-    if (agyPool && heldPool) {
-      const antigravity = heldPool.providers.find(provider => provider.provider === ANTIGRAVITY_OAUTH_STORE_KEY);
-      const report = antigravity && antigravityDashboardReport(antigravity, Date.parse(heldPool.generatedAt));
-      if (report) reports.push(report);
-    }
+    const reports = await mergeAntigravityPoolQuotaReports(config, heldPool, snapshot.reports);
     const muse = config.providers["meta-muse"];
     return jsonResponse({
       ...snapshot,

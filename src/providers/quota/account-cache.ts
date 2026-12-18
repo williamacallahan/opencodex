@@ -722,6 +722,13 @@ export function sweepExpiredProviderAccountQuotaRows(now = Date.now()): number {
       }
       // Anthropic observations extend retention, never the usage probe's eligibility clock.
       retainedAt = Math.max(entry.ts, entry.quota?.updatedAt ?? 0);
+    } else {
+      const separator = key.indexOf("\0");
+      const provider = separator >= 0 ? key.slice(0, separator) : "";
+      if (hasPassiveAccountQuota(provider) && (provider !== ANTIGRAVITY_OAUTH_STORE_KEY || Boolean(entry.identity))) {
+        const passiveAt = Math.max(entry.ts, entry.quota?.updatedAt ?? 0);
+        if (entry.quota && passiveAt + PASSIVE_OBSERVATION_MAX_AGE_MS > now) continue;
+      }
     }
     if (retainedAt + ACCOUNT_QUOTA_TTL_MS > now) continue;
     accountQuotaCache.delete(key);

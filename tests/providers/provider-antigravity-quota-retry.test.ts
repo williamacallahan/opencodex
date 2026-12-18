@@ -1,7 +1,27 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { antigravityCliUserAgent, antigravityUserAgent } from "../../src/adapters/client-fingerprint";
 import { antigravityLoginIdentity } from "../../src/providers/antigravity-quota-identity";
-import { probeAntigravityUsageQuota, setAntigravityAccountQuotaTransportForTests } from "../../src/providers/quota/antigravity";
+import { isAntigravityGeminiWindow } from "../../src/providers/antigravity-window-family";
+import {
+  antigravityQuotaFromRelayedAnswer,
+  probeAntigravityUsageQuota,
+  setAntigravityAccountQuotaTransportForTests,
+} from "../../src/providers/quota/antigravity";
+import {
+  clearAccountQuotaCache,
+  observedAntigravityAccountQuota,
+  recordPassiveAccountQuota,
+  sweepExpiredProviderAccountQuotaRows,
+} from "../../src/providers/quota/account-cache";
+import { ACCOUNT_QUOTA_TTL_MS, PASSIVE_OBSERVATION_MAX_AGE_MS } from "../../src/providers/quota-wire";
+import { bindNativeHarnessConfig } from "../../src/lib/native-harness";
+import { getAccountSet, saveCredential } from "../../src/oauth/store";
+import { buildGenerationContext, setLiveStateStoreConfig } from "../../src/lib/state-store-registrations";
+import type { OcxConfig } from "../../src/types";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 import { PROXY_ENV_KEYS } from "../../src/lib/proxy-env";
 
@@ -149,5 +169,110 @@ describe("Antigravity quota summary 403 compatibility retry (#5940)", () => {
     expect(antigravityLoginIdentity("slot-1", { ...cred, refresh: "r2" })).not.toBe(baseline);
     // Repeated lookup on the exact credential object returns the memoized digest consistently.
     expect(antigravityLoginIdentity("slot-1", cred)).toBe(baseline);
+  });
+
+  test("Workspace Team and PAYG non-5h/non-weekly summary buckets keep canonical labels without dropping", () => {
+    const body = {
+      groups: [
+        {
+          displayName: "Gemini Models",
+          buckets: [
+            { bucketId: "gemini-teams-monthly", displayName: "Gemini Teams Quota", window: "monthly", remainingFraction: 0.85, resetTime: "2026-11-01T00:00:00Z" },
+            { bucketId: "gemini-payg-shared", displayName: "Workspace AI Credits", remainingFraction: 0.4 },
+            { bucketId: "gemini-extra-pool", displayName: "Team Reserve Pool", remainingFraction: 0.6 },
+          ],
+        },
+        {
+          displayName: "Gemini 4 Argon",
+          buckets: [
+            { bucketId: "argon-weekly", displayName: "Argon Weekly Limit", window: "weekly", remainingFraction: 0.9 },
+          ],
+        },
+        {
+          displayName: "Claude and GPT models",
+          buckets: [
+            { bucketId: "3p-monthly", displayName: "3P Monthly Quota", window: "monthly", remainingFraction: 0.7 },
+          ],
+        },
+      ],
+    };
+    const parsed = antigravityQuotaFromRelayedAnswer("retrieveUserQuotaSummary", body);
+    expect(parsed?.customWindows?.map(window => [window.label, window.percent, window.modelId])).toEqual([
+      ["Gem", 60, undefined],
+      ["Argon (Weekly)", 10, "gemini-4-argon"],
+      ["Cla (Monthly)", 30, undefined],
+      ["Gem (Monthly)", 15, undefined],
+      ["Gem (Team Reserve Pool)", 40, undefined],
+    ]);
+    for (const window of parsed?.customWindows ?? []) {
+      if (!window.label.startsWith("Cla")) {
+        expect(isAntigravityGeminiWindow(window)).toBe(true);
+      }
+    }
+
+    // Reserve base headline for explicit 5h buckets even when an unqualified credits bucket appears earlier.
+    const outOfOrder = antigravityQuotaFromRelayedAnswer("retrieveUserQuotaSummary", {
+      groups: [
+        {
+          displayName: "Gemini Models",
+          buckets: [
+            { bucketId: "gemini-payg-shared", displayName: "Workspace AI Credits", remainingFraction: 0.4 },
+            { bucketId: "gemini-5h", window: "5h", remainingFraction: 0.9 },
+          ],
+        },
+      ],
+    });
+    expect(outOfOrder?.customWindows?.map(window => [window.label, window.percent])).toEqual([
+      ["Gem", 10],
+      ["Gem (Workspace AI Credits)", 60],
+    ]);
+  });
+
+  test("passive native-only Antigravity observations survive 10m sweeper TTL and omitted provider config row", async () => {
+    const priorHome = process.env.OPENCODEX_HOME;
+    const home = mkdtempSync(join(tmpdir(), "ocx-agy-passive-sweep-"));
+    process.env.OPENCODEX_HOME = home;
+    try {
+      bindNativeHarnessConfig({ nativeHarnessOnly: true });
+      await saveCredential("google-antigravity", {
+        access: "synthetic-access",
+        refresh: "synthetic-refresh",
+        expires: Date.now() + 3_600_000,
+        accountId: "agy-passive-id",
+        email: "agy-passive@example.test",
+      } as never);
+      const account = getAccountSet("google-antigravity")!.accounts[0]!;
+      const identity = antigravityLoginIdentity(account.id, account.credential);
+      const observedAt = Date.now();
+      recordPassiveAccountQuota("google-antigravity", account.id, {
+        updatedAt: observedAt,
+        customWindows: [{ label: "Gem (Weekly)", percent: 35, resetAt: observedAt + 48 * 3_600_000 }],
+      }, Number.MAX_SAFE_INTEGER, identity);
+      expect(sweepExpiredProviderAccountQuotaRows(observedAt + ACCOUNT_QUOTA_TTL_MS + 60_000)).toBe(0);
+      expect(observedAntigravityAccountQuota(account.id, account.credential)?.customWindows).toEqual([
+        { label: "Gem (Weekly)", percent: 35, resetAt: observedAt + 48 * 3_600_000 },
+      ]);
+      expect(sweepExpiredProviderAccountQuotaRows(observedAt + PASSIVE_OBSERVATION_MAX_AGE_MS + 1)).toBe(1);
+      expect(observedAntigravityAccountQuota(account.id, account.credential)).toBeNull();
+
+      const releasePolicy = setLiveStateStoreConfig({
+        port: 0,
+        defaultProvider: "quiet",
+        nativeHarnessOnly: true,
+        providers: { quiet: { adapter: "openai-chat", baseUrl: "http://127.0.0.1:9/v1" } },
+      } as OcxConfig);
+      try {
+        const context = buildGenerationContext();
+        expect(context.oauthAccountKeys.has(`google-antigravity\0${account.id}`)).toBe(true);
+      } finally {
+        releasePolicy();
+      }
+    } finally {
+      bindNativeHarnessConfig(null);
+      clearAccountQuotaCache("google-antigravity");
+      if (priorHome === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = priorHome;
+      removeTreeWithRetry(home);
+    }
   });
 });

@@ -30,12 +30,14 @@ import { isDisplayOnlyQuota } from "../providers/quota-types";
 import type { StoredAccountQuota } from "../codex/quota-types";
 import { isTerminalShortWindow, resetAtToMs } from "../codex/quota-types";
 import { runPassiveRead } from "../lib/passive-read";
+import { nativeHarnessOnly } from "../lib/native-harness";
 import { packageVersion } from "../lib/package-version";
 import { listCodexAuthAccountsSnapshot } from "../codex/auth-api";
 import { latestCodexQuotaObservationSource } from "../codex/quota";
 import { ACCOUNT_LOG_LABEL_RE, oauthAccountLogLabel } from "../codex/account-label";
 import { OPENAI_CODEX_PROVIDER_ID } from "../providers/openai-tiers-destination";
 import { ANTIGRAVITY_OAUTH_STORE_KEY } from "../providers/antigravity-quota-identity";
+import { isAntigravityArgonSummaryLabel, isAntigravityGeminiWindow } from "../providers/antigravity-window-family";
 import { ARGON_POOL_MODEL_ID } from "../providers/quota/antigravity";
 import { DISK_MAX_AGE_MS } from "../providers/account-quota-disk";
 import { hasCodexPoolProvider, heldProviderQuotaReports, type ProviderQuotaReport } from "../providers/quota/report-cache";
@@ -68,6 +70,7 @@ import { configuredAnthropicInstance } from "../providers/anthropic-instance";
 import { isAnthropicPoolEnabledFor } from "../oauth/anthropic-pool-config";
 import { emailMaskingEnabled, maskedAccountLabel } from "../lib/privacy";
 import { accountHeadroom, antigravitySharedBlock, pooledFamilyHeadroom } from "./headroom";
+import { antigravityDashboardReport } from "./report-headroom";
 
 const VERSION = packageVersion("0.0.0");
 const SHORT_BURST_MAX_SECONDS = 6 * 3600;
@@ -164,7 +167,7 @@ function customWindow(window: ProviderQuotaWindow, source: QuotaPoolSource, upda
   // window already reports and carries no proven scope; reporting it unscoped would let it gate
   // every model.
   const argon = agyOnly && window.modelId === ARGON_POOL_MODEL_ID
-    && (window.label === "Argon" || window.label === "Argon (Weekly)");
+    && isAntigravityArgonSummaryLabel(window.label);
   if (window.modelId !== undefined && window.scope !== "model" && !argon) return null;
   const scopeModel = argon ? ARGON_POOL_MODEL_ID : window.scope === "model" ? `family:${window.label.toLowerCase()}` : undefined;
   const passive = finite(window.passiveObservedAt);
@@ -305,7 +308,8 @@ function oauthAccounts(identity: QuotaPoolIdentity, provider: string, now: numbe
     const estimateEligible = anthropic === undefined || anthropicPool || row.id === set.activeAccountId;
     const retainSharedQuota = anthropic !== undefined && estimateEligible && row.credential.refresh === ""
       && quota !== null && retainsPassiveCapacityQuota(quota, now);
-    return { account, pool: { eligible: row.paused !== true && row.needsReauth !== true, weight: 1, windows, retainSharedQuota, estimateEligible } };
+    return { account, pool: { eligible: row.paused !== true && row.needsReauth !== true, weight: 1, windows,
+      ...(agyOnly ? { maxAgeMs: DISK_MAX_AGE_MS } : {}), retainSharedQuota, estimateEligible } };
   });
 }
 
@@ -345,7 +349,16 @@ function enabled(provider: OcxProviderConfig | undefined): provider is OcxProvid
 
 async function assemble(config: OcxConfig, identity: QuotaPoolIdentity, deps: QuotaPoolDeps): Promise<QuotaPool> {
   const now = (deps.now ?? Date.now)();
-  const names = Object.keys(config.providers).filter(name => enabled(config.providers[name])).sort();
+  const names = Object.keys(config.providers).filter(name => enabled(config.providers[name]));
+  if (
+    hasPassiveAccountQuota(ANTIGRAVITY_OAUTH_STORE_KEY)
+    && config.providers[ANTIGRAVITY_OAUTH_STORE_KEY]?.disabled !== true
+    && !names.includes(ANTIGRAVITY_OAUTH_STORE_KEY)
+    && (getAccountSet(ANTIGRAVITY_OAUTH_STORE_KEY)?.accounts.length ?? 0) > 0
+  ) {
+    names.push(ANTIGRAVITY_OAUTH_STORE_KEY);
+  }
+  names.sort();
   const reports = new Map(heldProviderQuotaReports(config).reports
     .filter(report => report.source !== CODEX_LB_USAGE_SOURCE)
     .map(report => [report.provider, report]));
@@ -353,7 +366,11 @@ async function assemble(config: OcxConfig, identity: QuotaPoolIdentity, deps: Qu
   const codex = codexPool ? (await (deps.codexSnapshot ?? listCodexAuthAccountsSnapshot)(config)).accounts : [];
   const providers: QuotaPoolProvider[] = [];
   for (const name of names) {
-    const provider = config.providers[name]!;
+    const provider = config.providers[name] ?? {
+      adapter: "google",
+      authMode: "oauth",
+      baseUrl: "https://daily-cloudcode-pa.googleapis.com",
+    } as OcxProviderConfig;
     let rows: TrackedAccount[] = [];
     let tracked = false;
     // Whether requests to this provider are served by those account rows. A per-account provider
@@ -379,7 +396,10 @@ async function assemble(config: OcxConfig, identity: QuotaPoolIdentity, deps: Qu
       ? pooledWindows(rows.map(row => row.pool), now)
       : report ? providerQuotaWindows(report.quota, reportSource(report), now) : [];
     // Capacity left is a routing fact: an account automatic routing never picks has none to offer.
-    for (const row of rows) if (row.pool.eligible) Object.assign(row.account, accountHeadroom(name, row.account.windows, now));
+    const headroomMaxAgeMs = name === ANTIGRAVITY_OAUTH_STORE_KEY && hasPassiveAccountQuota(name) ? DISK_MAX_AGE_MS : undefined;
+    for (const row of rows) {
+      if (row.pool.eligible) Object.assign(row.account, accountHeadroom(name, row.account.windows, now, headroomMaxAgeMs));
+    }
     const pooled: QuotaPoolProvider["pooled"] = { windows };
     const next = nextResetAt(windows);
     if (next) pooled.nextResetAt = next;
@@ -393,6 +413,55 @@ async function assemble(config: OcxConfig, identity: QuotaPoolIdentity, deps: Qu
     generatedAt: iso(now) ?? new Date().toISOString(),
     providers,
   };
+}
+
+/**
+ * `accountRef`s for active `google-antigravity` OAuth accounts whose latest passive observation
+ * contains Gemini windows that have aged past `/agy`'s 6-hour routing freshness horizon.
+ */
+export function stalePassiveAntigravityAccountRefs(now: number): Promise<ReadonlySet<string>> {
+  return runPassiveRead(async () => {
+    const refs = new Set<string>();
+    const identity = readQuotaPoolIdentity();
+    if (!identity) return refs;
+    const set = getAccountSet(ANTIGRAVITY_OAUTH_STORE_KEY);
+    if (!set) return refs;
+    for (const row of set.accounts) {
+      if (row.paused === true || row.needsReauth === true) continue;
+      const quota = observedAntigravityAccountQuota(row.id, row.credential);
+      if (!quota || now - quota.updatedAt <= DISK_MAX_AGE_MS) continue;
+      if (providerQuotaWindows(quota, "measured", now, true).some(isAntigravityGeminiWindow)) {
+        refs.add(quotaPoolAccountRef(identity, ANTIGRAVITY_OAUTH_STORE_KEY, row.id));
+      }
+    }
+    return refs;
+  });
+}
+
+/** Replace native-only Antigravity's provider quota row with the passive `/agy` pool overview when available. */
+export async function mergeAntigravityPoolQuotaReports(
+  config: OcxConfig,
+  heldPool: QuotaPool | undefined,
+  snapshotReports: readonly ProviderQuotaReport[],
+): Promise<ProviderQuotaReport[]> {
+  const agyConfig = config.providers[ANTIGRAVITY_OAUTH_STORE_KEY];
+  const agyPool = nativeHarnessOnly() && (agyConfig ? agyConfig.disabled !== true && agyConfig.authMode === "oauth"
+    : Boolean(heldPool?.providers.some(provider => provider.provider === ANTIGRAVITY_OAUTH_STORE_KEY)));
+  const reports = agyPool
+    ? snapshotReports.filter(report => report.provider !== ANTIGRAVITY_OAUTH_STORE_KEY)
+    : [...snapshotReports];
+  if (agyPool && heldPool) {
+    const antigravity = heldPool.providers.find(provider => provider.provider === ANTIGRAVITY_OAUTH_STORE_KEY);
+    const reportTs = Date.parse(heldPool.generatedAt);
+    const report = antigravity && antigravityDashboardReport(
+      antigravity,
+      reportTs,
+      DISK_MAX_AGE_MS,
+      await stalePassiveAntigravityAccountRefs(reportTs),
+    );
+    if (report) reports.push(report);
+  }
+  return reports;
 }
 
 /** The quota pool, or an identity error. Always a passive read, whoever asks. */

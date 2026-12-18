@@ -41,6 +41,8 @@ export interface PooledAccountInput {
   /** Configured capacity weight; plan-calibrated for Codex, 1 where no calibration exists. */
   weight: number;
   windows: readonly QuotaPoolWindow[];
+  /** Override capacity freshness bound (e.g., `/agy` passive observation horizon). */
+  maxAgeMs?: number;
   /** An inactive Anthropic seat with pooling disabled can still be a routing fallback. */
   estimateEligible?: boolean;
   /** Setup-token evidence the dashboard still counts in the shared 5-hour and weekly estimates. */
@@ -68,9 +70,9 @@ const timeMs = (value: string | undefined): number | undefined => {
 const iso = (ms: number) => new Date(ms).toISOString();
 
 /** A reading inside the capacity freshness bound whose window has not reset yet. */
-export function current(window: QuotaPoolWindow, now: number, retained = false): boolean {
+export function current(window: QuotaPoolWindow, now: number, maxAgeMs = CODEX_CAPACITY_MAX_QUOTA_AGE_MS): boolean {
   const observed = timeMs(window.observedAt);
-  if (observed === undefined || (!retained && now - observed > CODEX_CAPACITY_MAX_QUOTA_AGE_MS)) return false;
+  if (observed === undefined || now - observed > maxAgeMs) return false;
   const reset = timeMs(window.resetsAt);
   return reset === undefined || reset > now;
 }
@@ -148,10 +150,11 @@ export function pooledWindows(accounts: readonly PooledAccountInput[], now: numb
   const live: LiveAccount[] = accounts
     .filter(account => account.eligible && Number.isFinite(account.weight) && account.weight > 0)
     .map(account => {
-      const windows = account.windows.filter(window => current(window, now));
+      const maxAgeMs = account.maxAgeMs ?? CODEX_CAPACITY_MAX_QUOTA_AGE_MS;
+      const windows = account.windows.filter(window => current(window, now, maxAgeMs));
       // Retain the numeric estimate only; older evidence must not create an availability verdict.
       const estimateWindows = account.estimateEligible === false ? [] : account.retainSharedQuota ? account.windows.filter(window =>
-        current(window, now, window.id === "5h" || window.id === "weekly")) : windows;
+        current(window, now, window.id === "5h" || window.id === "weekly" ? Number.POSITIVE_INFINITY : maxAgeMs)) : windows;
       return { weight: account.weight, windows, estimateWindows };
     });
   if (live.length === 0) return [];

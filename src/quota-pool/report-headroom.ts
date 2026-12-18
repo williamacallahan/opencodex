@@ -15,7 +15,12 @@ import { current } from "./pooled";
 const FABLE_SCOPE = "family:fable";
 
 /** Project the same Gemini pool Herdr reads into the existing dashboard capacity shape. */
-export function antigravityDashboardReport(entry: QuotaPoolProvider, now: number): ProviderQuotaReport | undefined {
+export function antigravityDashboardReport(
+  entry: QuotaPoolProvider,
+  now: number,
+  maxAgeMs = CODEX_CAPACITY_MAX_QUOTA_AGE_MS,
+  staleAccountRefs?: ReadonlySet<string>,
+): ProviderQuotaReport | undefined {
   if (entry.accounts.length === 0) return undefined;
   const windows = entry.pooled.windows.filter(window => window.usedPercent !== undefined && isAntigravityGeminiWindow(window));
   const contributions = new Map<string, { count: number; resetAt?: string; resetsUsage: number }>(
@@ -23,6 +28,7 @@ export function antigravityDashboardReport(entry: QuotaPoolProvider, now: number
   );
   let pausedAccounts = 0;
   let reauthAccounts = 0;
+  let staleQuotaAccounts = 0;
   let missingQuotaAccounts = 0;
   let partialWindowAccounts = 0;
   let includedAccounts = 0;
@@ -40,9 +46,10 @@ export function antigravityDashboardReport(entry: QuotaPoolProvider, now: number
         validUntil = Math.min(validUntil, blockReset);
       }
       const aggregate = contributions.get(window.id);
-      if (!aggregate || window.usedPercent === undefined || !current(window, now)) continue;
-      const observationExpires = Date.parse(window.observedAt) + CODEX_CAPACITY_MAX_QUOTA_AGE_MS + 1;
-      validUntil = Math.min(validUntil, observationExpires, window.resetsAt ? Date.parse(window.resetsAt) : Infinity);
+      if (!aggregate || window.usedPercent === undefined || !current(window, now, maxAgeMs)) continue;
+      const observationExpires = Date.parse(window.observedAt) + maxAgeMs + 1;
+      const resetMs = window.resetsAt ? Date.parse(window.resetsAt) : Infinity;
+      validUntil = Math.min(validUntil, observationExpires, Number.isFinite(resetMs) ? resetMs : Infinity);
       includedWindows++;
       aggregate.count++;
       if (!window.resetsAt || window.usedPercent <= 0) continue;
@@ -59,13 +66,19 @@ export function antigravityDashboardReport(entry: QuotaPoolProvider, now: number
         || (lastBlockingReset === nextAccount.resetAt && label < nextAccount.label))) {
       nextAccount = { label, resetAt: lastBlockingReset };
     }
-    if (includedWindows === 0) missingQuotaAccounts++;
-    else {
+    if (includedWindows === 0) {
+      if (account.windows.some(isAntigravityGeminiWindow) || staleAccountRefs?.has(account.accountRef)) {
+        staleQuotaAccounts++;
+      } else {
+        missingQuotaAccounts++;
+      }
+    } else {
       includedAccounts++;
       if (includedWindows < windows.length) partialWindowAccounts++;
     }
   }
-  const eligibleAccounts = includedAccounts + missingQuotaAccounts;
+  const excludedAccounts = staleQuotaAccounts + missingQuotaAccounts;
+  const eligibleAccounts = includedAccounts + excludedAccounts;
   if (eligibleAccounts === 0) return undefined;
   const customWindows = windows.flatMap((window): Array<CodexCapacityWindowAggregation & { label: string }> => {
     const aggregate = contributions.get(window.id);
@@ -102,14 +115,14 @@ export function antigravityDashboardReport(entry: QuotaPoolProvider, now: number
       scope: "routable-known",
       presentation: customWindows.length ? "aggregate" : "coverage-only",
       includedAccounts,
-      excludedAccounts: missingQuotaAccounts,
+      excludedAccounts,
       unknownPlanAccounts: 0,
       pausedAccounts,
       reauthAccounts,
-      staleQuotaAccounts: 0,
+      staleQuotaAccounts,
       missingQuotaAccounts,
       partialWindowAccounts,
-      incomplete: missingQuotaAccounts > 0 || partialWindowAccounts > 0,
+      incomplete: excludedAccounts > 0 || partialWindowAccounts > 0,
       customWindows,
     },
   };

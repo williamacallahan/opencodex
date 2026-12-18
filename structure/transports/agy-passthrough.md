@@ -192,13 +192,13 @@ fallback. `tests/server/agy-passthrough.test.ts` and
   `callerAccounts` is process-local (rebuilt by `loadCodeAssist` on restart or hourly bearer refreshes),
   per-session conversation pins in `agy-session-affinity.sqlite` persist across both restarts and bearer
   rotations until 24 hours idle or a slot login change.
-- A recheck run is genuine `agy models` with `CLOUD_CODE_URL=<hub>/agy/recheck/<run id>`, scheduled outside the
+- A recheck run is genuine `agy usage --json` (adding global `--no-server` when the installed `agy` binary supports it) with `CLOUD_CODE_URL=<hub>/agy/recheck/<run id>`, scheduled outside the
   hub (`agy-recheck`, which gives each invocation its own id). Before launching `agy`, callers can poll the
   read-only data-plane `GET /agy/recheck/status` endpoint (authenticated with `X-OpenCodex-API-Key` and
   `google-antigravity` provider scope, `Cache-Control: no-store`, no upstream call or body read), which queries
   `isAgyRecheckDue` (sharing `chooseAgyRecheckAccount`'s exact due predicate without mutating recheck runs) and
-  returns `{"due": boolean}`. The recheck run path admits only the calls `agy models` was seen
-  sending (`loadCodeAssist`, `fetchAdminControls`, `fetchUserInfo`, `retrieveUserQuotaSummary`, `fetchAvailableModels`,
+  returns `{"due": boolean}`. The recheck run path admits only the read-only calls `agy usage --json` and older `agy models` callers send
+  (`loadCodeAssist`, `fetchAdminControls`, `fetchUserInfo`, `retrieveUserQuotaSummary`, `fetchAvailableModels`,
   `listExperiments`, and `GET /v1internal/cascadeNuxes`) and refuses every other method, model turns and quota-changing calls included, with 403 before an
   account is chosen. `chooseAgyRecheckAccount` starts a run only at a project-less first call and gives it the held or
   spent account read longest ago (the later of this process's last recheck and the saved reading, so the order survives

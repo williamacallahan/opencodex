@@ -139,32 +139,91 @@ function antigravityWindowsFromModels(body: Record<string, unknown> | null): Pro
   return [...customWindows, ...modelWindows];
 }
 
+const FAMILY_HEADLINE: Record<Exclude<AntigravitySummaryFamily, "argon">, "Gem" | "Cla"> = {
+  gem: "Gem",
+  cla: "Cla",
+};
+
+function sanitizeBucketDetail(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return value.replace(/[()]/g, " ").replace(/\s+/g, " ").trim().slice(0, 32);
+}
+
+function familyBucketLabel(
+  base: "Gem" | "Cla",
+  is5h: boolean,
+  isWeekly: boolean,
+  reserveBaseFor5h: boolean,
+  windowStr: string,
+  bucket: Record<string, unknown>,
+  existing: ReadonlyMap<string, ProviderQuotaWindow>,
+): string {
+  if (is5h) return base;
+  if (isWeekly) return `${base} (Weekly)`;
+  if (windowStr.includes("month")) return `${base} (Monthly)`;
+  if (windowStr.includes("day") || windowStr.includes("daily")) return `${base} (Daily)`;
+  if (!reserveBaseFor5h && !existing.has(base)) return base;
+  for (const raw of [bucket.displayName, bucket.bucketId, bucket.window]) {
+    const detail = sanitizeBucketDetail(raw);
+    if (!detail) continue;
+    const candidate = `${base} (${detail})`;
+    if (!existing.has(candidate)) return candidate;
+  }
+  return `${base} (Pool)`;
+}
+
+function summaryGroupFamily(group: Record<string, unknown>): AntigravitySummaryFamily | undefined {
+  const groupDisplayName = typeof group.displayName === "string" ? group.displayName : "";
+  const groupName = `${groupDisplayName} ${typeof group.description === "string" ? group.description : ""}`.toLowerCase();
+  // A description that merely mentions Argon must not move a whole Gemini group.
+  return isAntigravityArgonIdentity(groupDisplayName) ? "argon"
+    : groupName.includes("gemini") ? "gem"
+      : groupName.includes("claude") || groupName.includes("3p") || groupName.includes("gpt") ? "cla"
+        : undefined;
+}
+
+function summaryBucketWindowText(bucket: Record<string, unknown>): string {
+  return `${typeof bucket.window === "string" ? bucket.window : ""} ${typeof bucket.bucketId === "string" ? bucket.bucketId : ""} ${typeof bucket.displayName === "string" ? bucket.displayName : ""}`.toLowerCase();
+}
+
 /**
  * Parse Google Antigravity quota from `v1internal:retrieveUserQuotaSummary`.
- * Groups contain Gemini models and Claude/3P models, each with 5h and weekly limit buckets.
+ * Groups contain Gemini models and Claude/3P models, with 5h, weekly, or Workspace/PAYG limit buckets.
  */
 function parseAntigravityQuotaSummary(body: Record<string, unknown> | null): ProviderQuota | null {
   const groups = Array.isArray(body?.groups) ? (body.groups as unknown[]) : [];
   if (groups.length === 0) return null;
+
+  // Reserve base headline ("Gem", "Cla") for explicit 5h buckets so earlier unqualified Workspace
+  // buckets never claim it when a 5h bucket follows later in the payload.
+  const familiesWith5h = new Set<AntigravitySummaryFamily>();
+  for (const rawGroup of groups) {
+    const group = asRecord(rawGroup);
+    if (!group) continue;
+    const groupFamily = summaryGroupFamily(group);
+    const buckets = Array.isArray(group.buckets) ? (group.buckets as unknown[]) : [];
+    for (const rawBucket of buckets) {
+      const bucket = asRecord(rawBucket);
+      if (!bucket || antigravityUsedPercent(bucket) === undefined) continue;
+      const windowStr = summaryBucketWindowText(bucket);
+      if (!windowStr.includes("5h") && !windowStr.includes("five")) continue;
+      const family = antigravitySummaryBucketFamily(bucket) ?? groupFamily;
+      if (family) familiesWith5h.add(family);
+    }
+  }
 
   const customWindowsMap = new Map<string, ProviderQuotaWindow>();
 
   for (const rawGroup of groups) {
     const group = asRecord(rawGroup);
     if (!group) continue;
-    const groupDisplayName = typeof group.displayName === "string" ? group.displayName : "";
-    const groupName = `${groupDisplayName} ${typeof group.description === "string" ? group.description : ""}`.toLowerCase();
-    // A description that merely mentions Argon must not move a whole Gemini group.
-    const groupFamily: AntigravitySummaryFamily | undefined = isAntigravityArgonIdentity(groupDisplayName) ? "argon"
-      : groupName.includes("gemini") ? "gem"
-        : groupName.includes("claude") || groupName.includes("3p") || groupName.includes("gpt") ? "cla"
-          : undefined;
+    const groupFamily = summaryGroupFamily(group);
 
     const buckets = Array.isArray(group.buckets) ? (group.buckets as unknown[]) : [];
     for (const rawBucket of buckets) {
       const bucket = asRecord(rawBucket);
       if (!bucket) continue;
-      const windowStr = `${typeof bucket.window === "string" ? bucket.window : ""} ${typeof bucket.bucketId === "string" ? bucket.bucketId : ""} ${typeof bucket.displayName === "string" ? bucket.displayName : ""}`.toLowerCase();
+      const windowStr = summaryBucketWindowText(bucket);
       const percent = antigravityUsedPercent(bucket);
       if (percent === undefined) continue;
       const resetAt = normalizeResetAt(bucket.resetTime);
@@ -174,18 +233,15 @@ function parseAntigravityQuotaSummary(body: Record<string, unknown> | null): Pro
       const family = antigravitySummaryBucketFamily(bucket) ?? groupFamily;
 
       if (family === "argon") {
+        // Argon contracts to 5h and weekly windows only (other cadences skipped per #7272).
         const label = is5h ? "Argon" : isWeekly ? "Argon (Weekly)" : "";
         if (label && !customWindowsMap.has(label)) {
           customWindowsMap.set(label, { label, modelId: ARGON_POOL_MODEL_ID, percent, ...(resetAt !== undefined ? { resetAt } : {}) });
         }
-      } else if (family === "gem") {
-        const label = is5h ? "Gem" : isWeekly ? "Gem (Weekly)" : "";
-        if (label && !customWindowsMap.has(label)) {
-          customWindowsMap.set(label, { label, percent, ...(resetAt !== undefined ? { resetAt } : {}) });
-        }
-      } else if (family === "cla") {
-        const label = is5h ? "Cla" : isWeekly ? "Cla (Weekly)" : "";
-        if (label && !customWindowsMap.has(label)) {
+      } else if (family) {
+        const base = FAMILY_HEADLINE[family];
+        const label = familyBucketLabel(base, is5h, isWeekly, familiesWith5h.has(family), windowStr, bucket, customWindowsMap);
+        if (!customWindowsMap.has(label)) {
           customWindowsMap.set(label, { label, percent, ...(resetAt !== undefined ? { resetAt } : {}) });
         }
       } else {
