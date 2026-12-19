@@ -41,18 +41,6 @@ describe("early reset selection", () => {
       cancel() { state.cancels++; return state.hangCancel ? new Promise<void>(() => {}) : undefined; },
     }, { highWaterMark: 0 }), { headers: originalHeaders });
   }
-  /** A prelude, then a clean close once `gate` opens: the prelude-only EOF this PR recovers. */
-  function cleanEofOriginal(gate: Promise<void>, state: { waiting?: () => void }) {
-    let sent = false;
-    return new Response(new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        if (!sent) { sent = true; controller.enqueue(new TextEncoder().encode(prelude)); return; }
-        state.waiting?.();
-        await gate;
-        controller.close();
-      },
-    }, { highWaterMark: 0 }), { headers: originalHeaders });
-  }
   function trackedReplacement(state: { cancelled: boolean }, headers: Record<string, string> = replacementHeaders, status = 200) {
     return new Response(new ReadableStream<Uint8Array>({
       pull(controller) { controller.enqueue(new TextEncoder().encode(completed)); controller.close(); },
@@ -184,17 +172,20 @@ describe("early reset selection", () => {
     const replacement = { cancelled: false };
     const abort = new AbortController();
     let recoverySignal: AbortSignal | undefined;
+    const releases: boolean[] = [];
     const selected = selectProtocolSafeResetResponse(gatedOriginal(Promise.resolve(), { cancels: 0 }), responseLog,
       async (_error, _stage, signal) => { recoverySignal = signal; started.resolve(); return pending.promise; },
-      { signal: abort.signal, heartbeatIntervalMs: 60_000 });
+      { signal: abort.signal, heartbeatIntervalMs: 60_000, onSelectionSettled: () => releases.push(replacement.cancelled) });
     await started.promise;
     abort.abort(new Error("client left"));
     const published = await selected;
     expect(recoverySignal?.aborted).toBe(true);
     await expect(published.body!.getReader().read()).rejects.toThrow("client left");
+    expect(releases).toEqual([]);
     pending.resolve(trackedReplacement(replacement));
     await flush();
     expect(replacement.cancelled).toBe(true);
+    expect(releases).toEqual([true]);
   });
 
   test("a replacement in flight when the deadline fires is published after the committed head", async () => {
@@ -453,6 +444,14 @@ describe("createPhysicalReplayGuard", () => {
     expect(guard.isSelfContained(request(safeBody))).toBe(true);
     expect(guard.isSelfContained(request(safeBody, true))).toBe(false);
     providerExecuted = true;
+    expect(guard.isSelfContained(request(safeBody))).toBe(false);
+  });
+
+  test("a released physical send cannot authorize replay from a cached decision", () => {
+    const guard = createPhysicalReplayGuard(() => false);
+    guard.record(request(safeBody), safeBody);
+    expect(guard.isSelfContained(request(safeBody))).toBe(true);
+    guard.releaseSnapshot();
     expect(guard.isSelfContained(request(safeBody))).toBe(false);
   });
 

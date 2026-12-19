@@ -331,7 +331,9 @@ positive value overwrites an earlier one.
 
 When no usable context percentage is available, `src/adapters/kiro/usage.ts` estimates the
 walked payload using the shared CJK classifier, including both UTF-16 units of supplementary Han.
-Kiro's wire expansion applies only to the non-CJK bucket, and the payload adds entry framing.
+Kiro classifies text once, rounds each bucket separately, and applies wire expansion only to the non-CJK estimate. The payload adds entry framing.
+
+The log includes the messages after the last assistant reply plus any prompt and tools counted for the current turn. Newlines separate parts, so a surrogate pair cannot form across their boundaries. Adding history cannot reduce either bucket or its weighted estimate.
 `tests/providers/kiro/kiro-wire-estimate.test.ts` covers the wire estimate and streamed context
 usage when supplementary Han is mixed with other scripts.
 

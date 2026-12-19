@@ -3,6 +3,7 @@ import { clearDecisionAccountQuotas, decisionQuotaSinkActive } from "../../lib/d
 import { bindRawDecisionWindows, publishAnthropicDecisionQuota } from "../quota-decision-publication";
 import { parseAnthropicFamilyHeaders, mergeAnthropicFamilyWindows } from "./anthropic-family-headers";
 import { anthropicModelFamily, anthropicModelQuotaFor, ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS } from "../../oauth/anthropic-model-quota";
+import { anthropicRoutingFor, type AnthropicQuotaHoldSnapshot, type AnthropicQuotaWindow } from "../../oauth/anthropic-routing";
 import { createHash } from "node:crypto";
 import { getValidAccessTokenForAccount } from "../../oauth";
 import { credentialGeneration, getAccountCredential, getAccountCredentialWithStatus, getAccountSet } from "../../oauth/store";
@@ -10,6 +11,7 @@ import { subscribeOAuthCredentialRotations } from "../../lib/account-selection-e
 import { isAnthropicInstanceId, type AnthropicInstanceId } from "../anthropic-instance-id";
 import type { GenerationContext } from "../../lib/state-store-sweeper";
 import { ACCOUNT_QUOTA_TTL_MS, PASSIVE_OBSERVATION_MAX_AGE_MS, toFiniteNumber } from "../quota-wire";
+import { CODEX_CAPACITY_MAX_QUOTA_AGE_MS } from "../codex-capacity";
 import { clearKiroAccountUsageState, hydrateKiroUsageVerdict, kiroPersistableVerdicts, reconcileKiroAccountUsageState } from "../kiro-usage";
 import { kiroEvidenceIdentity, sanitizeKiroQuota, type KiroPersistedQuota } from "../kiro-account-state-disk";
 import { type AnthropicPersistedQuota, cancelPendingAccountQuotaPersist, DISK_MAX_AGE_MS, readPersistedAccountQuotas, readPersistedKiroVerdicts, schedulePersistAccountQuotas } from "../account-quota-disk";
@@ -47,6 +49,8 @@ export type AccountQuotaCacheEntry = {
   identity?: string;
   /** Private Anthropic ownership fence; persisted separately from public quota bars. */
   anthropicCredentialGeneration?: string;
+  /** Private timestamp of the last relayed shared-window observation; persisted for cold-start hold hydration. */
+  anthropicSharedRelayedAt?: number;
   isCurrent?: () => boolean;
 };
 const validReset = (resetAt: unknown): resetAt is number => typeof resetAt === "number"
@@ -191,7 +195,7 @@ export function hydrateAccountQuotaCache(): void {
     if (!accountQuotaCache.has(key)) {
       const anthropic = isAnthropicAccountCacheKey(key);
       const agy = key.startsWith(`${ANTIGRAVITY_OAUTH_STORE_KEY}\0`);
-      const { anthropicCredentialGeneration, ...bars } = quota as AnthropicPersistedQuota;
+      const { anthropicCredentialGeneration, anthropicSharedRelayedAt, ...bars } = quota as AnthropicPersistedQuota;
       const { identity: agyLogin, ...observed } = quota as KiroPersistedQuota;
       const hydratedQuota = anthropic ? normalizeAnthropicQuota(bars, now)
         : key.startsWith("kiro\0") ? sanitizeKiroQuota(quota) : agy ? observed : quota;
@@ -199,17 +203,18 @@ export function hydrateAccountQuotaCache(): void {
         ts: anthropic ? 0 : quota.updatedAt,
         quota: hydratedQuota,
         ...(anthropic ? { anthropicCredentialGeneration } : {}),
+        ...(anthropic && anthropicSharedRelayedAt !== undefined ? { anthropicSharedRelayedAt } : {}),
         ...(key.startsWith("kiro\0") ? { identity: (quota as KiroPersistedQuota).identity } : {}),
         // The agy sign-in an observation belongs to rides on disk beside it, never in the quota.
         ...(agy && typeof agyLogin === "string" ? { identity: agyLogin } : {}),
       };
       accountQuotaCache.set(key, entry);
-      if (anthropic && hydratedQuota?.customWindows?.length) {
+      if (anthropic && hydratedQuota) {
         const separator = key.indexOf("\0");
         const instance = key.slice(0, separator) as AnthropicInstanceId;
         const accountId = key.slice(separator + 1);
         if (entry.anthropicCredentialGeneration && anthropicQuotaEntryIsCurrent(instance, accountId, entry)) {
-          for (const window of hydratedQuota.customWindows) {
+          for (const window of hydratedQuota.customWindows ?? []) {
             if (
               window.scope === "model"
               && window.rejected === true
@@ -219,6 +224,24 @@ export function hydrateAccountQuotaCache(): void {
               && window.resetAt > now
             ) {
               anthropicModelQuotaFor(instance).observeAnthropicFamilyQuota(accountId, [window], window.observedAt, false, true);
+            }
+          }
+          if (anthropicSharedRelayedAt !== undefined || getAccountCredential(instance, accountId)?.refresh === "") {
+            const spent = new Map<AnthropicQuotaWindow, number>();
+            if ((hydratedQuota.fiveHourPercent ?? 0) >= 100 && validReset(hydratedQuota.fiveHourResetAt) && hydratedQuota.fiveHourResetAt > now) {
+              spent.set("five-hour", hydratedQuota.fiveHourResetAt);
+            }
+            if ((hydratedQuota.weeklyPercent ?? 0) >= 100 && validReset(hydratedQuota.weeklyResetAt) && hydratedQuota.weeklyResetAt > now) {
+              spent.set("weekly", hydratedQuota.weeklyResetAt);
+            }
+            if (spent.size > 0) {
+              anthropicRoutingFor(instance).recordAnthropicRelayedQuotaHold(
+                accountId,
+                Math.max(anthropicSharedRelayedAt ?? 0, hydratedQuota.updatedAt),
+                spent,
+                now,
+                true,
+              );
             }
           }
         }
@@ -246,7 +269,11 @@ export function persistAccountQuotaCache(): void {
         const separator = key.indexOf("\0");
         const instance = key.slice(0, separator) as AnthropicInstanceId;
         if (entry.anthropicCredentialGeneration && anthropicQuotaEntryIsCurrent(instance, key.slice(separator + 1), entry))
-          yield [key, { ...quota, anthropicCredentialGeneration: entry.anthropicCredentialGeneration }] as [string, AnthropicPersistedQuota];
+          yield [key, {
+            ...quota,
+            anthropicCredentialGeneration: entry.anthropicCredentialGeneration,
+            ...(entry.anthropicSharedRelayedAt !== undefined ? { anthropicSharedRelayedAt: entry.anthropicSharedRelayedAt } : {}),
+          }] as [string, AnthropicPersistedQuota];
       } else if (quota && entry.identity && key.startsWith(`${ANTIGRAVITY_OAUTH_STORE_KEY}\0`)) {
         yield [key, { ...quota, identity: entry.identity }] as [string, KiroPersistedQuota];
       } else if (quota) yield [key, quota] as [string, ProviderQuota];
@@ -379,8 +406,12 @@ function anthropicHeaderResetAt(value: string | null): number | undefined {
 }
 
 export function parseAnthropicRateLimitHeaders(headers: Headers, status?: number): ProviderQuota | null {
-  const fiveHourPercent = normalizeUtilizationFraction(headers.get("anthropic-ratelimit-unified-5h-utilization"));
-  const weeklyPercent = normalizeUtilizationFraction(headers.get("anthropic-ratelimit-unified-7d-utilization"));
+  const fiveHourRejected = status === 429 && headers.get("anthropic-ratelimit-unified-5h-status")?.trim() === "rejected";
+  const weeklyRejected = status === 429 && headers.get("anthropic-ratelimit-unified-7d-status")?.trim() === "rejected";
+  const fiveHourPercent = normalizeUtilizationFraction(headers.get("anthropic-ratelimit-unified-5h-utilization"))
+    ?? (fiveHourRejected ? 100 : undefined);
+  const weeklyPercent = normalizeUtilizationFraction(headers.get("anthropic-ratelimit-unified-7d-utilization"))
+    ?? (weeklyRejected ? 100 : undefined);
   const customWindows = parseAnthropicFamilyHeaders(headers, Date.now(), status);
   if (fiveHourPercent === undefined && weeklyPercent === undefined && !customWindows.length) return null;
   const fiveHourResetAt = anthropicHeaderResetAt(headers.get("anthropic-ratelimit-unified-5h-reset"));
@@ -395,6 +426,32 @@ export function parseAnthropicRateLimitHeaders(headers: Headers, status?: number
   };
 }
 
+/** Project a live 429 shared-quota hold onto an observed quota row so sub-1% rejections, null-cache seats, and in-flight 2xx races read at 100%. */
+export function overlayAnthropicQuotaHold(
+  quota: ProviderQuota | null,
+  hold: AnthropicQuotaHoldSnapshot | null,
+  now = Date.now(),
+): ProviderQuota | null {
+  if (!hold || hold.windows.length === 0) return quota;
+  let next: ProviderQuota = quota ?? { updatedAt: now };
+  if (quota !== null && now - quota.updatedAt >= CODEX_CAPACITY_MAX_QUOTA_AGE_MS) {
+    next = { ...next, updatedAt: now };
+  }
+  if (hold.windows.includes("five-hour")) {
+    const resetAt = next.fiveHourResetAt ?? hold.windowResets?.["five-hour"];
+    if (next.fiveHourPercent !== 100 || (next.fiveHourResetAt === undefined && resetAt !== undefined)) {
+      next = { ...next, fiveHourPercent: 100, ...(resetAt !== undefined ? { fiveHourResetAt: resetAt } : {}) };
+    }
+  }
+  if (hold.windows.includes("weekly")) {
+    const resetAt = next.weeklyResetAt ?? hold.windowResets?.weekly;
+    if (next.weeklyPercent !== 100 || (next.weeklyResetAt === undefined && resetAt !== undefined)) {
+      next = { ...next, weeklyPercent: 100, ...(resetAt !== undefined ? { weeklyResetAt: resetAt } : {}) };
+    }
+  }
+  return next;
+}
+
 /** Reject unknown scales; round fraction conversion for persisted/displayed percentages. */
 function normalizeUtilizationFraction(value: string | null): number | undefined {
   const numeric = toFiniteNumber(value);
@@ -403,7 +460,14 @@ function normalizeUtilizationFraction(value: string | null): number | undefined 
 }
 
 /** Merge one reading into the account's row, keeping every window the reading does not name. */
-function mergeAnthropicObservedQuota(instance: AnthropicInstanceId, accountId: string, key: string, observed: ProviderQuota) {
+function mergeAnthropicObservedQuota(
+  instance: AnthropicInstanceId,
+  accountId: string,
+  key: string,
+  observed: ProviderQuota,
+  clearAbsentFiveHour = false,
+  sharedRelayedAt?: number,
+) {
   // Hydrate before writing, for the same reason `recordPassiveAccountQuota` does: this write
   // arrives unprompted, and `persistAccountQuotaCache` serializes the whole map. Landing before
   // any reader has hydrated would persist this single row and erase every other provider's saved row.
@@ -416,15 +480,26 @@ function mergeAnthropicObservedQuota(instance: AnthropicInstanceId, accountId: s
   // older relayed reading is current, and judging it as of that reading would drop it as future-dated.
   const now = Date.now();
   const previousNormalized = normalizeAnthropicQuota(previous?.quota, now);
+  // A complete shared reading that omits `fiveHourPercent` proves no 5-hour limit applies now;
+  // clear any prior 5h bars so an account newly exempt from 5h does not keep stale 5h pressure.
+  const base = clearAbsentFiveHour && previousNormalized && observed.weeklyPercent !== undefined && observed.fiveHourPercent === undefined
+    ? (({ fiveHourPercent: _pct, fiveHourResetAt: _reset, ...rest }) => rest)(previousNormalized)
+    : previousNormalized;
   const resetGrant = pickNewerResetGrant(previousNormalized?.resetGrant, observed.resetGrant);
   const nextQuota = normalizeAnthropicQuota({
-    ...previousNormalized, ...observed,
+    ...base, ...observed,
     ...(resetGrant ? { resetGrant } : {}),
     ...(observed.customWindows ? { customWindows: mergeAnthropicFamilyWindows(previous?.quota?.customWindows, observed.customWindows) } : {}),
   }, now);
+  const nextSharedRelayedAt = sharedRelayedAt !== undefined
+    ? sharedRelayedAt
+    : ((nextQuota?.fiveHourPercent ?? 0) >= 100 || (nextQuota?.weeklyPercent ?? 0) >= 100
+      ? previous?.anthropicSharedRelayedAt
+      : undefined);
   accountQuotaCache.set(key, {
     ...previous,
     ...(generation ? { anthropicCredentialGeneration: generation, isCurrent: undefined } : {}),
+    anthropicSharedRelayedAt: nextSharedRelayedAt,
     // An observation does not prove that the last usage probe succeeded.
     ts: previous?.ts ?? 0,
     quota: nextQuota,
@@ -448,7 +523,7 @@ export function recordAnthropicAccountQuotaObservation(
   if (!mayCommitAccountQuotaKey(key, writerGeneration)) return false;
   const stored = getCachedProviderAccountQuota(instance, accountId);
   if (stored && stored.updatedAt >= observed.updatedAt) return false;
-  mergeAnthropicObservedQuota(instance, accountId, key, observed);
+  mergeAnthropicObservedQuota(instance, accountId, key, observed, true, observed.updatedAt);
   lastPersistedAnthropicHeaderQuota.delete(key);
   persistAccountQuotaCache();
   return true;
@@ -722,6 +797,13 @@ export function sweepExpiredProviderAccountQuotaRows(now = Date.now()): number {
       }
       // Anthropic observations extend retention, never the usage probe's eligibility clock.
       retainedAt = Math.max(entry.ts, entry.quota?.updatedAt ?? 0);
+    } else {
+      const separator = key.indexOf("\0");
+      const provider = separator >= 0 ? key.slice(0, separator) : "";
+      if (hasPassiveAccountQuota(provider) && (provider !== ANTIGRAVITY_OAUTH_STORE_KEY || Boolean(entry.identity))) {
+        const passiveAt = Math.max(entry.ts, entry.quota?.updatedAt ?? 0);
+        if (entry.quota && passiveAt + PASSIVE_OBSERVATION_MAX_AGE_MS > now) continue;
+      }
     }
     if (retainedAt + ACCOUNT_QUOTA_TTL_MS > now) continue;
     accountQuotaCache.delete(key);

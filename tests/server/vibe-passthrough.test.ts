@@ -218,7 +218,7 @@ describe("vibe pass-through public HTTP lane", () => {
     });
   }
 
-  test("forwards all seven allowlisted endpoints byte-for-byte with strict header handling and SSE usage logging", async () => {
+  test("forwards all eight allowlisted endpoints byte-for-byte with strict header handling and SSE usage logging", async () => {
     await launch({ allowedProviders: [VIBE_PROVIDER_ID] });
     const rawChatBody = String.raw`{"model":"devstral-latest","messages":[{"role":"user","content":"café naïve"}],"future":{"big":9007199254740993},"stream":true}`;
     const chatRes = await rawRequest("POST", "/vibe/v1/chat/completions", {
@@ -253,6 +253,10 @@ describe("vibe pass-through public HTTP lane", () => {
 
     const modelsRes = await rawRequest("GET", "/vibe/v1/models");
     expect(modelsRes.status).toBe(200);
+    const catalogRes = await rawRequest("GET", "/vibe/v1/model-catalog?surface=vibe-code", {
+      headers: { "user-agent": httpxUa },
+    });
+    expect(catalogRes.status).toBe(200);
     const modelRes = await rawRequest("GET", "/vibe/v1/models/devstral-latest");
     expect(modelRes.status).toBe(200);
     const connectorsRes = await rawRequest("GET", "/vibe/v1/connectors/bootstrap?scope=code", {
@@ -271,6 +275,7 @@ describe("vibe pass-through public HTTP lane", () => {
     expect(calls.map(c => `${c.method} ${c.path}${c.query}`)).toEqual([
       "POST /v1/chat/completions",
       "GET /v1/models",
+      "GET /v1/model-catalog?surface=vibe-code",
       "GET /v1/models/devstral-latest",
       "GET /v1/connectors/bootstrap?scope=code",
       "GET /v1/billing/budget",

@@ -402,7 +402,7 @@ describe("service teardown owns both managed configs", () => {
   });
 
   test("service uninstall strips the Grok fence too", () => {
-    const uninstallCase = sliceFn(SERVICE_SOURCE, 'case "uninstall":', "    default:");
+    const uninstallCase = sliceFn(SERVICE_SOURCE, 'case "uninstall":', "      break;");
     expect(uninstallCase).toContain("stripGrokConfig()");
     expect(uninstallCase).toContain("removeServiceInstallState()");
   });

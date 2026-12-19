@@ -1,5 +1,6 @@
-import type { ComboExclusionReasons } from "../../combos/resolve";
-import { markProxyError } from "../../lib/client-error-body";
+import type { ComboExclusionEvidence, ComboExclusionReasons } from "../../combos/resolve";
+import type { ComboSelectionRefusalReason } from "../request-log-terminal-status";
+import { isProxyError, markProxyError } from "../../lib/client-error-body";
 import { ServerShutdownError } from "../../lib/abort";
 import { appendClientRetryIn, formatClientRetryAfter } from "../../lib/client-retry-after";
 import { inspectedReserveRefusal } from "./reserve-refusal-body";
@@ -10,7 +11,7 @@ import { isCyberPolicyCode, standalonePolicyRefusal, terminalPolicyError } from 
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { formatErrorResponse, formatUsageLimitReachedResponse } from "../../bridge";
 import type { PreviousResponseReplayFailure } from "../../responses/state";
-import { markResponseNonReplayable, replayRefusalResponse } from "../../lib/upstream-retry";
+import { markResponseNonReplayable, replayRefusalResponse, REPLAY_REFUSAL_NO_RETRY_HEADER, REPLAY_REFUSAL_NO_RETRY_VALUE } from "../../lib/upstream-retry";
 import type { TurnDispatchReceipt } from "../../lib/provider-admission-wait";
 import { markLocalRequestLogRefusal, type RequestLogContext } from "../request-log";
 import {
@@ -112,14 +113,14 @@ export function normalizeUpstreamErrorText(text: string, fallback: string, mask?
 
 
 
-export function decodeRequestErrorResponse(err: unknown, label: string): Response {
+export function decodeRequestErrorResponse(err: unknown, label: string, logCtx?: RequestLogContext): Response {
   if (isTranslatorBudgetExceededError(err)) {
     return markProxyError(formatErrorResponse(413, "request_too_large", "request translation buffer exceeded the safe limit", {
       code: "translation_buffer_limit",
     }));
   }
   if (err instanceof RequestBodyUploadTimeoutError) {
-    logRequestBodyUploadTimeout(label, err);
+    logRequestBodyUploadTimeout(label, err, logCtx);
     return markProxyError(formatErrorResponse(408, "request_timeout", REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE));
   }
   if (err instanceof UnsupportedContentEncodingError) {
@@ -137,11 +138,12 @@ export function decodeRequestErrorResponse(err: unknown, label: string): Respons
 
 export function comboUnavailableResponse(
   message: string,
-  options?: { retryAfter?: string | null; presentation?: "combo" },
+  options?: { retryAfter?: string | null; presentation?: "combo"; noRetry?: boolean },
 ): Response {
   const headers = new Headers({ "Content-Type": "application/json" });
+  if (options?.noRetry) headers.set(REPLAY_REFUSAL_NO_RETRY_HEADER, REPLAY_REFUSAL_NO_RETRY_VALUE);
   // Advice leaves in this proxy's format, whatever form the earliest cooldown was recorded in.
-  const advice = formatClientRetryAfter(options?.retryAfter);
+  const advice = options?.noRetry ? undefined : formatClientRetryAfter(options?.retryAfter);
   if (advice !== undefined) headers.set("Retry-After", advice);
   // Name the earliest recovery in the body too: a client that drops the header still
   // shows the user how long the combo stays cooled.
@@ -155,11 +157,46 @@ export function comboUnavailableResponse(
 }
 
 
-export function comboUnavailable(comboId: string, now = Date.now(), reasons?: ComboExclusionReasons): Response {
+export function comboUnavailable(comboId: string, now = Date.now(), reasons?: ComboExclusionReasons, selection?: { noRetry: boolean; cooldownUntil?: number }): Response {
   return comboUnavailableResponse(new NoAvailableComboTargetsError(comboId, reasons).message, {
-    retryAfter: comboCooldownRetryAfterSeconds(comboId, now),
+    retryAfter: !selection ? comboCooldownRetryAfterSeconds(comboId, now)
+      : selection.cooldownUntil && selection.cooldownUntil > now ? String(Math.ceil((selection.cooldownUntil - now) / 1000)) : undefined,
     presentation: reasons === undefined ? undefined : "combo",
+    noRetry: selection?.noRetry,
   });
+}
+
+export function permanentComboRefusal(response: Response, code: unknown): boolean {
+  return response.status === 503 && code === "combo_unavailable" && isProxyError(response)
+    && response.headers.get(REPLAY_REFUSAL_NO_RETRY_HEADER) === REPLAY_REFUSAL_NO_RETRY_VALUE;
+}
+
+export function comboExclusionLogReason(evidence?: ComboExclusionEvidence): ComboSelectionRefusalReason {
+  return evidence?.allProvidersUnavailable ? "combo-selection-provider-unavailable"
+    : evidence?.cooldownUntil ? "combo-selection-cooldown" : "combo-selection-no-selectable-target";
+}
+
+/** Return no-retry advice only for a proven permanent selection refusal of an unsent turn. */
+export function recordComboSelectionRefusal(logCtx: RequestLogContext, options: {
+  comboId: string;
+  receipt?: TurnDispatchReceipt;
+  reason: ComboSelectionRefusalReason;
+  eligibleCooldown?: boolean;
+}): boolean {
+  // Neither a child attempt nor possible execution in the enclosing turn may be relabeled.
+  if (logCtx.attempts?.length || options.receipt?.mayHaveSent !== false) return false;
+  markLocalRequestLogRefusal(logCtx, options.reason);
+  logCtx.errorCode = "combo_unavailable";
+  logCtx.provider = "combo";
+  logCtx.comboId = options.comboId;
+  if (logCtx.routeDecision?.routeKind === "combo") delete logCtx.routeDecision; // A preview is not a dispatch decision.
+  if (options.eligibleCooldown) logCtx.causeHint ??= "transport-unsent";
+  return options.reason === "combo-selection-provider-unavailable" || options.reason === "combo-selection-required-tools";
+}
+
+export function routedComboUnavailable(error: NoAvailableComboTargetsError, logCtx: RequestLogContext, receipt?: TurnDispatchReceipt): Response {
+  const noRetry = recordComboSelectionRefusal(logCtx, { comboId: error.comboId, receipt, reason: comboExclusionLogReason(error.exclusionEvidence) });
+  return comboUnavailable(error.comboId, undefined, error.reasons, { noRetry, cooldownUntil: error.exclusionEvidence?.cooldownUntil });
 }
 
 
@@ -215,12 +252,14 @@ export function anthropicPoolCooldownResponse(
     retryableMessage: string;
     retryAfterSeconds: number | null;
     usageLimit: { readonly resetsAt: number | null } | null;
+    modelFamilyExhausted?: "Fable";
   },
   options: { comboAttempt?: boolean; logCtx?: { errorCode?: string } } = {},
 ): Response {
   if (refusal.usageLimit !== null && !options.comboAttempt) {
     if (options.logCtx) options.logCtx.errorCode = "usage_limit_reached";
-    return markProxyError(formatUsageLimitReachedResponse(refusal.message, refusal.usageLimit.resetsAt, refusal.retryAfterSeconds), refusal.usageLimit.resetsAt === null ? undefined : "usage");
+    const usageKind = refusal.modelFamilyExhausted === "Fable" ? "usage_fable" : refusal.usageLimit.resetsAt === null ? undefined : "usage";
+    return markProxyError(formatUsageLimitReachedResponse(refusal.message, refusal.usageLimit.resetsAt, refusal.retryAfterSeconds), usageKind);
   }
   return markProxyError(formatErrorResponse(429, "rate_limit_error", refusal.retryableMessage,
     refusal.retryAfterSeconds === null ? undefined : { retryAfter: String(refusal.retryAfterSeconds) }));

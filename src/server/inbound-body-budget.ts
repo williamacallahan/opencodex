@@ -4,6 +4,8 @@ export const MAX_QUEUED_INBOUND_BODIES = 32;
 export const INBOUND_BODY_QUEUE_TIMEOUT_MS = 120_000;
 
 export interface InboundBodyLease {
+  /** Monotonic grant time, before the awaiting request gets another turn. */
+  readonly grantedAt: number;
   /** Return unused allowance after the bounded reader measures the accepted body. */
   shrink(bytes: number): void;
   /** Return the remaining charge exactly once when the HTTP owner settles. */
@@ -19,10 +21,15 @@ export function createInboundBodyBudget(capacity: number, maxQueued = MAX_QUEUED
   let reservedBytes = 0;
   let activeLeases = 0;
   let rejectedRequests = 0;
-  const pending: Array<{ bytes: number; admit(): void }> = [];
-  /** Only the FIFO head may consume newly available capacity. */
+  let queuedBytes = 0;
+  let waitingWireBytes = 0;
+  // Set iteration preserves arrival order; cancellation removes the exact waiter without scanning.
+  const pending = new Set<{ bytes: number; admit(): void }>();
   const drain = (): void => {
-    while (pending.length && pending[0]!.bytes <= capacity - reservedBytes) pending[0]!.admit();
+    for (const entry of pending) {
+      if (entry.bytes > capacity - reservedBytes) break;
+      entry.admit();
+    }
   };
   /** Charge an allowance and give its HTTP owner an idempotent release handle. */
   const grant = (bytes: number): InboundBodyLease => {
@@ -31,6 +38,7 @@ export function createInboundBodyBudget(capacity: number, maxQueued = MAX_QUEUED
     reservedBytes += held;
     activeLeases++;
     return {
+      grantedAt: performance.now(),
       /** Never increase a reservation or accept an invalid measurement. */
       shrink(measured) {
         if (released || !Number.isFinite(measured) || measured < 0) return;
@@ -59,17 +67,18 @@ export function createInboundBodyBudget(capacity: number, maxQueued = MAX_QUEUED
       drain();
     },
     /** Observe counters without exposing request bodies or identities. */
-    snapshot: () => ({ reservedBytes, activeLeases, queuedRequests: pending.length }),
+    snapshot: () => ({ reservedBytes, activeLeases, queuedRequests: pending.size }),
+    queueBytes: () => ({ queuedBytes, waitingWireBytes }),
     /** Cumulative count of admissions rejected for capacity or queue timeout. */
     rejectedCount: () => rejectedRequests,
     /** Wait for an entire upload allowance; null preserves the caller's overload response. */
-    acquire(bytes: number, signal: AbortSignal, waitMs = INBOUND_BODY_QUEUE_TIMEOUT_MS): Promise<InboundBodyLease | null> {
+    acquire(bytes: number, signal: AbortSignal, waitMs = INBOUND_BODY_QUEUE_TIMEOUT_MS, wireBytes = 0): Promise<InboundBodyLease | null> {
       if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > capacity) {
         return Promise.reject(new RangeError("Invalid inbound body reservation"));
       }
       if (signal.aborted) return Promise.reject(signal.reason);
-      if (!pending.length && bytes <= capacity - reservedBytes) return Promise.resolve(grant(bytes));
-      if (pending.length >= maxQueued || !Number.isFinite(waitMs) || waitMs <= 0) {
+      if (!pending.size && bytes <= capacity - reservedBytes) return Promise.resolve(grant(bytes));
+      if (pending.size >= maxQueued || !Number.isFinite(waitMs) || waitMs <= 0) {
         rejectedRequests += 1;
         return Promise.resolve(null);
       }
@@ -81,8 +90,9 @@ export function createInboundBodyBudget(capacity: number, maxQueued = MAX_QUEUED
           settled = true;
           clearTimeout(timer);
           signal.removeEventListener("abort", onAbort);
-          const index = pending.indexOf(entry);
-          if (index >= 0) pending.splice(index, 1);
+          pending.delete(entry);
+          queuedBytes -= bytes;
+          waitingWireBytes -= wireBytes;
         };
         /** A cancelled head must not strand a smaller eligible follower. */
         const onAbort = (): void => {
@@ -99,7 +109,9 @@ export function createInboundBodyBudget(capacity: number, maxQueued = MAX_QUEUED
             resolve(grant(bytes));
           },
         };
-        pending.push(entry);
+        pending.add(entry);
+        queuedBytes += bytes;
+        waitingWireBytes += wireBytes;
         signal.addEventListener("abort", onAbort, { once: true });
         timer = setTimeout(() => {
           if (settled) return;
@@ -117,6 +129,17 @@ export function createInboundBodyBudget(capacity: number, maxQueued = MAX_QUEUED
 export type InboundBodyBudget = ReturnType<typeof createInboundBodyBudget>;
 export const inboundBodyBudget = createInboundBodyBudget(DEFAULT_CONCURRENT_INBOUND_BODY_BYTES);
 const requestLeases = new WeakMap<Request, InboundBodyLease>();
+const admittedHttpBodies = new WeakSet<Request>();
+
+/** Mark the original body immediately before its admitted HTTP handler runs. */
+export function markAdmittedHttpBody(req: Request): void {
+  if (req.body) admittedHttpBodies.add(req);
+}
+
+/** A rewritten or in-memory body is not another upload, even inside the same turn. */
+export function takeAdmittedHttpBody(req: Request): boolean {
+  return admittedHttpBodies.delete(req);
+}
 
 /** Adopt one startup policy for every listener without resetting live accounting. */
 export function configureInboundBodyBudget(configured?: number): void {

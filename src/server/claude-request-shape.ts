@@ -1,3 +1,4 @@
+import { captureInboundPrefix, type InboundPrefix } from "../usage/outbound-prefix";
 import { LOG_CONVERSATION_ID_LEN, normalizeLogConversationId } from "./request-log-conversation";
 
 /**
@@ -63,62 +64,106 @@ function resolveToJson(value: unknown, key: string): unknown {
   return value;
 }
 
-function hashResolvedJsonWithoutCacheControl(hasher: Bun.CryptoHasher, value: unknown): boolean {
-  if (value === null) {
-    hasher.update("null");
-    return true;
-  }
-  const kind = typeof value;
-  if (kind === "string") {
-    hasher.update(JSON.stringify(value));
-    return true;
-  }
-  if (kind === "number") {
-    hasher.update(Number.isFinite(value) ? String(value) : "null");
-    return true;
-  }
-  if (kind === "boolean") {
-    hasher.update(value ? "true" : "false");
-    return true;
-  }
-  if (kind !== "object") return false;
+type JsonWriter = (fragment: string, quoted?: boolean) => void;
+const SOURCE_LIMIT = Symbol("inbound prefix budget");
+const MAX_SOURCE_FRAGMENTS = 65_536;
+const SOURCE_BATCH_BYTES = 16_384;
+
+function writeResolvedJson(write: JsonWriter, value: unknown, stripCacheControl: boolean, depth = 0): boolean {
+  if (!stripCacheControl && depth > 64) throw SOURCE_LIMIT;
+  if (value === null) { write("null"); return true; }
+  if (typeof value === "string") { write(value, true); return true; }
+  if (typeof value === "number") { write(Number.isFinite(value) ? String(value) : "null"); return true; }
+  if (typeof value === "boolean") { write(value ? "true" : "false"); return true; }
+  if (typeof value !== "object") return false;
   if (Array.isArray(value)) {
-    hasher.update("[");
+    write("[");
     for (let i = 0; i < value.length; i += 1) {
-      if (i > 0) hasher.update(",");
-      const resolved = resolveToJson(value[i], String(i));
-      if (!hashResolvedJsonWithoutCacheControl(hasher, resolved)) hasher.update("null");
+      if (i > 0) write(",");
+      if (!writeResolvedJson(write, resolveToJson(value[i], String(i)), stripCacheControl, depth + 1)) write("null");
     }
-    hasher.update("]");
+    write("]");
     return true;
   }
-  hasher.update("{");
+  write("{");
   let first = true;
-  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-    if (key === "cache_control" || item === undefined) continue;
-    const itemType = typeof item;
-    if (itemType === "function" || itemType === "symbol") continue;
-    const resolved = resolveToJson(item, key);
+  const fields = value as Record<string, unknown>;
+  for (const key in fields) {
+    if (!Object.hasOwn(fields, key) || (stripCacheControl && key === "cache_control")) continue;
+    const field = fields[key];
+    if (field === undefined || typeof field === "function" || typeof field === "symbol") continue;
+    const resolved = resolveToJson(field, key);
     if (resolved === undefined || typeof resolved === "function" || typeof resolved === "symbol") continue;
-    if (!first) hasher.update(",");
+    if (!first) write(",");
     first = false;
-    hasher.update(JSON.stringify(key));
-    hasher.update(":");
-    hashResolvedJsonWithoutCacheControl(hasher, resolved);
+    write(key, true);
+    write(":");
+    writeResolvedJson(write, resolved, stripCacheControl, depth + 1);
   }
-  hasher.update("}");
+  write("}");
   return true;
 }
 
-function hashJsonWithoutCacheControl(hasher: Bun.CryptoHasher, value: unknown): boolean {
-  return hashResolvedJsonWithoutCacheControl(hasher, resolveToJson(value, ""));
+/** Hash parsed Messages in order, including cache controls and content after the usual opening. */
+export function captureClaudeInboundPrefix(transcript: string | undefined, messages: unknown): InboundPrefix | undefined {
+  if (!transcript) return undefined;
+  return captureInboundPrefix(transcript, (priorItems, limits) => {
+    if (!Array.isArray(messages) || messages.length > limits.items) return {};
+    const hasher = new Bun.CryptoHasher("sha256");
+    let remaining = limits.bytes, fragments = MAX_SOURCE_FRAGMENTS, batchBytes = 0;
+    const batch: string[] = [];
+    const flush = (): void => {
+      if (batch.length === 0) return;
+      hasher.update(batch.join(""));
+      batch.length = 0;
+      batchBytes = 0;
+    };
+    const update = (fragment: string, bytes = Buffer.byteLength(fragment)): void => {
+      remaining -= bytes;
+      if (remaining < 0) throw SOURCE_LIMIT;
+      if (batchBytes + bytes > SOURCE_BATCH_BYTES) flush();
+      if (bytes >= SOURCE_BATCH_BYTES) hasher.update(fragment);
+      else { batch.push(fragment); batchBytes += bytes; }
+    };
+    const write: JsonWriter = (fragment, quoted) => {
+      // A shallow array of tiny values can exceed the work limit long before the byte limit.
+      if (fragments-- === 0) throw SOURCE_LIMIT;
+      if (!quoted) return update(fragment, fragment.length); // JSON punctuation and scalars are ASCII.
+      if (fragment.length + 2 > remaining) throw SOURCE_LIMIT;
+      const chunkSize = 16_384;
+      if (fragment.length <= chunkSize) return update(JSON.stringify(fragment));
+      update('"', 1);
+      for (let start = 0; start < fragment.length;) {
+        let end = Math.min(start + chunkSize, fragment.length);
+        // Keep a surrogate pair in one fragment so escaping matches plain JSON.
+        const last = fragment.charCodeAt(end - 1);
+        if (end < fragment.length && last >= 0xd800 && last <= 0xdbff) end--;
+        update(JSON.stringify(fragment.slice(start, end)).slice(1, -1));
+        start = end;
+      }
+      update('"', 1);
+    };
+    let checkpoint: string | undefined;
+    try {
+      for (let i = 0; i < messages.length; i += 1) {
+        if (i === priorItems && i > 0) { flush(); checkpoint = hasher.copy().digest("hex"); }
+        if (i > 0) write(",");
+        if (!writeResolvedJson(write, messages[i], false)) return {};
+      }
+    } catch (error) {
+      if (error === SOURCE_LIMIT) return {};
+      throw error;
+    }
+    flush();
+    return { current: { items: messages.length, digest: hasher.digest("hex") }, checkpoint };
+  });
 }
 
 function contentDigest(value: unknown): ClaudeRequestShapeDigest {
   if (value === undefined || value === null) return "absent";
   // Claude Code moves `cache_control` breakpoints between turns; stream-hash without allocating full JSON strings.
   const hasher = new Bun.CryptoHasher("sha256");
-  if (!hashJsonWithoutCacheControl(hasher, value)) return "absent";
+  if (!writeResolvedJson((part, quoted) => { hasher.update(quoted ? JSON.stringify(part) : part); }, resolveToJson(value, ""), true)) return "absent";
   return hasher.digest("hex").slice(0, LOG_CONVERSATION_ID_LEN);
 }
 

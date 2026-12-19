@@ -73,7 +73,8 @@ const CANONICAL_MISTRAL_CHAT_ORIGIN = "https://chat.mistral.ai";
 const SAFE_MODEL_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const VIBE_CLI_UA_PATTERN = /^mistral-client-python\/Mistral-Vibe\/\S+/;
 const VIBE_HTTPX_UA_PATTERN = /^python-httpx2\/\S+/;
-const RETRYABLE_PRE_OUTPUT_STATUSES = new Set([401, 402, 429, 502, 503, 504]);
+const RETRYABLE_PRE_OUTPUT_STATUSES = new Set([401, 429, 502, 503, 504]);
+const MAX_VIBE_BUDGET_EXHAUSTED_FAILOVERS = 12;
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
 export interface VibePassthroughContext {
@@ -175,6 +176,9 @@ function classifyVibeRoute(req: Request, config: OcxConfig): VibeRouteMatch | { 
   if (subPath === "/v1/models") {
     return expectMethod("GET", "vibe-cli", new URL(`${apiOrigin}/v1/models`), "vibe:models", false);
   }
+  if (subPath === "/v1/model-catalog") {
+    return expectMethod("GET", "vibe-or-httpx", new URL(`${apiOrigin}/v1/model-catalog${url.search}`), "vibe:model-catalog", false);
+  }
   if (subPath.startsWith("/v1/models/")) {
     const modelId = subPath.slice("/v1/models/".length);
     if (!SAFE_MODEL_ID_PATTERN.test(modelId)) return { kind: "not-found" };
@@ -213,10 +217,18 @@ function parseMistralUsageObject(value: unknown): OcxUsage | undefined {
   const inputTokens = typeof raw.prompt_tokens === "number" && Number.isFinite(raw.prompt_tokens) ? raw.prompt_tokens : undefined;
   const outputTokens = typeof raw.completion_tokens === "number" && Number.isFinite(raw.completion_tokens) ? raw.completion_tokens : undefined;
   if (inputTokens === undefined && outputTokens === undefined) return undefined;
+  const promptDetails = raw.prompt_tokens_details;
+  const cachedTokens = promptDetails && typeof promptDetails === "object" && !Array.isArray(promptDetails)
+    ? (promptDetails as Record<string, unknown>).cached_tokens
+    : undefined;
+  const cachedInputTokens = typeof cachedTokens === "number" && Number.isFinite(cachedTokens) && cachedTokens >= 0
+    ? cachedTokens
+    : undefined;
   return {
     inputTokens: inputTokens ?? 0,
     outputTokens: outputTokens ?? 0,
     ...(typeof raw.total_tokens === "number" && Number.isFinite(raw.total_tokens) ? { totalTokens: raw.total_tokens } : {}),
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens, cacheReadInputTokens: cachedInputTokens } : {}),
   };
 }
 
@@ -462,8 +474,10 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
   let upstream: ExactResponse | undefined;
   let bufferedTerminalBody: Uint8Array<ArrayBuffer> | undefined;
   let overflowTerminalStream: ReadableStream<Uint8Array> | undefined;
+  let budgetExhaustedFailovers = 0;
 
   for (let attempt = 0; attempt < maxSends; attempt++) {
+    let isBudgetExhausted402 = false;
     if (nextChoice) {
       activeChoice = nextChoice;
       nextChoice = undefined;
@@ -562,6 +576,7 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
           MAX_RETRY_ERROR_PEEK_BYTES,
         );
         if (decodedPeek && isVibeBudgetExhausted402(402, decodedPeek)) {
+          isBudgetExhausted402 = true;
           parkVibeKeyUntilNextMonthUtc(activeChoice.key.id);
           forgetVibeAffinity(affinityHeader);
         } else {
@@ -575,9 +590,12 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
       }
     }
 
+    const canFailoverAfterBudget402 = isBudgetExhausted402
+      && maxSends > 1
+      && budgetExhaustedFailovers < MAX_VIBE_BUDGET_EXHAUSTED_FAILOVERS;
+    const canRetryTransient = attempt + 1 < maxSends && RETRYABLE_PRE_OUTPUT_STATUSES.has(upstream.status);
     if (
-      attempt + 1 < maxSends
-      && RETRYABLE_PRE_OUTPUT_STATUSES.has(upstream.status)
+      (canFailoverAfterBudget402 || canRetryTransient)
       && !req.signal.aborted
       && !controller.signal.aborted
     ) {
@@ -589,6 +607,11 @@ export async function handleVibePassthrough(req: Request, ctx: VibePassthroughCo
         inferenceAttempt?.finish(upstream.status);
         nextChoice = siblingAvailable;
         upstream = undefined;
+        if (isBudgetExhausted402) {
+          budgetExhaustedFailovers += 1;
+          // Exhausted-key scans must not consume the single transient 429/5xx retry budget.
+          attempt -= 1;
+        }
         continue;
       }
     }

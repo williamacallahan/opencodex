@@ -805,13 +805,19 @@ request to wait for the earliest eligible target cooldown, up to that cap on eac
 and then make one fresh selection. A request may therefore wait up to `hops × waitForCooldownMs`
 across multiple failover hops. Before any target is attempted, the default `0` fails closed immediately with HTTP 503 when
 every eligible target is cooling; that `combo_unavailable` 503 carries a `Retry-After` header equal
-to the earliest remaining cooldown, rounded up to whole seconds with a minimum of 1. Waits are not jittered, so
+to the earliest remaining cooldown among eligible targets, rounded up to whole seconds with a minimum of 1. Waits are not jittered, so
 synchronized wake-ups are possible. An aborted request cancels this wait and returns the normal
 `client_cancelled` response; it does not dispatch a backup target after cancellation. A combo target
 cooldown is per-combo state, separate from the account-level Codex quota cooldown used by native
 account routing. It is saved with its absolute expiry to `combo-cooldowns.json` in the opencodex home,
 so a restart keeps it until that expiry; proxies sharing one home never shorten each other's
 cooldowns. Saving, renaming or deleting the combo clears its cooldowns.
+
+If the proxy confirms that nothing was sent and every provider is missing, disabled, opted out of
+rollover, or requires metered consent the caller lacks, waiting will not fix the configuration.
+The same applies when no target can honor a required
+`tool_choice`. These refusals return HTTP 503 with `x-should-retry: false` and no `Retry-After`.
+The Messages interface preserves that refusal instead of reporting a temporary overload (HTTP 529).
 
 After a confirmed HTTP 400 context refusal, exhaustion returns the first such refusal as
 `context_length_exceeded`, including when the remaining targets cannot replay reasoning or lack

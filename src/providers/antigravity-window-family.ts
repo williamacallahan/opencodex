@@ -24,6 +24,10 @@ function windowIdentityText(window: AntigravityWindowShape): string {
   return `${label} ${modelId}`.trim();
 }
 
+export function isAntigravityArgonSummaryLabel(label: string | undefined): boolean {
+  return typeof label === "string" && ARGON_SUMMARY_RE.test(label.trim());
+}
+
 export function isAntigravityGeminiWindow(window: AntigravityWindowShape): boolean {
   const label = typeof window.label === "string" ? window.label.trim() : "";
   if (GEM_SUMMARY_RE.test(label) || ARGON_SUMMARY_RE.test(label)) return true;

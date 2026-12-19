@@ -54,7 +54,7 @@ export type CodexCapacityQuota = {
   weeklyResetAt?: number;
   monthlyPercent?: number;
   monthlyResetAt?: number;
-  customWindows?: Array<{ label: string; percent: number; resetAt?: number }>;
+  customWindows?: Array<{ label: string; percent: number; resetAt?: number; scope?: "model" }>;
   updatedAt: number;
 };
 
@@ -72,6 +72,8 @@ export interface CodexCapacityAccount {
   needsReauth?: boolean;
   /** True when readings come passively from in-band response headers (no polling probe). */
   passive?: boolean;
+  /** True when an absent 5-hour window means no 5-hour limit applies (e.g. Claude 5h-exempt seats). */
+  fiveHourOptional?: boolean;
   quota: CodexCapacityQuota | null;
 }
 
@@ -197,6 +199,7 @@ function addWindow(
   percent: number,
   resetAt: number | undefined,
   updatedAt: number,
+  stepRecoveries?: ReadonlyArray<{ resetAt: number; percentDelta: number }>,
 ): void {
   const window = windows.get(key) ?? {
     totalWeight: 0,
@@ -210,10 +213,46 @@ function addWindow(
   window.consumedWeight += consumed;
   window.includedAccounts += 1;
   window.oldestUpdatedAt = Math.min(window.oldestUpdatedAt, updatedAt);
-  if (resetAt !== undefined && consumed > 0) {
+  if (stepRecoveries) {
+    for (const step of stepRecoveries) {
+      const deltaWeight = weight * step.percentDelta / 100;
+      if (deltaWeight > 0) {
+        window.recoveries.set(step.resetAt, (window.recoveries.get(step.resetAt) ?? 0) + deltaWeight);
+      }
+    }
+  } else if (resetAt !== undefined && consumed > 0) {
     window.recoveries.set(resetAt, (window.recoveries.get(resetAt) ?? 0) + consumed);
   }
   windows.set(key, window);
+}
+
+/**
+ * A model-scoped window (Fable) is a sub-limit of its account: an account whose shared 5h, weekly,
+ * or monthly window is spent serves 0% of that model regardless of the scoped bar's own utilization.
+ * Effective consumption is the tightest gating window on the seat, and capacity recovers at each
+ * known reset only by the drop below the remaining un-reset gating windows.
+ */
+function effectiveModelScopedWindow(
+  ownPercent: number,
+  ownResetAt: number | undefined,
+  gatingShared: ReadonlyArray<{ percent: number; resetAt: number | undefined }>,
+): { percent: number; recoveries: Array<{ resetAt: number; percentDelta: number }> } {
+  const all = [...gatingShared, { percent: ownPercent, resetAt: ownResetAt }];
+  const percent = Math.max(...all.map(entry => entry.percent));
+  let before = percent;
+  const resets = [...new Set(all.flatMap(entry => entry.resetAt !== undefined ? [entry.resetAt] : []))]
+    .sort((a, b) => a - b);
+  const recoveries: Array<{ resetAt: number; percentDelta: number }> = [];
+  for (const resetAt of resets) {
+    const after = Math.max(0, ...all
+      .filter(entry => entry.resetAt === undefined || entry.resetAt > resetAt)
+      .map(entry => entry.percent));
+    if (after < before) {
+      recoveries.push({ resetAt, percentDelta: before - after });
+      before = after;
+    }
+  }
+  return { percent, recoveries };
 }
 
 function finalizeWindow(window: MutableWindow, totalAccounts: number): CodexCapacityWindowAggregation {
@@ -248,7 +287,10 @@ export function aggregateCodexPoolCapacity(
     quota: currentQuotaForDisplay(current, now),
   } : undefined;
   const windows = new Map<string, MutableWindow>();
+  const scopedCustomKeys = new Set<string>();
+  const unscopedCustomKeys = new Set<string>();
   const included = new Set<CodexCapacityAccount>();
+  const includedWeights = new Map<CodexCapacityAccount, number>();
   const contributions = new Map<CodexCapacityAccount, Set<string>>();
   let unknownPlanAccounts = 0;
   let missingQuotaAccounts = 0;
@@ -281,23 +323,49 @@ export function aggregateCodexPoolCapacity(
 
     let contributed = false;
     const contributionKeys = new Set<string>();
+    const gatingShared: Array<{ percent: number; resetAt: number | undefined }> = [];
     for (const [key, rawPercent, rawReset] of standard) {
       const percent = normalizedPercent(rawPercent);
       if (percent === undefined) continue;
-      addWindow(windows, key, weight, percent, futureResetMs(rawReset, now), quota.updatedAt);
+      const resetAt = futureResetMs(rawReset, now);
+      gatingShared.push({ percent, resetAt });
+      addWindow(windows, key, weight, percent, resetAt, quota.updatedAt);
       contributionKeys.add(key);
       contributed = true;
     }
     for (const customWindow of custom) {
       const percent = normalizedPercent(customWindow.percent);
       if (percent === undefined) continue;
-      addWindow(windows, `custom:${customWindow.label}`, weight, percent, futureResetMs(customWindow.resetAt, now), quota.updatedAt);
-      contributionKeys.add(`custom:${customWindow.label}`);
+      const customKey = `custom:${customWindow.label}`;
+      const resetAt = futureResetMs(customWindow.resetAt, now);
+      if (customWindow.scope === "model") {
+        scopedCustomKeys.add(customKey);
+        const scoped = effectiveModelScopedWindow(percent, resetAt, gatingShared);
+        addWindow(windows, customKey, weight, scoped.percent, undefined, quota.updatedAt, scoped.recoveries);
+      } else {
+        unscopedCustomKeys.add(customKey);
+        addWindow(windows, customKey, weight, percent, resetAt, quota.updatedAt);
+      }
+      contributionKeys.add(customKey);
       contributed = true;
     }
     if (contributed) {
       included.add(account);
+      includedWeights.set(account, weight);
       contributions.set(account, contributionKeys);
+    }
+  }
+
+  // Seats eligible for no 5-hour limit report weekly/monthly without fiveHourPercent; when another
+  // seat in the pool still carries a 5-hour cap, those exempt seats carry 0% 5h pressure instead of
+  // marking the pool partial or inflated to the constrained subset's percentage.
+  if (windows.has("fiveHour")) {
+    for (const [account, weight] of includedWeights) {
+      if (account.fiveHourOptional !== true) continue;
+      const keys = contributions.get(account)!;
+      if (keys.has("fiveHour") || (!keys.has("weekly") && !keys.has("monthly"))) continue;
+      addWindow(windows, "fiveHour", weight, 0, undefined, account.quota!.updatedAt);
+      keys.add("fiveHour");
     }
   }
 
@@ -330,7 +398,14 @@ export function aggregateCodexPoolCapacity(
     ...(weekly ? { weeklyPercent: weekly.usedPercent } : {}),
     ...(monthly ? { monthlyPercent: monthly.usedPercent } : {}),
     ...(customWindows.length > 0 ? {
-      customWindows: customWindows.map(window => ({ label: window.label, percent: window.usedPercent })),
+      customWindows: customWindows.map(window => {
+        const key = `custom:${window.label}`;
+        return {
+          label: window.label,
+          percent: window.usedPercent,
+          ...(scopedCustomKeys.has(key) && !unscopedCustomKeys.has(key) ? { scope: "model" as const } : {}),
+        };
+      }),
     } : {}),
     updatedAt: Math.min(
       ...[fiveHour, weekly, monthly, ...customWindows]

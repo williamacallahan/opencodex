@@ -144,7 +144,7 @@ fallback. `tests/server/agy-passthrough.test.ts` and
   that account. Google can hand several accounts the same project (two pooled sign-ins shared one on
   2026-11-22), so among owners a bound warm conversation (`body.session`) wins first, then sessionless
   calls (`agent_monitoring`) on a fresh bound caller, then an idle (30m–24h) bound conversation on its
-  10pp-rebalance check, then any pending manual selection for an unbound placement, and otherwise the
+  10pp-rebalance check (unless `providers["google-antigravity"].oauthAccountFailover` enables sticky mode with `autoSwitchThreshold: 0`, in which case sessions and callers remain pinned until spent or cooled, then rotate once to the highest-capacity non-spent owner), then any pending manual selection for an unbound placement, and otherwise the
   least-used owner that is not cooling down (falling back to the first usable owner). An unowned
   project is a local 400; a project whose owners are all paused or reauth-marked is a local 503.
 - **Per-session persisted affinity (`src/server/agy-session-affinity-store.ts`).** Every request carrying
@@ -192,17 +192,17 @@ fallback. `tests/server/agy-passthrough.test.ts` and
   `callerAccounts` is process-local (rebuilt by `loadCodeAssist` on restart or hourly bearer refreshes),
   per-session conversation pins in `agy-session-affinity.sqlite` persist across both restarts and bearer
   rotations until 24 hours idle or a slot login change.
-- A recheck run is genuine `agy models` with `CLOUD_CODE_URL=<hub>/agy/recheck/<run id>`, scheduled outside the
+- A recheck run is genuine `agy usage --json` (adding global `--no-server` when the installed `agy` binary supports it) with `CLOUD_CODE_URL=<hub>/agy/recheck/<run id>`, scheduled outside the
   hub (`agy-recheck`, which gives each invocation its own id). Before launching `agy`, callers can poll the
   read-only data-plane `GET /agy/recheck/status` endpoint (authenticated with `X-OpenCodex-API-Key` and
   `google-antigravity` provider scope, `Cache-Control: no-store`, no upstream call or body read), which queries
   `isAgyRecheckDue` (sharing `chooseAgyRecheckAccount`'s exact due predicate without mutating recheck runs) and
-  returns `{"due": boolean}`. The recheck run path admits only the calls `agy models` was seen
-  sending (`loadCodeAssist`, `fetchAdminControls`, `fetchUserInfo`, `retrieveUserQuotaSummary`, `fetchAvailableModels`,
+  returns `{"due": boolean}`. The recheck run path admits only the read-only calls `agy usage --json` and older `agy models` callers send
+  (`loadCodeAssist`, `fetchAdminControls`, `fetchUserInfo`, `retrieveUserQuotaSummary`, `fetchAvailableModels`,
   `listExperiments`, and `GET /v1internal/cascadeNuxes`) and refuses every other method, model turns and quota-changing calls included, with 403 before an
   account is chosen. `chooseAgyRecheckAccount` starts a run only at a project-less first call and gives it the held or
   spent account read longest ago (the later of this process's last recheck and the saved reading, so the order survives
-  a restart), once per `SPENT_RECHECK_MS` less that account's stagger. One run reads one account, and runs with
+  a restart), once per `SPENT_RECHECK_MS` less that account's stagger; when no held/spent account is due, it refreshes at most one active seat that served `agy` traffic after a `> DISK_MAX_AGE_MS` (6-hour) quota reading (idle accounts trigger no recheck). One run reads one account, and runs with
   different ids never share one, so two hosts on the schedule read two held accounts at once. A run
   keeps that account for 15 minutes, an expired run id gets 409, and the caller map is never touched, so sessions on the
   same sign-in stay put; 409 also means no account is due. The relayed quota answer renews the hold, or releases it only
@@ -219,7 +219,7 @@ fallback. `tests/server/agy-passthrough.test.ts` and
 ## `nativeHarnessOnly`
 
 `src/lib/native-harness.ts` owns the top-level switch, bound once from the live config by
-`setLiveStateStoreConfig`. The binding is process-wide, so `startServer` claims it and releases it:
+`setLiveStateStoreConfig` (and claimed transiently by offline CLI `gatherRoutedModelsWithAuth` and `handleOAuthLogin` when `config.nativeHarnessOnly` is true and no server policy is bound). The binding is process-wide, so `startServer` claims it and releases it:
 a start that fails puts back the policy that was bound before, and a stopped server puts it back
 after its listeners drain only while its own policy is still the bound one
 (`tests/server/harness-only-server-lifecycle.test.ts`). A malformed hand edit parses as on. When it is on:
@@ -302,7 +302,7 @@ keep-alive socket eviction (`DEFAULT_AGY_IDLE_SOCKET_TIMEOUT_MS`), enforces sepa
 200-second generation / 30-second non-generation RPC (`DEFAULT_AGY_RPC_HEADER_TIMEOUT_MS`) response-header deadlines (`AgyUpstreamSendError`), and decodes nothing. Compressed ingress payloads
 for the one-pass body scan (`scanAgyBody` with SIMD `Buffer.indexOf` string skipping: routing project, agy session, and single-pass `model` / duplicate-`model`; the trajectory UUID is preferred and the decimal `request.sessionId` is used only when no trajectory id is present) and relayed quota
 answers decode asynchronously via promisified `node:zlib` helpers. Caught transport errors on send and mid-stream body reads emit a single-line JSON redacted
-`[agy-passthrough] upstream failure` warning (recording `phase`, `code`, `syscall`, sanitized
+`[agy-passthrough] upstream failure` warning (recording the same hub-generated `request` id as the local refusal, `phase`, `code`, `syscall`, sanitized
 `message`, `reusedSocket`, and `elapsedMs`, omitting clean client-aborted streams); non-cancelled pre-header
 send failures return HTTP 503 while client-cancelled ones return HTTP 499. Once a response has
 started, a forced hub drain is recorded as a shutdown, not a Google failure or a caller cancellation;

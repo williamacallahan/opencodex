@@ -129,7 +129,7 @@ const EXPECTED_LOGS = [
 // These cases check handles, not cache-event counts. The unread-eager HTTP test correlates
 // the exact origin and verdict with the request ID returned to the client.
 const TRACKED_TURN_INFO = [...EXPECTED_LOGS,
-  /^\[opencodex\] level=info event=prompt_cache\.prefix request_id=ocx-[0-9a-f]{32} (?:outbound_items=\d+ )?outbound_prefix=(?:first|match|changed|shorter|truncated|uncomparable)$/,
+  /^\[opencodex\] level=info event=prompt_cache\.prefix request_id=ocx-[0-9a-f]{32} (?:outbound_items=\d+ )?outbound_prefix=(?:first|match|shorter|truncated|uncomparable|changed(?: inbound_prefix=(?:match|changed|shorter|uncomparable))?)$/,
 ];
 let expectedInfo = EXPECTED_LOGS;
 afterEach(() => {

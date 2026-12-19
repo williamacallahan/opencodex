@@ -1,9 +1,12 @@
 import { Buffer } from "node:buffer";
 import { brotliDecompress, gunzip, inflateRaw, inflate, zstdDecompress } from "node:zlib";
 import { promisify } from "node:util";
+import { recordBodyPhase } from "../lib/runtime-telemetry-store";
+import type { RequestLogContext } from "./request-log";
 import type { TranslatorBudget } from "../lib/translator-budget";
 import type { TurnStringSizes } from "../lib/turn-string-sizes";
-import { updateInboundBodyReservation } from "./inbound-body-budget";
+import { createInboundBodyBudget, DEFAULT_CONCURRENT_INBOUND_BODY_BYTES, INBOUND_BODY_QUEUE_TIMEOUT_MS, takeAdmittedHttpBody, updateInboundBodyReservation, type InboundBodyLease } from "./inbound-body-budget";
+import { MAX_ACTIVE_TURNS } from "../lib/admission";
 import { assertNoDuplicateTopLevelKey, DuplicateJsonKeyError } from "./json-body-parse";
 import { serializedJsonByteLength } from "./json-serialized-bytes";
 import { OFF_THREAD_PARSE_MIN_BYTES, parseJsonBodyOffThread } from "./request-json-offload";
@@ -120,6 +123,7 @@ export class RequestBodyUploadTimeoutError extends Error {
     readonly causeKind: RequestBodyUploadTimeoutCause,
     readonly elapsedMs: number,
     readonly wireBytes: number,
+    readonly stage: "wire" | "identity-admission" | "parse-admission" = "wire",
   ) {
     super(`Request body upload timed out (${causeKind}) after ${elapsedMs}ms`);
     this.name = "RequestBodyUploadTimeoutError";
@@ -127,11 +131,21 @@ export class RequestBodyUploadTimeoutError extends Error {
 }
 
 /** Emit one single-line redacted warning for a data-plane JSON upload deadline refusal. */
-export function logRequestBodyUploadTimeout(label: string, error: RequestBodyUploadTimeoutError): void {
+export function logRequestBodyUploadTimeout(
+  label: string, error: RequestBodyUploadTimeoutError, logCtx?: RequestLogContext, requestId?: string,
+): void {
+  // Only a failure of this inbound read proves the turn was never sent. An origin 408 does not.
+  if (logCtx && !logCtx.activeAttempt && !logCtx.attempts?.length && !logCtx.sentProvider && logCtx.firstOutputMs === undefined) {
+    logCtx.terminalSource = "synthetic";
+    logCtx.errorCode = logCtx.localTerminalReason = "request_body_upload_timeout";
+    logCtx.causeHint = "transport-unsent";
+  }
   console.warn(`[${label}] request body upload timeout ${JSON.stringify({
     timeoutCause: error.causeKind,
     elapsedMs: error.elapsedMs,
     wireBytes: error.wireBytes,
+    stage: error.stage,
+    request: requestId && /^ocx-[0-9a-f]{32}$/.test(requestId) ? requestId : undefined,
   })}`);
 }
 
@@ -227,7 +241,9 @@ function cancelReaderWithoutWaiting(reader: ReadableStreamDefaultReader<Uint8Arr
 async function readRequestBodyBytesCapped(
   body: ReadableStream<Uint8Array> | null,
   maxBytes: number,
+  declaredLength: number | null,
   signal?: AbortSignal,
+  reserveLargeInput?: (signal: AbortSignal) => Promise<void>,
 ): Promise<Uint8Array> {
   if (signal?.aborted) {
     cancelStreamWithoutWaiting(body, signal.reason);
@@ -238,11 +254,14 @@ async function readRequestBodyBytesCapped(
   const reader = body.getReader();
   // Keep one geometric buffer instead of one object per transport chunk. A
   // hostile peer can fragment a bounded payload into arbitrarily many chunks.
-  let retained = new Uint8Array(Math.min(maxBytes, 64 * 1024));
+  // A declaration may reduce an allocation but must never enlarge one or truncate a read.
+  const hint = declaredLength !== null && Number.isSafeInteger(declaredLength) && declaredLength > 0 ? declaredLength : maxBytes;
+  let retained = new Uint8Array(Math.min(hint, 64 * 1024));
   let retainedBytes = 0;
   let aborted = false;
   let abortReason: unknown;
   let uploadTimeoutError: RequestBodyUploadTimeoutError | undefined;
+  let waitingForInput: AbortController | undefined;
   let cancellationStarted = false;
   let totalTimer: ReturnType<typeof setTimeout> | undefined;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -256,11 +275,13 @@ async function readRequestBodyBytesCapped(
   const cancel = (reason: unknown): void => {
     if (cancellationStarted) return;
     cancellationStarted = true;
+    waitingForInput?.abort(reason);
     cancelReaderWithoutWaiting(reader, reason);
   };
   const triggerUploadTimeout = (causeKind: RequestBodyUploadTimeoutCause): void => {
     if (aborted || uploadTimeoutError !== undefined) return;
-    uploadTimeoutError = new RequestBodyUploadTimeoutError(causeKind, Math.max(0, Date.now() - startedAt), retainedBytes);
+    uploadTimeoutError = new RequestBodyUploadTimeoutError(causeKind, Math.max(0, Date.now() - startedAt), retainedBytes,
+      waitingForInput ? "identity-admission" : "wire");
     cancel(uploadTimeoutError);
   };
   const armIdleTimer = (): void => {
@@ -306,8 +327,17 @@ async function readRequestBodyBytesCapped(
       }
 
       const required = retainedBytes + value.byteLength;
+      if (reserveLargeInput && required >= OFF_THREAD_PARSE_MIN_BYTES) {
+        waitingForInput = new AbortController();
+        await reserveLargeInput(waitingForInput.signal);
+        waitingForInput = undefined;
+        reserveLargeInput = undefined;
+        if (uploadTimeoutError !== undefined) throw uploadTimeoutError;
+        if (aborted) throw abortReason;
+      }
       if (required > retained.byteLength) {
-        const grown = new Uint8Array(Math.min(maxBytes, Math.max(retained.byteLength * 2, required)));
+        const ceiling = required <= hint ? hint : maxBytes;
+        const grown = new Uint8Array(Math.min(ceiling, Math.max(retained.byteLength * 2, required)));
         grown.set(retained.subarray(0, retainedBytes));
         retained = grown;
       }
@@ -348,24 +378,35 @@ async function inflateDeflateBody(compressed: Uint8Array<ArrayBuffer>, opts: { m
  */
 export const MAX_CONCURRENT_DECODES = 6;
 let activeDecodeJobs = 0;
-const pendingDecodeQueue: Array<() => void> = [];
+const pendingDecodeQueue = new Set<() => void>();
 
-function acquireDecodeSlot(): Promise<void> {
+function acquireDecodeSlot(signal?: AbortSignal, measure = false): Promise<void> {
   if (activeDecodeJobs < MAX_CONCURRENT_DECODES) {
     activeDecodeJobs += 1;
+    if (measure) recordBodyPhase("codec_wait", 0);
     return Promise.resolve();
   }
-  return new Promise<void>(resolve => {
-    pendingDecodeQueue.push(resolve);
+  const queuedAt = measure ? performance.now() : 0;
+  return new Promise<void>((resolve, reject) => {
+    const admit = () => {
+      if (measure) recordBodyPhase("codec_wait", performance.now() - queuedAt);
+      signal?.removeEventListener("abort", cancel);
+      resolve();
+    };
+    const cancel = () => {
+      if (pendingDecodeQueue.delete(admit)) reject(signal?.reason);
+    };
+    pendingDecodeQueue.add(admit);
+    signal?.addEventListener("abort", cancel, { once: true });
   });
 }
 
 function releaseDecodeSlot(): void {
-  const next = pendingDecodeQueue.shift();
-  if (next) {
-    next();
-  } else {
-    activeDecodeJobs = Math.max(0, activeDecodeJobs - 1);
+  const next = pendingDecodeQueue.values().next();
+  if (next.done) activeDecodeJobs--;
+  else {
+    pendingDecodeQueue.delete(next.value);
+    next.value();
   }
 }
 
@@ -373,28 +414,29 @@ function runDecodeJob(
   raw: Uint8Array,
   signal: AbortSignal | undefined,
   decode: (input: Uint8Array) => Promise<Uint8Array>,
+  takeCancelledLease?: () => InboundBodyLease | undefined,
+  measure = false,
 ): Promise<Uint8Array> {
   signal?.throwIfAborted();
-  let waiting: Uint8Array | undefined = raw;
   const run = (async (): Promise<Uint8Array> => {
-    await acquireDecodeSlot();
+    await acquireDecodeSlot(signal, measure);
     try {
-      const input = waiting;
-      waiting = undefined;
-      if (input === undefined || signal?.aborted) throw signal?.reason;
-      return await decode(input);
+      signal?.throwIfAborted();
+      return await decode(raw);
     } finally {
       releaseDecodeSlot();
     }
   })();
   if (!signal) return run;
   return new Promise<Uint8Array>((resolve, reject) => {
-    const onAbort = (): void => {
-      waiting = undefined;
+    const onAbort = () => {
+      // The caller can leave immediately, but native inflation cannot be interrupted.
+      const lease = takeCancelledLease?.();
+      if (lease) void run.then(lease.release, lease.release);
       reject(signal.reason);
     };
     signal.addEventListener("abort", onAbort, { once: true });
-    run.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    run.finally(() => signal.removeEventListener("abort", onAbort)).then(resolve, reject);
   });
 }
 
@@ -407,10 +449,12 @@ export async function decodeRequestBody(
   contentEncoding: string | null,
   maxBytes: number = MAX_DECOMPRESSED_BODY_BYTES,
   signal?: AbortSignal,
+  takeCancelledLease?: () => InboundBodyLease | undefined,
+  measure = false,
 ): Promise<Uint8Array> {
   const encoding = (contentEncoding ?? "").trim().toLowerCase();
   if (encoding === "" || encoding === "identity") return assertBodySizeWithinLimit(raw, maxBytes);
-  return runDecodeJob(raw, signal, input => decodeCompressedBody(input, encoding, maxBytes));
+  return runDecodeJob(raw, signal, input => decodeCompressedBody(input, encoding, maxBytes), takeCancelledLease, measure);
 }
 
 async function decodeCompressedBody(raw: Uint8Array, encoding: string, maxBytes: number): Promise<Uint8Array> {
@@ -435,6 +479,32 @@ async function decodeCompressedBody(raw: Uint8Array, encoding: string, maxBytes:
     throw err;
   }
   return assertBodySizeWithinLimit(decoded, maxBytes);
+}
+
+// An unfinished upload must not occupy space needed to inflate a completed request.
+const identityUploads = createInboundBodyBudget(DEFAULT_CONCURRENT_INBOUND_BODY_BYTES, MAX_ACTIVE_TURNS);
+const parseInputs = createInboundBodyBudget(DEFAULT_CONCURRENT_INBOUND_BODY_BYTES, MAX_ACTIVE_TURNS);
+
+export function requestPreparationMetrics() {
+  const identity = identityUploads.snapshot();
+  const parse = parseInputs.snapshot();
+  const { queuedBytes, waitingWireBytes } = parseInputs.queueBytes();
+  return {
+    identity_reserved_bytes: identity.reservedBytes,
+    identity_queued_requests: identity.queuedRequests,
+    identity_queued_bytes: identityUploads.queueBytes().queuedBytes,
+    parse_reserved_bytes: parse.reservedBytes,
+    parse_queued_requests: parse.queuedRequests,
+    parse_queued_bytes: queuedBytes,
+    parse_waiting_wire_bytes: waitingWireBytes,
+    codec_active: activeDecodeJobs,
+    codec_queued: pendingDecodeQueue.size,
+  };
+}
+
+export function requestPreparationBytes(): number {
+  const preparation = requestPreparationMetrics();
+  return preparation.identity_reserved_bytes + preparation.parse_reserved_bytes;
 }
 
 /**
@@ -474,27 +544,69 @@ export async function readBoundedJsonRequestBody(
     throw error;
   }
   const readSignal = options?.signal ?? req.signal;
-  const releaseReservation = budget && declaredLength !== null && declaredLength > 0
-    ? budget.observeAcceptedRequestCopy(declaredLength)
-    : undefined;
-  let raw: Uint8Array | undefined;
-  try {
-    raw = await readRequestBodyBytesCapped(req.body, maxBytes, readSignal);
-  } finally {
-    releaseReservation?.();
-  }
-  assertBodySizeWithinLimit(raw, maxBytes, "observed_wire_lower_bound");
-  const rawBytes = raw.byteLength;
-  let releaseRaw = budget?.observeAcceptedRequestCopy(rawBytes);
+  const measureBodyPhases = takeAdmittedHttpBody(req);
+  const coding = encoding?.trim().toLowerCase();
+  const compressed = !!coding && coding !== "identity";
+  const workerEligible = options?.offThread && maxBytes >= OFF_THREAD_PARSE_MIN_BYTES;
+  let uploadLease: InboundBodyLease | undefined;
+  let parseLease: InboundBodyLease | undefined;
+  let admissionMs = 0;
+  const reserveUpload = async (signal: AbortSignal) => {
+    const start = performance.now();
+    const lease = await identityUploads.acquire(Math.min(maxBytes, identityUploads.capacity()), signal);
+    admissionMs = performance.now() - start;
+    if (!lease) throw new RequestBodyUploadTimeoutError("total", admissionMs, 0, "identity-admission");
+    uploadLease = lease;
+    if (measureBodyPhases) recordBodyPhase("identity_wait", lease.grantedAt - start);
+    readSignal.throwIfAborted();
+  };
+  let releaseRaw: (() => void) | undefined;
   let releaseDecoded: (() => void) | undefined;
   let releaseText: (() => void) | undefined;
   let decoded: Uint8Array | undefined;
   let text: string | undefined;
   try {
-    decoded = await decodeRequestBody(raw, encoding, maxBytes, readSignal);
+    let raw: Uint8Array | undefined;
+    const releaseReservation = budget && declaredLength !== null && declaredLength > 0
+      ? budget.observeAcceptedRequestCopy(declaredLength) : undefined;
+    try {
+      const receiveStarted = measureBodyPhases ? performance.now() : 0;
+      raw = await readRequestBodyBytesCapped(req.body, maxBytes, declaredLength, readSignal,
+        workerEligible && !compressed ? reserveUpload : undefined);
+      if (measureBodyPhases) recordBodyPhase("wire_receive", performance.now() - receiveStarted - admissionMs);
+    } finally {
+      releaseReservation?.();
+    }
+    assertBodySizeWithinLimit(raw, maxBytes, "observed_wire_lower_bound");
+    const rawBytes = raw.byteLength;
+    releaseRaw = budget?.observeAcceptedRequestCopy(rawBytes);
+    if (workerEligible && (compressed || uploadLease)) {
+      const start = performance.now();
+      const inputBytes = compressed ? maxBytes : rawBytes;
+      const lease = await parseInputs.acquire(Math.min(inputBytes, parseInputs.capacity()), readSignal, INBOUND_BODY_QUEUE_TIMEOUT_MS, rawBytes);
+      const resumed = performance.now();
+      admissionMs += resumed - start;
+      if (!lease) throw new RequestBodyUploadTimeoutError("total", admissionMs, rawBytes, "parse-admission");
+      parseLease = lease;
+      if (measureBodyPhases) {
+        recordBodyPhase("parse_wait", lease.grantedAt - start);
+        recordBodyPhase("parse_resume", resumed - lease.grantedAt);
+      }
+      uploadLease?.release();
+      uploadLease = undefined;
+      readSignal.throwIfAborted();
+    }
+    const decodeStarted = measureBodyPhases ? performance.now() : 0;
+    decoded = await decodeRequestBody(raw, encoding, maxBytes, readSignal, () => {
+      const lease = parseLease;
+      parseLease = undefined;
+      return lease;
+    }, measureBodyPhases);
+    parseLease?.shrink(decoded.byteLength);
     // The wire read honors the signal only while reading; a request cancelled during the decode
     // must not go on to be parsed and admitted.
     if (readSignal?.aborted) throw readSignal.reason;
+    if (measureBodyPhases && decoded !== raw) recordBodyPhase("content_decode", performance.now() - decodeStarted);
     const decodedBytes = decoded.byteLength;
     releaseDecoded = decoded === raw ? undefined : budget?.observeAcceptedRequestCopy(decodedBytes);
     if (decoded !== raw && !options?.retainWire) {
@@ -503,6 +615,7 @@ export async function readBoundedJsonRequestBody(
     }
     let parsed: unknown;
     let parsedBytes: number;
+    const jsonStarted = measureBodyPhases ? performance.now() - admissionMs : 0;
     const offloaded = options?.offThread && decoded.byteLength >= OFF_THREAD_PARSE_MIN_BYTES
       ? await parseJsonBodyOffThread(decoded, {
         allowEmpty: !!options && "emptyBodyFallback" in options,
@@ -520,6 +633,7 @@ export async function readBoundedJsonRequestBody(
         raw = undefined;
       }
       if (offloaded.empty) {
+        if (measureBodyPhases) recordBodyPhase("json_prepare", performance.now() - jsonStarted);
         updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes));
         options?.onRead?.(rawBytes);
         return options?.emptyBodyFallback;
@@ -540,6 +654,7 @@ export async function readBoundedJsonRequestBody(
         raw = undefined;
       }
       if (options && "emptyBodyFallback" in options && text.trim() === "") {
+        if (measureBodyPhases) recordBodyPhase("json_prepare", performance.now() - jsonStarted);
         updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes));
         options.onRead?.(rawBytes);
         return options.emptyBodyFallback;
@@ -552,12 +667,15 @@ export async function readBoundedJsonRequestBody(
       // measurement walks iteratively, so a deeply nested valid body cannot overflow the stack.
       parsedBytes = serializedJsonByteLength(parsed, options?.sizes);
     }
+    if (measureBodyPhases) recordBodyPhase("json_prepare", performance.now() - jsonStarted);
     budget?.observeAcceptedRequestCopy(parsedBytes);
     updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes, parsedBytes));
     if (options?.retainWire && raw !== undefined) options.retainWire(raw);
     options?.onRead?.(rawBytes);
     return parsed;
   } finally {
+    uploadLease?.release();
+    parseLease?.release();
     releaseText?.();
     releaseDecoded?.();
     releaseRaw?.();

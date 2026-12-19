@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { getConfigDir } from "../config/paths";
+import { isTestHomeGuardArmed } from "../lib/test-home-guard";
 import { isRec } from "../claude/inbound-records";
-import { didRunOptionalShutdownHooks, registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
+import { didRunOptionalShutdownHooks, registerOptionalAsyncFlushHook, registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
 import { spawnWorker } from "../lib/worker-embed";
 import { hasUpstreamRewriters } from "../plugins/upstream-hooks";
 import { isCredentialName } from "../lib/outbound-credential-registry";
@@ -61,6 +65,18 @@ interface ObservedSend {
 }
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 const utf8Encoder = new TextEncoder();
+const CONTINUITY_FLUSH_DELAY_MS = 30_000;
+const CONTINUITY_MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
+let testContinuitySnapshotPath: string | undefined;
+
+export function setContinuityPersistencePathForTests(path: string | undefined): void {
+  testContinuitySnapshotPath = path;
+}
+
+function continuitySnapshotPath(): string | undefined {
+  if (testContinuitySnapshotPath !== undefined) return testContinuitySnapshotPath;
+  return isTestHomeGuardArmed() ? undefined : join(getConfigDir(), "prompt-cache-continuity.json");
+}
 
 const handoffLimits = { binaryChunkBytes: 1048576, stringChunkUnits: 262144, chunkOverheadBytes: 256 };
 const WORKER_IDLE_TERMINATE_MS = 60_000;
@@ -79,6 +95,9 @@ class NativeCacheObserver {
   readonly bindings = new WeakMap<RequestLogContext, ObservedSend>();
   readonly pending = new Map<number, ObservedSend>();
   readonly detachShutdown = registerOptionalShutdownHook("prompt-cache-observations", () => stopNativePromptCacheObservations());
+  readonly detachContinuityFlush = registerOptionalAsyncFlushHook("prompt-cache-continuity", async () => { this.flushContinuity(); });
+  continuityFlushTimer?: ReturnType<typeof setTimeout>;
+  continuityDirty = false;
   worker?: Worker;
   workerProgress?: { completed: Uint32Array<SharedArrayBuffer>; posted: number };
   deadline?: ReturnType<typeof setTimeout>;
@@ -89,6 +108,52 @@ class NativeCacheObserver {
   workerRetryAt = 0;
   workerFaults = 0;
   nextId = 0;
+
+  constructor() {
+    this.loadContinuity();
+  }
+
+  loadContinuity(): void {
+    const file = continuitySnapshotPath();
+    if (!file) return;
+    try {
+      if (statSync(file).size > CONTINUITY_MAX_SNAPSHOT_BYTES) return;
+      const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+      this.continuity.importSnapshot(parsed);
+    } catch {
+      // Missing or invalid continuity snapshot starts fresh without blocking startup.
+    }
+  }
+
+  scheduleContinuityFlush(): void {
+    if (!continuitySnapshotPath()) return;
+    this.continuityDirty = true;
+    if (this.continuityFlushTimer) return;
+    this.continuityFlushTimer = setTimeout(() => {
+      this.continuityFlushTimer = undefined;
+      this.flushContinuity();
+    }, CONTINUITY_FLUSH_DELAY_MS);
+    this.continuityFlushTimer.unref();
+  }
+
+  flushContinuity(): void {
+    if (this.continuityFlushTimer) {
+      clearTimeout(this.continuityFlushTimer);
+      this.continuityFlushTimer = undefined;
+    }
+    const file = continuitySnapshotPath();
+    if (!file || !this.continuityDirty) return;
+    this.continuityDirty = false;
+    try {
+      const dir = join(file, "..");
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
+      writeFileSync(tmp, JSON.stringify(this.continuity.exportSnapshot()), { mode: 0o600 });
+      renameSync(tmp, file);
+    } catch {
+      // Continuity persistence is best-effort telemetry; never fail shutdown or turns on I/O errors.
+    }
+  }
 
   unknown(reason: ObservationReason | ReuseClassification["reuse_reason"]): NativeCacheReuse {
     return { reuse_expectation: "unknown", reuse_reason: reason, reuse_scope: "process", reuse_epoch: this.ledger.epoch,
@@ -386,6 +451,8 @@ class NativeCacheObserver {
   }
   close(): void {
     this.detachShutdown();
+    this.detachContinuityFlush();
+    this.flushContinuity();
     this.stopWorkerClean();
     for (const send of this.pending.values()) this.release(send);
     this.ledger.close();
@@ -427,9 +494,12 @@ export function observeNativePromptCacheResponse(source: ReadableStream<Uint8Arr
 export function nativePromptCacheOutcome(logCtx: RequestLogContext | undefined, input: PromptCacheOutcomeInput) {
   return observations().finish(logCtx, input);
 }
-/** Shares the ledger's lifetime, so a stopped observer forgets every conversation's previous turn. */
+/** Continuity records survive hub restarts on disk, while the prefix ledger stays process-local. */
 export function estimatePromptCacheContinuity(turn: ContinuityTurn): ContinuityEstimate | undefined {
-  return observations().continuity.observe(turn);
+  const obs = observations();
+  const estimate = obs.continuity.observe(turn);
+  obs.scheduleContinuityFlush();
+  return estimate;
 }
 export function stopNativePromptCacheObservations(): void {
   resetPromptCacheBreaks();

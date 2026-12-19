@@ -1,12 +1,18 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, jest, test } from "bun:test";
 import { gzipSync } from "node:zlib";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
 import { TurnStringSizes } from "../../src/lib/turn-string-sizes";
-import { DuplicateJsonKeyError, readBoundedJsonRequestBody } from "../../src/server/request-decompress";
-import { resetOptionalShutdownHooksForTests, runOptionalShutdownHooks } from "../../src/lib/optional-shutdown-hooks";
-import { OFF_THREAD_PARSE_MIN_BYTES, offThreadParseStateForTests as offThreadParseStats, parseJsonBodyOffThread, setOffThreadWorkerLimitForTests } from "../../src/server/request-json-offload";
+import { decodeRequestBody, DuplicateJsonKeyError, MAX_DECOMPRESSED_BODY_BYTES, readBoundedJsonRequestBody } from "../../src/server/request-decompress";
+import { didRunOptionalShutdownHooks, resetOptionalShutdownHooksForTests, runOptionalShutdownHooks } from "../../src/lib/optional-shutdown-hooks";
+import { parseJsonBodyBytes } from "../../src/server/json-body-parse";
+import { createInboundBodyBudget, INBOUND_BODY_QUEUE_TIMEOUT_MS } from "../../src/server/inbound-body-budget";
+import { requestPreparationMetrics, MAX_CONFIGURABLE_INBOUND_BODY_BYTES, RequestBodyUploadTimeoutError, setRequestBodyUploadTimeoutsForTests } from "../../src/server/request-decompress";
+import { OFF_THREAD_PARSE_MIN_BYTES, offThreadParseStateForTests as offThreadParseStats, parseJsonBodyOffThread, setOffThreadWorkerLimitForTests, type JsonParseJob, type JsonParseReply } from "../../src/server/request-json-offload";
 
 const MAX = 64 * 1024 * 1024;
+const parseOptions = { allowEmpty: false, rejectDuplicateTopLevelKeys: false, collectSizes: false };
+// A preceding lifecycle test may have shut down its proxy, including the process-wide worker pool.
+beforeAll(() => { if (didRunOptionalShutdownHooks()) resetOptionalShutdownHooksForTests(); });
 afterAll(() => { runOptionalShutdownHooks(); resetOptionalShutdownHooksForTests(); });
 
 /** Stop the worker through the shutdown hook, then let a new one start. */
@@ -36,7 +42,7 @@ function post(body: BodyInit, headers: Record<string, string> = {}): Request {
   return new Request("http://localhost/v1/messages", { method: "POST", body, headers });
 }
 
-async function read(body: Uint8Array, offThread: boolean, extra: Record<string, unknown> = {}, headers: Record<string, string> = {}) {
+async function read(body: Uint8Array<ArrayBuffer>, offThread: boolean, extra: Record<string, unknown> = {}, headers: Record<string, string> = {}) {
   const budget = createTranslatorBudget();
   const sizes = TurnStringSizes.open(budget);
   const wire: number[] = [];
@@ -112,6 +118,86 @@ describe("large JSON request bodies parse off the serving thread", () => {
     expect(offThreadParseStats()).toEqual(before);
   });
 
+  test("a cancelled native decode keeps its reservation until the codec settles", async () => {
+    const budget = createInboundBodyBudget(MAX);
+    const controller = new AbortController();
+    const lease = await budget.acquire(MAX, controller.signal);
+    const wire = gzipSync(bytes);
+    const reading = decodeRequestBody(wire, "gzip", MAX, controller.signal, () => lease ?? undefined)
+      .catch(error => error);
+    await Promise.resolve(); // The native codec has started; its completion requires a later turn.
+    controller.abort(new Error("reader disconnected"));
+    expect(await reading).toBe(controller.signal.reason);
+    expect(budget.snapshot().reservedBytes).toBe(MAX);
+    const next = await budget.acquire(MAX, new AbortController().signal, 3000);
+    expect(next).not.toBeNull();
+    next?.release();
+    expect(budget.snapshot().reservedBytes).toBe(0);
+  });
+
+  test("large uploads waiting for parse space stop pulling without blocking independent codecs", async () => {
+    const chunk = new Uint8Array(OFF_THREAD_PARSE_MIN_BYTES).fill(32);
+    const hold = (signal: AbortSignal) => {
+      const atCapacity = Promise.withResolvers<void>();
+      let pulls = 0;
+      const body = new ReadableStream<Uint8Array>({ pull(controller) {
+        if (++pulls === 1) controller.enqueue(chunk);
+        else atCapacity.resolve();
+      } }, { highWaterMark: 0 });
+      const result = readBoundedJsonRequestBody(post(body), MAX_DECOMPRESSED_BODY_BYTES, undefined,
+        { offThread: true, signal }).catch(error => error);
+      return { result, reading: atCapacity.promise, pulls: () => pulls };
+    };
+    const cancel = new AbortController();
+    const first = hold(cancel.signal), second = hold(cancel.signal);
+    const third = new AbortController();
+    try {
+      await Promise.all([first.reading, second.reading]);
+      const waiting = hold(third.signal);
+      for (const [coding, wire] of [["gzip", gzipSync(Buffer.from('"ok"'))], ["zstd", Bun.zstdCompressSync(Buffer.from('"ok"'))]] as const) {
+        const tiny = await readBoundedJsonRequestBody(post(Uint8Array.from(wire), { "content-encoding": coding }),
+          MAX_DECOMPRESSED_BODY_BYTES, undefined, { offThread: true, signal: AbortSignal.timeout(1000) });
+        expect(tiny).toBe("ok");
+      }
+      expect(waiting.pulls()).toBe(1);
+      third.abort(new Error("queued upload cancelled"));
+      expect(await waiting.result).toBe(third.signal.reason);
+    } finally {
+      third.abort();
+      cancel.abort();
+      await Promise.all([first.result, second.result]);
+    }
+  });
+
+  for (const queue of ["identity", "parse"] as const) {
+    test(`an expired ${queue} reservation reports its own stage, not a stalled wire`, async () => {
+      const controller = new AbortController();
+      const input = queue === "identity" ? new Uint8Array(OFF_THREAD_PARSE_MIN_BYTES).fill(32) : gzipSync(Buffer.from('"ok"'));
+      const readBody = () => readBoundedJsonRequestBody(post(input, queue === "parse" ? { "content-encoding": "gzip" } : {}),
+        MAX_CONFIGURABLE_INBOUND_BODY_BYTES, undefined, { offThread: true, signal: controller.signal }).catch(error => error);
+      // Let both readers reach admission before the native codec can finish on a later event-loop turn.
+      jest.useFakeTimers();
+      setRequestBodyUploadTimeoutsForTests(2 * INBOUND_BODY_QUEUE_TIMEOUT_MS, 2 * INBOUND_BODY_QUEUE_TIMEOUT_MS);
+      const holder = readBody(), waiter = readBody();
+      try {
+        const depth = () => requestPreparationMetrics()[`${queue}_queued_requests`];
+        for (let step = 0; step < 40 && depth() === 0; step++) await Promise.resolve();
+        expect(depth()).toBe(1);
+        jest.advanceTimersByTime(INBOUND_BODY_QUEUE_TIMEOUT_MS + 1);
+        expect(depth()).toBe(0);
+        const error = await waiter;
+        expect(error).toBeInstanceOf(RequestBodyUploadTimeoutError);
+        expect(error).toMatchObject({ stage: `${queue}-admission` });
+      } finally {
+        setRequestBodyUploadTimeoutsForTests(undefined);
+        jest.useRealTimers();
+        controller.abort();
+        await Promise.all([holder, waiter]);
+        await until(() => requestPreparationMetrics().codec_active === 0);
+      }
+    });
+  }
+
   test("a worker stopped mid-job falls back to the serving thread with the same result", async () => {
     const large = new TextEncoder().encode(JSON.stringify(messagesBody(8 * 1024 * 1024)));
     const before = offThreadParseStats();
@@ -125,7 +211,7 @@ describe("large JSON request bodies parse off the serving thread", () => {
   });
 
   const large = new TextEncoder().encode(JSON.stringify(messagesBody(8 * 1024 * 1024)));
-  const readWithSignal = (body: Uint8Array, signal: AbortSignal) =>
+  const readWithSignal = (body: Uint8Array<ArrayBuffer>, signal: AbortSignal) =>
     readBoundedJsonRequestBody(post(body), MAX, undefined, { offThread: true, signal });
 
   test("a request aborted while its job is on the worker rejects at once and its reply is discarded", async () => {
@@ -134,30 +220,48 @@ describe("large JSON request bodies parse off the serving thread", () => {
     const pending = readWithSignal(large, controller.signal);
     await until(() => offThreadParseStats().inFlight === 1);
     controller.abort(new Error("client gone"));
-    await expect(pending).rejects.toThrow("client gone");
+    expect(await pending.catch(error => error)).toBe(controller.signal.reason);
     // The worker finishes the job it already holds; nothing is resolved from it.
     await until(() => offThreadParseStats().inFlight === 0);
     expect(offThreadParseStats().offloaded).toBe(before.offloaded);
     expect(offThreadParseStats().posted).toBe(before.posted + 1);
   });
 
-  test("a job queued behind another and aborted before its turn is never posted", async () => {
+  test("queued head, middle and tail aborts never post and surviving parses finish in FIFO order", async () => {
+    stopWorkerNow();
     setOffThreadWorkerLimitForTests(1);
     try {
       const before = offThreadParseStats();
-      const first = new AbortController();
-      const second = new AbortController();
-      const running = readWithSignal(large, first.signal);
-      await until(() => offThreadParseStats().inFlight === 1);
-      const waiting = readWithSignal(bytes, second.signal);
-      await until(() => offThreadParseStats().queued === 1);
+      const encoder = new TextEncoder();
+      const finishOrder: unknown[] = [];
+      const submit = (label: string, signal?: AbortSignal) =>
+        parseJsonBodyOffThread(encoder.encode(JSON.stringify(label)), parseOptions, signal).then(reply => {
+          finishOrder.push(reply && !reply.empty ? reply.value : undefined);
+        });
+      const head = new AbortController();
+      const middle = new AbortController();
+      const tail = new AbortController();
+
+      // Submit and abort in one event-loop turn, before any worker reply can release the slot.
+      const running = submit("running");
+      const dropHead = submit("head", head.signal);
+      const first = submit("first");
+      const dropMiddle = submit("middle", middle.signal);
+      const second = submit("second");
+      const dropTail = submit("tail", tail.signal);
+      expect(offThreadParseStats().queued).toBe(5);
       expect(offThreadParseStats().posted).toBe(before.posted + 1);
-      second.abort(new Error("queued client gone"));
-      await expect(waiting).rejects.toThrow("queued client gone");
+      const reason = new Error("queued client gone");
+      const dropped = Promise.allSettled([dropHead, dropMiddle, dropTail]);
+      for (const controller of [head, middle, tail]) controller.abort(reason);
+      expect(offThreadParseStats().queued).toBe(2);
+      const last = submit("last");
+      for (const outcome of await dropped) expect(outcome).toEqual({ status: "rejected", reason });
+      await Promise.all([running, first, second, last]);
+      expect(finishOrder).toEqual(["running", "first", "second", "last"]);
       expect(offThreadParseStats().queued).toBe(0);
-      expect(((await running) as { messages: unknown[] }).messages.length).toBeGreaterThan(0);
-      expect(offThreadParseStats().posted).toBe(before.posted + 1);
-      expect(offThreadParseStats().offloaded).toBe(before.offloaded + 1);
+      expect(offThreadParseStats().posted).toBe(before.posted + 4);
+      expect(offThreadParseStats().offloaded).toBe(before.offloaded + 4);
     } finally {
       setOffThreadWorkerLimitForTests(undefined);
     }
@@ -206,21 +310,19 @@ describe("large JSON request bodies parse off the serving thread", () => {
     let postCount = 0;
 
     class MockWorker {
-      onmessage: ((event: MessageEvent) => void) | null = null;
+      onmessage: ((event: MessageEvent<JsonParseReply>) => void) | null = null;
       onerror: ((event: Event) => void) | null = null;
       constructor() {
         if (shouldFailSpawn) throw new Error("spawn refused");
       }
       addEventListener() {}
       terminate() {}
-      postMessage(data: { id: number; bytes: Uint8Array }) {
+      postMessage({ id, bytes, request }: JsonParseJob) {
         postCount += 1;
-        const reply = { id: data.id, ok: true, result: { value: { ok: true }, byteLength: data.bytes.byteLength, stringSizes: [] } };
-        if (postCount === 250) {
-          holdInFlight = () => this.onmessage?.({ data: reply } as MessageEvent);
-        } else {
-          queueMicrotask(() => this.onmessage?.({ data: reply } as MessageEvent));
-        }
+        const reply: JsonParseReply = { id, ok: true, result: parseJsonBodyBytes(bytes, request) };
+        const deliver = () => this.onmessage?.(new MessageEvent("message", { data: reply }));
+        if (postCount === 250) holdInFlight = deliver;
+        else queueMicrotask(deliver);
       }
     }
 
@@ -229,23 +331,24 @@ describe("large JSON request bodies parse off the serving thread", () => {
     try {
       const tiny = new Uint8Array([123, 125]);
       for (let i = 0; i < 249; i++) {
-        await parseJsonBodyOffThread(tiny, { maxBytes: 1024 });
+        await parseJsonBodyOffThread(tiny, parseOptions);
       }
-      const recyclingJob = parseJsonBodyOffThread(tiny, { maxBytes: 1024 });
+      const recyclingJob = parseJsonBodyOffThread(tiny, parseOptions);
       await until(() => holdInFlight !== undefined);
 
-      // Next request sees live slot 1, enters queue, triggers spawnSlot() on slot 2 -> fails -> retryAt backoff.
+      // The waiting requests cannot start a second worker during spawn backoff.
       shouldFailSpawn = true;
       const beforeInline = offThreadParseStats().inline;
-      const queuedBehind = parseJsonBodyOffThread(tiny, { maxBytes: 1024 });
-      await until(() => offThreadParseStats().queued === 1);
+      const queuedFirst = parseJsonBodyOffThread(tiny, parseOptions);
+      const queuedSecond = parseJsonBodyOffThread(tiny, parseOptions);
+      expect(offThreadParseStats().queued).toBe(2);
 
       // Slot 1 completes its 250th job and recycles to 0 slots while retryAt blocks respawn.
       holdInFlight!();
-      expect(await recyclingJob).toBeDefined();
-      expect(await queuedBehind).toBeUndefined();
+      expect(await recyclingJob).toEqual({ empty: false, textBytes: 2, parsedBytes: 2, sizes: [], value: {} });
+      expect(await Promise.all([queuedFirst, queuedSecond])).toEqual([undefined, undefined]);
       expect(offThreadParseStats().queued).toBe(0);
-      expect(offThreadParseStats().inline).toBe(beforeInline + 1);
+      expect(offThreadParseStats().inline).toBe(beforeInline + 2);
     } finally {
       globalThis.Worker = OrigWorker;
       setOffThreadWorkerLimitForTests(undefined);

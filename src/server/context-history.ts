@@ -94,7 +94,7 @@ async function relayContextHistory(
   catch (err) {
     const cancelled = cancellationResponse(req, deadline);
     if (cancelled) return cancelled;
-    return decodeRequestErrorResponse(err, "context_history");
+    return decodeRequestErrorResponse(err, "context_history", logCtx);
   }
   const sessionId = (body as {context?: {session_id?: unknown}} | null)?.context?.session_id;
   if (typeof sessionId !== "string" || !/^[A-Za-z0-9._:-]{1,512}$/.test(sessionId)) {

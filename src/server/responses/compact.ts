@@ -549,7 +549,7 @@ export async function handleResponsesCompact(
   try {
     body = await readJsonRequestBody(req, undefined, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes), wireBytes => recordRequestBodyRead(logCtx, wireBytes));
   } catch (err) {
-    return decodeRequestErrorResponse(err, "responses-compact");
+    return decodeRequestErrorResponse(err, "responses-compact", logCtx);
   }
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return formatErrorResponse(400, "invalid_request_error", "Invalid compaction request body");

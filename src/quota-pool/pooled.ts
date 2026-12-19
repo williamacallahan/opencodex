@@ -41,10 +41,16 @@ export interface PooledAccountInput {
   /** Configured capacity weight; plan-calibrated for Codex, 1 where no calibration exists. */
   weight: number;
   windows: readonly QuotaPoolWindow[];
+  /** Override capacity freshness bound (e.g., `/agy` passive observation horizon). */
+  maxAgeMs?: number;
+  /** Extended freshness bound for windows carrying a future `resetsAt > now` (e.g. `/agy` weekly quota). */
+  retainUntilResetMaxAgeMs?: number;
   /** An inactive Anthropic seat with pooling disabled can still be a routing fallback. */
   estimateEligible?: boolean;
   /** Setup-token evidence the dashboard still counts in the shared 5-hour and weekly estimates. */
   retainSharedQuota?: boolean;
+  /** True when an absent 5-hour window means no 5-hour limit applies (e.g. Claude 5h-exempt seats). */
+  fiveHourOptional?: boolean;
 }
 
 interface Group {
@@ -57,7 +63,7 @@ interface Group {
   units: Set<string | undefined>;
 }
 
-type LiveAccount = { weight: number; windows: QuotaPoolWindow[]; estimateWindows: QuotaPoolWindow[] };
+type LiveAccount = { weight: number; fiveHourOptional: boolean; windows: QuotaPoolWindow[]; estimateWindows: QuotaPoolWindow[] };
 
 const timeMs = (value: string | undefined): number | undefined => {
   if (value === undefined) return undefined;
@@ -67,10 +73,28 @@ const timeMs = (value: string | undefined): number | undefined => {
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
+/** Freshness bound applied to one window, extending `resetsAt`-bearing rows when configured. */
+export function effectiveWindowMaxAgeMs(
+  window: QuotaPoolWindow,
+  maxAgeMs = CODEX_CAPACITY_MAX_QUOTA_AGE_MS,
+  retainUntilResetMaxAgeMs?: number,
+): number {
+  if (retainUntilResetMaxAgeMs !== undefined && retainUntilResetMaxAgeMs > maxAgeMs && timeMs(window.resetsAt) !== undefined) {
+    return retainUntilResetMaxAgeMs;
+  }
+  return maxAgeMs;
+}
+
 /** A reading inside the capacity freshness bound whose window has not reset yet. */
-export function current(window: QuotaPoolWindow, now: number, retained = false): boolean {
+export function current(
+  window: QuotaPoolWindow,
+  now: number,
+  maxAgeMs = CODEX_CAPACITY_MAX_QUOTA_AGE_MS,
+  retainUntilResetMaxAgeMs?: number,
+): boolean {
   const observed = timeMs(window.observedAt);
-  if (observed === undefined || (!retained && now - observed > CODEX_CAPACITY_MAX_QUOTA_AGE_MS)) return false;
+  const bound = effectiveWindowMaxAgeMs(window, maxAgeMs, retainUntilResetMaxAgeMs);
+  if (observed === undefined || now - observed > bound) return false;
   const reset = timeMs(window.resetsAt);
   return reset === undefined || reset > now;
 }
@@ -96,6 +120,18 @@ function averaged(live: readonly LiveAccount[]): QuotaPoolWindow[] {
       group.windowSeconds.add(window.windowSeconds);
       group.units.add(window.unit);
       groups.set(window.id, group);
+    }
+  }
+  const fiveHourGroup = groups.get("5h");
+  if (fiveHourGroup) {
+    for (const account of live) {
+      if (!account.fiveHourOptional) continue;
+      if (account.estimateWindows.some(window => window.id === "5h" && window.usedPercent !== undefined)) continue;
+      const governing = account.estimateWindows.find(window =>
+        (window.id === "weekly" || window.id === "monthly") && window.usedPercent !== undefined);
+      if (!governing) continue;
+      fiveHourGroup.totalWeight += account.weight;
+      fiveHourGroup.oldestObservedMs = Math.min(fiveHourGroup.oldestObservedMs, timeMs(governing.observedAt)!);
     }
   }
   return [...groups].map(([id, group]) => {
@@ -148,11 +184,13 @@ export function pooledWindows(accounts: readonly PooledAccountInput[], now: numb
   const live: LiveAccount[] = accounts
     .filter(account => account.eligible && Number.isFinite(account.weight) && account.weight > 0)
     .map(account => {
-      const windows = account.windows.filter(window => current(window, now));
+      const maxAgeMs = account.maxAgeMs ?? CODEX_CAPACITY_MAX_QUOTA_AGE_MS;
+      const retainUntilReset = account.retainUntilResetMaxAgeMs;
+      const windows = account.windows.filter(window => current(window, now, maxAgeMs, retainUntilReset));
       // Retain the numeric estimate only; older evidence must not create an availability verdict.
       const estimateWindows = account.estimateEligible === false ? [] : account.retainSharedQuota ? account.windows.filter(window =>
-        current(window, now, window.id === "5h" || window.id === "weekly")) : windows;
-      return { weight: account.weight, windows, estimateWindows };
+        current(window, now, window.id === "5h" || window.id === "weekly" ? Number.POSITIVE_INFINITY : maxAgeMs, retainUntilReset)) : windows;
+      return { weight: account.weight, fiveHourOptional: account.fiveHourOptional === true, windows, estimateWindows };
     });
   if (live.length === 0) return [];
   const out = averaged(live);

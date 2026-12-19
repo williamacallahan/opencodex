@@ -97,6 +97,37 @@ describe("upstreamRequestCompression config", () => {
   });
 });
 
+test("direct Responses uploads preserve framing and Unicode on each send without following redirects", async () => {
+  const body = JSON.stringify({ input: "a".repeat(65535 - '{"input":"'.length) + "🦊" + "界".repeat(1024 * 1024) });
+  const headers = new Headers({ "content-type": "application/json" });
+  const received: string[] = [];
+  const server = Bun.serve({
+    port: 0, hostname: "127.0.0.1",
+    async fetch(req) {
+      received.push(new URL(req.url).pathname);
+      const bytes = await req.bytes();
+      const correct = req.headers.get("content-length") === String(Buffer.byteLength(body))
+        && req.headers.get("content-type") === "application/json" && !req.headers.has("transfer-encoding")
+        && Buffer.from(bytes).equals(Buffer.from(body));
+      return new Response(null, { status: !correct ? 400 : received.length === 1 ? 307 : 204, headers: { location: "/other" } });
+    },
+  });
+  try {
+    const baseUrl = `${server.url.origin}/v1`;
+    const send = providerFetch({ adapter: "openai-responses", baseUrl, proxy: null }, undefined, { httpOnly: true, providerName: "local" });
+    const init = { method: "POST", body, headers, signal: AbortSignal.timeout(4000) };
+    for (const status of [307, 204]) {
+      const response = await send(`${baseUrl}/responses`, init);
+      await response.body?.cancel();
+      expect(response.status).toBe(status);
+    }
+    expect(received).toEqual(["/v1/responses", "/v1/responses"]);
+    expect(headers.has("content-length")).toBe(false);
+  } finally {
+    await server.stop(true);
+  }
+});
+
 describe("final HTTP send compression", () => {
   test("off or omitted sends exactly what it sent before, including the large-body UTF-8 buffer", async () => {
     for (const mode of [undefined, "off"] as const) {
@@ -211,7 +242,8 @@ describe("final HTTP send compression", () => {
     const recording = (async (input, init) => { events.push("executor"); return capture.execute(input, init); }) as typeof fetch;
     // Barely compressible, so the coded output stays above the threshold and a second pass would code it again.
     const body = JSON.stringify({ input: randomBytes(8192).toString("hex") });
-    const toCanonical = providerFetch({ adapter: "openai-responses", baseUrl: "https://gateway.example/v1", fetch: recording }, undefined, {
+    const gateway = { adapter: "openai-responses", baseUrl: "https://gateway.example/v1", fetch: recording } as const;
+    const toCanonical = providerFetch(gateway, undefined, {
       httpOnly: true,
       onPhysicalDispatch: () => events.push("receipt"),
       // Hands the send back through the boundary a second time, as a credential-revalidating override does.
@@ -220,7 +252,8 @@ describe("final HTTP send compression", () => {
     await toCanonical("https://gateway.example/v1/responses", { method: "POST", body });
     expect(compressions).toBe(1);
     expect(events).toEqual(["receipt", "executor"]);
-    const awayFromCanonical = providerFetch({ adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", fetch: capture.execute }, undefined, {
+    const canonical = { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", fetch: capture.execute } as const;
+    const awayFromCanonical = providerFetch(canonical, undefined, {
       httpOnly: true,
       dispatchOverride: (_input, init, execute) => execute("https://gateway.example/v1/responses", init),
     });
@@ -296,9 +329,9 @@ describe("final HTTP send compression", () => {
     bind("gzip");
     const remembered: Headers[] = [];
     class Capturing extends OutboundCredentialRegistry {
-      override remember(headers: Headers): void {
-        remembered.push(new Headers(headers));
-        super.remember(headers);
+      override remember(...args: Parameters<OutboundCredentialRegistry["remember"]>) {
+        remembered.push(new Headers(args[0]));
+        return super.remember(...args);
       }
     }
     const restore = setOutboundCredentialRegistryForTests(new Capturing());

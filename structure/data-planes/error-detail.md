@@ -11,7 +11,8 @@ through the disk reader. A row keeps:
 - `errorCode` from the literal `LOG_ERROR_CODES` vocabulary or a proxy-formatted `http_NNN`; any other
   value (an upstream code that reached a writer) collapses to the status fallback (`invalid_request_error`,
   `invalid_api_key`, `permission_denied`, `rate_limit_exceeded`, `client_closed_request`,
-  `server_is_overloaded`, `upstream_server_error`, `http_NNN`, else `upstream_error`). Attempt codes are
+  `server_is_overloaded`, `upstream_server_error`, `http_NNN`, else `upstream_error`). A proven unsent
+  `combo_unavailable` or `request_body_upload_timeout` keeps its local code, not a provider condition. Attempt codes are
   normalized the same way, and upstream text fields removed from attempts, in place. `classifyError`
   keeps Meta's Muse Code subscription refusal in `subscription_required` rather than
   `permission_denied`: a 403 whose whole `error.message` is that sentence names a plan restriction on
@@ -483,7 +484,7 @@ The same module holds the request-scoped `pause_turn` fact the bridge records wh
 turn is paused: the client still receives `incomplete/max_output_tokens`, while combo stream
 preflight reads the marker and keeps the turn on its target instead of replaying it. It adds no
 wire field, and `carryProxyErrorContext` carries it with the rest of that context.
-`src/lib/messages-error-body.ts` selects fixed guidance from that closed reason or a closed local
+`src/lib/messages-error-body.ts` selects fixed guidance from that closed reason (including `"usage_fable"` when only Fable is out of quota while shared Claude capacity remains available) or a closed local
 code; serialized fields and diagnostic text cannot register a reason. The original message still
 feeds status, recovery, logs and private combo evidence. Messages/count_tokens non-2xx delivery
 removes selector fields from scope refusals and never renders request/configuration labels, limits

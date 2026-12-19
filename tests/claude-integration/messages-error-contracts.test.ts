@@ -185,7 +185,7 @@ const envelopeWriterRows = [
   ["src/claude/outbound.ts", 6, "shared baseline helpers, original verdict and incomplete/unfinished presentation construction"],
   ["src/protocols/encoders/messages.ts", 4, "original verdict construction and fixed local collection failures"],
   ["src/server/messages-native.ts", 9, "local/evidence legacy formatters, original combo and fold envelopes, owned workflow refusal projection, strict gateway local refusals (non-object body, client cancel, oversized body, 408 timeout_error upload deadline)"],
-  ["src/server/claude-messages.ts", 38, "mapped local ingress/bypass constructors, original combo and defensive JSON presentation envelopes, hybrid lane client-cancel and incompatible-model refusals, vibe native-harness refusal, client-cancelled translation failure and count_tokens body read (6612bb1f4), 408 timeout_error upload-deadline refusals in translation failure, hybrid lane and count_tokens (9763371b9)"],
+  ["src/server/claude-messages.ts", 36, "mapped local ingress/bypass constructors, original combo and defensive JSON presentation envelopes, hybrid lane client-cancel and incompatible-model refusals, vibe native-harness refusal, client-cancelled translation failure and count_tokens body read (6612bb1f4), shared 408 timeout_error upload-deadline refusal via translationFailure (9763371b9, a5d08077c, 75ff2cde2)"],
   ["src/server/anthropic-native-passthrough.ts", 1, "raw passthrough local failure envelope (moved unchanged from claude-messages.ts)"],
   ["src/server/index/serve-options.ts", 4, "fixed endpoint auth/origin bypasses"],
   ["src/server/messages-native-tool-guard.ts", 1, "deferred local guard terminal"],
@@ -212,7 +212,7 @@ const nativeFailRows = [
     "disposition": "fixed producer display with original diagnostic used only for baseline recovery selection"
   },
   {
-    "call": "const response = markProxyError(fail(429, message, \"rate_limit_error\"), date === undefined ? undefined : \"usage\");",
+    "call": "const response = markProxyError(fail(429, message, \"rate_limit_error\"), usageKind);",
     "disposition": "local construction identity selects fixed Messages guidance; original status/evidence remains internal"
   },
   {

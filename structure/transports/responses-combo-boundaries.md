@@ -192,7 +192,7 @@ children omit those timer-generated comments while their parent holds the header
 cannot consume the retained-chunk cap. In all selection modes, the stall budget runs on upstream
 reads: `src/server/responses/passthrough-completion.ts` guards the original body and any accepted
 replacement before preflight, so each physical attempt is bounded from its own head and only its
-non-empty reads restart the clock. A prelude read during selection and replayed later, or a generated
+non-empty reads restart the clock. The guarded response keeps the physical HTTP timing observation. Reset inspection and terminal repair record the first parsed provider event before replay or synthesis, never from a generated terminal. A prelude read during selection and replayed later, or a generated
 comment, cannot extend it, and the reset gate never resends a guard timeout. For canonical buffered
 JSON, the collector reports the guard's failure as a stall timeout. The hold emits a comment only when
 it reads non-empty upstream bytes or a replacement head lands behind a committed head, so the collector's own clock, which starts after
@@ -238,7 +238,7 @@ snapshot declaring `web_search`. The exchange must observe the full prefix throu
 or body-bearing frame, or reported output/reasoning usage, suppresses the observation. A normal output limit after a proven empty opener keeps this diagnostic without incrementing the upstream-failure counter. A bare upstream
 overload remains distinct from the synthetic terminal the client may receive. The warning adds only
 fixed event, item, reason, and terminal labels. It does not change the bytes, route decision, or request
-history schema; caps, timers, held reasoning, and retryable bare refusals are not semantic commits.
+history schema; caps, timers, held reasoning, and retryable bare refusals are not semantic commits. A synthetic relay failure may add the attempt-local `relay_failure` value `body-read-rejected` or `local-processing`; a rejected body read does not establish a network reset. This evidence is ephemeral and changes neither delivery nor request history.
 
 The buffered bytes are replayed unchanged before the reader continues. Native passthrough and eager
 relay identity markers are restored on the wrapped response so Windows/Bun stream paths and deferred
@@ -308,6 +308,28 @@ The Devin direct chat adapter (`src/adapters/devin/cloud-direct/chat.ts`) maps a
 Coverage: `tests/routing/router-combo-failover-classification.test.ts`, `tests/providers/devin-hardening.test.ts`, `tests/server/error-fidelity.test.ts`, `tests/codex-integration/combo-codex-exhaustion-cooldown.test.ts`, `tests/server/server-combo-quota-code-provenance.test.ts`, and `tests/responses/responses-combo-run-turn-classified-failure.test.ts`.
 
 Native Chat child error bodies follow [the owned client-body contract](../data-planes/error-detail.md#client-error-bodies-chat). Combo classification consumes the retained legacy envelope through the ordinary bounded reader, while headers and response identity retain their original owners.
+
+## Combo selection refusals before dispatch
+
+A `combo_unavailable` 503 constructed by `src/server/responses/core-combo.ts` or the collapsed
+routing path in `src/server/responses/request-prepare.ts` records a synthetic local selection reason
+only when the combo has no child attempts and the turn receipt proves it has not been sent. The
+reason is a closed label for unavailable providers, conversation-owner restrictions, mandatory
+tools, cooldown, empty Reserve, or no selectable target. It is not parsed from an error message;
+no target, owner, account, tool, or transcript identity is part of the reason. An ingress preview
+is not retained as a selection. An attempted ladder and an actual provider 503 keep their own
+failure attribution.
+
+Retry advice uses the earliest cooldown among targets the caller can use. With no wait budget,
+the refusal checks the cooled candidates the picker skipped. With a wait budget, it uses the
+eligible deadline the picker already found. A held conversation owner and a known Reserve hold
+also carry local evidence. If every provider is missing, disabled, opted out or requires metered
+consent the caller lacks, or no enabled target can preserve mandatory
+`tool_choice`, the local 503 carries `x-should-retry: false` instead of unrelated retry advice. This
+client advice is not a non-replayable attempt marker and does not alter fallback or affinity. The Responses
+WebSocket error frame preserves this instruction only for the proxy-owned combo refusal; an upstream
+header cannot supply it.
+Coverage: `tests/responses/responses-combo-exhausted-error.test.ts`.
 
 ## Local workflow send refusals
 

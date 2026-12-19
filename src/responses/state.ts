@@ -471,10 +471,31 @@ function swapResidentForSpill(id: string, expected: ResidentResponseState, ref: 
 function exceedsSpillCap(id: string, candidate: ResidentResponseState, cap: number): boolean {
   // selfContained is snapshot metadata, not part of the versioned spill envelope.
   const payloadBase = candidate.sizeBytes - (candidate.selfContained === undefined ? 0 : Buffer.byteLength(`,"selfContained":${candidate.selfContained}`));
+  if (payloadBase > cap) return true;
+  // The fresh resident frame only needs decoding when the spill envelope could decide the fit.
+  if (!(payloadBase + 16 > cap)) return false;
   const spillInput = candidate.compressedItems && !Array.isArray(candidate.items)
     ? { ...candidate, items: undefined, itemsJson: readResidentItemsJson(candidate) }
     : { ...candidate, items: candidate.items ?? [] };
-  return payloadBase > cap || (payloadBase + 16 > cap && (prospectiveResponseSpillBytes(id, spillInput) ?? Infinity) > cap);
+  return (prospectiveResponseSpillBytes(id, spillInput) ?? Infinity) > cap;
+}
+
+// Live writes and oversized snapshot rows use the same spill-ceiling decision.
+function admitCandidateToSpill(
+  id: string,
+  candidate: ResidentResponseState,
+  expected: StoredResponseState | undefined,
+  exceedsResidentCap: boolean,
+): boolean {
+  if (exceedsSpillCap(id, candidate, responseSpillPayloadCap())) {
+    admissionCounters.oversizedDrops += 1;
+    replaceEntryWithTombstone(id, expected);
+    return true;
+  }
+  if (!exceedsResidentCap) return false;
+  // Install only the durable stub so the oversized candidate cannot demote unrelated residents.
+  replaceWithPendingResponseSpill(id, candidate, expected, { directAdmission: true });
+  return true;
 }
 
 function setResidentEntry(id: string, entry: ResidentInput): void {
@@ -488,40 +509,17 @@ function setResidentEntry(id: string, entry: ResidentInput): void {
     pruneResponses();
     return;
   }
-  const spillCap = responseSpillPayloadCap();
-  if (candidate.sizeBytes > byteCap() || exceedsSpillCap(id, candidate, spillCap)) {
-    admitOversizedCandidate(id, candidate, expected);
+  if (admitCandidateToSpill(id, candidate, expected, candidate.sizeBytes > byteCap())) {
     pruneResponses();
     return;
   }
   if (expected?.kind === "spill" || spillQueueSupersededSpillFor(id)) {
     replaceWithPendingResponseSpill(id, candidate, expected);
-    pruneResponses();
-    return;
+  } else {
+    cancelPendingResponseSpill(id);
+    if (!replaceMapEntry(id, candidate, expected)) return;
   }
-  cancelPendingResponseSpill(id);
-  if (!replaceMapEntry(id, candidate, expected)) return;
   pruneResponses();
-}
-
-/**
- * Admission boundary for candidates that can never fit as resident (larger
- * than the whole resident-map cap). Writes them DIRECTLY through the async
- * spill queue and swaps to the bounded stub on settle so oversized entries
- * never demote unrelated residents and never stall the event loop.
- */
-function admitOversizedCandidate(
-  id: string,
-  candidate: ResidentResponseState,
-  expected?: StoredResponseState,
-): void {
-  const spillCap = responseSpillPayloadCap();
-  if (exceedsSpillCap(id, candidate, spillCap)) {
-    admissionCounters.oversizedDrops += 1;
-    replaceEntryWithTombstone(id, expected);
-    return;
-  }
-  replaceWithPendingResponseSpill(id, candidate, expected, { directAdmission: true });
 }
 
 bindSpillQueueStore({
@@ -613,7 +611,9 @@ function ensureLoaded(): void {
               stubSize,
               tombstone,
               measureResidentEntry,
-              admitOversizedCandidate,
+              admitOversizedCandidate: (id, candidate, expected) => {
+                admitCandidateToSpill(id, candidate, expected, true);
+              },
               byteCap,
             });
           }

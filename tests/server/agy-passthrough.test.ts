@@ -105,7 +105,7 @@ describe("agy pass-through public HTTP lane", () => {
     }
   });
 
-  async function launch(options: { allowedProviders?: string[]; nativeHarnessOnly?: boolean } = {}) {
+  async function launch(options: { allowedProviders?: string[]; nativeHarnessOnly?: boolean; agyFailover?: { enabled?: boolean; autoSwitchThreshold?: number } } = {}) {
     const config: OcxConfig = {
       port: 0, hostname: "0.0.0.0", defaultProvider: "google-antigravity", nativeHarnessOnly: options.nativeHarnessOnly ?? true,
       apiKeys: [
@@ -113,7 +113,10 @@ describe("agy pass-through public HTTP lane", () => {
         { id: "other", name: "fixture-other", key: otherKey, createdAt: "2026-01-01T00:00:00.000Z", allowedProviders: ["anthropic"] },
       ],
       providers: {
-        "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: upstream!.url.origin, allowPrivateNetwork: true, googleMode: "cloud-code-assist", models: ["gemini-3.8-flash"], liveModels: false },
+        "google-antigravity": {
+          adapter: "google", authMode: "oauth", baseUrl: upstream!.url.origin, allowPrivateNetwork: true, googleMode: "cloud-code-assist", models: ["gemini-3.8-flash"], liveModels: false,
+          ...(options.agyFailover ? { oauthAccountFailover: options.agyFailover } : {}),
+        },
         anthropic: { adapter: "anthropic", authMode: "oauth", baseUrl: "https://api.anthropic.com", models: ["claude-sonnet-4-5"], liveModels: false },
       },
       clientIntegrations: { codex: false }, checkForUpdates: false, syncResumeHistory: false,
@@ -1691,5 +1694,156 @@ describe("agy pass-through public HTTP lane", () => {
     } finally {
       globalThis.fetch = prevFetch;
     }
+  });
+
+  test("stickyUntilExhausted pins past idle cache expiry across >=10pp gaps until spent, then rotates once to highest capacity", async () => {
+    await launch();
+    const { chooseAgyAccount, AGY_CACHE_LIFETIME_MS } = await import("../../src/server/agy-passthrough-accounts");
+    const { acctA, acctB, setUsage } = await isolateSharedProjectPool();
+    const t0 = Date.now();
+    setUsage(acctA, 15, t0);
+    setUsage(acctB, 60, t0);
+
+    // Initial pick takes highest remaining capacity (acctA: 15% used).
+    const first = chooseAgyAccount({ project: "shared-pin-project", callerKey: "k-sticky", mayRotate: false, session: "66666666-6666-4666-8666-666666666666", stickyUntilExhausted: true }, t0);
+    expect(first).toEqual({ kind: "account", accountId: acctA.id });
+
+    // Past 30m cache lifetime with acctA at 92% used and acctB at 20% (>70pp less used): stay sticky on acctA.
+    const tIdle = t0 + AGY_CACHE_LIFETIME_MS + 60_000;
+    setUsage(acctA, 92, tIdle);
+    setUsage(acctB, 20, tIdle);
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "k-sticky", mayRotate: true, session: "66666666-6666-4666-8666-666666666666", stickyUntilExhausted: true }, tIdle))
+      .toEqual({ kind: "account", accountId: acctA.id });
+
+    // Once acctA hits 100% spent, rotate ONCE to acctB (highest remaining capacity) and stay sticky there.
+    setUsage(acctA, 100, tIdle + 10);
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "k-sticky", mayRotate: true, session: "66666666-6666-4666-8666-666666666666", stickyUntilExhausted: true }, tIdle + 10))
+      .toEqual({ kind: "account", accountId: acctB.id });
+    setUsage(acctA, 5, tIdle + 20);
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "k-sticky", mayRotate: true, session: "66666666-6666-4666-8666-666666666666", stickyUntilExhausted: true }, tIdle + 20))
+      .toEqual({ kind: "account", accountId: acctB.id });
+  });
+
+  test("public HTTP /agy wires autoSwitchThreshold=0 into sticky loadCodeAssist routing", async () => {
+    await launch({ agyFailover: { enabled: true, autoSwitchThreshold: 0 } });
+    const { acctA, acctB, setUsage } = await isolateSharedProjectPool();
+    for (const row of getAccountSet("google-antigravity")!.accounts) {
+      if (row.id !== acctA.id && row.id !== acctB.id) await setAccountPaused("google-antigravity", row.id, true);
+    }
+    const now = Date.now();
+    setUsage(acctA, 20, now);
+    setUsage(acctB, 60, now);
+
+    const loadCall = () => post("loadCodeAssist", JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" } }));
+    const r1 = await loadCall();
+    expect(r1.status).toBe(200);
+    expect(calls.at(-1)?.headers.get("authorization")).toBe(`Bearer ${acctA.credential.access}`);
+
+    // Even with a >70pp gap on loadCodeAssist (sessionless caller affinity), sticky mode keeps acctA while < 100%.
+    setUsage(acctA, 95, now + 1);
+    setUsage(acctB, 10, now + 1);
+    const r2 = await loadCall();
+    expect(r2.status).toBe(200);
+    expect(calls.at(-1)?.headers.get("authorization")).toBe(`Bearer ${acctA.credential.access}`);
+
+    // Once acctA hits 100% spent, loadCodeAssist rotates once to highest-capacity acctB and sticks there.
+    setUsage(acctA, 100, now + 2);
+    const r3 = await loadCall();
+    expect(r3.status).toBe(200);
+    expect(calls.at(-1)?.headers.get("authorization")).toBe(`Bearer ${acctB.credential.access}`);
+    setUsage(acctA, 5, now + 3);
+    const r4 = await loadCall();
+    expect(r4.status).toBe(200);
+    expect(calls.at(-1)?.headers.get("authorization")).toBe(`Bearer ${acctB.credential.access}`);
+  });
+
+  test("public HTTP /agy keeps 10pp loadCodeAssist rebalance when autoSwitchThreshold is non-zero", async () => {
+    await launch({ agyFailover: { enabled: true, autoSwitchThreshold: 80 } });
+    const controlPool = await isolateSharedProjectPool();
+    for (const row of getAccountSet("google-antigravity")!.accounts) {
+      if (row.id !== controlPool.acctA.id && row.id !== controlPool.acctB.id) {
+        await setAccountPaused("google-antigravity", row.id, true);
+      }
+    }
+    const now = Date.now();
+    controlPool.setUsage(controlPool.acctA, 20, now + 10);
+    controlPool.setUsage(controlPool.acctB, 60, now + 10);
+    const loadCall = () => post("loadCodeAssist", JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" } }));
+    expect((await loadCall()).status).toBe(200);
+    expect(calls.at(-1)?.headers.get("authorization")).toBe(`Bearer ${controlPool.acctA.credential.access}`);
+    controlPool.setUsage(controlPool.acctA, 55, now + 11);
+    controlPool.setUsage(controlPool.acctB, 20, now + 11);
+    expect((await loadCall()).status).toBe(200);
+    expect(calls.at(-1)?.headers.get("authorization")).toBe(`Bearer ${controlPool.acctB.credential.access}`);
+  });
+
+  test("unspent future-reset Gem (Weekly) readings stay in balancing past 6 hours and non-sticky warm sessions soft-drain at >=98%", async () => {
+    await launch();
+    const { chooseAgyAccount } = await import("../../src/server/agy-passthrough-accounts");
+    const { recordPassiveAccountQuota } = await import("../../src/providers/quota/account-cache");
+    const { antigravityLoginIdentity } = await import("../../src/providers/antigravity-quota-identity");
+    const { acctA, acctB } = await isolateSharedProjectPool();
+    const now = Date.now();
+    const recordWeekly = (row: typeof acctA, percent: number, ageMs: number) => {
+      const latest = getAccountSet("google-antigravity")!.accounts.find(a => a.id === row.id)!;
+      recordPassiveAccountQuota("google-antigravity", row.id, {
+        customWindows: [{ label: "Gem (Weekly)", percent, resetAt: now + 48 * 3_600_000 }],
+        updatedAt: now - ageMs,
+      }, Number.MAX_SAFE_INTEGER, antigravityLoginIdentity(row.id, latest.credential));
+    };
+
+    // 7h-old unspent 85% weekly reading still outranks 50% fresh reading (is NOT reset to 0% unused).
+    recordWeekly(acctA, 85, 7 * 3_600_000);
+    recordWeekly(acctB, 50, 1_000);
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "retain-7h", mayRotate: false }, now))
+      .toEqual({ kind: "account", accountId: acctB.id });
+
+    // Non-sticky warm session drains at >=98% onto an emptier same-project owner, while writeTrajectoryAcls stays put.
+    const session = "77777777-7777-4777-8777-777777777777";
+    recordWeekly(acctA, 15, 0);
+    recordWeekly(acctB, 60, 0);
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "soft-drain", mayRotate: false, session }, now))
+      .toEqual({ kind: "account", accountId: acctA.id });
+
+    recordWeekly(acctA, 98, 0);
+    recordWeekly(acctB, 25, 0);
+    expect(chooseAgyAccount({ project: undefined, callerKey: "soft-drain", mayRotate: false, session }, now + 10_000))
+      .toEqual({ kind: "account", accountId: acctA.id });
+    expect(chooseAgyAccount({ project: "shared-pin-project", callerKey: "soft-drain", mayRotate: false, session }, now + 11_000))
+      .toEqual({ kind: "account", accountId: acctB.id });
+  });
+
+  test("tier-2 rechecks refresh active stale (>6h) seats after tier-1 spent/held seats and ignore idle seats", async () => {
+    await launch();
+    const { chooseAgyRecheckAccount, isAgyRecheckDue, noteAgySent } = await import("../../src/server/agy-passthrough-accounts");
+    const { recordPassiveAccountQuota } = await import("../../src/providers/quota/account-cache");
+    const { antigravityLoginIdentity } = await import("../../src/providers/antigravity-quota-identity");
+    const rows = getAccountSet("google-antigravity")!.accounts;
+    const acctA = rows[0]!;
+    const acctB = rows[1]!;
+    const now = Date.now();
+    const recordWeekly = (row: typeof acctA, percent: number, ageMs: number) => recordPassiveAccountQuota("google-antigravity", row.id,
+      { customWindows: [{ label: "Gem (Weekly)", percent, resetAt: now + 48 * 3_600_000 }], updatedAt: now - ageMs },
+      Number.MAX_SAFE_INTEGER, antigravityLoginIdentity(row.id, row.credential));
+
+    // >6h idle seat: no recheck due.
+    recordWeekly(acctA, 60, 7 * 3_600_000);
+    recordWeekly(acctB, 50, 1_000);
+    expect(isAgyRecheckDue(now)).toBe(false);
+    expect(chooseAgyRecheckAccount({ project: undefined, runId: "idle-7h" }, now).kind).toBe("recheck-idle");
+
+    // Seat served traffic AFTER its >6h quota reading: tier-2 recheck becomes due.
+    noteAgySent(acctA.id, antigravityLoginIdentity(acctA.id, acctA.credential), now - 60_000);
+    expect(isAgyRecheckDue(now)).toBe(true);
+
+    // Tier-1 spent seat (past SPENT_RECHECK_MS) still wins priority over tier-2 stale-active seat.
+    recordWeekly(acctB, 100, 9 * 3_600_000);
+    expect(chooseAgyRecheckAccount({ project: undefined, runId: "tier1-first" }, now))
+      .toEqual({ kind: "account", accountId: acctB.id });
+
+    // Next run picks tier-2 stale-active seat acctA, then suppresses repeats for 6 hours.
+    expect(chooseAgyRecheckAccount({ project: undefined, runId: "tier2-second" }, now + 1_000))
+      .toEqual({ kind: "account", accountId: acctA.id });
+    expect(chooseAgyRecheckAccount({ project: undefined, runId: "tier2-third" }, now + 2_000).kind).toBe("recheck-idle");
   });
 });

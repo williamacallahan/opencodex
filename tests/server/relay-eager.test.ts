@@ -82,8 +82,6 @@ function controlledUpstream(): {
   pullCount: () => number;
 } {
   let pulls = 0;
-  const pending: Array<{ resolve: (r: ReadableStreamReadResult<Uint8Array>) => void }> = [];
-  const queue: Array<{ kind: "chunk"; value: Uint8Array } | { kind: "close" } | { kind: "fail"; err: Error }> = [];
   const controllerQueue: Uint8Array[] = [];
   let closed = false;
   let failure: Error | null = null;
@@ -827,7 +825,7 @@ describe("relaySseEagerBounded — side-effect parity", () => {
       expect(text).not.toContain("upstream_reset");
       expect(text).not.toContain('"reason":"adapter_eof"');
       expect(countOccurrences(text, "data: [DONE]")).toBe(1);
-      expect(rec.terminals).toEqual([{ status: fixture.status, ...(fixture.httpStatus ? { httpStatus: fixture.httpStatus } : {}) }]);
+      expect(rec.terminals).toEqual([{ status: fixture.status, ...("httpStatus" in fixture ? { httpStatus: fixture.httpStatus } : {}) }]);
       expect(rec.synthetics).toEqual([]);
       if (fixture.type === "error") {
         expect(text).toContain('"sequence_number":64');
@@ -850,7 +848,7 @@ describe("relaySseEagerBounded — side-effect parity", () => {
       up.fail(new Error("reset after received terminal"));
       caller.abort();
       const text = await readAll(relayed);
-      expect(rec.terminals).toEqual([{ status: fixture.status, ...(fixture.httpStatus ? { httpStatus: fixture.httpStatus } : {}) }]);
+      expect(rec.terminals).toEqual([{ status: fixture.status, ...("httpStatus" in fixture ? { httpStatus: fixture.httpStatus } : {}) }]);
       expect(rec.synthetics).toEqual([]);
       expect(rec.cancels).toBe(0);
       expect(rec.dones).toBe(1);
@@ -1013,6 +1011,26 @@ describe("relaySseEagerBounded — side-effect parity", () => {
       upstreamAc.abort(new Error("test cleanup"));
       budget.dispose();
     }
+  });
+
+  test("clean EOF rewrite failure without a terminal reports local processing", async () => {
+    const { hooks, rec } = makeHooks();
+    const points: Array<string | undefined> = [];
+    const onSynthetic = hooks.onSynthetic;
+    hooks.onSynthetic = (kind, reason, point) => { points.push(point); onSynthetic(kind, reason, point); };
+    hooks.rewriteBlocks = () => { throw new Error("clean EOF rewrite callback failed"); };
+    const up = controlledUpstream();
+    const relayed = relaySseEagerBounded(up.stream, new AbortController(), hooks);
+    up.push(enc.encode(`event: response.output_text.delta\ndata: ${DELTA}`));
+    up.close();
+
+    const text = await readAll(relayed);
+    expect(text.match(/event: response\.failed/g)?.length).toBe(1);
+    expect(text.match(/data: \[DONE\]/g)?.length).toBe(1);
+    expect(rec.terminals).toEqual([]);
+    expect(rec.synthetics).toEqual(["failed"]);
+    expect(points).toEqual(["local-processing"]);
+    expect(rec.dones).toBe(1);
   });
 
   test("eager clean EOF rewrite failure emits one safe failed envelope", async () => {
@@ -1331,6 +1349,9 @@ describe("relaySseEagerBounded — error paths", () => {
   test("(e/090-1) mid-stream upstream error → clean failed tail + onSynthetic/onDone once", async () => {
     const { hooks, rec } = makeHooks();
     const inspectChunk = hooks.inspectChunk;
+    const onSynthetic = hooks.onSynthetic;
+    const failurePoints: Array<string | undefined> = [];
+    hooks.onSynthetic = (kind, reason, point) => { failurePoints.push(point); onSynthetic(kind, reason, point); };
     let inspectedChunks = 0;
     hooks.inspectChunk = chunk => {
       inspectedChunks += 1;
@@ -1350,9 +1371,24 @@ describe("relaySseEagerBounded — error paths", () => {
     expect(failedPayload(out).response.error.message).toContain("socket reset");
     // The synthetic tail is client-only; only the upstream DELTA reached inspection.
     expect(inspectedChunks).toBe(1);
+    expect(failurePoints).toEqual(["body-read-rejected"]);
     expect(rec.synthetics).toEqual(["failed"]);
     expect(rec.dones).toBe(1);
     expect(upstreamAc.signal.aborted).toBe(true);
+  });
+
+  test("a local inspection failure is distinguished from a rejected body read", async () => {
+    const { hooks, rec } = makeHooks();
+    const onSynthetic = hooks.onSynthetic;
+    const failurePoints: Array<string | undefined> = [];
+    hooks.onSynthetic = (kind, reason, point) => { failurePoints.push(point); onSynthetic(kind, reason, point); };
+    hooks.inspectChunk = () => { throw new Error("local inspection failed"); };
+    const up = controlledUpstream();
+    const relayed = relaySseEagerBounded(up.stream, new AbortController(), hooks);
+    up.push(sse(DELTA));
+    expect(await readAll(relayed)).toContain("event: response.failed");
+    expect(failurePoints).toEqual(["local-processing"]);
+    expect(rec.synthetics).toEqual(["failed"]);
   });
 
   test("(090-2) upstream failure after a protocol terminal emits no duplicate terminal", async () => {

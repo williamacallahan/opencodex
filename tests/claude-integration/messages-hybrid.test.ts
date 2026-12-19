@@ -39,6 +39,8 @@ const nativeReply = '{ "id":"msg_hybrid", "type":"message", "role":"assistant", 
 
 describe("hybrid Messages public HTTP transport", () => {
   const logs = captureConsoleEachTest(["info", "warn"]);
+  let expectedLocalRefusals: RegExp[] = [];
+  beforeEach(() => { expectedLocalRefusals = []; });
   // Operator log lines these tests provoke on purpose; any other line fails the test that printed it.
   const EXPECTED_LOGS = [
     /^\[local-control\] socket path is too long; /,
@@ -47,7 +49,6 @@ describe("hybrid Messages public HTTP transport", () => {
     /^\[opencodex\] level=info event=prompt_cache\.prefix /,
     /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ /,
   ];
-  afterEach(() => { expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn")], EXPECTED_LOGS)).toEqual([]); });
   let home: string;
   let savedHome: string | undefined;
   let savedClaudeHome: string | undefined;
@@ -127,6 +128,13 @@ describe("hybrid Messages public HTTP transport", () => {
     }
   });
 
+  afterEach(() => {
+    const local = logs.lines("warn").filter(line => line.startsWith("[opencodex] level=warn local refusal "));
+    expect(local).toHaveLength(expectedLocalRefusals.length);
+    local.forEach((line, index) => expect(line).toMatch(expectedLocalRefusals[index]!));
+    expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn").filter(line => !local.includes(line))], EXPECTED_LOGS)).toEqual([]);
+  });
+
   async function launch(strictPassthrough = false, configure?: (config: OcxConfig) => void) {
     const capture = async (req: Request): Promise<Captured> => ({
       path: new URL(req.url).pathname, query: new URL(req.url).search,
@@ -156,7 +164,7 @@ describe("hybrid Messages public HTTP transport", () => {
           allowPrivateNetwork: true, models: ["gpt-fixture", "vendor/gpt-fixture"], liveModels: false },
       },
       protocols: { rollout: { managedMessagesNative: true, managedMessagesNativeOAuth: true } },
-      clientIntegrations: { codex: false }, checkForUpdates: false, syncResumeHistory: false,
+      clientIntegrations: { codex: false }, syncResumeHistory: false,
       claudeCode: { strictPassthrough, intercept: { enabled: false } },
     };
     configure?.(config);
@@ -174,7 +182,7 @@ describe("hybrid Messages public HTTP transport", () => {
   for (const gzip of [false, true]) test(`native bytes, forwarded headers and pool auth match strict (gzip=${gzip})`, async () => {
     await launch();
     const bytes = gzip ? Bun.gzipSync(encode(raw)) : encode(raw);
-    const headers = gzip ? { "content-encoding": "gzip" } : {};
+    const headers: Record<string, string> = gzip ? { "content-encoding": "gzip" } : {};
     for (const prefix of ["/strict", "/hybrid"]) {
       const response = await post(`${prefix}/v1/messages`, bytes, headers);
       expect(response.status).toBe(200);
@@ -477,6 +485,7 @@ describe("hybrid Messages public HTTP transport", () => {
   });
 
   test("hybrid answers a combo whose targets are all cooling with retryable 529 overload, not an incompatible-model 400", async () => {
+    expectedLocalRefusals = [/^\[opencodex\] level=warn local refusal request=ocx-[0-9a-f]+ caller=bun:via-opencodex route=\/hybrid\/v1\/messages status=503 reason=combo-selection-cooldown$/];
     const targets = [{ provider: "gpt-pool", model: "gpt-fixture" }, { provider: "gpt-pool", model: "vendor/gpt-fixture" }];
     await launch(false, config => { config.combos = { hybrid: { strategy: "failover", targets } }; });
     try {

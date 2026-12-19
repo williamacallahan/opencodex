@@ -23,12 +23,14 @@ import { getConfigDir } from "../config/paths";
 import { recordPoolSeatRelease } from "../lib/pool-seat-release";
 import { isTestHomeGuardArmed } from "../lib/test-home-guard";
 import { credentialGeneration, getAccountSet, listAccounts, mergeAccountCredential } from "../oauth/store";
-import { eligibleFailoverAccounts, genericFailoverRetryAfterSeconds } from "../oauth/generic-account-failover";
+import { eligibleFailoverAccounts, genericAccountCooldownRemainingMs, genericFailoverRetryAfterSeconds } from "../oauth/generic-account-failover";
 import { classifyModelFamilyForQuota } from "../oauth/account-quota-rank";
 import { ANTIGRAVITY_OAUTH_STORE_KEY, antigravityLoginIdentity } from "../providers/antigravity-quota-identity";
-import { isAntigravityGeminiWindow } from "../providers/antigravity-window-family";
+import { isAntigravityArgonSummaryLabel, isAntigravityGeminiWindow } from "../providers/antigravity-window-family";
 import { DISK_MAX_AGE_MS } from "../providers/account-quota-disk";
+import { ARGON_POOL_MODEL_ID } from "../providers/quota/antigravity";
 import { observedAntigravityAccountQuota } from "../providers/quota/account-cache";
+import { PASSIVE_OBSERVATION_MAX_AGE_MS } from "../providers/quota-wire";
 import type { ProviderQuotaWindow } from "../providers/quota-types";
 import {
   AGY_CACHE_LIFETIME_MS,
@@ -43,6 +45,45 @@ import {
 
 export { AGY_CACHE_LIFETIME_MS, flushAgySessionAffinity, noteAgyManualSelection };
 
+/** Bounded wait before detouring a warm large-context Antigravity session on a short transient cooldown. */
+export const AGY_WARM_PIN_TRANSIENT_WAIT_MAX_MS = 12_000;
+export const AGY_WARM_PIN_TRANSIENT_WAIT_MIN_BYTES = 100_000;
+
+/**
+ * Remaining short transient cooldown in ms when holding the warm-pinned account is preferable to a cold detour.
+ * Returns undefined unless the session is warm-pinned, owned by an otherwise usable non-spent seat, has an
+ * eligible alternate owner, and the transient cooldown fits inside `AGY_WARM_PIN_TRANSIENT_WAIT_MAX_MS`.
+ */
+export function agyWarmPinTransientWaitMs(
+  request: Pick<AgyAccountRequest, "project" | "session" | "model">,
+  now = Date.now(),
+): number | undefined {
+  if (!request.session || request.project === undefined) return undefined;
+  const set = getAccountSet(ANTIGRAVITY_OAUTH_STORE_KEY);
+  const roster = set?.accounts ?? [];
+  if (roster.length <= 1) return undefined;
+  const rosterById = new Map(roster.map(row => [row.id, row]));
+  const accountSet = set ?? { activeAccountId: roster[0]!.id, accounts: roster };
+  const digest = agySessionDigest(request.session);
+  const pinned = sessionAffinity.get(digest, accountSet, now);
+  if (!pinned || now - pinned.lastUsedAt >= AGY_CACHE_LIFETIME_MS) return undefined;
+  const owners = roster.filter(row => projectOf(row) === request.project);
+  const ownerIds = new Set(owners.map(row => row.id));
+  if (!ownerIds.has(pinned.accountId)) return undefined;
+  const pinnedRow = rosterById.get(pinned.accountId);
+  if (!pinnedRow || pinnedRow.paused === true || pinnedRow.needsReauth === true) return undefined;
+  if (remainingAgyHoldSeconds(pinned.accountId, now) !== undefined || bindingUsage(pinned.accountId, now, rosterById) >= 100) {
+    return undefined;
+  }
+  const family = request.model ? classifyModelFamilyForQuota(ANTIGRAVITY_OAUTH_STORE_KEY, request.model) : undefined;
+  const eligibleOwners = eligibleFailoverAccounts(ANTIGRAVITY_OAUTH_STORE_KEY, now, family, accountSet).filter(id => ownerIds.has(id));
+  if (eligibleOwners.length === 0 || eligibleOwners.includes(pinned.accountId)) return undefined;
+  const remainingMs = genericAccountCooldownRemainingMs(ANTIGRAVITY_OAUTH_STORE_KEY, pinned.accountId, now, family);
+  return remainingMs !== undefined && remainingMs > 0 && remainingMs <= AGY_WARM_PIN_TRANSIENT_WAIT_MAX_MS
+    ? remainingMs
+    : undefined;
+}
+
 const CALLER_AFFINITY_LIMIT = 1024;
 const CALLER_AFFINITY_TTL_MS = 6 * 60 * 60_000;
 /** An account that sent agy's request to Google within this long counts as serving agy now. */
@@ -53,6 +94,12 @@ const SERVING_NOW_MS = 10 * 60_000;
  * ponytail: fixed margin; becomes a setting if an operator needs to tune it.
  */
 const BALANCE_MARGIN_PERCENT = 10;
+/**
+ * Soft-drain ceiling for non-sticky warm sessions: once an account reaches 98% of its live
+ * Gemini budget and an eligible same-project peer has at least `BALANCE_MARGIN_PERCENT` more
+ * headroom, rotate before hitting a mid-turn HTTP 429.
+ */
+export const AGY_SOFT_DRAIN_PERCENT = 98;
 /**
  * The longest a used-up account is held out of rotation. After it the account is eligible again but still ranks
  * full until a newer reading shows capacity or its spent window resets (user order 2026-11-29: never assume an
@@ -128,6 +175,8 @@ export interface AgyAccountRequest {
   readonly session?: string | undefined;
   /** Parsed request model id for family-scoped transient 429 cooldown checks. */
   readonly model?: string | undefined;
+  /** Stick to the current account until spent/cooldown instead of rebalancing at BALANCE_MARGIN_PERCENT. */
+  readonly stickyUntilExhausted?: boolean;
   /** Optional out-of-band callback for warm-pin / transient-detour attribution without altering `AgyAccountChoice`. */
   readonly onDecision?: (meta: AgyAccountDecisionMeta) => void;
 }
@@ -227,10 +276,24 @@ function spentGeminiFamily(window: ProviderQuotaWindow, now: number): boolean {
 }
 
 /**
+ * Un-elapsed (`resetAt > now`) whole-family or Argon summary Gemini windows are retained up to
+ * `PASSIVE_OBSERVATION_MAX_AGE_MS` because cumulative quota cannot fall before the reset time;
+ * resetless windows count for `DISK_MAX_AGE_MS` (6h) unless spent.
+ */
+function retainedGeminiWindow(window: ProviderQuotaWindow, ageMs: number, now: number): boolean {
+  if (!liveGeminiWindow(window, now)) return false;
+  if (ageMs <= DISK_MAX_AGE_MS || spentGeminiFamily(window, now)) return true;
+  return ageMs <= PASSIVE_OBSERVATION_MAX_AGE_MS
+    && window.resetAt !== undefined
+    && window.resetAt > now
+    && (window.modelId === undefined || (window.modelId === ARGON_POOL_MODEL_ID && isAntigravityArgonSummaryLabel(window.label)));
+}
+
+/**
  * An account's most-used current Gemini window (excluding Claude windows and stale readings),
- * from agy's own reading of the slot's current sign-in. A reading counts for the routing horizon
- * (six hours); a spent window counts until it resets or a newer reading replaces it, because an
- * account nobody uses gets no newer reading and would otherwise look unused and draw every new caller.
+ * from agy's own reading of the slot's current sign-in. Readings with `resetAt > now` stay as a
+ * floor until their reset (bounded by `PASSIVE_OBSERVATION_MAX_AGE_MS`); resetless readings
+ * count for `DISK_MAX_AGE_MS` (6 hours) or until replaced if spent.
  * A quota refusal with no newer reading counts as full until Google's stated delay passes.
  * An account with neither counts as unused, so it is chosen and agy reads it next.
  */
@@ -244,8 +307,7 @@ function bindingUsage(
   if (activeRefusal(accountId, quota, now)) return 100;
   if (!quota) return 0;
   const age = now - quota.updatedAt;
-  return (quota.customWindows ?? []).reduce((most, window) => liveGeminiWindow(window, now)
-    && (spentGeminiFamily(window, now) || age <= DISK_MAX_AGE_MS)
+  return (quota.customWindows ?? []).reduce((most, window) => retainedGeminiWindow(window, age, now)
     // A single spent model window (e.g. Argon 100%) still ranks higher for balancing,
     // but only whole-family buckets (`modelId === undefined`) may reach 100 (spent).
     ? Math.max(most, window.modelId !== undefined ? Math.min(window.percent, 99) : window.percent) : most, 0);
@@ -434,6 +496,18 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
   const pinned = digest ? sessionAffinity.get(digest, accountSet, now) : undefined;
   const warmPinned = pinned !== undefined && now - pinned.lastUsedAt < AGY_CACHE_LIFETIME_MS;
   const isSpent = (id: string) => bindingUsage(id, now, rosterById) >= 100;
+  const stickyOnly = request.stickyUntilExhausted === true;
+  const exhaustedWithAlternate = (id: string, pool: readonly string[]) =>
+    stickyOnly && isSpent(id) && pool.some(other => other !== id && !isSpent(other));
+  const pickNextCapacity = (pool: readonly string[]) => {
+    const nonSpent = stickyOnly ? pool.filter(id => !isSpent(id)) : pool;
+    return leastUsed(nonSpent.length > 0 ? nonSpent : pool, now, rosterById);
+  };
+  const softDrainTarget = (currentId: string, candidates: readonly string[]): string | undefined => {
+    if (stickyOnly || bindingUsage(currentId, now, rosterById) < AGY_SOFT_DRAIN_PERCENT) return undefined;
+    const nextId = rebalancedAccount(currentId, candidates.filter(id => id !== currentId), now, rosterById);
+    return nextId !== currentId ? nextId : undefined;
+  };
 
   if (request.project !== undefined) {
     const owners = roster.filter(row => projectOf(row) === request.project);
@@ -442,9 +516,18 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     const eligibleOwners = eligible.filter(id => ownerIds.has(id));
     const eligibleOwnerSet = new Set(eligibleOwners);
 
-    // Keep warm session conversations pinned to their owner while usable and eligible, without touching caller affinity.
-    if (pinned && warmPinned
+    // Keep warm session conversations pinned to their owner while usable and eligible, without touching caller affinity,
+    // except pre-429 soft drain when nearing exhaustion with a healthier same-project owner available.
+    if (pinned && warmPinned && !exhaustedWithAlternate(pinned.accountId, eligibleOwners)
       && (eligibleOwnerSet.has(pinned.accountId) || (eligibleOwners.length === 0 && ownerIds.has(pinned.accountId) && usable(pinned.accountId)))) {
+      const drained = eligibleOwnerSet.has(pinned.accountId) ? softDrainTarget(pinned.accountId, eligibleOwners) : undefined;
+      if (drained !== undefined) {
+        const returnedFrom = consumeDetour(digest, pinned.accountId);
+        recordPoolSeatRelease(oauthAccountLogLabel(pinned.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
+        request.onDecision?.({ poolMove: { fromAccountId: returnedFrom ?? pinned.accountId, cause: "pool_usage_limit" } });
+        sessionAffinity.set(digest!, drained, accountSet, now);
+        return { kind: "account", accountId: drained };
+      }
       sessionAffinity.set(digest!, pinned.accountId, accountSet, now);
       const returnedFromDetourAccountId = peekDetour(digest, pinned.accountId);
       request.onDecision?.({ warmPinned: true, ...(returnedFromDetourAccountId ? { returnedFromDetourAccountId } : {}) });
@@ -463,13 +546,15 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     const callerAccount = callerEntry?.accountId;
     const callerFresh = callerEntry !== undefined && now - callerEntry.at < CALLER_AFFINITY_TTL_MS;
     // Keep sessionless calls (e.g. agent_monitoring) on the caller's fresh existing owner so they do not consume a one-shot manual pick.
-    if (digest === undefined && callerFresh && callerAccount !== undefined && eligibleOwnerSet.has(callerAccount)) {
+    if (digest === undefined && callerFresh && callerAccount !== undefined && eligibleOwnerSet.has(callerAccount)
+      && !exhaustedWithAlternate(callerAccount, eligibleOwners)) {
       rememberCaller(request.callerKey, callerAccount, now, Boolean(callerEntry.steered));
       return { kind: "account", accountId: callerAccount };
     }
     // Cache-expired bound sessions (30m–24h) rebalance only by the 10pp rule and never spend manual active-account picks.
-    if (pinned && (eligibleOwnerSet.has(pinned.accountId) || (eligibleOwners.length === 0 && ownerIds.has(pinned.accountId) && usable(pinned.accountId)))) {
-      const accountId = eligibleOwners.length === 0
+    if (pinned && !exhaustedWithAlternate(pinned.accountId, eligibleOwners)
+      && (eligibleOwnerSet.has(pinned.accountId) || (eligibleOwners.length === 0 && ownerIds.has(pinned.accountId) && usable(pinned.accountId)))) {
+      const accountId = eligibleOwners.length === 0 || stickyOnly
         ? pinned.accountId
         : rebalancedAccount(pinned.accountId, eligibleOwners.filter(id => id !== pinned.accountId), now, rosterById);
       if (accountId !== pinned.accountId) {
@@ -500,8 +585,9 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
       }
       return { kind: "account", accountId: manualId };
     }
-    const preferCaller = callerFresh && callerEntry?.steered === true && callerAccount !== undefined && eligibleOwnerSet.has(callerAccount);
-    const ownerId = preferCaller ? callerAccount : leastUsed(eligibleOwners, now, rosterById) ?? owners.find(usableRow)?.id;
+    const preferCaller = callerFresh && callerEntry?.steered === true && callerAccount !== undefined && eligibleOwnerSet.has(callerAccount)
+      && !exhaustedWithAlternate(callerAccount, eligibleOwners);
+    const ownerId = preferCaller ? callerAccount : pickNextCapacity(eligibleOwners) ?? owners.find(usableRow)?.id;
     if (!ownerId) return { kind: "project-account-unavailable" };
     if (pinned) consumeDetour(digest, pinned.accountId);
     if (digest) sessionAffinity.set(digest, ownerId, accountSet, now);
@@ -515,7 +601,19 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
 
   if (digest !== undefined) {
     if (pinned && (warmPinned || !request.mayRotate)
+      && !(request.mayRotate && exhaustedWithAlternate(pinned.accountId, eligible))
       && (request.mayRotate ? eligibleSet.has(pinned.accountId) : usable(pinned.accountId))) {
+      if (request.mayRotate) {
+        const sameProject = sameProjectEligible(pinned.accountId, rosterById, eligible);
+        const drained = softDrainTarget(pinned.accountId, sameProject);
+        if (drained !== undefined) {
+          const returnedFrom = consumeDetour(digest, pinned.accountId);
+          recordPoolSeatRelease(oauthAccountLogLabel(pinned.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
+          request.onDecision?.({ poolMove: { fromAccountId: returnedFrom ?? pinned.accountId, cause: "pool_usage_limit" } });
+          sessionAffinity.set(digest, drained, accountSet, now);
+          return { kind: "account", accountId: drained };
+        }
+      }
       sessionAffinity.set(digest, pinned.accountId, accountSet, now);
       const returnedFromDetourAccountId = peekDetour(digest, pinned.accountId);
       if (warmPinned || returnedFromDetourAccountId) {
@@ -523,9 +621,9 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
       }
       return { kind: "account", accountId: pinned.accountId };
     }
-    if (pinned && eligibleSet.has(pinned.accountId)) {
+    if (pinned && eligibleSet.has(pinned.accountId) && !exhaustedWithAlternate(pinned.accountId, eligible)) {
       const sameProject = sameProjectEligible(pinned.accountId, rosterById, eligible);
-      const accountId = rebalancedAccount(pinned.accountId, sameProject, now, rosterById);
+      const accountId = stickyOnly ? pinned.accountId : rebalancedAccount(pinned.accountId, sameProject, now, rosterById);
       if (accountId !== pinned.accountId) {
         const returnedFrom = consumeDetour(digest, pinned.accountId);
         recordPoolSeatRelease(oauthAccountLogLabel(pinned.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
@@ -557,7 +655,7 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
       }
       return { kind: "account", accountId: manualId };
     }
-    const accountId = leastUsed(eligible, now, rosterById);
+    const accountId = pickNextCapacity(eligible);
     if (accountId === undefined) {
       return { kind: "pool-exhausted", retryAfterSeconds: genericFailoverRetryAfterSeconds(ANTIGRAVITY_OAUTH_STORE_KEY, now) };
     }
@@ -578,15 +676,17 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
   // writes to it before its answer showed whether it owns their project.
   const sameProject = sameProjectEligible(previous?.accountId, rosterById, eligible);
   if (previous && now - previous.at < CALLER_AFFINITY_TTL_MS
+    && !(request.mayRotate && exhaustedWithAlternate(previous.accountId, sameProject.length > 0 ? sameProject : eligible))
     && (request.mayRotate ? eligibleSet.has(previous.accountId) : usable(previous.accountId))) {
-    const accountId = request.mayRotate && !previous.steered
+    const accountId = request.mayRotate && !previous.steered && !stickyOnly
       ? rebalancedAccount(previous.accountId, sameProject, now, rosterById)
       : previous.accountId;
     if (accountId !== previous.accountId) recordPoolSeatRelease(oauthAccountLogLabel(previous.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
     rememberCaller(request.callerKey, accountId, now, Boolean(previous.steered && accountId === previous.accountId));
     return { kind: "account", accountId };
   }
-  const candidatePool = sameProject.length > 0 ? sameProject : eligible;
+  const nonSpentSameProject = stickyOnly ? sameProject.filter(id => !isSpent(id)) : sameProject;
+  const candidatePool = nonSpentSameProject.length > 0 ? nonSpentSameProject : (sameProject.length > 0 && !stickyOnly ? sameProject : eligible);
   const manualCandidates = previous === undefined || now - previous.at >= CALLER_AFFINITY_TTL_MS || !usable(previous.accountId)
     ? eligible
     : candidatePool;
@@ -595,7 +695,7 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     rememberCaller(request.callerKey, manualId, now, true);
     return { kind: "account", accountId: manualId };
   }
-  const accountId = leastUsed(candidatePool, now, rosterById);
+  const accountId = pickNextCapacity(candidatePool);
   if (accountId === undefined) {
     return { kind: "pool-exhausted", retryAfterSeconds: genericFailoverRetryAfterSeconds(ANTIGRAVITY_OAUTH_STORE_KEY, now) };
   }
@@ -603,7 +703,10 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
   return { kind: "account", accountId };
 }
 
-/** Held or spent accounts whose recheck interval has elapsed, oldest-read first. */
+/**
+ * Held or spent accounts whose recheck interval has elapsed (oldest-read first), else active seats
+ * whose quota reading aged past `DISK_MAX_AGE_MS` while serving agy traffic.
+ */
 function dueAgyRecheckAccounts(
   roster: readonly ReturnType<typeof listAccounts>[number][],
   rosterById: ReadonlyMap<string, ReturnType<typeof listAccounts>[number]>,
@@ -611,10 +714,19 @@ function dueAgyRecheckAccounts(
 ): ReturnType<typeof listAccounts>[number][] {
   // Last read is the later of this process's last recheck and the account's saved reading, so the order survives a restart.
   const lastRead = (id: string) => Math.max(lastRecheck.get(id) ?? 0, observedAntigravityAccountQuota(id)?.updatedAt ?? 0);
-  return roster.filter(row => row.paused !== true && row.needsReauth !== true
+  const tier1 = roster.filter(row => row.paused !== true && row.needsReauth !== true
     && (bindingUsage(row.id, now, rosterById) >= 100 || remainingAgyHoldSeconds(row.id, now) !== undefined)
     && now - lastRead(row.id) >= SPENT_RECHECK_MS - recheckStaggerMs(row.id))
     .sort((a, b) => lastRead(a.id) - lastRead(b.id));
+  if (tier1.length > 0) return tier1;
+  return roster.filter(row => {
+    if (row.paused === true || row.needsReauth === true) return false;
+    const quota = observedAntigravityAccountQuota(row.id, row.credential);
+    if (!quota) return false;
+    const served = agyServing(row.id, now);
+    if (!served || served.lastAt <= quota.updatedAt) return false;
+    return now - lastRead(row.id) >= DISK_MAX_AGE_MS;
+  }).sort((a, b) => lastRead(a.id) - lastRead(b.id));
 }
 
 /** Read-only check sharing `chooseAgyRecheckAccount`'s predicate without mutating recheck runs. */

@@ -504,6 +504,7 @@ export function responsesSseToAnthropicSse(
     inputTokenFloor?: number;
     nativeReasoningSelector?: string;
     nativeReasoningTagFor?: (blob: string) => string | undefined;
+    onFirstVisibleOutput?: () => void;
   },
 ): ReadableStream<Uint8Array> {
   const translatorBudget = opts.translatorBudget;
@@ -558,6 +559,7 @@ export function responsesSseToAnthropicSse(
   };
 
   let frames: ReturnType<typeof frameBuffer> | undefined;
+  let onFirstVisibleOutput = opts.onFirstVisibleOutput;
 
   return new ReadableStream<Uint8Array>({
     start(controller) {
@@ -577,6 +579,15 @@ export function responsesSseToAnthropicSse(
         reservation.commitRetained();
         queuedLiveFrameBytes.push(admittedBytes);
         queuedLiveBytes += admittedBytes;
+        if (onFirstVisibleOutput && (
+          (name === "content_block_delta" && isRec(data.delta) && data.delta.type === "text_delta"
+            && typeof data.delta.text === "string" && data.delta.text.length > 0)
+          || (name === "content_block_start" && isRec(data.content_block)
+            && (data.content_block.type === "tool_use" || data.content_block.type === "server_tool_use"))
+        )) {
+          onFirstVisibleOutput();
+          onFirstVisibleOutput = undefined;
+        }
         return frame;
       };
       const ensureStarted = () => {

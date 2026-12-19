@@ -98,16 +98,25 @@ const CJK_CHARS_PER_TOKEN = 1.5;
 const SUPPLEMENTARY_HAN = /\p{Script=Han}/uy;
 
 /**
- * Count CJK characters exactly, in one pass, with no allocation and no regex object per char.
+ * Count CJK characters exactly without allocating a UTF-8 copy.
  *
  * Ranges: Hangul syllables and jamo, BMP CJK ideographs, hiragana/katakana, and astral Han.
  * Surrogate pairs (rare CJK extensions beyond the BMP) are counted as their two code units,
  * which slightly over-counts them — again the safe direction.
  */
 export function countCjk(text: string): number {
+  // Only ASCII takes one UTF-8 byte per UTF-16 unit. A surrogate pair
+  // takes four bytes for two units; an unpaired surrogate takes three.
+  if (text.charCodeAt(0) < 0x80 && Buffer.byteLength(text, "utf8") === text.length) return 0;
+  return countCjkInNonAscii(text);
+}
+
+/** Ingress can rule out ASCII from the quoted sizes it already measured. */
+export function countCjkInNonAscii(text: string): number {
   let cjk = 0;
   for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i);
+    if (c < 0x1100) continue;
     if (c >= 0xd800 && c <= 0xdbff) {
       SUPPLEMENTARY_HAN.lastIndex = i;
       if (SUPPLEMENTARY_HAN.test(text)) {
@@ -118,7 +127,7 @@ export function countCjk(text: string): number {
     }
     if (
       (c >= 0xac00 && c <= 0xd7a3)
-      || (c >= 0x1100 && c <= 0x11ff)
+      || c <= 0x11ff
       || (c >= 0x3130 && c <= 0x318f)
       || (c >= 0x4e00 && c <= 0x9fff)
       || (c >= 0x3400 && c <= 0x4dbf)
@@ -151,10 +160,8 @@ export function capEstimateAtContextWindow(estimate: number, contextWindow: numb
  */
 export function estimateTokens(text: string, modelId?: string, contextWindow?: number): number {
   if (!text) return 0;
-  const len = text.length;
-  if (len === 0) return 0;
   const cjk = countCjk(text);
-  return estimateTokensFromCharacterCounts(len - cjk, cjk, modelId, contextWindow);
+  return estimateTokensFromCharacterCounts(text.length - cjk, cjk, modelId, contextWindow);
 }
 
 /**

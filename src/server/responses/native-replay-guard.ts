@@ -35,6 +35,8 @@ export interface NativeReplayGuardOptions {
 export interface NativeReplayGuard {
   /** Whether this request, and the body about to leave, may be replayed. */
   isSelfContained: () => boolean;
+  /** Drop the last physical body once no replacement can still use it. */
+  releaseSnapshot: () => void;
   /** Mark the one physical send a recovery grant just bought. */
   authorize: () => void;
   /** The `onPhysicalDispatch` handler for a send of the current request. */
@@ -59,7 +61,8 @@ export function createNativeReplayGuard(options: NativeReplayGuardOptions): Nati
     isSelfContained: (): boolean =>
       (selfContained ??= selfContainedResponsesBody(nativePassthroughReplayJudgmentBody(options.parsed)))
       && physical.isSelfContained(options.currentRequest()),
-    authorize: () => physical.authorize(),
+    releaseSnapshot: physical.releaseSnapshot,
+    authorize: physical.authorize,
     sendHandler: (next?: () => void) => (body?: BodyInit | null): void =>
       record(options.currentRequest(), body, next),
     record,

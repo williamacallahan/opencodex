@@ -64,7 +64,8 @@ describe("append-only discovery on an explicitly selected route", () => {
     expect(after.tools).toEqual(before.tools);
     expect(after.input.slice(0, before.input.length)).toEqual(before.input);
     expect(after.prompt_cache_key).toBe(before.prompt_cache_key);
-    expect(after.input.at(-1)).toMatchObject({ type: "additional_tools", role: "developer", tools: [{ name: "lookup" }] });
+    expect(after.input.at(-2)).toMatchObject({ type: "additional_tools", role: "developer", tools: [{ name: "lookup" }] });
+    expect(after.input.at(-1)).toMatchObject({ type: "function_call_output", call_id: "call_search" });
     // The constant empty bundle opens every projected request, loaded or not: without it the first
     // load changed how the ChatGPT backend lays the prompt out and re-read all of it uncached.
     expect(before.input[0]).toEqual({ type: "additional_tools", role: "developer", tools: [] });
@@ -77,7 +78,8 @@ describe("append-only discovery on an explicitly selected route", () => {
     expect(before.tools.map((t: any) => t.name)).toEqual(["ToolSearch"]);
     expect(after.tools).toEqual(before.tools);
     expect(after.input.slice(0, before.input.length)).toEqual(before.input);
-    expect(after.input.at(-1)).toMatchObject({ type: "additional_tools", tools: [{ name: "lookup" }] });
+    expect(after.input.at(-2)).toMatchObject({ type: "additional_tools", tools: [{ name: "lookup" }] });
+    expect(after.input.at(-1)).toMatchObject({ type: "function_call_output", call_id: "call_search" });
   });
 
   test("a forced deferred tool remains callable before discovery", () => {
@@ -92,7 +94,8 @@ describe("append-only discovery on an explicitly selected route", () => {
     const after = translate(request(["a_lookup", "z_lookup"], [...first, ...search("call_second", ["a_lookup"])]));
     expect(after.tools).toEqual(before.tools);
     expect(after.input.slice(0, before.input.length)).toEqual(before.input);
-    expect(after.input.at(-1).tools[0].name).toBe("a_lookup");
+    expect(after.input.at(-2).tools[0].name).toBe("a_lookup");
+    expect(after.input.at(-1)).toMatchObject({ type: "function_call_output", call_id: "call_second" });
   });
 
   test("the real Responses parser retains the same effective callable catalog", () => {
@@ -238,7 +241,8 @@ describe("append-only tools at the actual Messages HTTP boundary", () => {
       expect(response.status).toBe(200);
       expect(captured).toHaveLength(1);
       expect(captured[0].tools.map((t: any) => t.name)).toEqual(["ToolSearch"]);
-      expect(captured[0].input.at(-1)).toMatchObject({ type: "additional_tools", role: "developer", tools: [{ name: "lookup" }] });
+      expect(captured[0].input.at(-2)).toMatchObject({ type: "additional_tools", role: "developer", tools: [{ name: "lookup" }] });
+      expect(captured[0].input.at(-1)).toMatchObject({ type: "function_call_output", call_id: "call_search" });
       expect(result.content).toContainEqual(expect.objectContaining({ type: "tool_use", name: "lookup", input: {} }));
     });
   }

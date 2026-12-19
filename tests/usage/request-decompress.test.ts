@@ -1,6 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
+import { resetRuntimeTelemetryForTests, snapshotRuntimeTelemetryCounters } from "../../src/lib/runtime-telemetry-store";
 import { jsonUtf8Bytes } from "../../src/lib/json-byte-size";
 import { countCjk } from "../../src/lib/token-estimate";
 import { TurnStringSizes } from "../../src/lib/turn-string-sizes";
@@ -17,6 +18,7 @@ import {
   resolveInboundBodyLimitBytes,
   UnsupportedContentEncodingError,
 } from "../../src/server/request-decompress";
+import { markAdmittedHttpBody } from "../../src/server/inbound-body-budget";
 import { MANAGEMENT_JSON_BODY_MAX_BYTES } from "../../src/server/management/body";
 import { occupyEveryDecodeSlot } from "../helpers/decode-slots";
 import { handleManagementAPI } from "../../src/server/management-api";
@@ -87,6 +89,60 @@ function trackedBodyStream(
   return { body, stats };
 }
 
+describe("body phase telemetry", () => {
+  test("separates a delayed receive from JSON preparation and omits unfinished phases", async () => {
+    resetRuntimeTelemetryForTests();
+    let now = 0;
+    const clock = spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      let finish!: () => void;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) { finish = () => { controller.enqueue(PAYLOAD_BYTES); controller.close(); }; },
+      });
+      const incoming = new Request("http://localhost/", { method: "POST", body });
+      markAdmittedHttpBody(incoming);
+      const pending = readBoundedJsonRequestBody(incoming, 1024);
+      now = 3000;
+      finish();
+      expect(await pending).toEqual(PAYLOAD);
+      const success = snapshotRuntimeTelemetryCounters().bodyPhaseDuration;
+      expect(success.wire_receive.count).toBe(1);
+      expect(success.wire_receive.sum).toBe(3);
+      expect(success.json_prepare.count).toBe(1);
+      expect(success.json_prepare.sum).toBe(0);
+      expect(success.content_decode.count).toBe(0);
+
+      const abort = new AbortController();
+      const stalled = new ReadableStream<Uint8Array>({ start() {} });
+      const stalledUpload = new Request("http://localhost/", { method: "POST", body: stalled });
+      markAdmittedHttpBody(stalledUpload);
+      const aborted = readBoundedJsonRequestBody(stalledUpload, 1024, undefined, { signal: abort.signal });
+      abort.abort(new Error("cancelled"));
+      await expect(aborted).rejects.toThrow("cancelled");
+      expect(snapshotRuntimeTelemetryCounters().bodyPhaseDuration).toEqual(success);
+
+      const syntheticRetry = new Request("http://localhost/", { method: "POST", body: PAYLOAD_BYTES });
+      expect(await readBoundedJsonRequestBody(syntheticRetry, 1024)).toEqual(PAYLOAD);
+      expect(snapshotRuntimeTelemetryCounters().bodyPhaseDuration).toEqual(success);
+
+      const compressed = new Uint8Array(gzipSync(PAYLOAD_BYTES));
+      const compressedUpload = new Request("http://localhost/", { method: "POST", headers: { "content-encoding": "gzip" }, body: compressed });
+      markAdmittedHttpBody(compressedUpload);
+      expect(await readBoundedJsonRequestBody(compressedUpload, 8 * 1024 * 1024, undefined, { offThread: true })).toEqual(PAYLOAD);
+      const phases = snapshotRuntimeTelemetryCounters().bodyPhaseDuration;
+      expect(phases.content_decode.count).toBe(1);
+      expect(phases.codec_wait.count).toBe(1);
+      expect(phases.identity_wait.count).toBe(0);
+      expect(phases.parse_wait.count).toBe(1);
+      expect(phases.parse_resume.count).toBe(1);
+      expect(phases.json_prepare.count).toBe(2);
+    } finally {
+      clock.mockRestore();
+      resetRuntimeTelemetryForTests();
+    }
+  });
+});
+
 describe("DecompressedBodyTooLargeError", () => {
   test("preserves one- and two-argument constructors without guessing measurement provenance", async () => {
     const legacy = new DecompressedBodyTooLargeError(268435457);
@@ -153,7 +209,7 @@ describe("decodeRequestBody", () => {
     await expect(decodeRequestBody(compressed, "br", PAYLOAD_BYTES.length - 1)).rejects.toThrow(DecompressedBodyTooLargeError);
   });
 
-  for (const [label, compress] of [["wrapped", deflateSync], ["raw", deflateRawSync], ["Bun raw", Bun.deflateSync]] as const) {
+  for (const [label, compress] of [["wrapped", deflateSync], ["raw", deflateRawSync], ["Bun raw", (input: Uint8Array<ArrayBuffer>) => Bun.deflateSync(input)]] as const) {
     test(`round-trips ${label} deflate`, async () => {
       expect(new TextDecoder().decode((await decodeRequestBody(compress(PAYLOAD_BYTES), "deflate")))).toBe(JSON.stringify(PAYLOAD));
     });
@@ -207,7 +263,7 @@ describe("decodeRequestBody", () => {
       // Exercise the streaming reader too: these invalid-JSON bytes must be
       // rejected by inflation before text decoding or JSON parsing.
       const req = new Request("http://localhost/v1/responses/compact", {
-        method: "POST", headers: { "content-encoding": encoding }, body: compressed,
+        method: "POST", headers: { "content-encoding": encoding }, body: Uint8Array.from(compressed),
       });
       const error = await captureBodyTooLarge(() => readBoundedJsonRequestBody(req, CAP));
       expect(error).toMatchObject({ bytes: 1025, limit: 1024, measurement: "decoded_lower_bound" });
@@ -352,7 +408,7 @@ describe("readJsonRequestBody", () => {
           const request = new Request("http://localhost/v1/responses", {
             method: "POST",
             headers: { "content-encoding": encoding, "content-length": String(wire.byteLength) },
-            body: wire,
+            body: Uint8Array.from(wire),
           });
           expect(await readJsonRequestBody(request, budget)).toEqual(expected);
           expect(budget.snapshot()).toMatchObject({
@@ -518,7 +574,7 @@ describe("readJsonRequestBody", () => {
       headers: { "content-type": "application/json", "content-length": "1", host: "localhost" },
       body,
     });
-    const config = { defaultProvider: "mock", providers: { mock: { adapter: "openai-chat", baseUrl: "https://example.test/v1" } } } as OcxConfig;
+    const config: OcxConfig = { port: 0, defaultProvider: "mock", providers: { mock: { adapter: "openai-chat", baseUrl: "https://example.test/v1" } } };
     const response = await handleManagementAPI(req, new URL(req.url), config);
     expect(response?.status).toBe(413);
     expect(await response?.json()).toEqual({ error: "request body too large" });
@@ -553,12 +609,12 @@ describe("readJsonRequestBody", () => {
   });
 
   for (const [encoding, compress] of [
-    ["zstd", Bun.zstdCompressSync], ["gzip", Bun.gzipSync],
-    ["deflate", deflateSync], ["br", brotliCompressSync],
+    ["zstd", () => Bun.zstdCompressSync(PAYLOAD_BYTES)], ["gzip", () => Bun.gzipSync(PAYLOAD_BYTES)],
+    ["deflate", () => deflateSync(PAYLOAD_BYTES)], ["br", () => brotliCompressSync(PAYLOAD_BYTES)],
   ] as const) {
     test(`parses a ${encoding} request through the bounded reader`, async () => {
       const req = new Request("http://localhost/v1/responses", {
-        method: "POST", headers: { "content-encoding": encoding }, body: compress(PAYLOAD_BYTES),
+        method: "POST", headers: { "content-encoding": encoding }, body: Uint8Array.from(compress()),
       });
       expect(await readBoundedJsonRequestBody(req, 1024)).toEqual(PAYLOAD);
     });
@@ -580,7 +636,7 @@ describe("readJsonRequestBody", () => {
     const req = new Request("http://localhost/v1/responses", {
       method: "POST",
       headers: { "content-type": "application/json", "content-encoding": "zstd" },
-      body: Bun.zstdCompressSync(PAYLOAD_BYTES),
+      body: Uint8Array.from(Bun.zstdCompressSync(PAYLOAD_BYTES)),
     });
     expect(await readJsonRequestBody(req)).toEqual(PAYLOAD);
   });
@@ -629,7 +685,7 @@ describe("readJsonRequestBody", () => {
     const req = new Request("http://localhost/v1/responses", {
       method: "POST",
       headers: { "content-type": "application/json", "content-encoding": "zstd" },
-      body: big,
+      body: Uint8Array.from(big),
     });
     await expect(readJsonRequestBody(req)).rejects.toBeInstanceOf(DecompressedBodyTooLargeError);
   });
@@ -656,7 +712,7 @@ describe("readJsonRequestBody", () => {
     const req = new Request("http://localhost/v1/responses", {
       method: "POST",
       headers: { "content-type": "application/json", "content-encoding": "zstd" },
-      body: Bun.zstdCompressSync(new TextEncoder().encode("{\"model\":")),
+      body: Uint8Array.from(Bun.zstdCompressSync(new TextEncoder().encode("{\"model\":"))),
     });
     await expect(readJsonRequestBody(req)).rejects.toBeInstanceOf(SyntaxError);
   });

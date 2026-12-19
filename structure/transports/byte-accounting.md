@@ -93,21 +93,24 @@ allocation and `enforcement.runs` increments whenever `totalRetainedBytes()` is 
 combo headroom preservation.
 
 `src/server/request-decompress.ts` observes the UTF-8 sizes of decoded text and reserialized JSON
-without allocating encoded byte arrays solely to count them. Its streaming body reader also enforces
+without allocating encoded byte arrays solely to count them. The wire buffer grows geometrically, stopping at a valid declared size to avoid a final whole-upload copy. A declaration cannot increase allocation or override the actual wire limit; the reader still checks every chunk through EOF. It also enforces
 bounded upload deadlines (`DEFAULT_REQUEST_BODY_UPLOAD_TIMEOUT_MS` 120 s total and
 `DEFAULT_REQUEST_BODY_CHUNK_IDLE_TIMEOUT_MS` 60 s between chunks, matching `/agy` and staying inside
-the 240 s hub shutdown drain), raising `RequestBodyUploadTimeoutError` (logged once without body
-bytes and mapped to HTTP 408 `request_timeout` while keeping client aborts as 499) so admitted
+the 240 s hub shutdown drain), raising `RequestBodyUploadTimeoutError` (one detailed warning without content,
+with `wire`, `identity-admission` or `parse-admission` identifying where the deadline fired and the hub-generated request id on translated Messages turns; mapped to HTTP 408 `request_timeout` while keeping client aborts as 499) so admitted
 data-plane routes (`/v1/responses`, `/v1/responses/compact`, `/v1/messages`, `/v1/messages/count_tokens`,
 `/v1/chat/completions`) disable Bun's raw `idleTimeout` before body reads without risking unbounded
-turn-slot occupancy or unlogged socket kills (`tests/server/server-upload-timeout.test.ts`). Parsed-body accounting still uses
+turn-slot occupancy or unlogged socket kills (`tests/server/server-upload-timeout.test.ts`). A timed-out inbound
+read before dispatch records `request_body_upload_timeout` and `transport-unsent`, not a provider payload
+rejection. Its local warning and logical failure do not increment the upstream failure counter. A provider
+408 does not prove an unsent request. Parsed-body accounting still uses
 the byte length of `JSON.stringify(parsed)`: numeric normalization can make it larger than the input
 text. `src/server/json-serialized-bytes.ts` computes that length with an iterative walk, so a valid
 body nested deeper than the call stack is measured instead of throwing during accounting. These
 observations retain the existing ownership and release lifecycle and do not consume the translator's
-hard byte cap. Compressed bodies decode in start order under a bounded concurrency (`MAX_CONCURRENT_DECODES`), so at most that many decoded outputs exist at once while the serving thread stays free and a small body does not wait behind a large one; a failed decode does not stall the next. A request whose signal aborts (or whose total body deadline expires) while its decode is queued or running settles at once with the abort reason without waiting for its turn; a job whose request was cancelled before its turn is skipped undecoded, and a late result is discarded. Per-body limits, parsing, compression, and reader error envelopes are unchanged.
+hard byte cap. Compressed bodies decode in FIFO order under `MAX_CONCURRENT_DECODES`; codecs never wait for worker replies while holding their slots. An independent 512 MiB upload budget limits uncompressed bodies growing to worker size. At EOF they transfer their measured bytes to the 512 MiB parse-input budget before releasing their upload reservation. A paused upload therefore cannot hold a parse slot. Compressed bodies enter only the parse budget, reserving the per-body ceiling before inflation and shrinking to the decoded length. Both budgets may be occupied concurrently. Parse reservations release at parse completion, fallback, error or cancellation. This bounds admitted parse inputs, not waiting wire buffers, transferred worker copies or total process memory. Cancellation removes a queued waiter immediately; a running codec keeps its slot and any parse-input reservation until the native operation settles. A request whose signal aborts (or whose total body deadline expires) while its decode is queued or running settles at once with the abort reason without waiting for its turn; a job whose request was cancelled before its turn is skipped undecoded, and a late result is discarded. Per-body limits, parsing, compression, and reader error envelopes are unchanged.
 Claude Messages turns (`claude-messages.ts` routed and hybrid reads, `messages-native.ts` strict reads) pass
-`offThread: true`. A decoded body of at least `OFF_THREAD_PARSE_MIN_BYTES` (512 KiB) is decoded as text, parsed,
+`offThread: true`. A decoded body of at least `OFF_THREAD_PARSE_MIN_BYTES` (4 MiB) is decoded as text, parsed,
 checked for a repeated top-level key and sized by `parseJsonBodyBytes` (`src/server/json-body-parse.ts`) across
 a bounded pool of up to 4 resident workers (`src/server/request-json-worker.ts`, supervised by
 `src/server/request-json-offload.ts`), so the serving thread receives only the finished tree, the UTF-8 text length,
@@ -116,7 +119,7 @@ the serialized length and the string-size entries, which `TurnStringSizes.adopt`
 thread's cost for a 2, 6 and 12 MB body falls from 7.29, 22.40 and 42.21 ms to 0.93, 2.61 and 5.57 ms; the 6 MB worker round
 trip takes about 29 ms of wall time, so this frees the loop for other requests rather than speeding the request itself. The worker takes an owned copy of the body
 (a memcpy, about 0.1 ms per 6 MB), so the original stays available for the inline fallback. When all 4 worker slots are busy, additional jobs wait in a FIFO on the serving thread and are posted one at a time per free worker, the copy made only at dispatch, so concurrent large bodies are held once each (by their requests) and each active worker holds
-one decoded text and one tree; workers stop after 60 s idle. Errors are the inline errors: a `SyntaxError`
+one decoded text and one tree. A queued cancellation unlinks its own entry directly. An in-flight cancellation releases the caller’s body and callbacks from the slot, but the worker stays occupied until its own copy finishes. Workers stop after 60 s idle. Errors are the inline errors: a `SyntaxError`
 or `DuplicateJsonKeyError` raised in the worker is raised again, with the same message, on the serving thread, and an abort
 rejects with the abort reason at once: a job still queued is dropped and never posted, while a job already on the worker
 finishes there (the worker cannot be interrupted) and its reply is discarded unread. The worker never decides an outcome: a spawn failure, crash, shutdown, a tree
@@ -125,6 +128,10 @@ The string-size table is copied as well as the tree, so a body with many large s
 bounded by the table's 16 Mi-unit cap. `tests/usage/request-json-offload.test.ts` covers parity of value, size table and
 accounting, the compressed and retained-wire hand-offs, error parity, the empty-body fallback, the small-body inline path, a
 worker stopped mid-job, abort of a job in flight, and abort of a queued job that is never posted.
+
+The runtime exporter aggregates completed JSON body phases for admitted HTTP inference requests without request, model, or user labels. Each transport request can contribute only once; synthetic policy retries and WebSocket turns do not count as HTTP uploads. Wire receive includes stream wait, content decode includes compressed-body queueing and decompression (identity bodies have no sample), and JSON preparation includes parse-input admission wait, UTF-8 decoding, parsing, sizing, worker queueing and IPC. Aborted or failed unfinished phases produce no sample. These are wall-clock durations, not CPU attribution.
+
+Diagnostic histograms are components of the existing phases, not extra elapsed time. `identity_wait` and `parse_wait` end at the actual admission grant; `parse_resume` spans that grant to resuming the reader. `codec_wait` ends at codec admission. Each records only grants for admitted HTTP bodies. Waiting allowances are not memory usage: `parse_waiting_wire_bytes` measures already received bytes in the parse queue, while `identity_queued_bytes` and `parse_queued_bytes` sum requested reservations. Grants, aborts and timeouts remove the exact waiter from the ordered set without scanning other bodies.
 
 `tests/usage/request-decompress.test.ts` covers exact accounting across codecs and Unicode/numeric
 normalization, UTF-8 counting without encoded copies, release after malformed or optional empty input,
@@ -139,7 +146,7 @@ same numbers. Every refusal threshold still applies to the recorded size.
 Ingress records: while `src/server/request-decompress.ts` measures the parsed body, each string value of 512 to
 65,536 UTF-16 units, at any position (`system`, message and `tool_result` text, `tool_use.input`, tool
 definitions, thinking text and signatures), stores its quoted UTF-8 size, quoted UTF-16 length and CJK count, up to
-4,096 entries and 16 Mi units. Object keys are never recorded.
+4,096 entries and 16 Mi units. Equal quoted byte and code-unit lengths imply ASCII JSON: non-ASCII scalars cost strictly more bytes than units, and JSON never escapes a CJK character. The table therefore records zero CJK units in this case without another scan. Object keys are never recorded. Ingress and translation use the same quoted-string counter in `src/lib/json-byte-size.ts`. On a miss, long strings use native UTF-8 sizing plus the expansion of sparse JSON escapes. The scalar counter handles the suffix starting at dense escapes or a surrogate. Translation checks the remaining budget before scanning and against the exact result, without populating the table.
 
 Reuse: the translated-body measurements in `claude-messages.ts` (`src/lib/json-byte-size.ts`, for values and for keys
 equal to a recorded string); the token estimate in `src/server/messages-shared.ts` (message and tool values, array
@@ -153,6 +160,8 @@ encoders (`src/claude/outbound.ts`, the bridge) pass no `recordSize` and never i
 
 Retention: the table keeps up to 16 Mi UTF-16 units of string content per turn until the handler returns, which for a
 buffered non-streaming reply is after the whole reply.
+
+For explicitly direct, plain HTTP `openai-responses` POSTs, the built-in fetch leaf in `src/lib/proxy-env.ts` streams unframed JSON strings of at least 1 Mi UTF-16 units with their exact UTF-8 Content-Length. Each authorized send encodes at most 64 Ki UTF-16 units per pull without splitting surrogate pairs. This prevents Bun from retaining a native upload copy through response EOF. The caller still owns the original string for replay. HTTPS, proxies, custom transports, coded and preframed bodies keep their existing representations.
 
 The final native ChatGPT Responses HTTP send in `src/server/responses/fetch-helpers.ts` encodes JSON
 strings of at least 1 MiB as a UTF-8 buffer for Bun upload compatibility. This is a transport copy,
@@ -499,6 +508,10 @@ caller refuses it as a `spill-failed` tombstone. An impossible publication there
 unrelated continuation, and neither does one whose envelope exceeds the replay ceiling: admission
 skips reclaim for it because it would end in `EFBIG` anyway.
 
+The state store checks the per-spill replay ceiling once before keeping a fresh continuation resident
+or queueing it for a direct spill. It decodes the newly compressed history to measure the exact spill
+envelope only when the recorded logical size does not already settle the decision.
+
 `deleteResponseSpill` in `src/responses/spill-store.ts` reports a failed unlink (anything but a
 missing file) to the spill queue, which charges that path in its unreclaimable ledger until the path
 is gone. Every later accounting read sees the file, so admission never counts space that was never
@@ -535,7 +548,7 @@ Dashboard Fast-row persistence and client refresh follow the [Fast selector rows
 
 The [compaction routing override](responses-failover.md#compaction-routing-overrides) changes model and effort scalars on the already-read request body, before parsing, within the existing body-reader budget. `src/server/responses/compaction-retention.ts` charges locally retained v2 reasoning as retained collectors before dispatch and releases it on response completion, error, cancellation or abort; bridge output remains subject to the same response budget.
 
-`src/lib/sse-decoder.ts` recognizes CR, LF and CRLF line endings, including CRLF split between fetch chunks. Delimiters are consumed before field retention; event/comment ordering, EOF dispatch and translator-budget release remain shared across all three forms. The delimiter search keeps native `indexOf` cursors for the next CR and LF in each decoded chunk, so scanning stays linear for every framing.
+`src/lib/sse-decoder.ts` recognizes CR, LF and CRLF line endings, including CRLF split between fetch chunks. Delimiters are consumed before field retention; event/comment ordering, EOF dispatch and translator-budget release remain shared across all three forms. The delimiter search keeps native `indexOf` cursors for the next CR and LF in each decoded chunk. Field values and comments subtract their ASCII prefix from the accumulated UTF-8 line size instead of recounting the payload; field overlap still counts toward admission.
 
 Native Chat's optional reasoning capture (`src/server/chat-native-reasoning.ts`) captures thinking from both `reasoning_content` and `reasoning` properties across SSE stream deltas and non-streaming choices. It charges retained reasoning and tool ids before concatenation and reserves the previous string during replacement. Its separate 256 KiB/64-call bound drops the fallback capture without interrupting the wire relay. Terminal, error and cancellation paths release collector retention; the shared replay cache owns its own bounded text after insertion. In `src/adapters/openai-chat/passthrough.ts`, passthrough body sizing measures `baseBytes` unconditionally against `maxSerializedBytes - replayPlan.serializedBytes` via `jsonUtf8Bytes(transformedBody(), maxSerializedBytes - replayPlan.serializedBytes)` for both unchanged bodies and changed replays. Exceeding the remaining serialized byte budget immediately throws `TranslatorBudgetExceededError("request_copies", maxSerializedBytes)` (HTTP 413), enforcing `maxSerializedBytes` even on non-replay requests without eager string serialization. For a changed replay, native Chat measures the exact escaped-JSON net change, checks final request size (`baseBytes + serializedBytes`) against `maxSerializedBytes`, and reserves that full size as transient `request_copies` against the remaining translator budget before applying replay and serializing the request, releasing the reservation in `finally`. Exceeding either limit returns 413 without truncating history. The post-build request charge remains owned and released by the existing retry/key-rotation lifecycle. The [native continuation contract](../data-planes/inbound-compat.md#native-chat-thinking-continuation) defines replay scope and cache-miss behavior. Model-contract evidence and compatibility policy: Verification date: 2026-10-25. The Reflection/Stealth family default is a defensive compatibility fallback policy based on observed vendor behavior: live testing against Vercel AI Gateway (`reflection-beam`, 2026-10-23) observed rejection of tool-free multi-turn requests with HTTP 400. Because this destination-specific observation is not a vendor guarantee across all possible stealth or reflection hosts, OpenCodex applies this heuristic as a fallback policy while providing explicit operator overrides via `preserveReasoningContentModels` and `requiresReasoningPlaceholderModels`. Continuous CI verification exercises hermetic local fixtures in `tests/responses/chat-native-reasoning-scope.test.ts` (pinning multi-turn non-tool replay, `reasoning` delta capture, and passthrough size checks) without live network requests.
 

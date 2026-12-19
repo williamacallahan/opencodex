@@ -23,8 +23,8 @@ explicit provider row is absent. A successful write returns its validated commit
 derived effective value directly; it never re-reads a newer concurrent mutation into the response.
 
 `src/oauth/anthropic-routing.ts` compares quota and fill-first source/candidates against each
-account's effective threshold. Zero disables usage-driven switching for that account, including
-the weekly five-hour exhaustion guard. Unknown source usage does not force a switch. Existing
+account's effective threshold. Zero keeps an account sticky below 100% (including disabling
+the weekly five-hour switch guard) and rotates once it reaches exhaustion (`>= 100%`). Unknown source usage does not force a switch, while a 5h-exempt seat carrying a current weekly bar ranks by its governing weekly score under `five-hour` rather than treating the absent 5h bar as unknown. Existing
 reset-aware last-good normalization remains the freshness authority. Known below-threshold
 candidates are preferred; unknown and all-drained sets retain the legacy ranking/fallback.
 Thresholds are preferences, not exclusions: model routes do not widen merely because candidates

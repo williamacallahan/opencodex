@@ -1,5 +1,6 @@
 import { beginRequestAttempt, finishRequestAttempt } from "../../src/server/request-log";
 import { providerFetch } from "../../src/server/responses/fetch-helpers";
+import { captureClaudeInboundPrefix } from "../../src/server/claude-request-shape";
 import { bindOutboundPrefix, captureOutboundPrefix, outboundTranscript, settleOutboundPrefix, upstreamPrefixTerminal } from "../../src/usage/outbound-prefix";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
@@ -208,7 +209,8 @@ describe("cache diagnostic", () => {
     const conflicting = { ...full, session_id: "raw-capture-session" };
     const rawKey = codexPoolAffinityKey(new Headers(full));
     expect(rawKey).toBeDefined();
-    for (const headers of [base, conflicting, { "thread-id": full["thread-id"] }, { "x-session-id": conflicting.session_id }]) {
+    const headerCases: HeadersInit[] = [base, conflicting, { "thread-id": full["thread-id"] }, { "x-session-id": conflicting.session_id }];
+    for (const headers of headerCases) {
       expect(codexPoolAffinityKey(new Headers(headers))).toBeUndefined();
       turn({ input: "a" }, undefined, { headers, outboundHeaders: full });
       const record = diagnosticRecords().at(-1)!;
@@ -813,6 +815,66 @@ describe("outbound wire prefix", () => {
     expect(send([first])).toEqual({ items: 1, verdict: "shorter" });
     expect(complete(stage(undefined, JSON.stringify({ input: [first], prompt_cache_key: "shared" })))).toEqual({ verdict: "uncomparable" });
   });
+  const finishWithSource = (attempt: object, inbound: ReturnType<typeof captureClaudeInboundPrefix>) => {
+    upstreamPrefixTerminal(attempt)?.();
+    return settleOutboundPrefix(attempt, undefined, inbound);
+  };
+  test("an outbound change compares past the inbound opening, with independent message and wire item counts", () => {
+    const id = scope(crypto.randomUUID());
+    const messages = ["one", "two", "three", "four"].map(content => ({ role: "user", content }));
+    const send = (source: unknown[], input: string[]) => {
+      const inbound = captureClaudeInboundPrefix(id, source);
+      return finishWithSource(stage(id, JSON.stringify({ input })), inbound);
+    };
+    expect(send(messages, ["before"])).toEqual({ items: 1, verdict: "first" });
+    const appended = [...messages, { role: "assistant", content: "append" }];
+    expect(send(appended, ["after", "append"])).toEqual({ items: 2, verdict: "changed", inbound: "match" });
+    const edited = appended.map((message, i) => i === 3 ? { ...message, content: "edited four" } : message);
+    expect(send(edited, ["new", "append"])).toEqual({ items: 2, verdict: "changed", inbound: "changed" });
+    expect(send(edited, ["new", "append", "tail"])).toEqual({ items: 3, verdict: "match" });
+    expect(send(edited.slice(0, -1), ["different", "append", "tail"])).toEqual({ items: 3, verdict: "changed", inbound: "shorter" });
+  });
+  test("a source snapshot cannot describe an outbound comparison that selected a later predecessor", () => {
+    const id = scope(crypto.randomUUID());
+    const original = [{ role: "user", content: "one" }];
+    finishWithSource(stage(id, '{"input":[1]}'), captureClaudeInboundPrefix(id, original));
+    const laterSource = captureClaudeInboundPrefix(id, original);
+    const winnerSource = captureClaudeInboundPrefix(id, [...original, { role: "assistant", content: "two" }]);
+    const winner = stage(id, '{"input":[1,2]}');
+    const later = stage(id, '{"input":[3,4]}');
+    expect(finishWithSource(winner, winnerSource)).toEqual({ items: 2, verdict: "match" });
+    expect(finishWithSource(later, laterSource)).toEqual({ items: 2, verdict: "changed", inbound: "uncomparable" });
+  });
+  test("an oversized inbound snapshot leaves the outbound change report intact and the inbound side unknown", () => {
+    const id = scope(crypto.randomUUID());
+    finishWithSource(stage(id, '{"input":[1]}'), captureClaudeInboundPrefix(id, [{ role: "user", content: "before" }]));
+    const large = captureClaudeInboundPrefix(id, [{ role: "user", content: "雪".repeat(1_500_000) }]);
+    expect(finishWithSource(stage(id, '{"input":[2]}'), large)).toEqual({ items: 1, verdict: "changed", inbound: "uncomparable" });
+  });
+  test("a shallow array of small tool inputs can exceed the work limit without exceeding the byte limit", () => {
+    const id = scope(crypto.randomUUID());
+    const toolMessage = (count: number) => [{ role: "assistant", content: [{
+      type: "tool_use", id: "tool", name: "fixture", input: { samples: Array<number>(count).fill(0) },
+    }] }];
+    finishWithSource(stage(id, '{"input":[1]}'), captureClaudeInboundPrefix(id, toolMessage(32_000)));
+    expect(finishWithSource(stage(id, '{"input":[2]}'), captureClaudeInboundPrefix(id, toolMessage(32_000))))
+      .toEqual({ items: 1, verdict: "changed", inbound: "match" });
+    expect(finishWithSource(stage(id, '{"input":[3]}'), captureClaudeInboundPrefix(id, toolMessage(33_000))))
+      .toEqual({ items: 1, verdict: "changed", inbound: "uncomparable" });
+  });
+  test("batched source hashing preserves JSON bytes and the predecessor checkpoint across chunk boundaries", () => {
+    const id = scope(crypto.randomUUID());
+    const messages = [
+      { role: "user", content: `${"a".repeat(16_383)}\u{1f600}\"\\\n雪\ud800` },
+      { role: "assistant", content: [{ type: "tool_use", input: { samples: Array<number>(9_000).fill(0) } }] },
+    ];
+    const source = captureClaudeInboundPrefix(id, messages);
+    const orderedJson = JSON.stringify(messages).slice(1, -1);
+    expect(source?.current?.digest).toBe(Bun.SHA256.hash(orderedJson, "hex"));
+    finishWithSource(stage(id, '{"input":[1]}'), source);
+    const appended = captureClaudeInboundPrefix(id, [...messages, { role: "user", content: "tail" }]);
+    expect(finishWithSource(stage(id, '{"input":[2]}'), appended)).toEqual({ items: 1, verdict: "changed", inbound: "match" });
+  });
   test("only the answering send advances history; an older completion cannot rewind it", () => {
     const transcript = scope(crypto.randomUUID());
     const send = (input: string[], attempt?: object) => stage(transcript, JSON.stringify({ input }), attempt);
@@ -856,7 +918,7 @@ describe("outbound wire prefix", () => {
       const execute = providerFetch(row, undefined, { httpOnly: true, prefixContext: { activeAttempt: attempt, outboundPrefixTranscript: transcript } });
       const reply = execute(`${row.baseUrl}/responses`, { method: "POST", body: JSON.stringify({ input: Array(items).fill(0) }) });
       if (items === 1) expect((await reply).status).toBe(429);
-      else await expect(reply).rejects.toThrow("synthetic connection reset");
+      else expect(await reply.catch((error: unknown) => error)).toEqual(new Error("synthetic connection reset"));
     }
     const next = captureOutboundPrefix(transcript, '{"input":[0,0,0]}', "input");
     expect(next.fingerprint?.checkpoints.size).toBe(0);

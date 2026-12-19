@@ -18,6 +18,8 @@ import type { AudioSocketTarget } from "./audio-dictation";
 import type { CodexWebSocketActivity } from "../codex/websocket-activity";
 import { AGENT_ASSERTION_HEADER } from "../lib/authorization-scheme";
 import { isProxyError } from "../lib/client-error-body";
+import { REPLAY_REFUSAL_CLIENT_HEADERS } from "../lib/upstream-retry";
+import { permanentComboRefusal } from "./responses/core-errors";
 import { WORKFLOW_LOCAL_REFUSAL_HEADER } from "../lib/workflow-budget";
 import { NativeContinuationRefusalError } from "./responses/native-continuation-refusal";
 import type { UsageClient } from "../usage/client";
@@ -480,9 +482,14 @@ export async function sendResponseToWebSocket(
   if (!response.ok) {
     const text = await response.text().catch(() => "");
     if (!isCurrent()) return;
-    const frame = buildWsErrorFrame(response.status, errorPayloadFromText(text), response.headers);
-    const refusal = isProxyError(response) ? response.headers.get(WORKFLOW_LOCAL_REFUSAL_HEADER) : null;
+    const error = errorPayloadFromText(text);
+    const frame = buildWsErrorFrame(response.status, error, response.headers);
+    const local = isProxyError(response);
+    const refusal = local ? response.headers.get(WORKFLOW_LOCAL_REFUSAL_HEADER) : null;
     if (refusal) (frame.headers as Record<string, string>)[WORKFLOW_LOCAL_REFUSAL_HEADER] = refusal;
+    if (permanentComboRefusal(response, error.code)) {
+      Object.assign(frame.headers as Record<string, string>, REPLAY_REFUSAL_CLIENT_HEADERS);
+    }
     sendJsonFrame(ws, frame);
     return;
   }

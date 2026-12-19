@@ -27,12 +27,13 @@ import {
   clientCancelledResponse,
   previousResponseReplayRefusal,
   decodeRequestErrorResponse,
-  comboUnavailable,
+  routedComboUnavailable,
   unreadableEncryptedAgentTaskResponse,
 } from "./core-errors";
 import { parseClientSyntheticRowId, parseSyntheticRowId } from "../fast-row";
 import { comboRowDisabled } from "../../providers/model-row-visibility";
-import { resolveComboId, comboIdFromRawBody, comboExclusionReasons, NoAvailableComboTargetsError, pickComboTarget } from "../../combos";
+import { resolveComboId, comboIdFromRawBody, NoAvailableComboTargetsError, pickComboTarget } from "../../combos";
+import { describeComboExclusions } from "../../combos/resolve";
 import { INTERCEPT_TARGET_UNAVAILABLE_CODE, interceptTargetUnavailableResponse, resolveChosenTarget, resolveShadowCallTarget } from "./shadow-target-availability";
 import {
   MEMORY_MODEL_TARGET_UNAVAILABLE_CODE,
@@ -283,11 +284,10 @@ export async function prepareResponsesRequest(
       body = await readJsonRequestBody(req, translatorBudget, maxInboundBytes, options.inboundTransport !== "websocket" ? wireBytes => recordRequestBodyRead(logCtx, wireBytes) : undefined);
     }
   } catch (err) {
-    if (err instanceof RequestBodyUploadTimeoutError) return decodeRequestErrorResponse(err, "responses");
-    if (options.abortSignal?.aborted || req.signal.aborted) {
+    if (!(err instanceof RequestBodyUploadTimeoutError) && (options.abortSignal?.aborted || req.signal.aborted)) {
       return clientCancelledResponse();
     }
-    return decodeRequestErrorResponse(err, "responses");
+    return decodeRequestErrorResponse(err, "responses", logCtx);
   }
   options.responsesInstructionImage ||= responsesHasInstructionImage(body);
   options.responsesFileImage ||= responsesHasFileImage(body);
@@ -811,8 +811,8 @@ export async function prepareResponsesRequest(
         allowCooldownReprobe: false,
       });
       if (!pick) {
-        throw new NoAvailableComboTargetsError(candidate.combo.comboId,
-          comboExclusionReasons(config, candidate.combo.comboId, target => !target.metered));
+        const { reasons, evidence } = describeComboExclusions(config, candidate.combo.comboId, undefined, Date.now(), undefined, { meteredAllowed: false });
+        throw new NoAvailableComboTargetsError(candidate.combo.comboId, reasons, evidence);
       }
       const routed = routeConcreteModel(config, `${pick.target.provider}/${pick.target.model}`);
       candidate = { ...routed, combo: pick, routeKind: "combo", routeReason: routed.routeReason === "blocked-model-redirect" ? "blocked-model-redirect" : "combo-pick" };
@@ -993,7 +993,7 @@ export async function prepareResponsesRequest(
       return disabledModelResponse(err);
     }
     if (err instanceof NoAvailableComboTargetsError) {
-      return comboUnavailable(err.comboId, undefined, err.reasons);
+      return routedComboUnavailable(err, logCtx, options.dispatchReceipt);
     }
     if (err instanceof NoEligiblePolicyCandidateError) {
       // Persist the evaluation trace (per-candidate exclusions + the
@@ -1215,7 +1215,7 @@ export async function prepareResponsesRequest(
         if (policyRefusal) return policyRefusal;
         if (err instanceof AdmissionModelDeniedError) return admissionModelDeniedResponse(projectAdmissionModelDeniedLog(err, logCtx));
         if (err instanceof NoAvailableComboTargetsError) {
-          return comboUnavailable(err.comboId, undefined, err.reasons);
+          return routedComboUnavailable(err, logCtx, options.dispatchReceipt);
         }
         if (err instanceof NoEligiblePolicyCandidateError) {
           logCtx.routeDecision = err.trace;
@@ -1441,7 +1441,7 @@ export async function prepareResponsesRequest(
               if (policyRefusal) return policyRefusal;
               if (err instanceof AdmissionModelDeniedError) return admissionModelDeniedResponse(projectAdmissionModelDeniedLog(err, logCtx));
               if (err instanceof NoAvailableComboTargetsError) {
-                return comboUnavailable(err.comboId, undefined, err.reasons);
+                return routedComboUnavailable(err, logCtx, options.dispatchReceipt);
               }
               if (err instanceof NoEligiblePolicyCandidateError) {
                 logCtx.routeDecision = err.trace;

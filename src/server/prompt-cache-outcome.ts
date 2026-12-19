@@ -224,6 +224,9 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     : ledgerReuse;
   const expectedTokens = reuse.expected_cached_tokens;
   const lostTokens = reuse.lost_cached_tokens;
+  const evictedTokens = reuse.reuse_expectation === "moved" || reuse.reuse_expectation === "expired" || reuse.reuse_reason === "credential_changed"
+    ? estimate?.evicted_cached_tokens
+    : undefined;
   const isBreak = reuse.reuse_expectation === "reuse"
     && lostTokens !== undefined
     && lostTokens >= PROMPT_CACHE_BREAK_MIN_LOST_TOKENS
@@ -267,6 +270,7 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     ["reuse_coverage_reason", reuse.reuse_coverage_reason],
     ["expected_cached_tokens", reuse.expected_cached_tokens],
     ["lost_cached_tokens", reuse.lost_cached_tokens],
+    ["evicted_cached_tokens", evictedTokens],
     // Why an estimated turn read less than its predecessor left cached; absent when it held.
     ["break_cause", estimated ? estimate.break_cause : undefined],
     ["break_streak", breakStreak],
@@ -293,7 +297,8 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
 
 function prefixFields(result?: OutboundPrefixResult): string {
   if (!result) return "";
-  return (result.items === undefined ? "" : ` outbound_items=${result.items}`) + ` outbound_prefix=${result.verdict}`;
+  return (result.items === undefined ? "" : ` outbound_items=${result.items}`) + ` outbound_prefix=${result.verdict}`
+    + (result.inbound === undefined ? "" : ` inbound_prefix=${result.inbound}`);
 }
 
 export function logPromptCacheOutcome(input: PromptCacheOutcomeInput, logCtx: RequestLogContext,

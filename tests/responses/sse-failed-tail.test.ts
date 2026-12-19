@@ -824,6 +824,14 @@ describe("genuine relay terminals supersede provisional bare errors", () => {
   }
 });
 
+function rejectHttpReplay(onDispatch?: () => void): typeof fetch {
+  const reject = (): never => {
+    onDispatch?.();
+    throw new Error("post-send HTTP replay is forbidden");
+  };
+  return Object.assign(async () => reject(), { preconnect: reject });
+}
+
 describe("Codex WebSocket bare-error diagnostics never dispatch a second request", () => {
   for (const mode of ["tee", "eager"] as const) {
     test.each([
@@ -853,7 +861,7 @@ describe("Codex WebSocket bare-error diagnostics never dispatch a second request
       globalThis.WebSocket = DiagnosticWebSocket as unknown as typeof WebSocket;
       try {
         const response = await codexWsUpstreamFetch("https://chatgpt.com/backend-api/codex/responses", streamingInit(),
-          (async () => { httpDispatches++; throw new Error("post-send HTTP replay is forbidden"); }) as typeof fetch);
+          rejectHttpReplay(() => { httpDispatches++; }));
         const body = response.body!;
         const text = await drain(mode === "tee" ? relaySseWithFailedTail(body, new AbortController())
           : relaySseEagerBounded(body, new AbortController(), parityHooks));
@@ -905,7 +913,7 @@ describe("Codex WebSocket wrapper status and terminal kind reach the log (#6740)
     globalThis.WebSocket = StageWebSocket as unknown as typeof WebSocket;
     try {
       const response = await codexWsUpstreamFetch("https://chatgpt.com/backend-api/codex/responses", streamingInit(),
-        (async () => { httpDispatches++; throw new Error("post-send HTTP replay is forbidden"); }) as typeof fetch);
+        rejectHttpReplay(() => { httpDispatches++; }));
       const log: RequestLogContext = { model: "fixture-model", provider: "openai" };
       const outcomes: number[] = [];
       const inspector = createSseInspector({ logCtx: log, onTerminal: (_status, override) => outcomes.push(override ?? log.terminalHttpStatus ?? 502) });
@@ -919,6 +927,7 @@ describe("Codex WebSocket wrapper status and terminal kind reach the log (#6740)
       expect(stage?.terminalErrorStatus).toBe(terminalErrorStatus);
       expect(stage?.relayedEvents).toBe(3);
       expect(stage?.closeCode).toBeNull();
+      expect(stage?.requestBytes).toBe(Buffer.byteLength(sockets[0]!.sent[0]!, "utf8"));
       expect(outcomes).toEqual([loggedStatus]);
       expect(classifyCodexUpstreamOutcome(outcomes[0]!)).toBe("transient");
       // The client tail is unchanged: an unrecognized code stays the generic retryable class.
@@ -950,7 +959,7 @@ describe("Codex WebSocket terminal kind covers every plain-exchange ending (#674
     globalThis.WebSocket = ScriptWebSocket as unknown as typeof WebSocket;
     try {
       const response = await codexWsUpstreamFetch("https://chatgpt.com/backend-api/codex/responses", streamingInit(),
-        (async () => { throw new Error("post-send HTTP replay is forbidden"); }) as typeof fetch);
+        rejectHttpReplay());
       if (readBody) await response.text().catch(() => "");
       else for (let tick = 0; tick < 20; tick++) await Promise.resolve();
       return readCodexWsStage(response);

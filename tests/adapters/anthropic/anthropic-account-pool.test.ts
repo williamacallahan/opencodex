@@ -745,13 +745,15 @@ describe("anthropic account pool quota window scoring", () => {
     expect(resolveAnthropicAccountForSession("weekly-unknown-last", cfg(true, 80, { quotaWindow: "weekly" })).accountId).toBe(aId);
   });
 
-  test("weekly mode ranks known 100% before unknown weekly usage", async () => {
+  test("weekly mode ranks known high usage before unknown weekly usage, and avoids known 100% exhaustion", async () => {
     const { aId, bId } = await seedTwoAccounts();
     const updatedAt = Date.now();
-    setCachedProviderAccountQuotaForTests("anthropic", aId, { fiveHourPercent: 90, weeklyPercent: 100, updatedAt });
+    setCachedProviderAccountQuotaForTests("anthropic", aId, { fiveHourPercent: 90, weeklyPercent: 99, updatedAt });
     setCachedProviderAccountQuotaForTests("anthropic", bId, { fiveHourPercent: 0, updatedAt });
 
-    expect(resolveAnthropicAccountForSession("weekly-known-100-before-unknown", cfg(true, 80, { quotaWindow: "weekly" })).accountId).toBe(aId);
+    expect(resolveAnthropicAccountForSession("weekly-known-99-before-unknown", cfg(true, 80, { quotaWindow: "weekly" })).accountId).toBe(aId);
+    setCachedProviderAccountQuotaForTests("anthropic", aId, { fiveHourPercent: 90, weeklyPercent: 100, updatedAt: updatedAt + 1 });
+    expect(resolveAnthropicAccountForSession("weekly-exhausted-excluded", cfg(true, 80, { quotaWindow: "weekly" })).accountId).toBe(bId);
   });
 
   test("weekly tie breaks by lower five-hour usage", async () => {
@@ -790,19 +792,32 @@ describe("anthropic account pool quota window scoring", () => {
     expect(resolveAnthropicAccountForSession("max-five-hour-tie", cfg(true, 80, { quotaWindow: "max-utilization" })).accountId).toBe(bId);
   });
 
-  test("max-utilization ranks known 100% before fully unknown usage", async () => {
-    const { bId, cId } = await seedThreeAccounts();
+  test("max-utilization ranks known high usage before fully unknown usage, and avoids known 100% exhaustion", async () => {
+    const { aId, bId, cId } = await seedThreeAccounts();
+    const updatedAt = Date.now();
     setCachedProviderAccountQuotaForTests("anthropic", bId, {
-      fiveHourPercent: 100,
-      updatedAt: Date.now(),
+      fiveHourPercent: 99,
+      updatedAt,
     });
 
     expect(rotateAnthropicAccountOn429(
       cfg(true, 80, { quotaWindow: "max-utilization" }),
       cId,
       "30",
-      "max-known-100-before-unknown",
+      "max-known-99-before-unknown",
     )).toBe(bId);
+
+    clearAnthropicAccountPoolState();
+    setCachedProviderAccountQuotaForTests("anthropic", bId, {
+      fiveHourPercent: 100,
+      updatedAt: updatedAt + 1,
+    });
+    expect(rotateAnthropicAccountOn429(
+      cfg(true, 80, { quotaWindow: "max-utilization" }),
+      cId,
+      "30",
+      "max-exhausted-avoided",
+    )).toBe(aId);
   });
 
   for (const window of ["five-hour", "max-utilization"] as const) {
@@ -884,15 +899,21 @@ describe("anthropic account pool quota window scoring", () => {
     expect(resolveAnthropicAccountForSession("window-weekly-control", cfg(true, 80, { quotaWindow: "weekly" })).accountId).toBe(bId);
   });
 
-  test("threshold 0 keeps the active account regardless of quotaWindow", async () => {
+  test("threshold 0 keeps the active account below exhaustion regardless of quotaWindow and rotates at 100%", async () => {
     const { aId, bId } = await seedTwoAccounts();
     const updatedAt = Date.now();
-    setCachedProviderAccountQuotaForTests("anthropic", aId, { fiveHourPercent: 100, weeklyPercent: 100, updatedAt });
+    setCachedProviderAccountQuotaForTests("anthropic", aId, { fiveHourPercent: 99, weeklyPercent: 99, updatedAt });
     setCachedProviderAccountQuotaForTests("anthropic", bId, { fiveHourPercent: 0, weeklyPercent: 0, updatedAt });
 
     for (const quotaWindow of ["five-hour", "weekly", "max-utilization"] as const) {
       const sessionKey = `threshold-zero-${quotaWindow}`;
       expect(resolveAnthropicAccountForSession(sessionKey, cfg(true, 0, { quotaWindow })).accountId).toBe(aId);
+    }
+
+    setCachedProviderAccountQuotaForTests("anthropic", aId, { fiveHourPercent: 100, weeklyPercent: 100, updatedAt: updatedAt + 1 });
+    for (const quotaWindow of ["five-hour", "weekly", "max-utilization"] as const) {
+      const sessionKey = `threshold-zero-exhausted-${quotaWindow}`;
+      expect(resolveAnthropicAccountForSession(sessionKey, cfg(true, 0, { quotaWindow })).accountId).toBe(bId);
     }
   });
 
@@ -937,18 +958,49 @@ describe("anthropic account pool quota window scoring", () => {
     ).accountId).not.toBe(aId);
   });
 
-  test("fill-first at threshold 0 keeps a 5h-exhausted active under weekly", async () => {
-    const { aId } = await seedTwoAccounts();
+  test("fill-first at threshold 0 keeps a near-limit active account under weekly and rotates once exhausted", async () => {
+    const { aId, bId } = await seedTwoAccounts();
+    const updatedAt = Date.now();
     setCachedProviderAccountQuotaForTests("anthropic", aId, {
-      fiveHourPercent: 100,
-      weeklyPercent: 100,
-      updatedAt: Date.now(),
+      fiveHourPercent: 99,
+      weeklyPercent: 99,
+      updatedAt,
+    });
+    setCachedProviderAccountQuotaForTests("anthropic", bId, {
+      fiveHourPercent: 0,
+      weeklyPercent: 0,
+      updatedAt,
     });
 
     expect(resolveAnthropicAccountForSession(
       "fill-first-zero-weekly",
       cfg(true, 0, { strategy: "fill-first", quotaWindow: "weekly" }),
     ).accountId).toBe(aId);
+
+    setCachedProviderAccountQuotaForTests("anthropic", aId, {
+      fiveHourPercent: 100,
+      weeklyPercent: 100,
+      updatedAt: updatedAt + 1,
+    });
+    expect(resolveAnthropicAccountForSession(
+      "fill-first-zero-weekly-exhausted",
+      cfg(true, 0, { strategy: "fill-first", quotaWindow: "weekly" }),
+    ).accountId).toBe(bId);
+  });
+
+  test("seats eligible for no 5-hour limit win tie-breaks under weekly/max-utilization and rank by weekly under five-hour", async () => {
+    const { aId, bId, cId } = await seedThreeAccounts();
+    const now = Date.now();
+    setCachedProviderAccountQuotaForTests("anthropic", aId, { fiveHourPercent: 95, weeklyPercent: 95, updatedAt: now });
+    // `bId` has a 5-hour cap at 40%; `cId` has equal weekly (20%) and no 5-hour limit at all.
+    setCachedProviderAccountQuotaForTests("anthropic", bId, { fiveHourPercent: 40, weeklyPercent: 20, updatedAt: now });
+    setCachedProviderAccountQuotaForTests("anthropic", cId, { weeklyPercent: 20, updatedAt: now });
+
+    expect(resolveAnthropicAccountForSession("tie-weekly", cfg(true, 80, { quotaWindow: "weekly" })).accountId).toBe(cId);
+    expect(resolveAnthropicAccountForSession("tie-max", cfg(true, 80, { quotaWindow: "max-utilization" })).accountId).toBe(cId);
+
+    // Under default `five-hour` mode, 5h-exempt `cId` (20% weekly) outranks 5h-bearing `bId` (40% 5h) rather than scoring 100.
+    expect(resolveAnthropicAccountForSession("default-5h-exempt", cfg(true, 80, { quotaWindow: "five-hour" })).accountId).toBe(cId);
   });
 
   test("weekly mode skips a 5h-exhausted successor under fill-first", async () => {

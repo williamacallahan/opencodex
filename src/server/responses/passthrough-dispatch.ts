@@ -161,7 +161,6 @@ import {
   rotateGenericOAuthAccountOn429,
   failoverAccountSnapshot,
 } from "../../oauth/generic-account-failover";
-import { ACCOUNT_GATED_NATIVE_OPENAI_MODELS } from "../../codex/catalog/native-models";
 import { mapRoutedResponsesReasoningEffort, responsesReasoningLog } from "../../adapters/openai-responses/reasoning";
 import { codexEffortRank } from "../../reasoning-effort";
 import {
@@ -180,7 +179,7 @@ import {
   ambiguousResendAllowanceFor, ambiguousResendAuthorizer, UnsafePhysicalReplacement,
 } from "./reset-replay";
 import { createNativeReplayGuard } from "./native-replay-guard";
-import { upstreamErrorMessageFromPayload, ENCRYPTED_FUNCTION_OUTPUT_REJECTION } from "../../lib/errors";
+import { ENCRYPTED_FUNCTION_OUTPUT_REJECTION } from "../../lib/errors";
 import { isTransientConsoleGoUploadRejection } from "../../providers/opencode-zen-rate-limit";
 import { unboundPoolSpendRefusalResponse } from "../workflow-refusal";
 import { createNativeContinuationDispatch } from "./native-continuation-send";
@@ -250,7 +249,6 @@ export async function preparePassthroughExchange(
   sendBudgetState: Pick<
     ResponsesSendBudget,
     | "remainingTransientSendBudget"
-    | "noteTransientSends"
     | "transientSendReporter"
     | "continuationSendReporter"
     | "recoverySendAllowance"
@@ -299,7 +297,6 @@ export async function preparePassthroughExchange(
   } = responseEffects;
   const {
     remainingTransientSendBudget,
-    noteTransientSends,
     transientSendReporter,
     recoverySendAllowance,
     recoveryClassFor,
@@ -1127,6 +1124,24 @@ export async function preparePassthroughExchange(
     const consoleGoUploadRetryGuard: { attempted: boolean } = { attempted: false };
     const rateLimitPolicy = rateLimitRetryPolicyFor(route.provider);
     let rateLimitRetries = 0;
+    // Build on each authorized send: both the selected account and the request can change between attempts.
+    const retryExecutor = (onPhysicalDispatch: Parameters<typeof recordPhysicalSend>[0]) =>
+      providerFetch(route.provider, options.codexWsRuntimeIdentity, {
+        dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
+        nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
+          && responseEffects.plaintextV2AgentMessageToolNames.size === 0
+          ? options.nativeControl : undefined,
+        dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
+        onPhysicalDispatch: recordPhysicalSend(onPhysicalDispatch),
+        providerName: route.providerName,
+        modelId: route.modelId,
+        onResponseHeaders,
+        onContinuationDispatch,
+        accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
+        onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
+        beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
+          ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
+      });
     const rebuildAndRefetch = async (
       recovery: AttemptRecoveryKind,
       preserveFailureResponse?: Response,
@@ -1194,22 +1209,7 @@ export async function preparePassthroughExchange(
             }
             noteAttemptSend(innerRecovery ?? recovery);
             return fetchWithHeaderTimeout(request.url, passthroughFetchInit(innerRecovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-              providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
-                nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
-                  && responseEffects.plaintextV2AgentMessageToolNames.size === 0
-                  ? options.nativeControl : undefined,
-                dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
-                onPhysicalDispatch: recordPhysicalSend(recoveryAccounting.onPhysicalDispatch),
-                providerName: route.providerName,
-                modelId: route.modelId,
-                onResponseHeaders,
-                onContinuationDispatch,
-                accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
-                onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
-                beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
-                  ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
-              }),
+              retryExecutor(recoveryAccounting.onPhysicalDispatch),
               route.provider.authMode === "forward")
               .then(adoptObservedResponse);
           },
@@ -1227,6 +1227,27 @@ export async function preparePassthroughExchange(
       }
     };
 
+    // Both delivery and a delayed reset selection may still need the serialized send.
+    let inputOwners = 1;
+    const releaseDeliveryInput = () => {
+      if (--inputOwners !== 0 || options.nativeControl || request.url === "https://apis.opengateway.ai/v1/responses") return;
+      replayGuard.releaseSnapshot();
+      inspectedWireText = inspectedWireFlags = outboundRequestBody = undefined;
+      // Only the direct Messages translation owns both histories. Native Responses
+      // still needs its input at terminal publication; combo parents may retry it.
+      const owned = options.ownedMessagesBody;
+      if (owned && owned === options.preParsedBody && owned === parsed._rawBody && "input" in owned
+        && inboundWire === "anthropic" && clientRequestedStream && upstreamResponse.ok
+        && !options.comboAttempt && !options.inboundTransport && !options.directRequest
+        && !hasResponsesSnapshotRepair(route.provider.responsesSnapshotRepair) && logCtx.surface !== "grok") {
+        // Preparation and policy wrappers retain the same private object, not just the parsed view.
+        // Detach its array without changing the array or items a continuation may have captured.
+        owned.input = [];
+        parsed.context.messages = [];
+      }
+      // Drop the dispatch closure's copy, not objects held by an adapter or a continuation.
+      request = { ...request, body: "", wireBodyObject: undefined, wireBodyLayout: undefined, releaseBodyObservation: undefined };
+    };
     // Keep recovery kinds in sync with the generic `recovery:` loop below.
     passthroughRecovery: for (;;) {
       if (wasAccountAutoPaused(upstreamResponse) && route.provider.authMode !== "forward") {
@@ -1467,22 +1488,7 @@ export async function preparePassthroughExchange(
           recovery => {
             noteAttemptSend(recovery ?? "oauth-401");
             return fetchWithHeaderTimeout(request.url, passthroughFetchInit(recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-              providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
-                nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
-                  && responseEffects.plaintextV2AgentMessageToolNames.size === 0
-                  ? options.nativeControl : undefined,
-                dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
-                onPhysicalDispatch: recordPhysicalSend(oauthReplayAccounting.onPhysicalDispatch),
-                providerName: route.providerName,
-                modelId: route.modelId,
-                onResponseHeaders,
-                onContinuationDispatch,
-                accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
-                onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
-                beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
-                  ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
-              }),
+              retryExecutor(oauthReplayAccounting.onPhysicalDispatch),
               route.provider.authMode === "forward")
               .then(adoptObservedResponse);
           },
@@ -1603,22 +1609,7 @@ export async function preparePassthroughExchange(
                 // recoveries keep their own label (recovery is provided for those).
                 noteAttemptSend(recovery ?? "rate-limit-429");
                 return fetchWithHeaderTimeout(request.url, passthroughFetchInit(recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
-                  providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-                    dispatchReceipt: requireDispatchReceipt(options), prefixContext: logCtx, httpOnly: streamOnlyBufferedJson,
-                    nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
-                      && responseEffects.plaintextV2AgentMessageToolNames.size === 0
-                      ? options.nativeControl : undefined,
-                    dispatchOverride: oauthDispatch(request, parsed, "passthrough"),
-                    onPhysicalDispatch: recordPhysicalSend(failoverAccounting.onPhysicalDispatch),
-                    providerName: route.providerName,
-                    modelId: route.modelId,
-                    onResponseHeaders,
-                    onContinuationDispatch,
-                    accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: admissionState.authCtx }, headers),
-                    onCodexWsQuota: codexWsQuotaObserver(admissionState.authCtx, route.provider, route.modelId),
-                    beforeDispatch: isCanonicalOpenAiForwardProvider(route.provider)
-                      ? createCodexAuthDispatchGuard(admissionState.authCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
-                  }),
+                  retryExecutor(failoverAccounting.onPhysicalDispatch),
                   route.provider.authMode === "forward")
                   .then(adoptObservedResponse);
               },
@@ -1915,6 +1906,7 @@ export async function preparePassthroughExchange(
       && remainingTransientSendBudget(transientSendAttempts()) > 0
       && (streamRecoveryContentType.includes("text/event-stream") || (!streamRecoveryContentType && upstreamRequestsStream));
     if (protocolRecoveryCandidate) {
+      inputOwners++;
       // Selection may publish the replacement's own head until one is committed; see the helper.
       upstreamResponse = await selectPassthroughResetResponse(
         upstreamResponse, admissionState,
@@ -1934,7 +1926,8 @@ export async function preparePassthroughExchange(
             acceptResponse: candidate => accepts(candidate) && isResetReplacementStream(candidate, upstreamRequestsStream),
           },
         ),
-        { request, config, signal: upstream.signal, allowMissingContentType: !streamRecoveryContentType && upstreamRequestsStream,
+        { requestUrl: request.url, config, signal: upstream.signal, allowMissingContentType: !streamRecoveryContentType && upstreamRequestsStream,
+          onSelectionSettled: releaseDeliveryInput,
           delivery: streamOnlyBufferedJson ? "buffered-json" : options.comboAttempt ? "combo-child" : "direct-stream" },
       );
     }
@@ -1961,15 +1954,10 @@ export async function preparePassthroughExchange(
     get request(): Awaited<ReturnType<typeof transportState.adapter.buildRequest>> {
       return request;
     },
-    set request(value: Awaited<ReturnType<typeof transportState.adapter.buildRequest>>) {
-      request = value;
-    },
+    releaseDeliveryInput,
     functionRepairSchemas,
     get outboundRequestBody(): Record<string, unknown> | undefined {
       return outboundRequestBody;
-    },
-    set outboundRequestBody(value: Record<string, unknown> | undefined) {
-      outboundRequestBody = value;
     },
     declaredWireToolNames,
     declaredBareWireToolNames,

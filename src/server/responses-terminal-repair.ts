@@ -85,6 +85,7 @@ export function relayResponsesSseWithTerminalRepair(
   scheduler: ResponsesTerminalRepairScheduler = systemScheduler,
   proxyErrorContext: object = {},
   onOriginCompleted?: PrefixObservation,
+  onOriginEvent?: (payload: unknown, eventName?: string) => void,
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -235,7 +236,7 @@ export function relayResponsesSseWithTerminalRepair(
     timer = scheduler.schedule(() => commitSynthetic(generation), policy.graceMs);
   };
 
-  const inspectPayload = (payload: string | null): "done" | "ordinary" => {
+  const inspectPayload = (payload: string | null, eventName?: string): "done" | "ordinary" => {
     if (payload === "[DONE]") return "done";
     if (!payload || realTerminalSeen) return "ordinary";
     let parsed: unknown;
@@ -249,6 +250,7 @@ export function relayResponsesSseWithTerminalRepair(
       tainted = true;
       return "ordinary";
     }
+    onOriginEvent?.(parsed, eventName);
     if (Number.isInteger(parsed.sequence_number)) {
       maxSequence = Math.max(maxSequence, parsed.sequence_number as number);
     }
@@ -293,7 +295,8 @@ export function relayResponsesSseWithTerminalRepair(
     while ((next = nextSseBlock(buffer))) {
       replaceBuffer(next.rest);
       pendingLineFeed = next.delimiter.endsWith("\r") && buffer.length === 0;
-      const kind = inspectPayload(sseDataPayload(next.block));
+      const named: { event?: string } | undefined = onOriginEvent ? {} : undefined;
+      const kind = inspectPayload(sseDataPayload(next.block, named), named?.event);
       if (kind === "done" && !realTerminalSeen) {
         emitSynthetic(completeCandidate() ? "completed" : "incomplete", controller);
       }

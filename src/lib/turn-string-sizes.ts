@@ -1,4 +1,4 @@
-import { countCjk } from "./token-estimate";
+import { countCjk, countCjkInNonAscii } from "./token-estimate";
 
 /** Shorter strings cost less to re-measure than to hash and look up. */
 export const MIN_REUSED_STRING_UNITS = 512;
@@ -8,9 +8,6 @@ export const MAX_REUSED_STRING_UNITS = 65_536;
 export const MAX_REUSED_STRING_ENTRIES = 4_096;
 /** Bounds the UTF-16 units of string content the table can keep reachable (16 Mi units). */
 export const MAX_REUSED_STRING_TOTAL_UNITS = 16_777_216;
-
-/** Cheap pre-check for `countCjk`: the BMP ranges it counts, plus any high surrogate (astral Han). */
-const MAY_CONTAIN_CJK = /[ᄀ-ᇿ぀-ヿ㄰-㆏㐀-䶿一-鿿가-힣\ud800-\udbff]/;
 
 /** What the exact counters compute for one string, taken from the first measurement of it. */
 export interface StringMeasure {
@@ -73,9 +70,9 @@ export class TurnStringSizes {
 
   /** Record a measurement the caller took with the exact counter. Callers check `admits` first. */
   store(text: string, bytes: number, chars: number): void {
-    const cjk = MAY_CONTAIN_CJK.test(text) ? countCjk(text) : 0;
     this.units += text.length;
-    this.measured.set(text, { bytes, chars, cjk });
+    // Equal quoted lengths mean the JSON string is ASCII, including any escapes.
+    this.measured.set(text, { bytes, chars, cjk: bytes === chars ? 0 : countCjkInNonAscii(text) });
   }
 
   /**
@@ -97,7 +94,7 @@ export class TurnStringSizes {
       const known = this.lookup(text);
       if (known) { chars += known.chars; cjk += known.cjk; return; }
       chars += /["\\\x00-\x1f\ud800-\udfff]/.test(text) ? JSON.stringify(text).length : text.length + 2;
-      if (MAY_CONTAIN_CJK.test(text)) cjk += countCjk(text);
+      cjk += countCjk(text);
     };
     const visit = (value: unknown, depth: number): boolean => {
       if (depth > 32 || chars > MAX_REUSED_STRING_TOTAL_UNITS) return false;

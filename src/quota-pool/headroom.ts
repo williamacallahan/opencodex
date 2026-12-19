@@ -12,6 +12,7 @@
  * past the capacity freshness bound or a window whose reset has passed is unknown, never capacity left,
  * so a reading taken after a usage-limit reset wins.
  */
+import { CODEX_CAPACITY_MAX_QUOTA_AGE_MS } from "../providers/codex-capacity";
 import { isAntigravityClaudeWindow, isAntigravityGeminiWindow } from "../providers/antigravity-window-family";
 import { ANTIGRAVITY_OAUTH_STORE_KEY } from "../providers/antigravity-quota-identity";
 import { POOL_RESERVE_LABEL } from "../codex/quota-types";
@@ -42,9 +43,15 @@ function gates(provider: string, window: QuotaPoolWindow): boolean {
   return !(provider === OPENAI_CODEX_PROVIDER_ID && window.label === POOL_RESERVE_LABEL);
 }
 
-export function accountHeadroom(provider: string, observed: readonly QuotaPoolWindow[], now: number):
+export function accountHeadroom(
+  provider: string,
+  observed: readonly QuotaPoolWindow[],
+  now: number,
+  maxAgeMs = CODEX_CAPACITY_MAX_QUOTA_AGE_MS,
+  retainUntilResetMaxAgeMs?: number,
+):
   Pick<QuotaPoolAccount, "remainingPercent" | "familyRemainingPercent"> {
-  const windows = observed.filter(window => current(window, now));
+  const windows = observed.filter(window => current(window, now, maxAgeMs, retainUntilResetMaxAgeMs));
   const gating = windows.filter(window => gates(provider, window)).map(left).filter((value): value is number => value !== undefined);
   const blocked = provider === ANTIGRAVITY_OAUTH_STORE_KEY && observed.some(window => antigravitySharedBlock(window, now) !== undefined);
   const remainingPercent = blocked ? 0 : gating.length > 0 ? Math.min(...gating) : undefined;

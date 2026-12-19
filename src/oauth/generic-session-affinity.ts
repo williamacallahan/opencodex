@@ -3,10 +3,10 @@ import { createHash } from "node:crypto";
 import { getConfigDir } from "../config/paths";
 import { subscribeAccountSelections } from "../lib/account-selection-events";
 import type { OcxConfig } from "../types";
-import { classifyModelFamilyForQuota } from "./account-quota-rank";
+import { classifyModelFamilyForQuota, isAccountQuotaExhausted } from "./account-quota-rank";
 import { eligibleFailoverAccounts, isGenericFailoverProvider, preferKiroModelSupport, preferredInitialAccount } from "./generic-account-failover";
 import type { OAuthAccessSnapshot } from "./index";
-import { captureOAuthAccountSelection, credentialGeneration, getAccountCredentialWithStatus } from "./store";
+import { captureOAuthAccountSelection, credentialGeneration, getAccountCredentialWithStatus, getAccountSet } from "./store";
 import type { OAuthAccountSelection } from "./types";
 
 const IDLE_TTL_MS = 24 * 60 * 60_000;
@@ -45,8 +45,14 @@ export function genericSessionAccountEligible(
   config: OcxConfig, provider: string, accountId: string, model?: string | null, now = Date.now(), allowActiveFallback = false,
 ): boolean {
   const eligible = eligibleFailoverAccounts(provider, now, classifyModelFamilyForQuota(provider, model));
-  // Existing conversation ownership is independent of transient per-account load.
-  if (preferKiroModelSupport(provider, eligible, model).includes(accountId)) return true;
+  // Existing conversation ownership is independent of transient per-account load,
+  // but an exhausted seat yields once another non-exhausted candidate is available.
+  const candidates = preferKiroModelSupport(provider, eligible, model);
+  if (candidates.includes(accountId)) {
+    const rowById = new Map((getAccountSet(provider)?.accounts ?? []).map(row => [row.id, row]));
+    if (!isAccountQuotaExhausted(provider, accountId, model, rowById.get(accountId))) return true;
+    return !candidates.some(id => id !== accountId && !isAccountQuotaExhausted(provider, id, model, rowById.get(id)));
+  }
   // Cached automatic exclusions remain preferences when no alternative exists. Preserve the
   // ordinary active/singleton attempt and its upstream refusal instead of inventing a conflict.
   if (!allowActiveFallback || eligible.length > 0 || captureOAuthAccountSelection(provider)?.accountId !== accountId) return false;
@@ -87,8 +93,11 @@ export function preferredGenericSessionAccount(
   const preferred = preferredInitialAccount(config, provider, now, model, active);
   if (preferred) return preferred;
   if (active && genericSessionAccountEligible(config, provider, active, model, now)) return active;
-  return preferKiroModelSupport(provider,
-    eligibleFailoverAccounts(provider, now, classifyModelFamilyForQuota(provider, model)), model, config)[0]
+  const supported = preferKiroModelSupport(provider,
+    eligibleFailoverAccounts(provider, now, classifyModelFamilyForQuota(provider, model)), model, config);
+  const rowById = new Map((getAccountSet(provider)?.accounts ?? []).map(row => [row.id, row]));
+  const nonExhausted = supported.filter(id => !isAccountQuotaExhausted(provider, id, model, rowById.get(id)));
+  return (nonExhausted.length > 0 ? nonExhausted : supported)[0]
     ?? captureOAuthAccountSelection(provider)?.accountId ?? null;
 }
 

@@ -1,4 +1,5 @@
 import { confirmedResponsesEvent } from "../../responses/completion";
+import { translatedMessagesTiming } from "../translated-messages-timing";
 import type { PrefixObservation } from "../../usage/outbound-prefix";
 import { codexAuthRejection } from "../../codex/quota-rejection";
 import type { CodexWsAuthRejection } from "./codex-ws-wire";
@@ -240,6 +241,8 @@ function runCodexWsExchange({
     let pings = 0;
     let pongs = 0;
     let sentAt: number | null = null;
+    const messagesTiming = translatedMessagesTiming.getStore();
+    let timedSend: ReturnType<NonNullable<typeof messagesTiming>["send"]>;
     let confirmSent: PrefixObservation | undefined;
     let firstFrameAt: number | null = null;
     let firstResponseAt: number | null = null;
@@ -250,7 +253,6 @@ function runCodexWsExchange({
     let terminalEvent: CodexWsTerminalEvent | null = null;
     let terminalErrorStatus: number | null = null;
     let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
-    const encoder = new TextEncoder();
     // Capture upstream turn-state per exchange and commit only when a 200 stream ends cleanly.
     let pendingTurnState: string | undefined;
     const exchangeMetadataContext = metadataContext?.onTurnState
@@ -718,6 +720,7 @@ function runCodexWsExchange({
         resolve(sseFallback(url, takeFallbackInit()));
         return;
       }
+      timedSend = messagesTiming?.send("websocket");
       confirmSent = onAcceptedFrame?.(outboundFrame, false);
       if (!metadata) commitResponse();
       else if (!responseCommitted && !terminal) {
@@ -744,8 +747,8 @@ function runCodexWsExchange({
         failStream("codex websocket frame exceeds the response size limit");
         return;
       }
-      const rawEncodedText = encoder.encode(text);
-      if (rawEncodedText.byteLength > MAX_CODEX_WS_FRAME_BYTES) {
+      const rawBytes = Buffer.byteLength(text);
+      if (rawBytes > MAX_CODEX_WS_FRAME_BYTES) {
         failStream("codex websocket frame exceeds the response size limit");
         return;
       }
@@ -757,7 +760,7 @@ function runCodexWsExchange({
       let controlPreserved = false;
       if (metadata) {
         try {
-          const sanitized = metadata.consume(normalized.payload, rawEncodedText.byteLength,
+          const sanitized = metadata.consume(normalized.payload, rawBytes,
             comboEvidence && upstreamFrames <= MAX_COMBO_WS_OBSERVED_FRAMES ? preserved => { controlPreserved = preserved; } : undefined);
           if (sanitized !== null) {
             relayText = sanitized;
@@ -769,8 +772,8 @@ function runCodexWsExchange({
           return;
         }
       }
-      let encodedText = relayText === text ? rawEncodedText : encoder.encode(relayText);
-      if (encodedText.byteLength > MAX_CODEX_WS_FRAME_BYTES) {
+      let relayBytes = relayText === text ? rawBytes : Buffer.byteLength(relayText);
+      if (relayBytes > MAX_CODEX_WS_FRAME_BYTES) {
         failStream("codex websocket frame exceeds the response size limit");
         return;
       }
@@ -791,6 +794,7 @@ function runCodexWsExchange({
           if (nativeControl) steeringEnded = nativeControl.observe(normalized.payload);
           else correlation?.accept(normalized.payload);
         } catch (error) { failStream(error); return; }
+        if (timedSend && messagesTiming?.event(timedSend, normalized.payload)) timedSend = undefined;
         const holdOpen = holdEnabled && sent && !responseCommitted;
         const acceptedId = refusalResponseId;
         if (refusalEligible && metadata && (normalized.payload.response !== undefined || normalized.payload.response_id !== undefined
@@ -876,19 +880,23 @@ function runCodexWsExchange({
         const code = typeof frame.code === "string" && isTerminalRefusalCode(frame.code) ? frame.code
           : isTerminalRefusalCode(error.code) ? error.code : policy?.code ?? safetyRefusalCodeFromMessage(error.message ?? "") ?? "invalid_prompt";
         const param = error.param ?? frame.param;
-        encodedText = encoder.encode(JSON.stringify({ type: publicType, sequence_number: frame.sequence_number,
+        relayText = JSON.stringify({ type: publicType, sequence_number: frame.sequence_number,
           response: { id: response?.id ?? frame.response_id ?? refusalResponseId ?? undefined, model: response?.model,
             status: "failed", output: response?.output, usage: response?.usage ?? frame.usage, retryable: false,
             error: { type: "invalid_request_error", code, message: error.message,
               ...(typeof param === "string" && { param }) } },
-        }));
+        });
+        relayBytes = Buffer.byteLength(relayText);
       } else if (refusalStatus !== undefined && normalized.payload.code !== undefined && (record(normalized.payload.error) || record(normalized.payload.response))) {
         const { code, ...clientFrame } = normalized.payload;
-        if (typeof code !== "string" || !recognizedUpstreamError({ code })) encodedText = encoder.encode(JSON.stringify(clientFrame));
+        if (typeof code !== "string" || !recognizedUpstreamError({ code })) {
+          relayText = JSON.stringify(clientFrame);
+          relayBytes = Buffer.byteLength(relayText);
+        }
       }
-      const prefix = encoder.encode(`event: ${publicType}\ndata: `);
-      const suffix = encoder.encode("\n\n");
-      const frameBytes = prefix.byteLength + encodedText.byteLength + suffix.byteLength;
+      const prefix = `event: ${publicType}\ndata: `;
+      const prefixBytes = Buffer.byteLength(prefix);
+      const frameBytes = prefixBytes + relayBytes + 2;
       if (frameBytes > MAX_CLIENT_SSE_FRAME_BYTES) {
         failStream("codex websocket frame exceeds the response size limit");
         return;
@@ -898,10 +906,11 @@ function runCodexWsExchange({
         failStream("codex websocket response exceeded the buffered queue limit");
         return;
       }
-      const sseFrame = new Uint8Array(frameBytes);
-      sseFrame.set(prefix);
-      sseFrame.set(encodedText, prefix.byteLength);
-      sseFrame.set(suffix, prefix.byteLength + encodedText.byteLength);
+      // Encode only after admission, directly into the single owned queue entry.
+      const sseFrame = Buffer.alloc(frameBytes);
+      sseFrame.write(prefix);
+      sseFrame.write(relayText, prefixBytes);
+      sseFrame[frameBytes - 2] = sseFrame[frameBytes - 1] = 10;
       try {
         controller.enqueue(sseFrame);
       } catch {
@@ -927,12 +936,11 @@ function runCodexWsExchange({
         terminal = true;
         cleanup();
         try { controller.close(); } catch { /* already closed */ }
-        // Refresh the success record with the final counters: the commit-time
-        // snapshot predates every relayed event, and the record is more useful
-        // when it says what the exchange actually delivered. Still no byte
-        // count — the happy path never pays it.
+        // Refresh the committed record with final counters. Explicit failures keep the
+        // same create-frame size as transport failures, not the provider's error-frame size.
         if (committedResponse) {
-          markCodexWsStage(committedResponse, stageRecord(null));
+          markCodexWsStage(committedResponse, terminalEvent === "error" || terminalEvent === "response.failed"
+            ? failureStage() : stageRecord(null));
         }
         if (flushAdvisoryTurnState && pendingTurnState !== undefined) {
           metadataContext?.onTurnState?.(pendingTurnState);

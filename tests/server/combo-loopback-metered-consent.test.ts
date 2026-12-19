@@ -15,12 +15,17 @@ import { tryReserveCodexWebSocket } from "../../src/codex/websocket-registry";
 import { buildResponsesWsData, type WsData } from "../../src/server/ws-bridge";
 import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
 const consoleLogs = captureConsoleEachTest(["log", "info", "warn", "error"]);
+let expectedLocalRefusals: RegExp[] = [];
+beforeEach(() => { expectedLocalRefusals = []; });
 afterEach(() => {
+  const local = consoleLogs.lines("warn").filter(line => line.startsWith("[opencodex] level=warn local refusal "));
+  expect(local).toHaveLength(expectedLocalRefusals.length);
+  local.forEach((line, index) => expect(line).toMatch(expectedLocalRefusals[index]!));
   expect(consoleLogs.lines("log")).toEqual([]);
   expect(unexpectedLines(consoleLogs.lines("info"), [
     /^\[opencodex\] level=info event=prompt_cache\.outcome /,
   ])).toEqual([]);
-  expect(unexpectedLines(consoleLogs.lines("warn"), [
+  expect(unexpectedLines(consoleLogs.lines("warn").filter(line => !local.includes(line)), [
     /^\[opencodex\] level=warn upstream failure request=\S+ caller=\S+ route=(unknown|ws:\/v1\/responses) /,
   ])).toEqual([]);
   expect(consoleLogs.lines("error")).toEqual([]);
@@ -36,7 +41,7 @@ beforeEach(() => { sent = []; release = acquireOwnedSpendHome(); clearComboSelec
 afterEach(() => { Math.random = originalRandom; release(); clearComboSelectionState(); clearComboTargetCooldowns(); resetSubagentModelFallbackStateForTests(); });
 function config(flag?: boolean, strategy: OcxComboStrategy = "failover"): OcxConfig {
   const provider = (name: string) => ({ adapter: "openai-chat" as const, baseUrl: `https://${name}.test/v1`, apiKey: "fixture", models: ["m"],
-    fetch: (async () => { sent.push(name); return Response.json({ error: { message: "fixture refusal", type: "invalid_request_error" } }, { status: 400 }); }) as typeof fetch });
+    fetch: Object.assign(async () => { sent.push(name); return Response.json({ error: { message: "fixture refusal", type: "invalid_request_error" } }, { status: 400 }); }, { preconnect: globalThis.fetch.preconnect }) });
   return { port: 16389, defaultProvider: "paid", providers: { paid: provider("paid"), subscription: provider("subscription"), primary: provider("primary") },
     apiKeys: [issued], combos: { chain: { strategy, ...(flag === undefined ? {} : { allowMeteredTargets: flag }), targets: [{ provider: "paid", model: "m", metered: true }] } } };
 }
@@ -60,17 +65,19 @@ async function post(wire: string, cfg: OcxConfig, admission: DataPlaneAdmission,
 }
 for (const wire of ["responses", "chat", "messages", "compact"]) {
   test(`${wire}: local operator opt-in permits metered targets, default and spoofed consent deny`, async () => {
-    expect(await post(wire, config(), local, spoof)).toBe(wire === "messages" ? 529 : 503);
+    if (wire === "chat" || wire === "messages") expectedLocalRefusals = Array(2).fill(/^\[opencodex\] level=warn local refusal request=consent-test caller=unknown route=unknown status=503 reason=combo-selection-provider-unavailable$/);
+    expect(await post(wire, config(), local, spoof)).toBe(503);
     expect(sent).toEqual([]);
-    expect(await post(wire, config(false), local)).toBe(wire === "messages" ? 529 : 503);
+    expect(await post(wire, config(false), local)).toBe(503);
     expect(sent).toEqual([]);
     await post(wire, config(true), local);
     expect(sent).toEqual(["paid"]);
   });
   test(`${wire}: public listener ignores combo opt-in, including secondary loopback; opted-in key still works`, async () => {
+    if (wire === "chat" || wire === "messages") expectedLocalRefusals = Array(3).fill(/^\[opencodex\] level=warn local refusal request=consent-test caller=unknown route=unknown status=503 reason=combo-selection-provider-unavailable$/);
     const cfg = { ...config(true), hostname: "0.0.0.0" };
     for (const admission of [local, keyed, { kind: "environment", source: "bearer" } as const]) {
-      expect(await post(wire, cfg, admission, spoof)).toBe(wire === "messages" ? 529 : 503);
+      expect(await post(wire, cfg, admission, spoof)).toBe(503);
       expect(sent).toEqual([]);
     }
     cfg.apiKeys![0] = { ...issued, allowMeteredComboTargets: true };
@@ -103,7 +110,7 @@ for (const strategy of ["failover", "round-robin", "random"] as const) {
     cfg.defaultProvider = "primary";
     cfg.combos!.chain!.alias = "chain-model";
     cfg.subagentModelFallback = ["chain-model"];
-    const postFallback = (admission = local) => {
+    const postFallback = (admission: DataPlaneAdmission = local) => {
       resetSubagentModelFallbackStateForTests();
       noteSubagentModelFailure("primary/m", "429", cfg);
       return handleResponses(request("responses", "primary/m", { "x-openai-subagent": "collab_spawn" }), cfg, { model: "", provider: "" }, { admission });
@@ -147,6 +154,7 @@ async function websocket(cfg: OcxConfig, admission: DataPlaneAdmission) {
   } finally { ws.close(); await server.stop(true); }
 }
 test("WebSocket frames retain local or keyed consent and reject spoofed consent", async () => {
+  expectedLocalRefusals = ["unknown", "unknown", "issued"].map(caller => new RegExp(`^\\[opencodex\\] level=warn local refusal request=ocx-[0-9a-f]+ caller=${caller} route=ws:/v1/responses status=503 reason=combo-selection-provider-unavailable$`));
   await websocket(config(), local);
   expect(sent).toEqual([]);
   await websocket(config(true), local);

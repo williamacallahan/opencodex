@@ -183,12 +183,14 @@ describe("inbound body budget", () => {
       const headAbort = new AbortController();
       const followerAbort = new AbortController();
       const reason = new Error("fixture queued upload aborted");
-      const head = budget.acquire(80, headAbort.signal, removal === "timeout" ? 20 : 1000).catch(error => error);
-      const follower = budget.acquire(30, followerAbort.signal, 1000);
+      const head = budget.acquire(80, headAbort.signal, removal === "timeout" ? 20 : 1000, 17).catch(error => error);
+      const follower = budget.acquire(30, followerAbort.signal, 1000, 5);
       try {
         assert.equal(budget.snapshot().queuedRequests, 2);
+        assert.deepEqual(budget.queueBytes(), { queuedBytes: 110, waitingWireBytes: 22 });
         if (removal === "abort") headAbort.abort(reason);
         assert.equal(await head, removal === "abort" ? reason : null);
+        assert.deepEqual(budget.queueBytes(), { queuedBytes: 0, waitingWireBytes: 0 });
         const lease = await follower;
         assert.ok(lease);
         assert.deepEqual(budget.snapshot(), { reservedBytes: 100, activeLeases: 2, queuedRequests: 0 });

@@ -10,7 +10,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OcxConfig } from "../../src/types";
 import type { StoredAccountQuota } from "../../src/codex/quota-types";
-import { codexQuotaWindows, providerQuotaWindows, readQuotaPool } from "../../src/quota-pool/assemble";
+import { codexQuotaWindows, mergeAntigravityPoolQuotaReports, providerQuotaWindows, readQuotaPool, stalePassiveAntigravityAccountRefs } from "../../src/quota-pool/assemble";
+import { DISK_MAX_AGE_MS } from "../../src/providers/account-quota-disk";
+import { PASSIVE_OBSERVATION_MAX_AGE_MS } from "../../src/providers/quota-wire";
+import { bindNativeHarnessConfig } from "../../src/lib/native-harness";
+import { antigravityLoginIdentity } from "../../src/providers/antigravity-quota-identity";
+import { ARGON_POOL_MODEL_ID } from "../../src/providers/quota/antigravity";
 import { pooledWindows, type PooledAccountInput } from "../../src/quota-pool/pooled";
 import { accountHeadroom, pooledFamilyHeadroom } from "../../src/quota-pool/headroom";
 import { antigravityDashboardReport, reportHeadroom } from "../../src/quota-pool/report-headroom";
@@ -18,6 +23,7 @@ import type { QuotaPool, QuotaPoolAccount } from "../../src/quota-pool/contract"
 import { aggregateCodexPoolCapacity, codexCapacityWeight } from "../../src/providers/codex-capacity";
 import {
   ensureQuotaPoolIdentity,
+  quotaPoolAccountRef,
   quotaPoolIdentityPath,
   readQuotaPoolIdentity,
   resetQuotaPoolIdentityMemoForTests,
@@ -25,7 +31,7 @@ import {
 } from "../../src/quota-pool/identity";
 import { parseUpstreamQuotaHeaders } from "../../src/codex/quota";
 import { getAccountSet, saveCredential } from "../../src/oauth/store";
-import { clearAccountQuotaCache, setCachedProviderAccountQuotaForTests } from "../../src/providers/quota";
+import { clearAccountQuotaCache, recordPassiveAccountQuota, setCachedProviderAccountQuotaForTests } from "../../src/providers/quota";
 import { claudeSignedInIdentity, recordClaudeSignedInIdentity } from "../../src/providers/claude-cli-usage-state";
 import { setProviderQuotaReportCache } from "../../src/providers/quota/report-cache";
 import { nullPaths, QuotaPoolSchema } from "../helpers/quota-pool-schema";
@@ -575,6 +581,161 @@ test("the dashboard reuses fresh Gemini pool usage and shows the first positive 
     label: "Gem (Weekly)", usedPercent: 30, includedAccounts: 3, excludedAccounts: 1, incomplete: true,
     updatedAt: NOW - 60_000, nextRecoveryAt: NOW + 2 * HOUR, nextRecoveryPercent: 30,
   });
+  expect(report?.aggregation?.staleQuotaAccounts).toBe(1);
+  expect(report?.aggregation?.missingQuotaAccounts).toBe(0);
+});
+
+test("native-only passive Antigravity accounts retain future-reset weekly quota past 6h without a provider config row and separate stale from missing", async () => {
+  ensureQuotaPoolIdentity();
+  bindNativeHarnessConfig({ nativeHarnessOnly: true });
+  try {
+    for (const slot of ["fresh", "weekly7h", "resetless7h", "blocked", "elapsed", "unseen"]) {
+      await saveCredential("google-antigravity", {
+        access: `synthetic-agy-${slot}`,
+        refresh: `synthetic-agy-refresh-${slot}`,
+        expires: NOW + HOUR,
+        accountId: `agy-acct-${slot}`,
+        email: `agy-${slot}@example.test`,
+      } as never);
+    }
+    const accounts = getAccountSet("google-antigravity")!.accounts;
+    const byEmail = new Map(accounts.map(row => [row.credential.email!, row]));
+    const freshRow = byEmail.get("agy-fresh@example.test")!;
+    const weekly7hRow = byEmail.get("agy-weekly7h@example.test")!;
+    const resetless7hRow = byEmail.get("agy-resetless7h@example.test")!;
+    const blockedRow = byEmail.get("agy-blocked@example.test")!;
+    const elapsedRow = byEmail.get("agy-elapsed@example.test")!;
+    const age5h = 5 * HOUR;
+    const age7h = 7 * HOUR;
+    const age9d = PASSIVE_OBSERVATION_MAX_AGE_MS + HOUR;
+
+    recordPassiveAccountQuota("google-antigravity", freshRow.id, {
+      updatedAt: NOW - age5h,
+      customWindows: [
+        { label: "Gem (Weekly)", percent: 25, resetAt: NOW + 48 * HOUR },
+        { label: "Argon (Monthly)", modelId: ARGON_POOL_MODEL_ID, percent: 60, resetAt: NOW + 24 * 24 * HOUR },
+      ],
+    }, Number.MAX_SAFE_INTEGER, antigravityLoginIdentity(freshRow.id, freshRow.credential));
+
+    // >6h reading whose Gem (Weekly) reset is still in the future stays current until resetsAt.
+    recordPassiveAccountQuota("google-antigravity", weekly7hRow.id, {
+      updatedAt: NOW - age7h,
+      customWindows: [{ label: "Gem (Weekly)", percent: 75, resetAt: NOW + 48 * HOUR }],
+    }, Number.MAX_SAFE_INTEGER, antigravityLoginIdentity(weekly7hRow.id, weekly7hRow.credential));
+
+    // >6h resetless reading is past the 6h routing horizon -> staleQuotaAccounts.
+    recordPassiveAccountQuota("google-antigravity", resetless7hRow.id, {
+      updatedAt: NOW - age7h,
+      customWindows: [{ label: "Gem", percent: 40 }],
+    }, Number.MAX_SAFE_INTEGER, antigravityLoginIdentity(resetless7hRow.id, resetless7hRow.credential));
+
+    // >8d spent reading: keeps blocking remainingPercent=0 and counts as staleQuotaAccounts.
+    recordPassiveAccountQuota("google-antigravity", blockedRow.id, {
+      updatedAt: NOW - age9d,
+      customWindows: [{ label: "Gem (Weekly)", percent: 100, resetAt: NOW + 12 * HOUR }],
+    }, Number.MAX_SAFE_INTEGER, antigravityLoginIdentity(blockedRow.id, blockedRow.credential));
+
+    recordPassiveAccountQuota("google-antigravity", elapsedRow.id, {
+      updatedAt: NOW - age7h,
+      customWindows: [{ label: "Gem", percent: 80, resetAt: NOW - HOUR }],
+    }, Number.MAX_SAFE_INTEGER, antigravityLoginIdentity(elapsedRow.id, elapsedRow.credential));
+
+    const result = await readQuotaPool(config(), { now: () => NOW, claudeUsageStatePath: admissionPath });
+    if (!result.ok) throw new Error(result.error);
+    expect(QuotaPoolSchema.parse(result.pool)).toEqual(result.pool);
+    const agy = result.pool.providers.find(provider => provider.provider === "google-antigravity");
+    expect(agy).toBeDefined();
+    expect(agy!.accounts).toHaveLength(6);
+    expect(agy!.pooled.windows.map(window => [window.id, window.usedPercent, window.scopeModel])).toEqual([
+      ["custom:Gem (Weekly)", 50, undefined],
+      ["custom:Argon (Monthly)", 60, ARGON_POOL_MODEL_ID],
+    ]);
+
+    const refFor = (row: typeof freshRow) => quotaPoolAccountRef(readQuotaPoolIdentity()!, "google-antigravity", row.id);
+    const unseenRow = byEmail.get("agy-unseen@example.test")!;
+    const findByRow = (row: typeof freshRow) => agy!.accounts.find(account => account.accountRef === refFor(row))!;
+    expect(findByRow(freshRow)).toMatchObject({
+      state: "available",
+      remainingPercent: 75,
+      familyRemainingPercent: { [ARGON_POOL_MODEL_ID]: 40 },
+    });
+    expect(findByRow(weekly7hRow)).toMatchObject({ state: "available", remainingPercent: 25 });
+    expect(findByRow(resetless7hRow)).toMatchObject({ state: "unknown" });
+    expect(findByRow(resetless7hRow).remainingPercent).toBeUndefined();
+    expect(findByRow(blockedRow)).toMatchObject({ state: "exhausted", remainingPercent: 0 });
+    expect(findByRow(elapsedRow)).toMatchObject({ state: "unknown" });
+    expect(findByRow(unseenRow)).toMatchObject({ state: "unknown" });
+
+    const staleRefs = await stalePassiveAntigravityAccountRefs(NOW);
+    expect(staleRefs.has(refFor(resetless7hRow))).toBe(true);
+    expect(staleRefs.has(refFor(weekly7hRow))).toBe(false);
+    expect(staleRefs.has(refFor(freshRow))).toBe(false);
+    expect(staleRefs.has(refFor(elapsedRow))).toBe(false);
+    expect(staleRefs.has(refFor(unseenRow))).toBe(false);
+
+    const report = antigravityDashboardReport(agy!, NOW, DISK_MAX_AGE_MS, staleRefs, PASSIVE_OBSERVATION_MAX_AGE_MS);
+    expect(report?.validUntil).toBe(NOW + 12 * HOUR);
+    expect(report?.aggregation).toMatchObject({
+      includedAccounts: 2,
+      excludedAccounts: 4,
+      staleQuotaAccounts: 2,
+      missingQuotaAccounts: 2,
+      incomplete: true,
+    });
+    expect(report?.aggregation?.customWindows?.find(window => window.label === "Gem (Weekly)")).toMatchObject({
+      usedPercent: 50,
+      includedAccounts: 2,
+      excludedAccounts: 4,
+      incomplete: true,
+    });
+
+    const merged = await mergeAntigravityPoolQuotaReports(config(), result.pool, [
+      { provider: "google-antigravity", label: "Antigravity", source: "google-antigravity:agy-observation", updatedAt: NOW, observed: true, quota: { updatedAt: NOW } },
+      { provider: "openrouter", label: "OpenRouter", source: "fixture", updatedAt: NOW, quota: { updatedAt: NOW } },
+    ]);
+    expect(merged.map(item => item.provider)).toEqual(["openrouter", "google-antigravity"]);
+    expect(merged.find(item => item.provider === "google-antigravity")?.aggregation).toMatchObject({
+      includedAccounts: 2,
+      staleQuotaAccounts: 2,
+      missingQuotaAccounts: 2,
+    });
+
+    // When every routable seat carries a current Gem (Weekly) window while one seat's 5h Gem reset
+    // elapsed, top-level incomplete stays false and only the partial custom window stays flagged.
+    const partialEntry = {
+      provider: "google-antigravity",
+      accounts: [
+        { provider: "google-antigravity", accountRef: "acct_1", state: "available" as const, windows: providerQuotaWindows({
+          updatedAt: NOW - 60_000,
+          customWindows: [{ label: "Gem", percent: 10, resetAt: NOW + HOUR }, { label: "Gem (Weekly)", percent: 20, resetAt: NOW + 48 * HOUR }],
+        }, "measured", NOW) },
+        { provider: "google-antigravity", accountRef: "acct_2", state: "available" as const, windows: providerQuotaWindows({
+          updatedAt: NOW - 7 * HOUR,
+          customWindows: [{ label: "Gem (Weekly)", percent: 40, resetAt: NOW + 48 * HOUR }],
+        }, "measured", NOW) },
+      ],
+      pooled: { windows: [] as ReturnType<typeof providerQuotaWindows> },
+    };
+    partialEntry.pooled.windows = pooledWindows(partialEntry.accounts.map(account => ({
+      eligible: true, weight: 1, windows: account.windows, maxAgeMs: DISK_MAX_AGE_MS, retainUntilResetMaxAgeMs: PASSIVE_OBSERVATION_MAX_AGE_MS,
+    })), NOW);
+    const partialReport = antigravityDashboardReport(partialEntry, NOW, DISK_MAX_AGE_MS, undefined, PASSIVE_OBSERVATION_MAX_AGE_MS);
+    expect(partialReport?.aggregation).toMatchObject({
+      includedAccounts: 2,
+      excludedAccounts: 0,
+      partialWindowAccounts: 1,
+      incomplete: false,
+    });
+    expect(partialReport?.aggregation?.customWindows?.find(window => window.label === "Gem")).toMatchObject({
+      includedAccounts: 1, excludedAccounts: 1, incomplete: true,
+    });
+    expect(partialReport?.aggregation?.customWindows?.find(window => window.label === "Gem (Weekly)")).toMatchObject({
+      includedAccounts: 2, excludedAccounts: 0, incomplete: false,
+    });
+  } finally {
+    clearAccountQuotaCache("google-antigravity");
+    bindNativeHarnessConfig(null);
+  }
 });
 
 describe("capacity left per account", () => {

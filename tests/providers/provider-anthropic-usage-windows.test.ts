@@ -304,3 +304,17 @@ test("cached quota windows drop a weekly share outside (0, 100] and keep the row
   expect(normalizeAnthropicQuota({ weeklyPercent: 40, weeklyResetAt: future, updatedAt: now, displayWindows: [valid] }, now)?.displayWindows)
     .toEqual([valid]);
 });
+
+test("inactive session limit without top-level five_hour does not create a 5h meter", async () => {
+  const body = {
+    limits: [
+      { kind: "session", is_active: false, percent: 0, resets_at: null },
+      { kind: "weekly_all", is_active: true, percent: 42, resets_at: weeklyReset },
+    ],
+  };
+  const quota = await parse(body);
+  expect(quota?.fiveHourPercent).toBeUndefined();
+  expect(quota?.weeklyPercent).toBe(42);
+  expect(rawAnthropicUsageWindows(body, now).map(row => row.window)).toEqual(["weekly"]);
+  expect(providerQuotaWindows(quota!, "measured", now).map(row => row.id)).toEqual(["weekly"]);
+});

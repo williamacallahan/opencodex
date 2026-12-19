@@ -1,10 +1,10 @@
 import { hasResponseMediaType } from "../lib/http-response-semantics";
-import { EncodedPrefixBody } from "../usage/outbound-prefix";
+import { EncodedPrefixBody, outboundTranscript } from "../usage/outbound-prefix";
 import { projectLocalModelRefusalLog } from "./request-log-failure-detail";
 import { NativeHarnessRefusal, nativeHarnessOnly, nativeHarnessVendorForName } from "../lib/native-harness";
 import { AmbiguousModelIdError } from "../providers/slug-codec";
 import { ownedDisabledModelResponse, normalizeMessagesProxyRefusal, ownedAnthropicErrorPayload, ownedAnthropicErrorResponse, messagesOverflowPresentation, messagesRelayedOverflowPresentation } from "../lib/messages-error-body";
-import { CLAUDE_CONTEXT_OVERFLOW_MESSAGE, isProxyError, markProxyError, carryProxyError, attachComboFailureEvidence, comboFailureEvidence, rememberRestartRefusalDelivered } from "../lib/client-error-body";
+import { CLAUDE_CONTEXT_OVERFLOW_MESSAGE, isProxyError, markProxyError, carryProxyError, attachComboFailureEvidence, comboFailureEvidence, proxyErrorPresentation, rememberRestartRefusalDelivered } from "../lib/client-error-body";
 import type { MessagesFailureVerdictSink } from "../claude/failure-verdict";
 import { clientFacingModelLabel, clientFacingModelText } from "../lib/error-destination";
 import { GATEWAY_IDENTITY_HEADERS, forwardedClientHeaderValueAllowed } from "../lib/provider-client-headers";
@@ -40,7 +40,8 @@ import {
   planMessagesAntigravityDirect,
   type MessagesDirectPlan,
 } from "./messages-antigravity-direct";
-import { claudeRequestShape } from "./claude-request-shape";
+import { permanentComboRefusal } from "./responses/core-errors";
+import { captureClaudeInboundPrefix, claudeRequestShape } from "./claude-request-shape";
 import { agentServingThreadKey } from "../oauth/session-affinity-key";
 import { rememberServedClaudeCacheGroup, resolveClaudeFork, servedClaudeCacheGroup } from "./claude-fork-session";
 import { AnthropicRequestError, callerCacheRetention, claudeCodeAgentId, claudeCacheGroupKey, claudeSessionKeyHash, DesktopModelMappingUnavailableError, extractOcxEffortDirective, extractOcxRouteDirective, fitNativeReasoningReplayToBudget, nativeAnthropicProjection, resolveInboundModel, type ClaudeCacheKeySource } from "../claude/inbound";
@@ -94,7 +95,8 @@ import type { OcxConfig } from "../types";
 import { logRequestBodyUploadTimeout, readBoundedJsonRequestBody, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyUploadTimeoutError, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError, DuplicateJsonKeyError } from "./request-decompress";
 import { claudeWireSessionId } from "../adapters/openai-responses/transport";
 import { callerSessionAlias, claudeTranscriptQualifier, EXTERNAL_SESSION_HEADERS, promotedCallerSession, scopedWireHash, safeCallerSessionId, withCallerSessionIdentity } from "./caller-session-identity";
-import { addFinalRequestLog, httpStatusForRequestLogTerminal, nextRequestLogId, recordFirstOutput, recordRequestBodyRead, type RequestLogContext } from "./request-log";
+import { addFinalRequestLog, addRequestLog, httpStatusForRequestLogTerminal, nextRequestLogId, recordFirstOutput, recordRequestBodyRead, type RequestLogContext, type RequestLogEntry } from "./request-log";
+import { TRANSLATED_MESSAGES_TIMING, TranslatedMessagesTiming, translatedMessagesTiming } from "./translated-messages-timing";
 import type { RequestMetricsRecorder } from "./request-metrics";
 import { requestWorkload } from "./request-attribution";
 import { admissionFields } from "./auth-cors";
@@ -159,6 +161,7 @@ export interface ClaudeIngressOptions {
   requestMetricsRecorder?: RequestMetricsRecorder;
   hybridMessages?: boolean;
   onHybridLane?: (lane: "strict" | "bridge", req: Request) => Response | void;
+  countLog?: import("./workflow-refusal").WorkflowRefusalLog;
   /** A hybrid count reuses the body already read under the Messages budget. */
   parsedBody?: Rec;
 }
@@ -280,15 +283,7 @@ import { anthropicNativePassthrough, singleCredentialToken } from "./anthropic-n
 import { restartCutAnswer } from "./restart-cut-answer";
 import { withRestartCutTail } from "./relay";
 import { dispatchReceiptOf, linkTurnCancellation } from "./lifecycle";
-import {
-  anthropicUsageToOcx,
-  estimateClaudeRequestTokens,
-  resolvePassthroughBodyGuard,
-  sanitizePassthroughToolCallIds,
-  tapAnthropicSseForLog,
-  type PassthroughBodyGuard,
-  type PassthroughCloseReason,
-} from "./messages-shared";
+import { estimateClaudeRequestTokens } from "./messages-shared";
 
 export {
   anthropicUsageToOcx,
@@ -331,7 +326,15 @@ export async function handleClaudeMessages(
 
 /** The client answer for a Messages body the translation (or the direct decode) refused. */
 function translationFailure(err: unknown, logCtx: RequestLogContext, logIds: { requestId: string; start: number } | undefined, aborted = false): Response {
-  if (err instanceof RequestBodyUploadTimeoutError) { logRequestBodyUploadTimeout("claude-messages", err); if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 408, { closeReason: "non_stream" }); return anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "timeout_error"); }
+  if (err instanceof RequestBodyUploadTimeoutError) {
+    logRequestBodyUploadTimeout("claude-messages", err, logCtx, logIds?.requestId);
+    const response = anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "timeout_error");
+    if (logIds) {
+      addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 408, { closeReason: "non_stream" });
+      response.headers.set("x-opencodex-request-id", logIds.requestId);
+    }
+    return response;
+  }
   if (aborted) {
     if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 499, { closeReason: "client_cancel" });
     return anthropicErrorResponse(499, "Client cancelled request", "api_error");
@@ -450,7 +453,7 @@ async function handleClaudeMessagesWithBudget(
       hybridBody = body;
     } catch (error) {
       if (error instanceof DuplicateJsonKeyError) hybridRefusalMessage = `Hybrid Messages body is invalid: ${error.message}`;
-      if (error instanceof RequestBodyUploadTimeoutError) { logRequestBodyUploadTimeout("claude-messages", error); const response = anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "timeout_error"); if (logIds) { addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 408, { closeReason: "non_stream" }); response.headers.set("x-opencodex-request-id", logIds.requestId); } return response; }
+      if (error instanceof RequestBodyUploadTimeoutError) return translationFailure(error, logCtx, logIds);
       if (req.signal.aborted) {
         if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 499, { closeReason: "client_cancel" });
         const response = anthropicErrorResponse(499, "Client cancelled request", "api_error");
@@ -1106,6 +1109,12 @@ async function handleClaudeMessagesWithBudget(
   }
 
   const headers = new Headers({ "content-type": "application/json" });
+  const replayPrincipalId = resolveContextPrincipal(req, config, logIds?.admission);
+  if (claudeBridgePoolSession && isRec(anthropicBody)) {
+    logCtx.inboundPrefix = captureClaudeInboundPrefix(
+      outboundTranscript(replayPrincipalId, claudeBridgePoolSession, "anthropic"), anthropicBody.messages,
+    );
+  }
   let trustedClaudeMainAuth: { authorization: string; chatgptAccountId?: string } | undefined;
   for (const name of FORWARD_HEADERS) {
     // The caller's bearer is the proxy admission token (ocx claude placeholder), never a
@@ -1178,7 +1187,12 @@ async function handleClaudeMessagesWithBudget(
   // via the terminal callbacks; routed streams get the Responses-vocabulary log tap
   // BEFORE translation (the translated Anthropic stream has no response.completed
   // frame, so tapping it records a bogus 502 with no usage/cache detail).
-  const { finish: finalizeNativeLog, finished: originLogged } = createFinalRequestLog(logIds, logCtx);
+  const timing = stream && logIds ? new TranslatedMessagesTiming(logIds.start) : undefined;
+  const addTimedLog = timing ? (entry: RequestLogEntry) => {
+    const timedEntry = { ...entry, [TRANSLATED_MESSAGES_TIMING]: timing };
+    addRequestLog(timedEntry);
+  } : undefined;
+  const { finish: finalizeNativeLog, finished: originLogged } = createFinalRequestLog(logIds, logCtx, addTimedLog);
   const rememberCacheGroup = () => {
     if (claudeBridgePoolSession && servedCacheGroup) rememberServedClaudeCacheGroup(claudeBridgePoolSession, servedCacheGroup);
   };
@@ -1196,7 +1210,7 @@ async function handleClaudeMessagesWithBudget(
   linkTurnCancellation(turnCut, logIds?.turnAdmissionLease);
   const restartCutOf = () => restartCutAnswer({ callerSignal: req.signal, cutSignal: turnCut.signal,
     receipt: dispatchReceiptOf(logIds?.turnAdmissionLease), envelope: "anthropic" });
-  const upstream = await handleResponses(internalReq, {
+  const upstream = await translatedMessagesTiming.run(timing, handleResponses, internalReq, {
     ...buildClaudeReplayConfig(config),
     // Operator config wins; otherwise the caller's explicit TTLs (all 1h, or a pinned 5m) carry
     // over, and TTL-less breakpoints take the destination default.
@@ -1223,7 +1237,7 @@ async function handleClaudeMessagesWithBudget(
     ...(admission ? { admission } : {}),
     advisorAdmissionPolicy,
     // The translated request never forwards the caller credential; resolve the principal first.
-    replayPrincipal: { clientPrincipalId: resolveContextPrincipal(req, config, logIds?.admission) },
+    replayPrincipal: { clientPrincipalId: replayPrincipalId },
     ...(logIds?.turnAdmissionLease ? { turnAdmissionLease: logIds.turnAdmissionLease } : {}),
     abortSignal: req.signal,
     promptCacheKeyIsSharedCohort: cacheKeySource === "system",
@@ -1235,6 +1249,7 @@ async function handleClaudeMessagesWithBudget(
     inboundWire: "anthropic",
     ...(ingress.hybridMessages ? { hybridMessages: true } : {}),
     preParsedBody: internalBody,
+    ...(stream && !settledRoute?.combo && !directPlan ? { ownedMessagesBody: internalBody } : {}),
     preParsedBodyBytes,
     preParsedBodyCharged: true,
     // An explicit empty `tools` array is a deny-all declaration the translation drops with
@@ -1286,7 +1301,7 @@ async function handleClaudeMessagesWithBudget(
   if (nativeMessages && upstream.ok && settledRoute?.combo) return upstream;
   const jsonEncoding = !nativeMessages && upstream.ok && hasResponseMediaType(upstream.headers, "application/json")
     ? EncodedPrefixBody.forStream(logCtx, true) : undefined;
-  const response = logIds && !originLogged() ? responseWithDeferredRequestLog(upstream, logIds.requestId, logIds.start, logCtx) : upstream;
+  const response = logIds && !originLogged() ? responseWithDeferredRequestLog(upstream, logIds.requestId, logIds.start, logCtx, addTimedLog) : upstream;
   if (nativeMessages) return response;
 
   if (!response.ok) {
@@ -1324,7 +1339,9 @@ async function handleClaudeMessagesWithBudget(
       }
     } catch { /* keep fallback message */ }
     const upstreamRetryAfter = response.headers.get("retry-after");
-    const retryAfter = replayRefusal || contextError
+    const retryForbidden = response.headers.get(REPLAY_REFUSAL_NO_RETRY_HEADER) === REPLAY_REFUSAL_NO_RETRY_VALUE;
+    const permanentSelection = permanentComboRefusal(response, originalCode);
+    const retryAfter = replayRefusal || contextError || permanentSelection
       ? undefined
       : resolveClientRetryAfter({
           status: response.status,
@@ -1346,7 +1363,7 @@ async function handleClaudeMessagesWithBudget(
       && message === CODEX_MAIN_PROFILE_MAINTENANCE_MESSAGE;
     // The undeclared-tool guard's refusal is deterministic: the same request produces the
     // same verdict, so it must not arrive as a retryable overload like a transient 5xx.
-    const transient = !replayRefusal && !nativeMainFence && !contextError && !catalogRefusal
+    const transient = !replayRefusal && !permanentSelection && !nativeMainFence && !contextError && !catalogRefusal
       && originalCode !== REASONING_LOOP_ERROR_CODE && isTransientUpstreamStatus(response.status);
     const outStatus = replayRefusal
       ? REPLAY_REFUSED_STATUS
@@ -1356,7 +1373,7 @@ async function handleClaudeMessagesWithBudget(
     if (clientRetryAfter) outHeaders.set("Retry-After", clientRetryAfter);
     else if (transient) outHeaders.set("Retry-After", "2");
     if (replayRefusal) applyReplayRefusalClientHeaders(outHeaders);
-    else if (response.headers.get(REPLAY_REFUSAL_NO_RETRY_HEADER) === REPLAY_REFUSAL_NO_RETRY_VALUE) {
+    else if (retryForbidden) {
       outHeaders.set(REPLAY_REFUSAL_NO_RETRY_HEADER, REPLAY_REFUSAL_NO_RETRY_VALUE);
     }
     const decidedCode = replayRefusal ? UPSTREAM_RESET_REPLAY_REFUSED_CODE : contextError ? "context_length_exceeded" : catalogRefusal ? UNDECLARED_TOOL_CALL_ERROR_CODE : originalCode === REASONING_LOOP_ERROR_CODE ? originalCode : undefined;
@@ -1374,6 +1391,10 @@ async function handleClaudeMessagesWithBudget(
       status: outStatus,
       headers: outHeaders,
     });
+    // The status changes on purpose. Preserve only our combo presentation so its wait matches Retry-After.
+    if (outStatus === 529 && response.status === 503 && proxyErrorPresentation(response) === "combo") {
+      markProxyError(out, "combo");
+    }
     return attachComboFailureEvidence(carryProxyError(response, carryReplayRefusal(response, out)), legacyBody);
   }
 
@@ -1384,6 +1405,7 @@ async function handleClaudeMessagesWithBudget(
       nativeReasoningSelector,
       nativeReasoningTagFor: blob => nativeReasoningTag(nativeReasoningMint.owner, blob),
       failureVerdictSink: stream ? undefined : failureVerdictSink, proxyErrorContext: logCtx,
+      onFirstVisibleOutput: timing?.visible,
       // Only a floor, and only for the first frame: an upstream that reports usage early wins
       // over it inside the translator, and the terminal `message_delta` carries the
       // authoritative count either way (#4857).
@@ -1606,11 +1628,11 @@ async function handleClaudeCountTokensInner(
   const disabled = claudeInboundDisabled(config);
   if (disabled) return disabled;
   if ((ingress.hybridMessages && !ingress.parsedBody) || (!ingress.hybridMessages && config.claudeCode?.strictPassthrough !== undefined && config.claudeCode.strictPassthrough !== false)) {
-    const start = Date.now();
-    return handleClaudeMessages(req, config, {
+    const start = ingress.countLog?.start ?? Date.now();
+    return handleClaudeMessages(req, config, ingress.countLog?.logCtx ?? {
       model: "unknown", provider: "unknown", inboundProtocol: "messages", route: ingress.hybridMessages ? "/hybrid/v1/messages/count_tokens" : ingress.claudeIntercept ? "/claude/v1/messages/count_tokens" : (ingress.strictMessages || new URL(req.url, "http://localhost").pathname.startsWith("/strict/")) ? "/strict/v1/messages/count_tokens" : "/v1/messages/count_tokens",
       ...(ingress.admission ? admissionFields(ingress.admission) : {}), ...(ingress.requestMetricsRecorder ? { requestMetricsRecorder: ingress.requestMetricsRecorder } : {}),
-    }, { requestId: nextRequestLogId(start), start, turnAdmissionLease: ingress.turnAdmissionLease, admission: ingress.admission }, requestPolicy, ingress);
+    }, { requestId: ingress.countLog?.requestId ?? nextRequestLogId(start), start, turnAdmissionLease: ingress.turnAdmissionLease, admission: ingress.admission }, requestPolicy, ingress);
   }
   const cc = claudeCodeForIngress(config.claudeCode, ingress.claudeIntercept === true);
 
@@ -1619,7 +1641,9 @@ async function handleClaudeCountTokensInner(
   try {
     body = ingress.parsedBody ?? await readAnthropicBody(req, translatorBudget, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes));
   } catch (err) {
-    if (err instanceof RequestBodyUploadTimeoutError) { logRequestBodyUploadTimeout("claude-messages", err); return anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "timeout_error"); }
+    if (err instanceof RequestBodyUploadTimeoutError) {
+      return translationFailure(err, ingress.countLog?.logCtx ?? { model: "unknown", provider: "unknown" }, ingress.countLog);
+    }
     if (req.signal.aborted) return anthropicErrorResponse(499, "Client cancelled request", "api_error");
     if (err instanceof DesktopModelMappingUnavailableError) return desktopMappingUnavailableResponse(err);
     if (err instanceof AnthropicRequestError) return anthropicErrorResponse(400, isProxyError(err) ? err.message : "Invalid JSON body");

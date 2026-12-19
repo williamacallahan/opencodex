@@ -6,7 +6,7 @@ import { withCors, type RequestPolicyView } from "./auth-cors";
 import { codexCompatibleUrl } from "../codex/context-compat";
 import { addFinalRequestLog, markLocalRequestLogRefusal } from "./request-log";
 import type { WorkflowRefusalLog } from "./workflow-refusal";
-import { inboundBodyBudget, bindInboundBodyLease, type InboundBodyBudget } from "./inbound-body-budget";
+import { inboundBodyBudget, bindInboundBodyLease, markAdmittedHttpBody, type InboundBodyBudget } from "./inbound-body-budget";
 import { OLLAMA_JSON_BODY_ROUTES } from "./ollama-native-paths";
 
 export { configureInboundBodyBudget, MAX_CONCURRENT_INBOUND_BODY_BYTES } from "./inbound-body-budget";
@@ -206,7 +206,10 @@ export function runAdmittedBodyWork(
   mapRefusal?: (response: Response) => Response,
   onAdmissionError?: (error: unknown) => Response,
 ): Promise<Response> {
-  return withRaisedInboundBodyAdmission(req, codexCompatibleUrl(req.url).pathname, configuredLimit, work, refused => {
+  return withRaisedInboundBodyAdmission(req, codexCompatibleUrl(req.url).pathname, configuredLimit, () => {
+    markAdmittedHttpBody(req);
+    return work();
+  }, refused => {
     if (refusalLog) {
       markLocalRequestLogRefusal(refusalLog.logCtx, "server_busy");
       refusalLog.logCtx.errorCode = "server_busy";

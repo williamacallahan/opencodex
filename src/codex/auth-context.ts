@@ -962,6 +962,7 @@ export interface ResolveCodexAuthContextOptions {
   excludeAccountId?: string;
   /** The one account retry may use verified Reserve, but cannot discover an unknown seat. */
   verifiedPoolReserveOnly?: boolean;
+  /** Bind thread affinity to the winning alternate account on completion. */ bindAlternateOnCompletion?: boolean;
   remainingReserveSeats?: ReadonlySet<string>;
   /** Set per combo leg: `reserve-only` refuses before any send when no seat can serve Reserve. */
   poolCapacityIntent?: PoolCapacityIntent;
@@ -1700,15 +1701,11 @@ async function resolveCodexAuthContextUnannotated(
     else if (probeLeaseId) releaseCodexQuotaProbeLease(accountId, probeLeaseId);
   };
   const selectedBindings = () => ({
-    ...(!poolReserve && options.verifiedPoolReserveOnly && options.excludeAccountId ? { bindIncludedAlternateOnCompletion: true as const } : {}),
-    ...(fixedAccountId !== undefined ? { fixedAccount: true } : {}),
-    ...(affinityKey ? { affinityKey } : {}),
-    ...(conversationStateKey ? { conversationStateKey } : {}),
-    ...(quotaScope ? { quotaScope } : {}),
-    ...(probeLeaseId ? { probeLeaseId } : {}),
-    ...(probeQuotaScope ? { probeQuotaScope } : {}),
-    ...(affinityDecision ? { affinityDecision } : {}),
-    ...(transientProbe ? { transientProbe } : {}),
+    ...(!poolReserve && options.excludeAccountId && (options.verifiedPoolReserveOnly || options.bindAlternateOnCompletion === true) ? { bindIncludedAlternateOnCompletion: true as const } : {}),
+    ...(fixedAccountId !== undefined ? { fixedAccount: true } : {}), ...(affinityKey ? { affinityKey } : {}),
+    ...(conversationStateKey ? { conversationStateKey } : {}), ...(quotaScope ? { quotaScope } : {}),
+    ...(probeLeaseId ? { probeLeaseId } : {}), ...(probeQuotaScope ? { probeQuotaScope } : {}),
+    ...(affinityDecision ? { affinityDecision } : {}), ...(transientProbe ? { transientProbe } : {}),
   });
 
   if (accountId === MAIN_CODEX_ACCOUNT_ID) {

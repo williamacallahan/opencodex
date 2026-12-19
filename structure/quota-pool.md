@@ -34,8 +34,11 @@ every caller, and reads only caches other paths filled:
   response headers and `measured` otherwise (`latestCodexQuotaObservationSource`, a read that never
   prunes or clears history).
 - Per-account OAuth quota (Anthropic instances, Kiro, Antigravity, xAI, Cursor, Kimi, Command Code,
-  Devin, DSH, Meta): the last-good per-account cache. In native-only mode, Antigravity uses only
-  observations bound to the account's current agy sign-in. A current `QuotaFailureCode` becomes `failure`.
+  Devin, DSH, Meta): the last-good per-account cache. For configured Anthropic OAuth instances, live
+  429 shared-quota holds (`peekAnthropicQuotaHold`) overlay `100%` onto named rejected `5h`/`weekly`
+  windows (or emit an exhausted `refusal` custom window when the refusal named no window). In native-only
+  mode, Antigravity uses only observations bound to the account's current agy sign-in. A current
+  `QuotaFailureCode` becomes `failure`.
 - Claude CLI: `peekClaudeUsageObservation` in `src/providers/claude-cli-usage-state.ts`, which
   reads the admission snapshot from memory or its file without resolving the sign-in. Only the
   snapshot of the identity the last sign-in read recorded (`claudeSignedInIdentity`) produces a row.
@@ -77,13 +80,12 @@ Per window id, over the accounts automatic routing may pick, the pooled `usedPer
 `aggregateCodexPoolCapacity` gives the dashboard. Per-account OAuth providers have no calibrated
 plan table, so each routable account counts once. Excluded from the pool: paused and reauth
 accounts, and Codex accounts with a `selectionExcludedReason` (plan-excluded, or a duplicate of the
-main login). Missing readings and windows whose resets have passed never contribute. The age limit is
-`CODEX_CAPACITY_MAX_QUOTA_AGE_MS` (30 minutes), except that a configured Anthropic OAuth instance's
-shared 5-hour and weekly estimates also count setup-token readings under
-[the dashboard's retention rule](providers/anthropic-account-pool.md#pool-bound-quota). The displayed
-estimate uses only the active seat when proactive Anthropic pooling is off. Its roster and retention
-rules do not change the fresh evidence used for exhaustion, availability, or account headroom.
-Unknown is never averaged as 0%; when nothing contributes, the window is absent. Credits windows pool
+main login). Missing readings and windows whose resets have passed never contribute. The age limit is `CODEX_CAPACITY_MAX_QUOTA_AGE_MS` (30 minutes), except that:
+
+- a configured Anthropic OAuth instance's shared 5-hour and weekly estimates also count setup-token readings under [the dashboard's retention rule](providers/anthropic-account-pool.md#pool-bound-quota) (the displayed estimate uses only the active seat when proactive Anthropic pooling is off, and its roster and retention rules do not change the fresh evidence used for exhaustion, availability, or account headroom);
+- passive native-only `google-antigravity` observations (`hasPassiveAccountQuota`) use `/agy`'s 6-hour routing freshness horizon (`DISK_MAX_AGE_MS`) across pooled estimates, per-account `remainingPercent`, and the dashboard overview (while retaining un-elapsed `resetsAt > now` windows such as `Gem (Weekly)` up to `PASSIVE_OBSERVATION_MAX_AGE_MS`), and are assembled from the OAuth account store even when `config.providers["google-antigravity"]` is omitted (unless explicitly disabled).
+
+Unknown is never averaged as 0% (except `fiveHourOptional: true` Anthropic seats that carry a current governing weekly/monthly bar and no 5-hour limit contribute 0% to the pooled `5h` average when another seat reports `5h`); when nothing contributes, the window is absent. Credits windows pool
 by percent only (`used` and `limit` are not summed).
 
 Every pooled window is `estimated`. Its `observedAt` is the oldest contributing observation, its
@@ -128,7 +130,10 @@ For each window the overview estimates the capacity restored at the earliest res
 account with nonzero use, grouping resets at the same time and excluding missing readings from the
 weight. It also names the account whose known blocking Gemini windows clear first: the last reset
 within one account must pass before that account is a candidate. A still-spent Gemini bucket can
-block an account after its utilization reading becomes too old for the average. An exhausted window
+block an account after its utilization reading becomes too old for the average;
+`antigravityDashboardReport` separates accounts whose observed Gemini readings aged past the
+freshness bound (`staleQuotaAccounts`) from accounts with no Gemini observation
+(`missingQuotaAccounts`), and sets top-level `incomplete` when `excludedAccounts > 0` (per-window `incomplete` still marks partial burst windows). An exhausted window
 without a known reset leaves that account's timing unknown. Each legacy quota window carries the
 first contributing account reset; `validUntil` marks when the displayed estimate or account forecast
 can no longer be used without re-reading the pool. The Providers overview takes later native

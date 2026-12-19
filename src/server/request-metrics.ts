@@ -11,6 +11,7 @@ import {
   type RequestOutcomeClass,
 } from "../usage/request-outcome";
 import {
+  BODY_PHASES,
   EVENT_LOOP_DELAY_BUCKETS_SECONDS,
   MEMORY_SEGMENTS,
   POOL_ACCOUNT_STATES,
@@ -20,6 +21,7 @@ import {
   STORAGE_WRITE_DURATION_BUCKETS_SECONDS,
   STORAGE_WRITE_STORES,
   type BoundedHistogramSnapshot,
+  type BodyPhase,
   type MemorySegment,
   type PoolAccountState,
   type PoolMetricName,
@@ -43,7 +45,22 @@ export type RequestMetricsProtocol = typeof REQUEST_METRICS_PROTOCOLS[number];
 export type RequestMetricsResult = RequestOutcomeClass;
 export type RequestMetricsRecoveryClass = typeof REQUEST_METRICS_RECOVERY_CLASSES[number];
 
+type PreparationMetrics = ReturnType<typeof import("./request-decompress").requestPreparationMetrics>;
+const preparationHelp = {
+  identity_reserved_bytes: "Byte allowance held for growing uncompressed uploads.",
+  identity_queued_requests: "Uncompressed uploads waiting for space.",
+  identity_queued_bytes: "Requested byte allowances of waiting uncompressed uploads.",
+  parse_reserved_bytes: "Byte allowance held for inflation and parsing.",
+  parse_queued_requests: "Completed uploads waiting for parse space.",
+  parse_queued_bytes: "Requested byte allowances of uploads waiting for parse space.",
+  parse_waiting_wire_bytes: "Received wire bytes retained while waiting for parse space.",
+  codec_active: "Occupied decompression slots, including cancelled jobs still running.",
+  codec_queued: "Requests waiting for a decompression slot.",
+} satisfies Record<keyof PreparationMetrics, string>;
+const preparationKeys = Object.keys(preparationHelp) as (keyof PreparationMetrics)[];
+
 export interface RequestMetricsRuntimeSnapshot {
+  readonly preparation: PreparationMetrics;
   readonly activeTurns: number;
   readonly activeTurnsLimit: number;
   readonly activeSessionLanes: number;
@@ -52,6 +69,7 @@ export interface RequestMetricsRuntimeSnapshot {
   readonly bodyAdmissionLimitBytes: number;
   readonly bodyAdmissionRejectionsTotal: number;
   readonly memoryBytes: Readonly<Record<MemorySegment, number>>;
+  readonly bodyPhaseDuration: Readonly<Record<BodyPhase, BoundedHistogramSnapshot>>;
   readonly eventLoopDelay: BoundedHistogramSnapshot;
   readonly eventLoopStallsTotal: number;
   readonly responseStateEntries: Readonly<Record<ResponseStateLocation, number>>;
@@ -128,9 +146,11 @@ function emptyPoolStates(): Record<PoolAccountState, number> {
 }
 
 const ZERO_RUNTIME_SNAPSHOT: RequestMetricsRuntimeSnapshot = {
+  preparation: Object.fromEntries(preparationKeys.map(key => [key, 0])) as PreparationMetrics,
   activeTurns: 0, activeTurnsLimit: 0, activeSessionLanes: 0, activeSessionLanesLimit: 0,
   bodyAdmissionInUseBytes: 0, bodyAdmissionLimitBytes: 0, bodyAdmissionRejectionsTotal: 0,
   memoryBytes: { rss: 0, heap_used: 0, heap_total: 0, external: 0, array_buffers: 0, response_state: 0, translator_buffers: 0 },
+  bodyPhaseDuration: Object.fromEntries(BODY_PHASES.map(phase => [phase, emptyBoundedHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS)])) as Record<BodyPhase, BoundedHistogramSnapshot>,
   eventLoopDelay: emptyBoundedHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS),
   eventLoopStallsTotal: 0,
   responseStateEntries: { hot: 0, spilled: 0 },
@@ -226,6 +246,13 @@ function appendUnlabelledHistogram(
 }
 
 function appendRuntimeMetrics(lines: string[], runtime: RequestMetricsRuntimeSnapshot): void {
+  for (const key of preparationKeys) {
+    const name = `opencodex_body_${key}`;
+    lines.push(`# HELP ${name} ${preparationHelp[key]}`, `# TYPE ${name} gauge`, `${name} ${safeScalar(runtime.preparation[key])}`);
+  }
+  for (const phase of BODY_PHASES) {
+    appendUnlabelledHistogram(lines, `opencodex_body_${phase}_seconds`, `Completed inbound body ${phase} wall time in seconds.`, runtime.bodyPhaseDuration[phase], EVENT_LOOP_DELAY_BUCKETS_SECONDS);
+  }
   lines.push(
     "# HELP opencodex_upstream_failures_total Failed upstream attempts observed in this process, by provider, status class, and cause.",
     "# TYPE opencodex_upstream_failures_total counter",

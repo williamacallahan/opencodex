@@ -72,6 +72,7 @@ import {
   providerOutboundPost,
   providerRedirectError,
 } from "../../lib/provider-outbound";
+import { claimNativeHarnessPolicy, nativeHarnessOnly } from "../../lib/native-harness";
 import { redactSecretString } from "../../lib/redact";
 import {
   extractProviderModelItems,
@@ -231,67 +232,76 @@ async function gatherRoutedModelsWithAuth(
   createAuthResolver: ModelsAuthResolverFactory,
   options?: GatherRoutedModelsOptions,
 ): Promise<CatalogModel[]> {
-  const capture = captureGatherFlight(config, createAuthResolver);
-  const bucket = gatherInflight.get(key) ?? [];
-  let entry = bucket.find(candidate => (
-    candidate.discoveryPolicyIdentity === capture.discoveryPolicyIdentity
-    && candidate.authIdentity === capture.authIdentity
-    && candidate.providerGraphIdentity === capture.providerGraphIdentity
-  ));
-  if (!entry) {
-    const lease = gatherGate.tryAcquire();
-    if (!lease) throw new CatalogGatherBusyError();
-    // Claim the slot synchronously before any await so same-key callers join this flight.
-    // Distinct authorities retain separate entries even when their legacy bucket matches.
-    let ownedEntry!: GatherInflightEntry;
-    const flight = gatherRoutedModelsUncached(config, capture).finally(() => {
-      const current = gatherInflight.get(key);
-      const index = current?.indexOf(ownedEntry) ?? -1;
-      if (current && index >= 0) current.splice(index, 1);
-      if (current?.length === 0) gatherInflight.delete(key);
-      lease.release();
-    });
-    ownedEntry = Object.freeze({
-      discoveryPolicyIdentity: capture.discoveryPolicyIdentity,
-      authIdentity: capture.authIdentity,
-      providerGraphIdentity: capture.providerGraphIdentity,
-      promise: flight,
-    });
-    bucket.push(ownedEntry);
-    gatherInflight.set(key, bucket);
-    entry = ownedEntry;
-  }
-  const {
-    models,
-    comboOmissions,
-    providerAuthOutcomes,
-    providerModelOutcomes,
-    discoveryPolicySnapshots,
-    providerContentRevisions,
-  } = await entry.promise;
-  if (options?.comboOmissions) {
-    options.comboOmissions.length = 0;
-    options.comboOmissions.push(...comboOmissions);
-  }
-  if (options?.providerAuthOutcomes) {
-    options.providerAuthOutcomes.length = 0;
-    options.providerAuthOutcomes.push(...providerAuthOutcomes);
-  }
-  if (options?.providerModelOutcomes) {
-    options.providerModelOutcomes.length = 0;
-    options.providerModelOutcomes.push(...providerModelOutcomes);
-  }
-  if (options?.providerContentRevisions) {
-    options.providerContentRevisions.clear();
-    for (const [provider, revision] of providerContentRevisions) {
-      options.providerContentRevisions.set(provider, revision);
+  // Offline CLI callers (`ocx sync`, `ocx v2`, `fetchAllModels`) never go through `startServer`,
+  // so claim the caller config's `nativeHarnessOnly: true` for the gather when nothing bound it.
+  const releasePolicy = !nativeHarnessOnly() && config.nativeHarnessOnly === true
+    ? claimNativeHarnessPolicy(config)
+    : undefined;
+  try {
+    const capture = captureGatherFlight(config, createAuthResolver);
+    const bucket = gatherInflight.get(key) ?? [];
+    let entry = bucket.find(candidate => (
+      candidate.discoveryPolicyIdentity === capture.discoveryPolicyIdentity
+      && candidate.authIdentity === capture.authIdentity
+      && candidate.providerGraphIdentity === capture.providerGraphIdentity
+    ));
+    if (!entry) {
+      const lease = gatherGate.tryAcquire();
+      if (!lease) throw new CatalogGatherBusyError();
+      // Claim the slot synchronously before any await so same-key callers join this flight.
+      // Distinct authorities retain separate entries even when their legacy bucket matches.
+      let ownedEntry!: GatherInflightEntry;
+      const flight = gatherRoutedModelsUncached(config, capture).finally(() => {
+        const current = gatherInflight.get(key);
+        const index = current?.indexOf(ownedEntry) ?? -1;
+        if (current && index >= 0) current.splice(index, 1);
+        if (current?.length === 0) gatherInflight.delete(key);
+        lease.release();
+      });
+      ownedEntry = Object.freeze({
+        discoveryPolicyIdentity: capture.discoveryPolicyIdentity,
+        authIdentity: capture.authIdentity,
+        providerGraphIdentity: capture.providerGraphIdentity,
+        promise: flight,
+      });
+      bucket.push(ownedEntry);
+      gatherInflight.set(key, bucket);
+      entry = ownedEntry;
     }
+    const {
+      models,
+      comboOmissions,
+      providerAuthOutcomes,
+      providerModelOutcomes,
+      discoveryPolicySnapshots,
+      providerContentRevisions,
+    } = await entry.promise;
+    if (options?.comboOmissions) {
+      options.comboOmissions.length = 0;
+      options.comboOmissions.push(...comboOmissions);
+    }
+    if (options?.providerAuthOutcomes) {
+      options.providerAuthOutcomes.length = 0;
+      options.providerAuthOutcomes.push(...providerAuthOutcomes);
+    }
+    if (options?.providerModelOutcomes) {
+      options.providerModelOutcomes.length = 0;
+      options.providerModelOutcomes.push(...providerModelOutcomes);
+    }
+    if (options?.providerContentRevisions) {
+      options.providerContentRevisions.clear();
+      for (const [provider, revision] of providerContentRevisions) {
+        options.providerContentRevisions.set(provider, revision);
+      }
+    }
+    if (options?.discoveryPolicySnapshots) {
+      options.discoveryPolicySnapshots.length = 0;
+      options.discoveryPolicySnapshots.push(...discoveryPolicySnapshots);
+    }
+    return models;
+  } finally {
+    releasePolicy?.();
   }
-  if (options?.discoveryPolicySnapshots) {
-    options.discoveryPolicySnapshots.length = 0;
-    options.discoveryPolicySnapshots.push(...discoveryPolicySnapshots);
-  }
-  return models;
 }
 
 /** Bound a custom row whose model id has pinned native Codex metadata, without changing stored configuration. */

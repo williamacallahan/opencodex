@@ -6,7 +6,7 @@ import type { ProviderApiKeySelection } from "../types/provider";
 import type { AccountPauseDetails } from "../types/account-auto-pause";
 import { ProviderApiKeyPausedError, isProviderApiKeyPaused } from "./api-key-pause-state";
 import { apiKeyPoolEntryId } from "./api-keys";
-import { clearKeyCooldowns } from "./api-key-cooldowns";
+import { clearKeyCooldown } from "./api-key-cooldowns";
 import { resolveProviderApiKey } from "./api-key-resolve";
 import { captureProviderApiKeySelection, commitProviderApiKeySelection } from "./api-key-selection";
 import { forgetApiKeyRotationCursor } from "./key-failover";
@@ -74,7 +74,7 @@ export function setProviderApiKeyPausedWithResult(config: OcxConfig, name: strin
     : { ok: false, activeAccountId: null, activeAccountChanged: false };
   const ok = response.ok;
   if (ok && !automatic) {
-    clearKeyCooldowns(name);
+    clearKeyCooldown(name, id);
     forgetApiKeyRotationCursor(name);
     if (activeKeyChanged) {
       clearModelCache(name);

@@ -1,7 +1,7 @@
 import { isPausedTurn } from "../lib/client-error-body";
 import { confirmedResponsesJson } from "../responses/completion";
 import { isOutputLimitOrFilter } from "../responses/truncated-stop-reason";
-import { discardOutboundPrefix, type OutboundPrefixDelivery, settleOutboundPrefix, transferOutboundPrefix } from "../usage/outbound-prefix";
+import { discardOutboundPrefix, type InboundPrefix, type OutboundPrefixDelivery, settleOutboundPrefix, transferOutboundPrefix } from "../usage/outbound-prefix";
 import { existsSync, readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { logPromptCacheOutcome, providerReportsNativeCache } from "./prompt-cache-outcome";
@@ -21,17 +21,16 @@ export {
 export { noteAttemptRecoveryWithheld } from "./request-log-attempt-recovery";
 import { attemptLocalRefusalOf, type CodexLocalRefusalCode } from "../codex/local-refusal";
 import {
-  attemptUpstreamRequestIdOf, captureUpstreamTerminalDiagnostics, clearAttemptUpstreamState,
+  attemptUpstreamRequestIdOf, captureUpstreamTerminalDiagnostics,
   clearUpstreamRequestState, resolvePendingUpstreamRequestIds, transferAttemptUpstreamState,
-  transferUpstreamResponseContext, upstreamDiagnosticLogFields, upstreamDiagnosticLogProjection,
-  warnUpstreamFailures, type UpstreamErrorDiagnostics, type UpstreamErrorPayload,
+  upstreamDiagnosticLogFields, upstreamDiagnosticLogProjection,
+  unsentRefusal, warnUpstreamFailures, type UpstreamErrorDiagnostics, type UpstreamErrorPayload,
 } from "./request-log-terminal-status";
 export {
   clearAttemptUpstreamState, clearUpstreamRequestState, notePendingUpstreamResponseHeaders,
   noteUpstreamRequestId, transferUpstreamResponseContext,
 } from "./request-log-terminal-status";
 import { readBoundedResponseBody } from "../lib/bounded-body";
-import { ServerShutdownError } from "../lib/abort";
 import type { ResponsesTerminalStatus } from "../bridge";
 import {
   CYBER_POLICY_ERROR_CODE,
@@ -172,6 +171,7 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   cacheDiagnosticDraft?: CacheDiagnosticDraft;
   /** Process-private hash of the admitted caller and actual transcript, never taken from the cache routing key. */
   outboundPrefixTranscript?: string;
+  inboundPrefix?: InboundPrefix | undefined;
   outboundPrefixDelivery?: OutboundPrefixDelivery;
   outboundPrefixSignal?: AbortSignal;
   /** Live reference to this request's execution budget; not logged. Read at final-log time so the row reports its FINAL state. */
@@ -1579,6 +1579,7 @@ function writeFinalRequestLog(
   }
   // Derived and stamped in a sibling module, before the attempt snapshot below. Every input is
   // a closed value; the open error strings are deliberately not among them.
+  const unsent = unsentRefusal(effectiveStatus, logCtx);
   const attribution = attributeFinalRequest({
     status: effectiveStatus,
     ...(meta?.terminalStatus ? { terminalStatus: meta.terminalStatus } : {}),
@@ -1588,7 +1589,7 @@ function writeFinalRequestLog(
     outputObserved: logCtx.firstOutputMs !== undefined,
     ...(causeHint ? { causeHint } : {}),
     ...(errorCode === "server_shutdown" ? { serverRestart: true } : {}),
-    locallyAnswered: logCtx.localTerminalReason !== undefined,
+    locallyAnswered: logCtx.localTerminalReason !== undefined && !(unsent && causeHint === "transport-unsent"),
     // A coordinated write derives the request pair from a copy and re-derives the attempt's own.
     ...(logCtx.activeAttempt ? { attempt: attemptStatus === undefined ? logCtx.activeAttempt : { ...logCtx.activeAttempt } } : {}),
   });
@@ -1637,7 +1638,7 @@ function writeFinalRequestLog(
     ?? logCtx.client;
   warnUpstreamFailures({
     requestId, finalStatus: effectiveStatus, provider: logCtx.provider, model: logCtx.model,
-    caller,
+    caller, unsent,
     route: logCtx.route ?? logCtx.metricsProtocol ?? logCtx.inboundProtocol,
     terminal: terminalFailed ? "failure" : meta?.terminalStatus === "incomplete" ? "cutoff" : undefined,
     preservedSuccessfulAttempt: attemptStatus !== undefined && attemptStatus >= 200 && attemptStatus < 300 ? logCtx.activeAttempt : undefined,
@@ -1738,9 +1739,9 @@ function writeFinalRequestLog(
     ...(errorCode ? { errorCode } : {}),
     ...(meta?.terminalStatus ? { terminalStatus: meta.terminalStatus } : {}),
     ...(closeReason ? { closeReason } : {}),
-    ...(logCtx.upstreamError && !upstreamErrorIsLocal(logCtx) ? { upstreamError: logCtx.upstreamError } : {}), ...(terminalFacts.failureDetail ? { failureDetail: terminalFacts.failureDetail } : {}),
-    ...(logCtx.upstreamCondition ? { upstreamCondition: logCtx.upstreamCondition } : {}),
-    ...upstreamDiagnosticLogFields(diagnostics),
+    ...(!unsent && logCtx.upstreamError && !upstreamErrorIsLocal(logCtx) ? { upstreamError: logCtx.upstreamError } : {}), ...(terminalFacts.failureDetail ? { failureDetail: terminalFacts.failureDetail } : {}),
+    ...(!unsent && logCtx.upstreamCondition ? { upstreamCondition: logCtx.upstreamCondition } : {}),
+    ...(unsent ? {} : upstreamDiagnosticLogFields(diagnostics)),
     usageStatus,
     ...(loggedUsage ? { usage: loggedUsage } : {}),
     ...(totalTokens !== undefined ? { totalTokens } : {}),
@@ -1778,7 +1779,7 @@ function writeFinalRequestLog(
   const terminalForPrefix = meta?.terminalStatus === "completed" && meta.closeReason !== "client_cancel"
     && (logCtx.terminalSource !== "synthetic" || logCtx.outboundPrefixDelivery?.rejected === true);
   const outboundPrefix = succeeded && terminalForPrefix && logCtx.localTerminalReason === undefined && prefixOwner
-    ? settleOutboundPrefix(prefixOwner, logCtx.outboundPrefixDelivery) : undefined;
+    ? settleOutboundPrefix(prefixOwner, logCtx.outboundPrefixDelivery, logCtx.inboundPrefix) : undefined;
   for (const attempt of logCtx.attempts ?? []) discardOutboundPrefix(attempt);
   if (logCtx.activeAttempt) discardOutboundPrefix(logCtx.activeAttempt);
   if (logCtx.metricsProtocol !== "agy_rpc") logPromptCacheOutcome({

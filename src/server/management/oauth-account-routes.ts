@@ -1218,8 +1218,8 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     clearModelCache(name);
     const { clearProviderQuotaCache } = await import("../../providers/quota");
     clearProviderQuotaCache();
-    const { clearKeyCooldowns, forgetApiKeyRotationCursor } = await import("../../providers/key-failover");
-    clearKeyCooldowns(name); // manual key management resets 429 cooldown state
+    const { clearKeyCooldown, forgetApiKeyRotationCursor } = await import("../../providers/key-failover");
+    clearKeyCooldown(name, result.id); // manual key management clears only this key's cooldown state
     // ...and the rotation cursor with it. A cursor that predates the operator's choice would
     // hand the next proactive pick straight back to whichever key the pool had reached.
     forgetApiKeyRotationCursor(name);
@@ -1274,8 +1274,8 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     clearModelCache(name);
     const { clearProviderQuotaCache } = await import("../../providers/quota");
     clearProviderQuotaCache();
-    const { clearKeyCooldowns, forgetApiKeyRotationCursor } = await import("../../providers/key-failover");
-    clearKeyCooldowns(name); // manual key management resets 429 cooldown state
+    const { clearKeyCooldown, forgetApiKeyRotationCursor } = await import("../../providers/key-failover");
+    clearKeyCooldown(name, body.id); // manual key management clears only the selected key's cooldown state
     // ...and the rotation cursor with it. A cursor that predates the operator's choice would
     // hand the next proactive pick straight back to whichever key the pool had reached.
     forgetApiKeyRotationCursor(name);
@@ -1306,8 +1306,8 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     clearModelCache(name);
     const { clearProviderQuotaCache } = await import("../../providers/quota");
     clearProviderQuotaCache();
-    const { clearKeyCooldowns, forgetApiKeyRotationCursor } = await import("../../providers/key-failover");
-    clearKeyCooldowns(name); // manual key management resets 429 cooldown state
+    const { clearKeyCooldown, forgetApiKeyRotationCursor } = await import("../../providers/key-failover");
+    clearKeyCooldown(name, id); // manual key management clears only the removed key's cooldown state
     // ...and the rotation cursor with it. A cursor that predates the operator's choice would
     // hand the next proactive pick straight back to whichever key the pool had reached.
     forgetApiKeyRotationCursor(name);

@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clearPoolRotationState } from "../../src/codex/pool-rotation";
-import { clearAnthropicAccountPoolState } from "../../src/oauth/anthropic-routing";
+import { anthropicRoutingFor, clearAnthropicAccountPoolState } from "../../src/oauth/anthropic-routing";
 import { getAccountSet, saveCredential, setAccountPaused, setActiveAccount } from "../../src/oauth/store";
 import { clearAccountQuotaCache, clearProviderQuotaCache, fetchProviderQuotaReports, flushProviderQuotaObservationsForTests, setCachedProviderAccountQuotaForTests, setProviderQuotaBeforePublishForTests } from "../../src/providers/quota";
 import type { QuotaResetEvent } from "../../src/quota/reset-detector";
@@ -370,6 +370,8 @@ test("setup-token pool accounts survive idle age and restart hydration with obse
     expect(report?.aggregation).toMatchObject({
       includedAccounts: 2,
       staleQuotaAccounts: 0,
+      partialWindowAccounts: 0,
+      incomplete: false,
       currentAccount: { quota: { weeklyPercent: 60 } },
     });
     const guiReports = freshQuotaReportsFromResponse([report], now);
@@ -390,7 +392,7 @@ test("setup-token pool accounts survive idle age and restart hydration with obse
       return result.pool.providers.find(row => row.provider === "anthropic")?.pooled.windows;
     };
     const observedAt = new Date(now - 2 * 60 * 60_000).toISOString();
-    expect(report?.quota.fiveHourPercent).toBe(45);
+    expect(report?.quota.fiveHourPercent).toBe(22.5);
     expect((await sharedWindows())?.map(({ id, usedPercent, observedAt }) => [id, usedPercent, observedAt]).sort())
       .toEqual([["5h", report?.quota.fiveHourPercent, observedAt], ["weekly", report?.quota.weeklyPercent, observedAt]]);
     await setActiveAccount("anthropic", setupIds[0]!);
@@ -403,4 +405,210 @@ test("setup-token pool accounts survive idle age and restart hydration with obse
   } finally {
     Date.now = realNow;
   }
+});
+
+test("large prompt and Fable placements bypass sticky active seat under threshold and pick lowest-usage seat", async () => {
+  const [a, b, c] = ids as [string, string, string];
+  const now = Date.now();
+  await setActiveAccount("anthropic", a);
+  const routing = anthropicRoutingFor("anthropic");
+  routing.clearAnthropicAccountPoolState();
+  setCachedProviderAccountQuotaForTests("anthropic", a, {
+    fiveHourPercent: 20,
+    weeklyPercent: 72,
+    modelQuotas: { fable: { fiveHourPercent: 10, weeklyPercent: 72 } },
+    updatedAt: now,
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", b, {
+    fiveHourPercent: 10,
+    weeklyPercent: 15,
+    modelQuotas: { fable: { fiveHourPercent: 5, weeklyPercent: 15 } },
+    updatedAt: now,
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", c, {
+    fiveHourPercent: 10,
+    weeklyPercent: 40,
+    modelQuotas: { fable: { fiveHourPercent: 5, weeklyPercent: 40 } },
+    updatedAt: now,
+  });
+
+  const cfg: OcxConfig = {
+    ...config(true),
+    anthropicAccountPool: { enabled: true, quotaWindow: "weekly", autoSwitchThreshold: 80 },
+  };
+
+  // Consume initial active-seat manual selection so subsequent unbound picks use pool headroom/threshold policy.
+  const rev = getAccountSet("anthropic")!.selectionRevision;
+  await routing.resolveAnthropicDispatchSelection(cfg, "sess-init", null, "claude-sonnet-5-5");
+  expect(routing.commitAnthropicSelectionRouting(a, { accountId: a, revision: rev }, { accountId: a, revision: rev }, {
+    config: cfg, reason: "manual", intent: "place", sessionKey: "sess-init", model: "claude-sonnet-5-5",
+  })).toBe(true);
+
+  // Small non-Fable prompt keeps sticky active account a (72 < 80).
+  const smallPick = await routing.resolveAnthropicDispatchSelection(cfg, "sess-small", null, "claude-sonnet-5-5", {
+    estimatedPromptBytes: 20_000,
+  });
+  expect(smallPick.accountId).toBe(a);
+  expect(smallPick.reason).toBe("active");
+
+  // Large prompt (>= 200k bytes) jumps to lowest-usage account b (15% weekly).
+  const largePick = await routing.resolveAnthropicDispatchSelection(cfg, "sess-large", null, "claude-sonnet-5-5", {
+    estimatedPromptBytes: 250_000,
+  });
+  expect(largePick.accountId).toBe(b);
+  expect(largePick.reason).toBe("lowest-usage");
+
+  // New Fable session regardless of payload size jumps to lowest-usage Fable account b.
+  const fablePick = await routing.resolveAnthropicDispatchSelection(cfg, "sess-fable", null, "claude-fable-5-2", {
+    estimatedPromptBytes: 10_000,
+  });
+  expect(fablePick.accountId).toBe(b);
+  expect(fablePick.reason).toBe("lowest-usage");
+});
+
+test("seats eligible for no 5-hour limit count as 0% 5h usage in mixed pools and emit no 5h bar when all exempt", async () => {
+  const { readQuotaPool } = await import("../../src/quota-pool/assemble");
+  const { ensureQuotaPoolIdentity } = await import("../../src/quota-pool/identity");
+  const [a, b, c] = ids as [string, string, string];
+  const now = Date.now();
+  const weeklyReset = now + 48 * 3_600_000;
+  // Mixed pool: only `a` carries a 5-hour limit (at 100%); `b` and `c` are 5h-exempt.
+  globalThis.fetch = (async () => new Response(null, { status: 503 })) as typeof fetch;
+  setCachedProviderAccountQuotaForTests("anthropic", a, {
+    fiveHourPercent: 100, fiveHourResetAt: now + 3_600_000, weeklyPercent: 25, weeklyResetAt: weeklyReset, updatedAt: now,
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", b, {
+    weeklyPercent: 20, weeklyResetAt: weeklyReset, updatedAt: now,
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", c, {
+    weeklyPercent: 100, weeklyResetAt: weeklyReset, updatedAt: now,
+  });
+  const mixed = await fetchAnthropicQuota("anthropic", config(true));
+  expect(mixed?.quota.fiveHourPercent).toBeCloseTo(100 / 3, 5);
+  expect(mixed?.quota.weeklyPercent).toBeCloseTo((25 + 20 + 100) / 3, 5);
+  expect(mixed?.aggregation).toMatchObject({
+    includedAccounts: 3,
+    excludedAccounts: 0,
+    partialWindowAccounts: 0,
+    incomplete: false,
+    fiveHour: { includedAccounts: 3, excludedAccounts: 0, incomplete: false },
+  });
+  ensureQuotaPoolIdentity();
+  const mixedPool = await readQuotaPool(config(true));
+  expect(mixedPool.ok).toBe(true);
+  if (mixedPool.ok) {
+    const pooled = mixedPool.pool.providers.find(row => row.provider === "anthropic")?.pooled.windows ?? [];
+    expect(pooled.find(window => window.id === "5h")?.usedPercent).toBeCloseTo(100 / 3, 5);
+  }
+
+  // When every seat is 5h-exempt, neither capacity nor pooled windows invent a 5h bar.
+  setCachedProviderAccountQuotaForTests("anthropic", a, {
+    weeklyPercent: 25, weeklyResetAt: weeklyReset, updatedAt: now + 1,
+  });
+  const allExempt = await fetchAnthropicQuota("anthropic", config(true));
+  expect(allExempt?.quota.fiveHourPercent).toBeUndefined();
+  expect(allExempt?.aggregation?.fiveHour).toBeUndefined();
+  expect(allExempt?.aggregation?.incomplete).toBe(false);
+  const exemptPool = await readQuotaPool(config(true));
+  expect(exemptPool.ok).toBe(true);
+  if (exemptPool.ok) {
+    const pooled = exemptPool.pool.providers.find(row => row.provider === "anthropic")?.pooled.windows ?? [];
+    expect(pooled.some(window => window.id === "5h")).toBe(false);
+  }
+});
+
+test("cross-window Fable exhaustion with a live 429 burst hold reports 100% Fable without marking shared Claude exhausted", async () => {
+  const { cachedProviderQuotaIsExhausted } = await import("../../src/combos/resolve");
+  const { freshQuotaReportsFromResponse } = await import("../../gui/src/provider-workspace/report");
+  const { buildQuotaSummary } = await import("../../gui/src/quota-summary");
+  const { reportHeadroom } = await import("../../src/quota-pool/report-headroom");
+  const [a, b, c] = ids as [string, string, string];
+  const now = Date.now();
+  const burstResetSec = Math.ceil((now + 52 * 60_000) / 1000);
+  const burstResetMs = burstResetSec * 1000;
+  const weeklyResetMs = now + 48 * 3_600_000;
+  globalThis.fetch = (async () => new Response(null, { status: 503 })) as typeof fetch;
+
+  // Seat a: shared headroom open (60% weekly), Fable spent (100%).
+  setCachedProviderAccountQuotaForTests("anthropic", a, {
+    fiveHourPercent: 20,
+    fiveHourResetAt: burstResetMs,
+    weeklyPercent: 60,
+    weeklyResetAt: weeklyResetMs,
+    customWindows: [{ label: "Fable", percent: 100, resetAt: weeklyResetMs, scope: "model" }],
+    updatedAt: now,
+  });
+  // Seat b: shared weekly spent (100%), Fable shows 35%.
+  setCachedProviderAccountQuotaForTests("anthropic", b, {
+    weeklyPercent: 100,
+    weeklyResetAt: weeklyResetMs,
+    customWindows: [{ label: "Fable", percent: 35, resetAt: weeklyResetMs, scope: "model" }],
+    updatedAt: now,
+  });
+  // Seat c: cached 5h at 99% with an active 429 5h-status: rejected hold until burstResetMs, weekly 75%, Fable 89%.
+  setCachedProviderAccountQuotaForTests("anthropic", c, {
+    fiveHourPercent: 99,
+    fiveHourResetAt: burstResetMs,
+    weeklyPercent: 75,
+    weeklyResetAt: weeklyResetMs,
+    customWindows: [{ label: "Fable", percent: 89, resetAt: weeklyResetMs, scope: "model" }],
+    updatedAt: now,
+  });
+  const cfg = config(true);
+  anthropicRoutingFor("anthropic").recordAnthropicAccount429(cfg, c, null, now, new Headers({
+    "anthropic-ratelimit-unified-5h-status": "rejected",
+    "anthropic-ratelimit-unified-5h-reset": String(burstResetSec),
+  }));
+
+  ensureQuotaPoolIdentity();
+  const poolResult = await readQuotaPool(cfg, { now: () => now });
+  if (!poolResult.ok) throw new Error(poolResult.error);
+  const headroom = reportHeadroom(poolResult.pool, "anthropic");
+  expect(headroom.fable).toEqual({ usedPercent: 100, resetAt: burstResetMs });
+
+  const anthropicPool = poolResult.pool.providers.find(row => row.provider === "anthropic")!;
+  expect(anthropicPool.pooled.windows.find(window => window.id === "availability:family:fable")).toMatchObject({
+    scopeModel: "family:fable",
+    exhausted: true,
+    resetsAt: new Date(burstResetMs).toISOString(),
+  });
+
+  const report = await fetchAnthropicQuota("anthropic", cfg);
+  expect(report?.quota.weeklyPercent).toBeCloseTo((60 + 100 + 75) / 3, 5);
+  expect(report?.quota.customWindows).toEqual([{ label: "Fable", percent: 100, scope: "model" }]);
+  expect(report?.aggregation?.customWindows?.find(window => window.label === "Fable")).toMatchObject({
+    usedPercent: 100,
+    nextRecoveryAt: burstResetMs,
+  });
+  expect(cachedProviderQuotaIsExhausted(report?.quota ?? null, now, "claude-opus-5-5")).toBe(false);
+  expect(cachedProviderQuotaIsExhausted(report?.quota ?? null, now, "claude-fable-5-2")).toBe(true);
+
+  const enriched = { ...report!, ...headroom };
+  const guiRows = buildQuotaSummary(freshQuotaReportsFromResponse([enriched], now), name => name, now);
+  const mainRow = guiRows.find(row => row.provider === "anthropic");
+  const fableSummaryRow = guiRows.find(row => row.provider === "anthropic/fable");
+  expect(mainRow?.headline.labelKey).toBe("quota.weeklyLimit");
+  expect(mainRow?.severity).not.toBe("exhausted");
+  expect(fableSummaryRow?.headline.percent).toBe(100);
+
+  // Even 35 minutes into the 52m hold (and even if seat c's cache entry was cleared), the still-live 429 hold keeps seat c projected at 100%.
+  const later = now + 35 * 60_000;
+  setCachedProviderAccountQuotaForTests("anthropic", a, {
+    fiveHourPercent: 20,
+    fiveHourResetAt: burstResetMs,
+    weeklyPercent: 60,
+    weeklyResetAt: weeklyResetMs,
+    customWindows: [{ label: "Fable", percent: 100, resetAt: weeklyResetMs, scope: "model" }],
+    updatedAt: later,
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", b, {
+    weeklyPercent: 100,
+    weeklyResetAt: weeklyResetMs,
+    customWindows: [{ label: "Fable", percent: 35, resetAt: weeklyResetMs, scope: "model" }],
+    updatedAt: later,
+  });
+  setCachedProviderAccountQuotaForTests("anthropic", c, null);
+  const laterPool = await readQuotaPool(cfg, { now: () => later });
+  if (!laterPool.ok) throw new Error(laterPool.error);
+  expect(reportHeadroom(laterPool.pool, "anthropic").fable).toEqual({ usedPercent: 100, resetAt: burstResetMs });
 });

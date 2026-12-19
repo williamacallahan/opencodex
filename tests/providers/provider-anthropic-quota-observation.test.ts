@@ -431,3 +431,187 @@ test("a relayed reading older than a stored reset grant keeps that grant", async
     weeklyPercent: 50, resetGrant: { remainingCount: 1, observedAt: grantObservedAt },
   });
 });
+
+test("a relayed weekly-only observation clears a previously cached fiveHourPercent when 5h no longer applies", async () => {
+  const now = Date.now();
+  const weeklyResetAt = now + 20 * HOUR;
+  setCachedProviderAccountQuotaForTests("anthropic", "spent-seat", {
+    fiveHourPercent: 85,
+    fiveHourResetAt: now + HOUR,
+    weeklyPercent: 40,
+    weeklyResetAt,
+    updatedAt: now - 10 * 60_000,
+  });
+
+  expect((await relay([{ email: SPENT, observedAt: now - 60_000, weeklyPercent: 42, weeklyResetAt }])).statuses)
+    .toEqual(["recorded"]);
+
+  const updated = getCachedProviderAccountQuota("anthropic", "spent-seat");
+  expect(updated).toMatchObject({ weeklyPercent: 42, weeklyResetAt });
+  expect(updated?.fiveHourPercent).toBeUndefined();
+  expect(updated?.fiveHourResetAt).toBeUndefined();
+});
+
+test("relayed 100% shared windows hold spent seats against retry alternates, survive cold restart, and lift on open relays", async () => {
+  const { projectStoredOAuthAccountHealth } = await import("../../src/oauth/health");
+  const { getAccountSet } = await import("../../src/oauth/store");
+  const routing = anthropicRoutingFor("anthropic");
+  const now = Date.now();
+  const weeklyResetAt = now + 20 * HOUR;
+  const fableResetAt = now + 30 * HOUR;
+
+  // Relay 100% weekly on spent-seat, while other-seat hits 100% Fable: strict retry must NOT advertise spent-seat as an alternate.
+  expect((await relay([
+    { email: SPENT, observedAt: now - 60_000, weeklyPercent: 100, weeklyResetAt, fablePercent: 40, fableResetAt },
+    { email: "other@example.com", observedAt: now - 60_000, weeklyPercent: 60, weeklyResetAt, fablePercent: 100, fableResetAt },
+  ])).statuses).toEqual(["recorded", "recorded"]);
+
+  expect(routing.getEligibleAnthropicAccounts(now)).toEqual(["other-seat"]);
+  expect(routing.getEligibleAnthropicAccounts(now, "claude-fable-5-2")).toEqual([]);
+  expect(routing.anthropicRetryHasAlternate(now, null, "claude-fable-5-2", "other-seat", 1_000)).toBe(false);
+
+  const spentAccount = getAccountSet("anthropic")!.accounts.find(row => row.id === "spent-seat")!;
+  expect(projectStoredOAuthAccountHealth("anthropic", spentAccount, now)).toMatchObject({
+    status: "cooldown",
+    reason: "quota",
+    until: new Date(weeklyResetAt).toISOString(),
+  });
+
+  // Repeat 100% relay with a newer observedAt and unchanged resetAt keeps the hold without churning cooldownGeneration.
+  const firstClaim = routing.captureAnthropicCooldownRecovery("spent-seat", now);
+  expect(firstClaim).not.toBeNull();
+  expect((await relay([
+    { email: SPENT, observedAt: now - 30_000, weeklyPercent: 100, weeklyResetAt },
+  ])).statuses).toEqual(["recorded"]);
+  expect(routing.captureAnthropicCooldownRecovery("spent-seat", now)?.cooldownGeneration).toBe(firstClaim?.cooldownGeneration);
+
+  // Cold restart hydrates both the relayed shared hold and the relayed Fable hold from disk.
+  await flushAccountQuotaPersistence();
+  clearAnthropicAccountPoolState();
+  clearAccountQuotaCache();
+
+  expect(routing.getEligibleAnthropicAccounts(now)).toEqual(["other-seat"]);
+  expect(routing.getEligibleAnthropicAccounts(now, "claude-fable-5-2")).toEqual([]);
+  expect(routing.anthropicPoolCooldownError(now, null, "claude-fable-5-2")).toMatchObject({
+    usageLimit: { resetsAt: weeklyResetAt },
+    modelFamilyExhausted: "Fable",
+  });
+
+  // Newer open relay lifts the shared hold.
+  expect((await relay([
+    { email: SPENT, observedAt: now - 10_000, weeklyPercent: 15, weeklyResetAt },
+  ])).statuses).toEqual(["recorded"]);
+  expect(routing.getEligibleAnthropicAccounts(now)).toEqual(["spent-seat", "other-seat"]);
+  expect(routing.getEligibleAnthropicAccounts(now, "claude-fable-5-2")).toEqual(["spent-seat"]);
+});
+
+test("429 shared rejection headers record 100% when utilization is omitted and overlay 100% across live 429 holds on sub-100% headers", () => {
+  const { overlayAnthropicQuotaHold } = require("../../src/providers/quota/account-cache") as typeof import("../../src/providers/quota/account-cache");
+  const routing = anthropicRoutingFor("anthropic");
+  const now = Date.now();
+  const fiveHourResetSec = Math.floor((now + HOUR) / 1000);
+  const weeklyResetSec = Math.floor((now + 24 * HOUR) / 1000);
+
+  // Utilization omitted on a rejected 429 records 100% directly into accountQuotaCache.
+  const omittedUtilHeaders = new Headers({
+    "anthropic-ratelimit-unified-5h-status": "rejected",
+    "anthropic-ratelimit-unified-5h-reset": String(fiveHourResetSec),
+  });
+  recordAnthropicAccountQuotaFromHeaders("other-seat", omittedUtilHeaders, captureConfigGeneration(), 429, "claude-fable-5-2");
+  expect(getCachedProviderAccountQuota("anthropic", "other-seat")).toMatchObject({
+    fiveHourPercent: 100,
+    fiveHourResetAt: fiveHourResetSec * 1000,
+  });
+
+  // Utilization present ("0.99") preserves raw measured utilization in accountQuotaCache while live 429 hold overlays 100% for pool capacity/headroom.
+  const rejectedHeaders = new Headers({
+    "anthropic-ratelimit-unified-5h-status": "rejected",
+    "anthropic-ratelimit-unified-5h-utilization": "0.99",
+    "anthropic-ratelimit-unified-5h-reset": String(fiveHourResetSec),
+    "anthropic-ratelimit-unified-7d-utilization": "0.75",
+    "anthropic-ratelimit-unified-7d-reset": String(weeklyResetSec),
+  });
+  recordAnthropicAccountQuotaFromHeaders("spent-seat", rejectedHeaders, captureConfigGeneration(), 429, "claude-fable-5-2");
+  routing.recordAnthropicAccount429(config, "spent-seat", null, now, rejectedHeaders);
+  expect(getCachedProviderAccountQuota("anthropic", "spent-seat")?.fiveHourPercent).toBe(99);
+  expect(overlayAnthropicQuotaHold(
+    getCachedProviderAccountQuota("anthropic", "spent-seat"),
+    routing.peekAnthropicQuotaHold("spent-seat", now),
+  )?.fiveHourPercent).toBe(100);
+});
+
+test("multi-window holds prune individually reopened or expired windows and drop across in-place credential replacements", async () => {
+  const { overlayAnthropicQuotaHold } = await import("../../src/providers/quota/account-cache");
+  const routing = anthropicRoutingFor("anthropic");
+  const now = Date.now();
+  const fiveHourResetAt = now + HOUR;
+  const weeklyResetAt = now + 5 * 24 * HOUR;
+
+  // Relay both 5h and weekly at 100% on spent-seat.
+  expect((await relay([{
+    email: SPENT,
+    observedAt: now - 60_000,
+    fiveHourPercent: 100,
+    fiveHourResetAt,
+    weeklyPercent: 100,
+    weeklyResetAt,
+  }])).statuses).toEqual(["recorded"]);
+  expect(routing.peekAnthropicQuotaHold("spent-seat", now)).toMatchObject({
+    until: weeklyResetAt,
+    windows: ["five-hour", "weekly"],
+  });
+
+  // Once 5h naturally passes while weekly remains active, 5h is excluded from the hold and never inherits the 5-day weekly reset.
+  const afterFiveHour = fiveHourResetAt + 1_000;
+  expect(routing.peekAnthropicQuotaHold("spent-seat", afterFiveHour)).toMatchObject({
+    until: weeklyResetAt,
+    windows: ["weekly"],
+    windowResets: { weekly: weeklyResetAt },
+  });
+  const overlaidAfterFiveHour = overlayAnthropicQuotaHold(
+    { weeklyPercent: 100, weeklyResetAt, updatedAt: afterFiveHour },
+    routing.peekAnthropicQuotaHold("spent-seat", afterFiveHour),
+    afterFiveHour,
+  );
+  expect(overlaidAfterFiveHour?.fiveHourPercent).toBeUndefined();
+  expect(overlaidAfterFiveHour?.fiveHourResetAt).toBeUndefined();
+
+  // Conversely, if weekly reopens early (e.g. reset grant) while 5h is still 100%, cooldownUntil shortens from 5d to the 5h reset.
+  const secondBurstResetAt = now + 2 * HOUR;
+  expect((await relay([{
+    email: SPENT,
+    observedAt: now - 10_000,
+    fiveHourPercent: 100,
+    fiveHourResetAt: secondBurstResetAt,
+    weeklyPercent: 10,
+    weeklyResetAt,
+  }])).statuses).toEqual(["recorded"]);
+  expect(routing.getAnthropicAccountHealthSnapshot("spent-seat", now)).toMatchObject({
+    cooldownUntil: secondBurstResetAt,
+    cooldownSource: "reset-derived",
+  });
+  expect(routing.peekAnthropicQuotaHold("spent-seat", now)).toMatchObject({
+    until: secondBurstResetAt,
+    windows: ["five-hour"],
+  });
+
+  // Same-identity refresh rotation preserves the live hold; an in-place replacement credential clears it.
+  const { credentialGeneration, getAccountCredential, mergeAccountCredential, saveAccountCredential } = await import("../../src/oauth/store");
+  const beforeRefresh = getAccountCredential("anthropic", "spent-seat")!;
+  await mergeAccountCredential("anthropic", "spent-seat", {
+    ...beforeRefresh,
+    access: "anthropic-spent-refreshed-access",
+    expires: now + 2 * HOUR,
+  }, { expectedGeneration: credentialGeneration(beforeRefresh) });
+  expect(routing.peekAnthropicQuotaHold("spent-seat", now)).not.toBeNull();
+
+  await saveAccountCredential("anthropic", "spent-seat", {
+    access: "anthropic-spent-replaced-login",
+    refresh: "",
+    expires: now + 24 * HOUR,
+    email: SPENT,
+    accountId: "org-spent-replacement",
+  });
+  expect(routing.peekAnthropicQuotaHold("spent-seat", now)).toBeNull();
+  expect(routing.getAnthropicAccountHealthSnapshot("spent-seat", now)).toBeNull();
+});

@@ -2,7 +2,7 @@
  * `nativeHarnessOnly` refuses hub-built subscription sends at their send sites: nothing reaches
  * the network when the switch is on, and nothing is refused when it is off.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createAnthropicAdapter } from "../../src/adapters/anthropic";
 import { buildAnthropicMessagesPassthroughRequest } from "../../src/adapters/anthropic/passthrough";
 import { bindNativeHarnessConfig, NativeHarnessRefusal } from "../../src/lib/native-harness";
@@ -11,6 +11,8 @@ import { runGeminiWebSearch } from "../../src/web-search/gemini-executor";
 import { describeImageAnthropic } from "../../src/vision/anthropic-describe";
 import type { OcxConfig, OcxParsedRequest, OcxProviderConfig } from "../../src/types";
 import { captureGatherFlight } from "../../src/codex/catalog/gather-capture";
+import { gatherRoutedModels, clearGatherRoutedModelsInflight } from "../../src/codex/catalog/routed-gather";
+import { handleOAuthLogin } from "../../src/oauth/login-cli";
 import { routeModel } from "../../src/router";
 import { probeAntigravityUsageQuota } from "../../src/providers/quota/antigravity";
 import { probeAnthropicUsageQuota } from "../../src/providers/claude-cli-usage";
@@ -150,6 +152,51 @@ describe("nativeHarnessOnly send gates", () => {
       expect(fetchCalls).toBe(0);
     } finally {
       clearAccountQuotaCache();
+      tempHome.remove();
+    }
+  });
+
+  test("offline gatherRoutedModels and handleOAuthLogin claim config.nativeHarnessOnly without prior binding", async () => {
+    const tempHome = createTempHome("ocx-harness-cli-offline-");
+    const { writeFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { nativeHarnessOnly } = await import("../../src/lib/native-harness");
+    try {
+      const config = {
+        port: 0,
+        defaultProvider: "google-antigravity",
+        nativeHarnessOnly: true,
+        providers: {
+          "google-antigravity": { adapter: "google", authMode: "oauth", baseUrl: "https://daily-cloudcode-pa.googleapis.com", googleMode: "cloud-code-assist" },
+        },
+      } as unknown as OcxConfig;
+      writeFileSync(join(tempHome.path(""), "config.json"), JSON.stringify(config));
+      expect(nativeHarnessOnly()).toBe(false);
+
+      clearGatherRoutedModelsInflight();
+      await gatherRoutedModels(config);
+      expect(nativeHarnessOnly()).toBe(false);
+      expect(fetchCalls).toBe(0);
+
+      let policyInsideLogin = false;
+      const logSpy = spyOn(console, "log").mockImplementation(() => {});
+      try {
+        await handleOAuthLogin("google-antigravity", {
+          openUrl: async () => ({ status: "started" }),
+          warn: () => {},
+          ask: async () => "code",
+          runLogin: async () => {
+            policyInsideLogin = nativeHarnessOnly();
+            return {} as never;
+          },
+        });
+      } finally {
+        logSpy.mockRestore();
+      }
+      expect(policyInsideLogin).toBe(true);
+      expect(nativeHarnessOnly()).toBe(false);
+      expect(fetchCalls).toBe(0);
+    } finally {
       tempHome.remove();
     }
   });

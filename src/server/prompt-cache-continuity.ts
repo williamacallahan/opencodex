@@ -42,6 +42,12 @@ const CHATGPT_REUSE_HORIZON_MS = 30 * 60_000;
 const DEFAULT_REUSE_HORIZON_MS = 5 * 60_000;
 /** Histories remembered, oldest evicted first: about 3 MB, the ledger's own record limit. */
 const MAX_HISTORIES = 16_384;
+/** Maximum age of a persisted continuity turn recovered after a hub restart. */
+const CONTINUITY_PERSIST_MAX_AGE_MS = 2 * 60 * 60_000;
+const CONTINUITY_KEY_MAX_BYTES = 512;
+const CONTINUITY_PERSIST_MAX_ENTRIES = 4_096;
+/** Leave safe headroom under prompt-cache-observer's 8 MiB file read ceiling. */
+const CONTINUITY_PERSIST_MAX_BYTES = 6 * 1024 * 1024;
 
 export type CacheBreakCause =
   /** The client's tool list changed: tools open the cached prefix, so the whole prompt is re-read. */
@@ -83,6 +89,8 @@ export interface ContinuityTurn {
 export type ContinuityEstimate = Pick<ReuseClassification, "reuse_expectation" | "reuse_reason" | "expected_cached_tokens">
   & {
     break_cause?: CacheBreakCause;
+    /** Cached tokens from the previous turn left un-reused due to pool move, provider domain move, or TTL expiry. */
+    evicted_cached_tokens?: number;
     /**
      * The account the previous turn was served by, when this turn's account differs. Reported
      * whatever the verdict says, because an expired cache or a rewritten prompt still moved.
@@ -168,9 +176,12 @@ export class PromptCacheContinuity {
     // onto another account. The outcome line labels the move the pool itself caused. A change of
     // provider family is not an account move; its own verdict (`cache_domain_changed`) reports it.
     const move = sameProvider && !sameSeat ? { account_move_from: previous.account, account_move_since: previous.startedAt } : {};
-    if (expired) return { reuse_expectation: "expired", reuse_reason: "ttl_elapsed", ...move };
-    if (!sameProvider) return { reuse_expectation: "moved", reuse_reason: "cache_domain_changed" };
-    if (!sameSeat) return { reuse_expectation: "moved", reuse_reason: "credential_changed", ...move };
+    const expectedBeforeEviction = Math.floor(Math.min(previous.warmTokens, turn.promptTokens) / CACHE_STEP_TOKENS) * CACHE_STEP_TOKENS;
+    const evictedTokens = expectedBeforeEviction > 0 ? Math.max(0, expectedBeforeEviction - turn.cachedTokens) : 0;
+    const evicted = evictedTokens > 0 ? { evicted_cached_tokens: evictedTokens } : {};
+    if (expired) return { reuse_expectation: "expired", reuse_reason: "ttl_elapsed", ...move, ...evicted };
+    if (!sameProvider) return { reuse_expectation: "moved", reuse_reason: "cache_domain_changed", ...evicted };
+    if (!sameSeat) return { reuse_expectation: "moved", reuse_reason: "credential_changed", ...move, ...evicted };
     if (rewritten) return { reuse_expectation: "fill", reuse_reason: "prefix_changed" };
 
     // The previous turn left nothing cached (an explicit-cache turn with no breakpoint).
@@ -187,5 +198,64 @@ export class PromptCacheContinuity {
       return { reuse_expectation: "unknown", reuse_reason: "no_observed_cache_read" };
     }
     return { reuse_expectation: "reuse", reuse_reason: "token_continuity", expected_cached_tokens: warm, break_cause: breakCause(previous, turn) };
+  }
+
+  /** Export the newest continuity records within age, entry, and byte budgets for restart persistence. */
+  exportSnapshot(
+    now = Date.now(),
+    maxEntries = CONTINUITY_PERSIST_MAX_ENTRIES,
+    maxBytes = CONTINUITY_PERSIST_MAX_BYTES,
+  ): Array<{ readonly key: string; readonly previous: PreviousTurn }> {
+    const out: Array<{ readonly key: string; readonly previous: PreviousTurn }> = [];
+    let jsonBytes = 2; // "[" + "]"
+    const entries = Array.from(this.#previous.entries());
+    for (let i = entries.length - 1; i >= 0 && out.length < maxEntries; i -= 1) {
+      const [key, previous] = entries[i]!;
+      if (previous.finishedAt > now || now - previous.finishedAt > CONTINUITY_PERSIST_MAX_AGE_MS) continue;
+      const item = { key, previous: { ...previous } };
+      const itemBytes = Buffer.byteLength(JSON.stringify(item)) + (out.length > 0 ? 1 : 0);
+      if (jsonBytes + itemBytes > maxBytes) break;
+      jsonBytes += itemBytes;
+      out.push(item);
+    }
+    return out.reverse();
+  }
+
+  /** Restore validated continuity records from disk without overwriting newer in-memory turns. */
+  importSnapshot(entries: unknown, now = Date.now()): number {
+    if (!Array.isArray(entries)) return 0;
+    let loaded = 0;
+    for (const raw of entries) {
+      if (this.#previous.size >= MAX_HISTORIES) break;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const item = raw as { key?: unknown; previous?: unknown };
+      if (typeof item.key !== "string" || item.key.length === 0 || item.key.length > CONTINUITY_KEY_MAX_BYTES) continue;
+      if (this.#previous.has(item.key)) continue;
+      const p = item.previous as Partial<PreviousTurn> | undefined;
+      if (!p || typeof p !== "object") continue;
+      if (typeof p.provider !== "string" || p.provider.length === 0 || p.provider.length > 128) continue;
+      if (typeof p.account !== "string" || p.account.length === 0 || p.account.length > 128) continue;
+      if (typeof p.promptTokens !== "number" || !Number.isSafeInteger(p.promptTokens) || p.promptTokens < 0) continue;
+      if (typeof p.warmTokens !== "number" || !Number.isSafeInteger(p.warmTokens) || p.warmTokens < 0) continue;
+      if (typeof p.hasHeldCache !== "boolean") continue;
+      if (typeof p.startedAt !== "number" || !Number.isFinite(p.startedAt) || p.startedAt > now) continue;
+      if (typeof p.finishedAt !== "number" || !Number.isFinite(p.finishedAt) || p.finishedAt > now) continue;
+      if (now - p.finishedAt > CONTINUITY_PERSIST_MAX_AGE_MS) continue;
+      const prev: PreviousTurn = {
+        provider: p.provider,
+        account: p.account,
+        promptTokens: p.promptTokens,
+        warmTokens: p.warmTokens,
+        hasHeldCache: p.hasHeldCache,
+        startedAt: p.startedAt,
+        finishedAt: p.finishedAt,
+        ...(typeof p.tools === "string" && p.tools.length <= 128 ? { tools: p.tools } : {}),
+        ...(typeof p.system === "string" && p.system.length <= 128 ? { system: p.system } : {}),
+        ...(typeof p.firstMessage === "string" && p.firstMessage.length <= 128 ? { firstMessage: p.firstMessage } : {}),
+      };
+      this.#previous.set(item.key, prev);
+      loaded += 1;
+    }
+    return loaded;
   }
 }

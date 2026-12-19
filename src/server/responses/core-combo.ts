@@ -2,7 +2,8 @@ import { isLegacyResponseExpansion } from "../../responses/state/body-policy";
 import { debugProviderDiagnosticLazy } from "../../lib/debug";
 import { comboTurnStateOwner, withComboTurnStateOwner, TURN_STATE_HEADER } from "../turn-state-handles";
 import { meteredConsentRequiredResponse, unavailableCodexTurnOwnerResponse } from "./codex-auth-error";
-import { comboLogLabel, comboTargetLogLabel } from "../../combos/resolve";
+import { comboLogLabel, comboTargetLogLabel, describeComboExclusions } from "../../combos/resolve";
+import type { ComboSelectionRefusalReason } from "../request-log-terminal-status";
 import { clientFacingModelLabel, clientFacingModelText } from "../../lib/error-destination";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";
 import { withPhysicalSendAdmission } from "../../lib/provider-admission-wait";
@@ -53,7 +54,6 @@ import {
   earliestComboCooldownExpiry,
   isComboTargetInCooldown,
   snapshotComboQuotaCooldowns,
-  comboExclusionReasons,
   comboTargetSkipTrigger,
   noteComboSuccess,
   settleComboReprobeSuccess,
@@ -98,7 +98,7 @@ import { applyDroidResponsesReasoningDefault } from "../droid-reasoning-default"
 import { isPlainObject } from "../../lib/plain-data";
 import {
   turnCutResponse, previousResponseReplayRefusal,
-  comboUnavailable, comboUnavailableResponse, targetIncompatibleResponse,
+  comboExclusionLogReason, comboUnavailable, comboUnavailableResponse, recordComboSelectionRefusal, targetIncompatibleResponse,
   unreadableEncryptedAgentTaskResponse,
 } from "./core-errors";
 import {
@@ -559,6 +559,7 @@ export async function executeComboResponses(
   const payloadEligible = (target: (typeof combo.targets)[number]): boolean =>
     comboPayloadReadable || !unreadableEncryptedAgentTask || canDecryptUnreadableAgentTask(target);
   const meteredAllowed = admissionMayUseMeteredComboTargets(config, options.admission, combo);
+  const callerAllowsMetering = (target: (typeof combo.targets)[number]): boolean => meteredAllowed || !target.metered;
   const museToolEligible = (target: (typeof combo.targets)[number]): boolean => {
     if (!hasMandatoryToolChoice(body)) return true;
     try {
@@ -578,12 +579,12 @@ export async function executeComboResponses(
     }
   };
   const onlyMuseToolIncompatible = (): boolean => {
-    const enabled = combo.targets.filter(target => isAutoRolloverProviderEnabled(config.providers[target.provider]));
-    return enabled.length > 0 && enabled.every(target => !museToolEligible(target));
+    const admitted = combo.targets.filter(target => callerAllowsMetering(target) && isAutoRolloverProviderEnabled(config.providers[target.provider]));
+    return admitted.length > 0 && admitted.every(target => !museToolEligible(target));
   };
   // Recovery can replace unreadable encrypted input, but cannot relax other admission checks.
   const recoveryEligible = (target: (typeof combo.targets)[number]): boolean =>
-    (meteredAllowed || !target.metered)
+    callerAllowsMetering(target)
     && (combo.strategy !== "jev" || target.provider !== JEV_PROVIDER_ID)
     && museToolEligible(target)
     && reasoningReplayEligible(target)
@@ -621,7 +622,7 @@ export async function executeComboResponses(
       const route = scopedRoute(target);
       if (route?.staticPolicy.model.adapter !== "openai-responses" || !handleOwner.permitsProvider(route.providerName)) return false;
     }
-    if (!((meteredAllowed || !target.metered) && targetEligible(target))) return false;
+    if (!targetEligible(target)) return false;
     const primary = combo.targets[0];
     if (!failoverOrder || !primary || targetKey(primary) === targetKey(target)) return true;
     // The same resolved ends the proactive hop guard below uses, so an unresolvable (disabled) primary keeps its selector.
@@ -630,6 +631,8 @@ export async function executeComboResponses(
       from: resolvedComboDestination(config, primary), to: resolvedComboDestination(config, target),
     });
   };
+  const noteSelectionRefusal = (reason: ComboSelectionRefusalReason, eligibleCooldown?: boolean): boolean =>
+    recordComboSelectionRefusal(logCtx, { comboId, receipt: options.dispatchReceipt, reason, eligibleCooldown });
   const missingPrevious = () => formatErrorResponse(400, "previous_response_not_found", "Resend the full conversation without previous_response_id.");
   const unavailableOwner = (missingStore = false): Response => {
     if (options.abortSignal?.aborted || req.signal.aborted) return cutAnswer();
@@ -639,6 +642,8 @@ export async function executeComboResponses(
     const expiry = target && isAutoRolloverProviderEnabled(config.providers[target.provider]) && scopedRoute(target) && pinEligible(target)
       ? earliestComboCooldownExpiry(comboId, [target], now) : undefined;
     if (expiry === undefined && handleOwner) return !meteredAllowed && combo.targets.some(t => t.metered && handleOwner?.permitsProvider(scopedRoute(t)?.providerName ?? "") && earliestComboCooldownExpiry(comboId, [t], now) === undefined) ? meteredConsentRequiredResponse(comboId) : unavailableCodexTurnOwnerResponse();
+    if (expiry !== undefined) noteSelectionRefusal("combo-selection-owner-cooldown", true);
+    else if (missingStore) noteSelectionRefusal("combo-selection-owner-unavailable");
     const refusal = expiry !== undefined ? comboUnavailableResponse("The conversation owner is cooling down. No request was sent.", {
       retryAfter: String(Math.max(1, Math.ceil((expiry - now) / 1000))),
     }) : missingStore ? comboUnavailableResponse("The recorded conversation store is unavailable. No request was sent.")
@@ -749,6 +754,7 @@ export async function executeComboResponses(
     comboBodySize.refresh();
     return true;
   };
+  let eligibleCooldownExpiry: number | undefined;
   const pickWithWait = (pickOptions: {
     exclude?: Iterable<string>;
     eligible?: (target: NonNullable<typeof combo>["targets"][number]) => boolean;
@@ -757,17 +763,21 @@ export async function executeComboResponses(
     /** This request's own cooldown-reprobe reservation, carried through its failover hops. */
     cooldownReprobeTargets?: Iterable<readonly [string, number]>;
     now?: number; waitForCooldownMs?: number;
-  }) => pickComboTargetWithWait(config, comboId, {
-    ...pickOptions,
-    allowCooldownReprobe: boundTargetKey ? false : pickOptions.allowCooldownReprobe,
-    routeConcreteModel,
-    // Every pick, including the recovery picks that skip `targetEligible`, keeps metered
-    // targets away from callers that may not spend on them.
-    eligible: target => (!boundTargetKey || targetKey(target) === boundTargetKey) && (meteredAllowed || !target.metered)
-      && (pickOptions.eligible?.(target) ?? true),
-    waitForCooldownMs: pickOptions.waitForCooldownMs ?? combo.waitForCooldownMs,
-    abortSignal: options.abortSignal,
-  });
+  }) => {
+    eligibleCooldownExpiry = undefined;
+    return pickComboTargetWithWait(config, comboId, {
+      ...pickOptions,
+      allowCooldownReprobe: boundTargetKey ? false : pickOptions.allowCooldownReprobe,
+      routeConcreteModel,
+      // Every pick, including recovery, keeps metered targets away from callers that may not spend on them.
+      eligible: target => (!boundTargetKey || targetKey(target) === boundTargetKey) && callerAllowsMetering(target)
+        && (pickOptions.eligible?.(target) ?? true),
+      waitForCooldownMs: pickOptions.waitForCooldownMs ?? combo.waitForCooldownMs,
+      abortSignal: options.abortSignal,
+      onEligibleCooldownBeyondWait: logCtx.attempts?.length || options.dispatchReceipt?.mayHaveSent !== false
+        ? undefined : expiry => { eligibleCooldownExpiry = expiry; },
+    });
+  };
   const callerOrdinaryLunaAuth = hasCallerOrdinaryLunaAuth(req.headers, config, options);
   let pick = conversationPin ?? await pickWithWait({ eligible: targetEligible, now: initialNow });
   const emptyReserve = await resolveEmptyLunaReserveStart({
@@ -798,8 +808,20 @@ export async function executeComboResponses(
     } else { boundTargetKey = savedBoundKey; replayEligibilityBody = body; }
   }
   if (!pick && (handleOwner || boundTargetKey && !unreadableEncryptedAgentTask)) return unavailableOwner();
-  const unavailableFor = (eligible: Parameters<typeof comboExclusionReasons>[2], extra?: Parameters<typeof comboExclusionReasons>[4]) =>
-    comboUnavailable(comboId, undefined, comboExclusionReasons(config, comboId, eligible, Date.now(), extra));
+  const unavailableFor = (eligible: Parameters<typeof describeComboExclusions>[2], extra?: Parameters<typeof describeComboExclusions>[4]) => {
+    const now = Date.now();
+    const checkCooled = combo.waitForCooldownMs === 0;
+    const { reasons, evidence } = describeComboExclusions(config, comboId, eligible, now, extra, { meteredAllowed, checkCooled });
+    const cooldownUntil = checkCooled ? evidence.cooldownUntil : eligibleCooldownExpiry;
+    const eligibleCooldown = evidence.cooldownUntil !== undefined && (cooldownUntil ?? 0) > now;
+    const reason = extra?.reason === "reserve-cooldown" ? "combo-selection-reserve-cooldown"
+      : !eligibleCooldown && extra ? "combo-selection-reserve-unavailable" : comboExclusionLogReason(evidence);
+    const noRetry = noteSelectionRefusal(reason, eligibleCooldown || extra?.reason === "reserve-cooldown");
+    return comboUnavailable(comboId, now, reasons, { noRetry, cooldownUntil: eligibleCooldown ? cooldownUntil : undefined });
+  };
+  const requiredToolsUnavailable = () => comboUnavailableResponse("No available targets for combo; targets cannot preserve mandatory tool_choice", {
+    noRetry: noteSelectionRefusal("combo-selection-required-tools"),
+  });
   if (unreadableEncryptedAgentTask && !pick) {
     pick = await pickWithWait({
       eligible: recoveryEligible,
@@ -810,7 +832,7 @@ export async function executeComboResponses(
       discardEncryptedAgentTaskRecovery(req, (body as { input?: unknown } | undefined)?.input, config, { parentThreadId: inboundClientThreadId });
       if (boundTargetKey && !options.abortSignal?.aborted) return unavailableOwner();
       if (!options.abortSignal?.aborted && onlyMuseToolIncompatible()) {
-        return comboUnavailableResponse("No available targets for combo; targets cannot preserve mandatory tool_choice");
+        return requiredToolsUnavailable();
       }
       return options.abortSignal?.aborted ? cutAnswer() : unavailableFor(recoveryEligible);
     }
@@ -827,7 +849,7 @@ export async function executeComboResponses(
     if (protocolRefusal) return protocolRefusal;
     if (onlyReplayIncompatibleTargetsRemain(combo.targets, config, [], payloadEligible, reasoningReplayEligible)) return targetIncompatibleResponse();
     if (!options.abortSignal?.aborted && onlyMuseToolIncompatible()) {
-      return comboUnavailableResponse("No available targets for combo; targets cannot preserve mandatory tool_choice");
+      return requiredToolsUnavailable();
     }
     const reserveExclusion = skippedEmptyReserve && lunaLegs
       ? { targetKey: lunaLegs.nativeKey, reason: skippedEmptyReserve } : undefined;
@@ -863,10 +885,9 @@ export async function executeComboResponses(
   if (combo.strategy === "jev" && !conversationPin) {
     const choices = eligibleJevComboChoices(config, comboId, targetEligible, Date.now(), pick.cooldownReprobeTargets);
     const first = choices[0];
-    if (!first) {
-      return unavailableFor(target =>
-        targetEligible(target) && target.provider !== JEV_PROVIDER_ID && jevChoiceEfforts(config, target, false) !== undefined);
-    }
+    const jevEligible = (target: (typeof combo.targets)[number]) =>
+      targetEligible(target) && target.provider !== JEV_PROVIDER_ID && jevChoiceEfforts(config, target, false) !== undefined;
+    if (!first) return unavailableFor(jevEligible);
     const fallbackFor = (choice: JevComboChoice): Pick<JevDecision, "targetKey" | "effort"> => {
       const effort = resolveEffortAtOrBelow("medium", choice.candidate.reasoningEfforts);
       return {
@@ -978,10 +999,7 @@ export async function executeComboResponses(
       ...(decision.usage ? { usage: decision.usage } : {}),
     }));
     // A completed decision belongs to the parent log even if no model can be dispatched.
-    if (selectionUnavailable) {
-      return comboUnavailable(comboId, undefined, comboExclusionReasons(config, comboId, target =>
-        targetEligible(target) && target.provider !== JEV_PROVIDER_ID && jevChoiceEfforts(config, target, false) !== undefined));
-    }
+    if (selectionUnavailable) return unavailableFor(jevEligible);
   }
   // One immutable combo selection trace, before any child dispatch; child
   // adoption below must never replace it with a concrete child route trace.

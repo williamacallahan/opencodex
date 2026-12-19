@@ -21,6 +21,7 @@ import { carryProviderResponseProvenance } from "../../providers/request-pacing"
 import { carryResponseToolOwnership } from "./response-tool-ownership";
 import { attachCredentialMask, carryCredentialMask, combineCredentialMasks, physicalCredentialMasks, type CredentialMask } from "../../lib/outbound-credential-registry";
 import { createSseInspector, isNativePassthroughSseResponse } from "../relay";
+import { carryTranslatedMessagesHttpObservation, translatedMessagesHttpEventObserver } from "../translated-messages-timing";
 import { sseDataPayload } from "../sse-payload-rewrite";
 import { MAX_CLIENT_SSE_FRAME_BYTES } from "../sse-frame-buffer";
 import { REQUIRED_TOOL_CONTRACT_CODE } from "../../lib/errors";
@@ -434,6 +435,7 @@ function replayBufferedResponse(
     },
   }, prefix ? { highWaterMark: 0 } : undefined);
   const replay = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+  carryTranslatedMessagesHttpObservation(response, replay);
   return carryProviderResponseProvenance(response, carryResponseToolOwnership(response, replay));
 }
 
@@ -609,6 +611,7 @@ export async function preflightComboStreamResponse(
     const wait = Math.min(options.reserveQuotaHold.maxMs, options.reserveQuotaHold.until - Date.now());
     holdDeadline = new Promise(resolve => { holdTimer = setTimeout(() => resolve("hold-expired"), Math.max(0, wait)); });
   }
+  const observeUpstreamEvent = translatedMessagesHttpEventObserver(response);
   const inspector = createSseInspector({
     logCtx,
     onFrame: frame => {
@@ -630,7 +633,8 @@ export async function preflightComboStreamResponse(
       retryableTerminalPayload = undefined;
       quotaStatus = undefined;
     },
-    onParsedPayload: payload => {
+    onParsedPayload: (payload, eventName) => {
+      observeUpstreamEvent?.(payload, eventName);
       if (terminalStatus !== undefined || outputCommitted) return;
       if (retryableTerminalPayload && retryableTerminalPayload.type !== "error") return;
       if (!reserveQuota && retryableTerminalPayload?.type === "error") {
@@ -933,6 +937,8 @@ export interface ResetSelectionOptions extends DeferredResetRecoveryOptions {
   signal?: AbortSignal;
   /** Called once, synchronously, before the caller receives the published response. */
   onCommit?: (published: Response, owner: ResetSelectionOwner) => void;
+  /** The replacement decision is final, even if the original head was committed earlier. */
+  onSelectionSettled?: () => void;
 }
 
 const positiveMs = (value: number | undefined): number | undefined =>
@@ -1036,7 +1042,8 @@ function createResetSelection(
     }
     selection = chosen;
   };
-  const start = (): Promise<void> => initialization ??= initialize().then(
+  // Publishing a head or signalling cancellation does not settle an in-flight resend.
+  const start = (): Promise<void> => initialization ??= initialize().finally(options?.onSelectionSettled).then(
     () => { initializationResult = { kind: "ready" }; notifyInitialization?.(); },
     error => { initializationResult = { kind: "failed", error }; notifyInitialization?.(); },
   );
@@ -1158,6 +1165,7 @@ function createResetSelection(
       try { options?.onCommit?.(published, owner); } finally { resolve(published); }
     };
     if (signal?.aborted) {
+      options?.onSelectionSettled?.();
       onAbort();
       return;
     }
@@ -1221,6 +1229,7 @@ export function selectProtocolSafeResetResponse(
   options: ResetSelectionOptions = {},
 ): Promise<Response> {
   if (!response.body) {
+    options.onSelectionSettled?.();
     options.onCommit?.(response, "original");
     return Promise.resolve(response);
   }

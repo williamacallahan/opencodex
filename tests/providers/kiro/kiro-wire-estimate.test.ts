@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { estimateKiroWireTokens, KIRO_LATIN_WIRE_EXPANSION, kiroCjkCount } from "../../../src/adapters/kiro/usage";
+import { estimateKiroInputTokens, estimateKiroLogInputTokens, estimateKiroWireTokens, KIRO_LATIN_WIRE_EXPANSION, kiroCjkCount } from "../../../src/adapters/kiro/usage";
 import { estimateTokens } from "../../../src/lib/token-estimate";
 import { createKiroAdapter } from "../../../src/adapters/kiro";
 import { encodeMessage } from "../../../src/lib/eventstream-decoder";
@@ -8,6 +8,38 @@ import { withTestTranslatorBudget } from "../../helpers/translator-budget";
 
 describe("kiro wire token estimate", () => {
   const model = "claude-opus-5";
+
+  test.each([false, true])("logged input contains every current turn (tools: %s)", withTools => {
+    const parts = ["first", "𠀀", "\ud840", "\udc00", "last 한"];
+    const prompt = "stable instructions";
+    const tools = withTools ? [{ name: "lookup", description: "検索", parameters: { type: "object" } }] : [];
+    const overhead = withTools ? [prompt, JSON.stringify(tools)] : [prompt];
+    for (let mask = 0; mask < 2 ** parts.length; mask++) {
+      const messages: OcxParsedRequest["context"]["messages"] = [];
+      const pending: string[] = [];
+      for (const [timestamp, text] of parts.entries()) {
+        if (mask & (1 << timestamp)) {
+          messages.push({ role: "assistant", timestamp, content: [{ type: "text", text }] });
+          pending.length = 0;
+        } else {
+          messages.push({ role: "user", timestamp, content: text });
+          pending.push(text);
+        }
+      }
+      for (const previousResponseId of [undefined, "previous"]) {
+        const request: OcxParsedRequest = {
+          modelId: model, previousResponseId, stream: true, options: {}, context: { messages, systemPrompt: [prompt], tools },
+        };
+        const current = !mask && !previousResponseId ? [...pending, ...overhead] : pending;
+        const turn = estimateKiroInputTokens(request);
+        const logged = estimateKiroLogInputTokens(request);
+        const scenario = JSON.stringify({ mask, previousResponseId });
+        expect(turn, scenario).toBe(estimateTokens(current.join("\n"), `kiro/${model}`));
+        expect(logged, scenario).toBe(estimateTokens([...parts, ...overhead].join("\n"), `kiro/${model}`));
+        expect(logged, scenario).toBeGreaterThanOrEqual(turn);
+      }
+    }
+  });
 
   // The mixed-script path must produce the same estimate as materializing per-script
   // replacement strings did, without allocating them.
@@ -71,7 +103,10 @@ describe("kiro wire token estimate", () => {
       const frame = encodeMessage({ ":message-type": "event", ":event-type": "assistantResponseEvent" }, new TextEncoder().encode(JSON.stringify({ content: "ok" })));
       const response = new Response(new ReadableStream({ start(controller) { controller.enqueue(frame); controller.close(); } }));
       for await (const event of adapter.parseStream(response)) {
-        if (event.type === "done") return event.usage.contextTotalTokens;
+        if (event.type === "done") {
+          if (!event.usage) throw new Error("Kiro completed without usage");
+          return event.usage.contextTotalTokens;
+        }
       }
       throw new Error("Kiro stream did not complete");
     };

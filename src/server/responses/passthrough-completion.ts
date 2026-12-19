@@ -13,6 +13,7 @@ import { guardOpenGatewayCompletion } from "./opengateway-completion-guard";
 import { parseOutboundRequestBody } from "./outbound-request-body";
 import { carryResponseToolOwnership } from "./response-tool-ownership";
 import { carryCredentialMask } from "../../lib/outbound-credential-registry";
+import { carryTranslatedMessagesHttpObservation } from "../translated-messages-timing";
 
 export { parseOutboundRequestBody } from "./outbound-request-body";
 
@@ -70,18 +71,22 @@ export function selectPassthroughResetResponse(
   logCtx: RequestLogContext,
   recover: ProtocolSafeResetRecovery,
   options: {
-    request: AdapterRequest;
+    requestUrl: string;
     config: Pick<OcxConfig, "stallTimeoutSec">;
     signal: AbortSignal;
     allowMissingContentType: boolean;
     delivery: ResetSelectionDelivery;
+    onSelectionSettled: () => void;
   },
 ): Promise<Response> {
-  const openGateway = options.request.url === "https://apis.opengateway.ai/v1/responses"
+  const openGateway = options.requestUrl === "https://apis.opengateway.ai/v1/responses"
     && response.status === 200 && response.body !== null;
-  const stallMs = resolveStallTimeoutMs(options.config.stallTimeoutSec, { localUpstream: isLocalUpstream(options.request.url) });
-  const protect = (source: Response): Response =>
-    carryCredentialMask(source, carryResponseToolOwnership(source, guardResponseBodyInactivity(source, options.signal, stallMs).response));
+  const stallMs = resolveStallTimeoutMs(options.config.stallTimeoutSec, { localUpstream: isLocalUpstream(options.requestUrl) });
+  const protect = (source: Response): Response => {
+    const guarded = guardResponseBodyInactivity(source, options.signal, stallMs).response;
+    carryTranslatedMessagesHttpObservation(source, guarded);
+    return carryCredentialMask(source, carryResponseToolOwnership(source, guarded));
+  };
   const quotaOwner = (): MainQuotaDispatch | undefined =>
     admission.authCtx.kind === "main" ? admission.authCtx.mainQuotaDispatch : undefined;
   const originalOwner = quotaOwner();
@@ -101,7 +106,10 @@ export function selectPassthroughResetResponse(
     inspectionWindowMs: options.delivery === "direct-stream" ? DIRECT_RESET_INSPECTION_WINDOW_MS : undefined,
     signal: options.signal,
     maxSelectionMs: stallMs > 0 ? stallMs : undefined,
+    onSelectionSettled: options.onSelectionSettled,
     onCommit: (published, owner) => {
+      // A prelude can commit before any text; keep observing the same physical send after replay.
+      if (owner === "original") carryTranslatedMessagesHttpObservation(response, published);
       if (openGateway) guardedResetResponses.set(published, heldSince);
       if (options.delivery === "buffered-json") bufferedSelectionStarts.set(published, selectionStartedAt);
       bindPublishedMainQuotaDispatch(published, owner === "replacement" ? replacementOwner : originalOwner);

@@ -444,3 +444,77 @@ test("unkeyed caller-main 5xx does not inspect quota response body", async () =>
     await response.text();
   } finally { quotaInspector.mockRestore(); turn?.release(); }
 });
+
+test("non-reserve 429 failover rebinds thread affinity on completion while 503 detour does not", async () => {
+  const { handleResponses } = await import("../../src/server/responses");
+  const { getThreadAffinity } = await import("../../src/codex/routing/thread-affinity");
+  const { updateAccountQuota } = await import("../../src/codex/auth-api");
+  const altId = "alternate-pool-high-cap";
+  saveCodexAccountCredential(altId, {
+    accessToken: "fixture-alt-access", refreshToken: "fixture-alt-grant",
+    chatgptAccountId: "fixture-alt-account", expiresAt: Date.now() + 3_600_000,
+  });
+  config.codexAccounts = [
+    { id: POOL_ID, email: "p1@test", isMain: false },
+    { id: altId, email: "p2@test", isMain: false },
+  ];
+  config.activeCodexAccountId = POOL_ID;
+  config.autoSwitchThreshold = 0;
+  config.pausedCodexAccountIds = [MAIN_CODEX_ACCOUNT_ID];
+  updateAccountQuota(POOL_ID, 95);
+  updateAccountQuota(altId, 10);
+
+  // Use retry helper directly for both 429 and 503 to verify `bindIncludedAlternateOnCompletion`.
+  const headers = new Headers({ "content-type": "application/json", "session-id": "s-rebind", "thread-id": "t-rebind" });
+  const turn = tryAdmitTurn();
+  expect(turn).not.toBeNull();
+  const ctrl = new AbortController();
+  try {
+    const authCtx = await resolveCodexAuthContext(headers, config, "pool", {
+      modelId: "gpt-5.5", primeCodexPoolQuotas: async () => {}, beginCodexAccountSelection: codexAccountSelectionForTurn(turn!),
+    });
+    expect(authCtx.accountId).toBe(POOL_ID);
+    expect(authCtx.affinityKey).toBeDefined();
+
+    // 503 transient failure -> alternate authCtx does NOT set bindIncludedAlternateOnCompletion.
+    globalThis.fetch = (async () => completedInference()) as typeof fetch;
+    const transientRes = await retryCodexPoolOnAlternateAccount({
+      callerAuthHeaders: headers, config, firstAuthCtx: authCtx,
+      firstResponse: Response.json({ error: { message: "bad gateway" } }, { status: 503 }),
+      outcomeStatus: 503, route: { providerName: "openai", modelId: "gpt-5.5", provider: config.providers.openai! },
+      parsed: parseRequest({ model: "gpt-5.5", input: "hello", stream: false }),
+      logCtx: { model: "", provider: "" },
+      options: { abortSignal: ctrl.signal, translatorBudget: createTranslatorBudget(), turnAdmissionLease: turn!, dispatchReceipt: turn!.dispatchReceipt },
+      upstream: ctrl, connectMs: 10_000, stream: false, httpOnly: true,
+    });
+    expect(transientRes.kind).toBe("retried");
+    if (transientRes.kind !== "retried") throw new Error("expected 503 retry");
+    expect(transientRes.authCtx.kind).toBe("pool");
+    if (transientRes.authCtx.kind !== "pool") throw new Error("expected pool authCtx");
+    expect(transientRes.authCtx.bindIncludedAlternateOnCompletion).toBeUndefined();
+
+    // 429 quota exhaustion via handleResponses -> retries on altId and rebinds thread affinity to altId.
+    clearCodexUpstreamHealth();
+    clearThreadAccountMap();
+    const bindFirst = await resolveCodexAuthContext(headers, config, "pool", {
+      modelId: "gpt-5.5", primeCodexPoolQuotas: async () => {}, beginCodexAccountSelection: codexAccountSelectionForTurn(turn!),
+    });
+    expect(bindFirst.accountId).toBe(POOL_ID);
+    expect(getThreadAffinity(bindFirst.affinityKey!, "shared")?.accountId).toBe(POOL_ID);
+    const seenAuths: string[] = [];
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const auth = new Headers(init?.headers).get("authorization") ?? "";
+      seenAuths.push(auth);
+      return auth === "Bearer fixture-pool-access" ? quotaRefusal() : completedInference();
+    }) as typeof fetch;
+    const resp = await handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST", headers, body: JSON.stringify({ model: "gpt-5.5", input: "hello", stream: false }),
+    }), config, { model: "", provider: "" }, { turnAdmissionLease: turn! });
+    expect(resp.status).toBe(200);
+    await resp.text();
+    expect(seenAuths).toEqual(["Bearer fixture-pool-access", "Bearer fixture-alt-access"]);
+    expect(getThreadAffinity(bindFirst.affinityKey!, "shared")?.accountId).toBe(altId);
+  } finally {
+    turn?.release();
+  }
+});

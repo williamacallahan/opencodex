@@ -1,8 +1,10 @@
 import { confirmedResponsesEvent } from "../../responses/completion";
+import { translatedMessagesHttpEventObserver } from "../translated-messages-timing";
 import { OutboundPrefixDelivery, outboundPrefixResponses, type PrefixObservation, upstreamPrefixTerminal } from "../../usage/outbound-prefix";
 import { clientFacingModelText } from "../../lib/error-destination";
 import { resolveAdmissionModelScope } from "../admission-model-scope";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";
+import { noteAttemptRelayFailure } from "../request-log-terminal-status";
 import { carryPolicyCandidateRefusal } from "./policy-request-scope";
 import { markProxyError, rememberProxyErrorMessage, rememberRestartRefusalDelivered, rememberProviderTerminalObserved, carryProxyError, OPENAI_ERROR_TYPES, OPENAI_ERROR_CODES } from "../../lib/client-error-body";
 import { releaseRequestOwnedMainOnOutcome, isKeyedRequestOwnedMain } from "../../codex/request-owned-affinity";
@@ -806,6 +808,7 @@ export async function deliverPassthroughResponse(
           terminalRepairPolicy,
           translatorBudget,
           options.responsesTerminalRepairScheduler, logCtx, originCompleted,
+          translatedMessagesHttpEventObserver(upstreamResponse),
         )
         : upstreamResponse.body;
       passthroughSseBody = webSearchBridgePlan
@@ -878,9 +881,12 @@ export async function deliverPassthroughResponse(
           signal: upstream.signal,
         })
         : passthroughSseBody;
-      // The repair and web-search bridge inspect their own raw inputs. Their rendered terminal is not evidence.
-      const inspected = originCompleted && !terminalRepairPolicy && !webSearchBridgePlan ? (payload: unknown) => {
-        if (confirmedResponsesEvent(payload)) originCompleted();
+      // Repair and search own their raw inputs. Their rendered events aren't provider timing evidence.
+      const inspectsRaw = !terminalRepairPolicy && !webSearchBridgePlan;
+      const observeUpstreamEvent = inspectsRaw && !streamOnlyBufferedJson ? translatedMessagesHttpEventObserver(upstreamResponse) : undefined;
+      const inspected = inspectsRaw && (originCompleted || observeUpstreamEvent) ? (payload: unknown, eventName?: string) => {
+        observeUpstreamEvent?.(payload, eventName);
+        if (originCompleted && confirmedResponsesEvent(payload)) originCompleted();
         noteInspectedPayload(payload);
       } : noteInspectedPayload;
       // A rendered bridge heartbeat is not physical activity. Repair/search renew at their own raw reader.
@@ -1382,8 +1388,9 @@ export async function deliverPassthroughResponse(
           ...(clientBlockRewrite
             ? { rewriteBlocks: clientBlockRewrite }
             : {}),
-          onSynthetic: (kind, reason) => {
+          onSynthetic: (kind, reason, point) => {
             if (!reportNativeTerminal) return;
+            if (point) noteAttemptRelayFailure(logCtx.activeAttempt, point);
             logCtx.terminalSource = "synthetic";
             if (kind === "failed" && reason !== "upstream_error") {
               logCtx.transportPhase = "mid_stream";

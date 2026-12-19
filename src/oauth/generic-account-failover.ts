@@ -896,6 +896,25 @@ export function genericFailoverRetryAfterSeconds(providerName: string, now = Dat
   return earliest === null ? null : Math.max(1, Math.ceil((earliest - now) / 1000));
 }
 
+/** Remaining transient or account cooldown in milliseconds for one account/family, if currently cooled. */
+export function genericAccountCooldownRemainingMs(
+  providerName: string,
+  accountId: string,
+  now = Date.now(),
+  family?: QuotaModelFamily,
+): number | undefined {
+  let maxRemaining = 0;
+  if (isCooled(providerName, accountId, now)) {
+    const entry = health.get(healthKey(providerName, accountId));
+    if (entry && entry.cooldownUntil > now) maxRemaining = Math.max(maxRemaining, entry.cooldownUntil - now);
+  }
+  if (family && isCooled(providerName, accountId, now, family)) {
+    const entry = health.get(healthKey(providerName, accountId, family));
+    if (entry && entry.cooldownUntil > now) maxRemaining = Math.max(maxRemaining, entry.cooldownUntil - now);
+  }
+  return maxRemaining > 0 ? maxRemaining : undefined;
+}
+
 /** Test seam and manual-recovery hook. */
 export function forgetGenericFailoverRoster(providerName: string): void {
   presence.delete(providerName);

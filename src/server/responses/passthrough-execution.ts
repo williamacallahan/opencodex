@@ -67,6 +67,8 @@ export async function executePassthroughResponse(
       nativeExchange,
       sendBudgetState.dispatchSidecarSend,
     );
+    // Stream guards and search continuations have captured their own inputs by now.
+    nativeExchange.releaseDeliveryInput();
     // Delivery has already classified SSE (including a missing upstream content type)
     // and consumed bounded JSON/errors. Guard only its remaining direct body, outside
     // the relay/lifetime wrappers so their prefetch cannot arm our inactivity clock.

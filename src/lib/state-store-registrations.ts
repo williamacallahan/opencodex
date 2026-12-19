@@ -12,7 +12,8 @@ import { reconcileCodexQuotaAccounts } from "../codex/quota";
 import { reconcileQuotaRecovery, sweepExpiredQuotaRecovery } from "../codex/quota-401-recovery";
 import { bindUpstreamRequestCompressionConfig } from "../server/responses/request-compression";
 import { bindWorkflowBudgetConfig } from "./workflow-budget-config";
-import { claimNativeHarnessPolicy } from "./native-harness";
+import { claimNativeHarnessPolicy, nativeHarnessOnly } from "./native-harness";
+import { ANTIGRAVITY_OAUTH_STORE_KEY } from "../providers/antigravity-quota-identity";
 import {
   listLiveCodexAccountIds,
   reconcileCodexRoutingHealth,
@@ -110,7 +111,11 @@ export function reconcileLiveStateStores() {
 export function buildGenerationContext(): GenerationContext {
   if (!liveServerConfig) throw new Error("live server config is not installed");
   const providerNames = new Set(Object.keys(liveServerConfig.providers));
-  const oauthAccountKeys = new Set(listLiveOAuthAccountKeys(providerNames));
+  const oauthProviderNames = new Set(providerNames);
+  if (nativeHarnessOnly() && liveServerConfig.providers[ANTIGRAVITY_OAUTH_STORE_KEY]?.disabled !== true) {
+    oauthProviderNames.add(ANTIGRAVITY_OAUTH_STORE_KEY);
+  }
+  const oauthAccountKeys = new Set(listLiveOAuthAccountKeys(oauthProviderNames));
   if (configuredAnthropicInstance(liveServerConfig, "anthropic2") !== "anthropic2") {
     for (const key of oauthAccountKeys) if (key.startsWith("anthropic2\0")) oauthAccountKeys.delete(key);
   }

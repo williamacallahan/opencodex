@@ -175,6 +175,14 @@ describe("Antigravity User-Agent selection", () => {
       }
     }
     for (const wire of [
+      "gemini-4-neon-xhigh",
+      "gemini-4-hydrogen-xhigh",
+      "gemini-pro-orchestrator",
+      "gemini-pro-orchestrator-neon",
+    ]) {
+      expect(antigravityUserAgentForWireModel(wire)).toBe(CLI_UA);
+    }
+    for (const wire of [
       "gemini-3.7-flash-tiered",
       "gemini-3.1-pro-low",
       "gemini-pro-agent",
@@ -193,6 +201,8 @@ describe("Antigravity User-Agent selection", () => {
       "gemini-40-argon-high",
       "x-gemini-4-argon-high",
       "x-gemini-4-carbon-high",
+      "gemini-pro-orchestrator-",
+      "gemini-pro-orchestrator--neon",
     ]) {
       expect(antigravityUserAgentForWireModel(wire)).toBe(IDE_UA);
     }

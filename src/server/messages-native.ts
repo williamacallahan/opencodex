@@ -278,7 +278,7 @@ export async function handleStrictNativeMessages(
     if (error instanceof AdmissionModelDeniedError) return refuse(admissionModelDeniedResponse(error));
     if (error instanceof DisabledModelError) return refuse(ownedDisabledModelResponse(error.message));
     if (error instanceof RequestBodyUploadTimeoutError) {
-      logRequestBodyUploadTimeout("messages-native", error);
+      logRequestBodyUploadTimeout("messages-native", error, options.logCtx, options.logIds?.requestId);
       return refuse(anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "timeout_error"));
     }
     if (req.signal.aborted) return refuse(anthropicErrorResponse(499, "Client cancelled request", "api_error"));
@@ -573,7 +573,8 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
       const message = error.usageLimit === null ? `${scope} are temporarily rate-limited`
         : `${scope} have reached their usage limit${date ? `; the first one resets at ${date}` : ""}`;
       finishLog(429, error.message);
-      const response = markProxyError(fail(429, message, "rate_limit_error"), date === undefined ? undefined : "usage");
+      const usageKind = error.usageLimit === null ? undefined : error.modelFamilyExhausted === "Fable" ? "usage_fable" : date === undefined ? undefined : "usage";
+      const response = markProxyError(fail(429, message, "rate_limit_error"), usageKind);
       // A spent usage window whose reset is unknown or more than 300 s away is final for this
       // attempt (same rule as formatUsageLimitReachedResponse); a transient hold is unchanged.
       const final = error.usageLimit !== null && (date === undefined || (reset as number) - Date.now() > 300_000);
@@ -661,9 +662,15 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   };
   let oauthBinding: NativeOAuthBinding | undefined;
   const oauthProvider = (binding: NativeOAuthBinding): OcxProviderConfig => ({ ...route.provider, apiKey: binding.snapshot.accessToken });
+  const parsedContentLength = Number(req.headers.get("content-length") ?? 0);
+  const estimatedPromptBytes = Math.max(
+    strictWireBytes,
+    Number.isFinite(parsedContentLength) && parsedContentLength > 0 ? parsedContentLength : 0,
+    (logCtx.spendInputEstimateTokens ?? logCtx.usageLogInputTokens ?? 0) * 4,
+  );
   if (route.provider.authMode === "oauth") {
     try {
-      oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey, model: route.modelId, ...routingBindingOpts });
+      oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey, model: route.modelId, estimatedPromptBytes, ...routingBindingOpts });
     } catch (error) {
       cleanupAbort();
       upstream.abort();
@@ -856,7 +863,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
               for (let attempt = 0; !nativeOAuthBindingIsCurrent(oauthBinding); attempt++) {
                 if (attempt >= 3 || (oauthBinding.sameAccountRetry && oauthBinding.manualSelectionGeneration === anthropicRoutingFor(oauthBinding.instance).captureAnthropicManualSelectionGeneration())) throw new NativeOAuthSelectionChangedError();
                 try {
-                  oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey, model: route.modelId, expectedAffinityResetGeneration: oauthBinding.affinityResetGeneration, ...routingBindingOpts });
+                  oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget, sessionKey, model: route.modelId, estimatedPromptBytes: Math.max(estimatedPromptBytes, retainedRequestBytes), expectedAffinityResetGeneration: oauthBinding.affinityResetGeneration, ...routingBindingOpts });
                 } catch (error) {
                   if (error instanceof OAuthAccountPausedError || error instanceof OAuthLoginRequiredError
                     || error instanceof AnthropicAccountCooldownError || error instanceof NativeOAuthModelRouteError) throw error;

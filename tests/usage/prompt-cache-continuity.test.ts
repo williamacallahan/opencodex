@@ -14,7 +14,8 @@ import {
 import { clearThreadAccountMap, noteThreadTransientDetour } from "../../src/codex/routing/thread-affinity";
 import { clearPoolSeatReleases, recordPoolSeatRelease } from "../../src/lib/pool-seat-release";
 import { promptCacheBreakSnapshot, resetPromptCacheBreaks } from "../../src/server/prompt-cache-breaks";
-import { stopNativePromptCacheObservations } from "../../src/server/prompt-cache-observer";
+import { PromptCacheContinuity } from "../../src/server/prompt-cache-continuity";
+import { setContinuityPersistencePathForTests, stopNativePromptCacheObservations } from "../../src/server/prompt-cache-observer";
 import { promptCacheOutcomeLine, type PromptCacheOutcomeInput } from "../../src/server/prompt-cache-outcome";
 import { noteAffinityMove, noteCodexSelectionAffinity, type RequestLogContext } from "../../src/server/request-log";
 import type { ClaudeRequestShape } from "../../src/server/claude-request-shape";
@@ -73,13 +74,17 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
 
   test("a turn that reads almost nothing of the previous prompt reports the lost tokens and that the tool list changed", () => {
     promptCacheOutcomeLine(turn({ prompt: 108_997, cached: 58_112 }), context(shape("a".repeat(16))));
-    const broken = promptCacheOutcomeLine(turn({ prompt: 136_167, cached: 0, startMinute: 1 }), context(shape("b".repeat(16))));
+    const broken = promptCacheOutcomeLine(turn({ prompt: 136_167, cached: 0, startMinute: 1,
+      outboundPrefix: { items: 20, verdict: "changed", inbound: "match" },
+    }), context(shape("b".repeat(16))));
     expect(outcome(broken)).toBe("reuse/token_continuity");
     // 108,997 rounded down to the provider's 128-token cache step.
     expect(field(broken, "expected_cached_tokens")).toBe("108928");
     expect(field(broken, "lost_cached_tokens")).toBe("108928");
     expect(field(broken, "break_cause")).toBe("tools_changed");
-    expect(broken).toMatch(/key_hash=[0-9a-f]{16}$/);
+    expect(field(broken, "key_hash")).toMatch(/^[0-9a-f]{16}$/);
+    expect(field(broken, "outbound_prefix")).toBe("changed");
+    expect(field(broken, "inbound_prefix")).toBe("match");
   });
 
   test("a partial read loses the rest, and the cause names what the request's opening changed", () => {
@@ -481,14 +486,13 @@ describe("Codex pool routing account_move_cause attribution", () => {
   const poolConfig: OcxConfig = {
     port: 0,
     defaultProvider: "openai",
-    codexRoutingStrategy: "round-robin",
     upstreamFailoverThreshold: 1,
     codexAccounts: [
-      { id: "acct-a", email: "a@example.com", logLabel: "pa11111", addedAt: "2026-11-01T00:00:00.000Z" },
-      { id: "acct-b", email: "b@example.com", logLabel: "pb22222", addedAt: "2026-11-01T00:00:00.000Z" },
+      { id: "acct-a", email: "a@example.com", logLabel: "pa11111", isMain: false },
+      { id: "acct-b", email: "b@example.com", logLabel: "pb22222", isMain: false },
     ],
-    providers: { openai: { adapter: "openai-responses", authMode: "pool" } },
-  } as unknown as OcxConfig;
+    providers: { openai: { adapter: "openai-responses", authMode: "forward", codexAccountMode: "pool", baseUrl: "https://chatgpt.com/backend-api/codex" } },
+  };
 
   const saveCred = (id: string) => saveCodexAccountCredential(id, {
     accessToken: `access-${id}`, refreshToken: `refresh-${id}`, expiresAt: Date.now() + 60 * 60_000, chatgptAccountId: `org-${id}`,
@@ -511,7 +515,7 @@ describe("Codex pool routing account_move_cause attribution", () => {
     saveCred("acct-b");
   });
 
-  afterEach(async () => {
+  afterEach(() => {
     clearThreadAccountMap();
     clearCodexUpstreamHealth();
     clearPoolRotationState();
@@ -519,7 +523,7 @@ describe("Codex pool routing account_move_cause attribution", () => {
     clearAccountNeedsReauth("acct-a");
     clearAccountNeedsReauth("acct-b");
     if (prevHome === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = prevHome;
-    await removeTreeWithRetry(home);
+    removeTreeWithRetry(home);
   });
 
   test("Codex 429 release logs pool_usage_limit while 401 reauth keeps credential_changed", () => {
@@ -637,17 +641,10 @@ describe("Codex pool routing account_move_cause attribution", () => {
     recordCodexUpstreamOutcome(poolConfig, homeId, 200, { threadId: "thread-retry-home", now: T0 + 4_000 });
     const steadyHome = resolveCodexAccountForThreadDetailed("thread-retry-home", poolConfig, T0 + 5_000);
     expect(steadyHome).toMatchObject({ status: "selected", accountId: homeId });
-    if (steadyHome.status === "selected") expect(steadyHome.affinity.returnedFromDetourAccountId).toBeUndefined();
+    if (steadyHome.status === "selected") expect(steadyHome.affinity?.returnedFromDetourAccountId).toBeUndefined();
 
     // Reserve non-probe 429 (ownsLease false) still records quota seat release for cross-thread moves.
-    const reserveCfg: OcxConfig = {
-      ...poolConfig,
-      codexAccounts: [
-        { id: "acct-a", email: "a@example.com", logLabel: "pa11111", addedAt: "2026-11-01T00:00:00.000Z" },
-        { id: "acct-b", email: "b@example.com", logLabel: "pb22222", addedAt: "2026-11-01T00:00:00.000Z" },
-      ],
-    };
-    const resBind = resolveCodexAccountForThreadDetailed("thread-res-a", reserveCfg, T0, "reserve", { poolCapacity: "reserve" });
+    const resBind = resolveCodexAccountForThreadDetailed("thread-res-a", poolConfig, T0, "reserve", { poolCapacity: "reserve" });
     expect(resBind.status).toBe("selected");
     const firstRes = resBind.status === "selected" ? resBind.accountId : "";
     const otherRes = firstRes === "acct-a" ? "acct-b" : "acct-a";
@@ -657,7 +654,7 @@ describe("Codex pool routing account_move_cause attribution", () => {
       provider: `openai-${firstLabel}`, startMinute: 0, prompt: 70_000, cached: 0, conversationId: "conv-res",
     }), { ...context(shape("a"), firstLabel) });
 
-    recordCodexUpstreamOutcome(reserveCfg, firstRes, 429, {
+    recordCodexUpstreamOutcome(poolConfig, firstRes, 429, {
       threadId: "thread-res-other",
       now: T0 + 20_000,
       poolReserve: true,
@@ -769,5 +766,78 @@ describe("Codex pool routing account_move_cause attribution", () => {
     const missAfterHold = promptCacheOutcomeLine(agyTurn(203_000, 0, 3), ctx("tools-2"));
     expect(outcome(missAfterHold)).toBe("reuse/token_continuity");
     expect(field(missAfterHold, "break_cause")).toBe("tools_changed");
+  });
+
+  test("emits evicted_cached_tokens on account move and ttl expiry without populating lost_cached_tokens", () => {
+    promptCacheOutcomeLine(turn({ prompt: 200_000, cached: 180_000, conversationId: "evict-move" }), context());
+    const moved = promptCacheOutcomeLine(
+      turn({ prompt: 205_000, cached: 0, conversationId: "evict-move", provider: "openai-pdef456", startMinute: 1 }),
+      context(undefined, "pdef456"),
+    );
+    expect(outcome(moved)).toBe("moved/credential_changed");
+    expect(moved).not.toContain("lost_cached_tokens=");
+    expect(field(moved, "evicted_cached_tokens")).toBe("199936");
+
+    promptCacheOutcomeLine(turn({ prompt: 150_000, cached: 140_000, conversationId: "evict-ttl" }), context());
+    const expired = promptCacheOutcomeLine(
+      turn({ prompt: 151_000, cached: 14_272, conversationId: "evict-ttl", startMinute: 35 }),
+      context(),
+    );
+    expect(outcome(expired)).toBe("expired/ttl_elapsed");
+    expect(expired).not.toContain("lost_cached_tokens=");
+    // 150_000 rounded to 128-token step = 149888; minus 14272 partial read = 135616 evicted.
+    expect(field(expired, "evicted_cached_tokens")).toBe("135616");
+  });
+
+  test("continuity snapshot persists across observer restarts and drops stale entries past 2 hours", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ocx-continuity-persist-"));
+    const file = join(dir, "prompt-cache-continuity.json");
+    const realNow = Date.now;
+    Date.now = () => T0 + 10 * MINUTE;
+    try {
+      setContinuityPersistencePathForTests(file);
+      stopNativePromptCacheObservations();
+
+      promptCacheOutcomeLine(turn({ prompt: 180_000, cached: 170_000, conversationId: "persist-conv", tookMinutes: 0 }), context());
+      // Simulated restart: flushes snapshot on close and clears in-memory observer.
+      stopNativePromptCacheObservations();
+
+      const nextTurn = promptCacheOutcomeLine(
+        turn({ prompt: 182_000, cached: 180_000, conversationId: "persist-conv", startMinute: 2, tookMinutes: 0 }),
+        context(),
+      );
+      expect(outcome(nextTurn)).toBe("reuse/token_continuity");
+      expect(field(nextTurn, "expected_cached_tokens")).toBe("179968");
+
+      const continuity = new PromptCacheContinuity();
+      const snapshot = [
+        {
+          key: "stale\0gpt\0",
+          previous: { provider: "openai", account: "p1", promptTokens: 50_000, warmTokens: 50_000, hasHeldCache: true, startedAt: T0, finishedAt: T0 },
+        },
+        {
+          key: "fresh\0gpt\0",
+          previous: { provider: "openai", account: "p1", promptTokens: 50_000, warmTokens: 50_000, hasHeldCache: true, startedAt: T0 + 120 * MINUTE, finishedAt: T0 + 120 * MINUTE },
+        },
+      ];
+      expect(continuity.importSnapshot(snapshot, T0 + 121 * MINUTE)).toBe(1);
+
+      const bounded = new PromptCacheContinuity();
+      for (let i = 0; i < 12; i += 1) {
+        bounded.observe({
+          provider: "openai", account: "p1", model: "gpt-6", conversation: `conv-${i}`,
+          startedAt: T0 + i, finishedAt: T0 + i, promptTokens: 100, cachedTokens: 0, cacheWriteTokens: 0,
+        });
+      }
+      const capped = bounded.exportSnapshot(T0 + 20, 100, 700);
+      expect(capped.length).toBeGreaterThan(0);
+      expect(Buffer.byteLength(JSON.stringify(capped))).toBeLessThanOrEqual(700);
+      expect(capped.at(-1)?.key).toContain("conv-11");
+    } finally {
+      setContinuityPersistencePathForTests(undefined);
+      stopNativePromptCacheObservations();
+      Date.now = realNow;
+      removeTreeWithRetry(dir);
+    }
   });
 });

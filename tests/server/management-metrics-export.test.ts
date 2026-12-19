@@ -21,6 +21,7 @@ import {
   type RequestLogEntry,
 } from "../../src/server/request-log";
 import {
+  BODY_PHASES,
   EVENT_LOOP_DELAY_BUCKETS_SECONDS,
   MEMORY_SEGMENTS,
   POOL_ACCOUNT_STATES,
@@ -338,11 +339,7 @@ async function runWebSocketTurn(server: ReturnType<typeof startServer>): Promise
 }
 
 // The metrics fixtures finish requests on purpose, so each one logs its outcome and, when it fails, an upstream failure.
-const logs = guardOperatorLogs({
-  info: [PROMPT_CACHE_OUTCOME_LINE],
-  warn: [UPSTREAM_FAILURE_LINE, UPSTREAM_RETRY_LINE],
-  error: [],
-});
+guardOperatorLogs({ info: [PROMPT_CACHE_OUTCOME_LINE], warn: [UPSTREAM_FAILURE_LINE, UPSTREAM_RETRY_LINE], error: [] });
 
 describe("request metrics aggregation", () => {
   test("a 200 stream whose terminal failed counts as a failed logical request", () => {
@@ -495,7 +492,7 @@ describe("request metrics aggregation", () => {
     // which is the failure mode this repository keeps hitting in merges.
     const perHistogram = (bounds: readonly number[]): number => bounds.length + 1 + 2;
     const cells = REQUEST_METRICS_PROTOCOLS.length * REQUEST_METRICS_RESULTS.length;
-    const runtimeScalars = 9; // turns/limit, lanes/limit, body in-use/limit/rejections, loop stalls, ledger pressure
+    const runtimeScalars = 9 + 2 * 3 + 1 + 2; // existing gauges, two byte queues, waiting wire bytes and codec slots
     expect(samples).toHaveLength(
       cells
       + REQUEST_METRICS_PROTOCOLS.length
@@ -507,6 +504,7 @@ describe("request metrics aggregation", () => {
       + runtimeScalars
       + MEMORY_SEGMENTS.length
       + perHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS)
+      + BODY_PHASES.length * perHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS)
       + RESPONSE_STATE_LOCATIONS.length * 2
       + RESPONSE_SPILL_OUTCOMES.length
       + STORAGE_WRITE_STORES.length * perHistogram(STORAGE_WRITE_DURATION_BUCKETS_SECONDS)
@@ -727,10 +725,13 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
     saveConfig(runtimeConfig("openai-chat"));
     const server = startMetricsServer();
     try {
+      const phaseCount = "opencodex_body_wire_receive_seconds_count";
+      const before = sampleValue(await scrapeServer(server), phaseCount);
       const response = await sendChatRequest(server);
       expect(response.status).toBe(200);
       await response.text();
       const metrics = await scrapeServer(server);
+      expect(sampleValue(metrics, phaseCount)).toBe(before + 1);
       expect(sends()).toBe(2);
       expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="chat",result="completed"}')).toBe(1);
       expect(sampleValue(metrics, 'opencodex_physical_sends_total{protocol="chat"}')).toBe(2);
@@ -835,8 +836,11 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
     saveConfig(runtimeConfig("openai-responses"));
     const server = startMetricsServer();
     try {
+      const phaseCount = "opencodex_body_wire_receive_seconds_count";
+      const before = sampleValue(await scrapeServer(server), phaseCount);
       await runWebSocketTurn(server);
       const metrics = await scrapeServer(server);
+      expect(sampleValue(metrics, phaseCount)).toBe(before);
       expect(sends()).toBe(1);
       expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="responses",result="completed"}')).toBe(1);
       expect(sampleValue(metrics, 'opencodex_physical_sends_total{protocol="responses"}')).toBe(1);
@@ -1844,6 +1848,47 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       Date.now = realNow;
       await stopMetricsServer(server);
     }
+  });
+
+  test.each([false, true])("translated Messages separate upstream prelude from useful output (reset guard: %s)", async guarded => {
+    installUpstream(originalFetch, async () => {
+      await Bun.sleep(30);
+      const encoder = new TextEncoder();
+      return new Response(new ReadableStream<Uint8Array>({ async start(controller) {
+        await Bun.sleep(30);
+        controller.enqueue(encoder.encode(responseSse()));
+        await Bun.sleep(30);
+        controller.enqueue(encoder.encode('data: {"type":"response.reasoning_summary_text.delta","delta":"thinking"}\n\n'));
+        await Bun.sleep(30);
+        const answer = responseSse({ terminal: "completed", output: "visible answer" }).split("\n\n").slice(1).join("\n\n");
+        controller.enqueue(encoder.encode(guarded ? answer : answer.replace('"type":"response.output_text.delta",', "")));
+        controller.close();
+      } }), { headers: { "content-type": "text/event-stream" } });
+    });
+    const config = runtimeConfig("openai-responses");
+    if (guarded) config.providers.fixture.retryOnReset = { enabled: true, replacements: 1 };
+    saveConfig(config);
+    const server = startMetricsServer();
+    const finalized = nextFinalRequestLog(entry => entry.inboundProtocol === "messages");
+    try {
+      const response = await fetch(new URL("/v1/messages", server.url), {
+        method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+        body: JSON.stringify({ model: "fixture/metrics-model", max_tokens: 100, messages: [{ role: "user", content: "hello" }], stream: true }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain('"text":"visible answer"');
+      const row = await awaitBounded(finalized.promise, "translated Messages row did not finalize");
+      const logs = await fetch(new URL("/api/logs", server.url), { headers: { "x-opencodex-api-key": ADMIN_TOKEN } });
+      const { logs: rows } = await logs.json() as { logs: Array<{ requestId: string; translatedMessagesTiming: { wire: string; physicalSendMs: number; upstreamHeadersMs: number; firstUpstreamEventMs: number; firstUpstreamContentMs?: number; firstVisibleOutputMs: number } }> };
+      const timing = rows.find(entry => entry.requestId === row.requestId)?.translatedMessagesTiming;
+      if (!timing || row.firstOutputMs === undefined) throw new Error("translated Messages timings are absent");
+      expect([response.headers.get("x-opencodex-request-id"), timing.wire]).toEqual([row.requestId, "http"]);
+      expect(timing.upstreamHeadersMs).toBeGreaterThan(timing.physicalSendMs);
+      expect(timing.firstUpstreamEventMs).toBeGreaterThan(timing.upstreamHeadersMs);
+      expect(row.firstOutputMs).toBeGreaterThan(timing.firstUpstreamEventMs);
+      expect(timing.firstVisibleOutputMs).toBeGreaterThan(row.firstOutputMs);
+      expect(timing.firstUpstreamContentMs).toBeGreaterThan(row.firstOutputMs);
+    } finally { finalized.dispose(); await stopMetricsServer(server); }
   });
 
   test("disabled live server exposes no metrics owner and returns authenticated 404", async () => {

@@ -3279,31 +3279,34 @@ describe("Responses state admission boundary (oversized direct-spill)", () => {
     expect((expandChained("resp_fit") as { input: unknown[] }).input.length).toBeGreaterThan(1);
   });
 
-  test("admission enforces the real spill envelope at the exact boundary", async () => {
-    setResponseStateByteCapForTests(1024);
-    // Learn the true envelope (resident encoding + {version, responseId, ...} wrapper).
-    rememberResponseState({ model: "m", input: "env" }, completedResponse("resp_env", "e".repeat(4096)));
-    await flushPendingResponseSpillsForTests();
-    const dir = responseSpillDirectory();
-    const files = readdirSync(dir);
-    expect(files.length).toBe(1);
-    const envelope = statSync(join(dir, files[0])).size;
-    clearResponseStateMemoryForTests();
-    // Cap = envelope: admitted (envelope is not ABOVE the cap).
-    setResponseSpillPayloadCapForTests(envelope);
-    const directBefore = responseAdmissionCountersForTests().directSpills;
-    rememberResponseState({ model: "m", input: "env" }, completedResponse("resp_env", "e".repeat(4096)));
-    await flushPendingResponseSpillsForTests();
-    expect(responseAdmissionCountersForTests().directSpills).toBe(directBefore + 1);
-    clearResponseStateMemoryForTests();
-    // Cap = envelope - 1: the resident encoding still fits, but the real spill
-    // envelope does not — post-write enforcement must tombstone it.
-    setResponseSpillPayloadCapForTests(envelope - 1);
-    const dropsBefore = responseAdmissionCountersForTests().oversizedDrops;
-    rememberResponseState({ model: "m", input: "env" }, completedResponse("resp_env", "e".repeat(4096)));
-    await flushPendingResponseSpillsForTests();
-    expect(responseAdmissionCountersForTests().oversizedDrops).toBe(dropsBefore + 1);
-  });
+  test.each([["direct spill", 1024], ["resident retention", 8 * 1024]] as const)(
+    "admission enforces the real spill envelope at the exact boundary for %s", async (_path, residentCap) => {
+      const request = { model: "m", input: "env" };
+      const response = completedResponse("resp_env", "é".repeat(2048));
+      setResponseStateByteCapForTests(1024);
+      rememberResponseState(request, response);
+      await flushPendingResponseSpillsForTests();
+      const dir = responseSpillDirectory();
+      const files = readdirSync(dir);
+      expect(files.length).toBe(1);
+      const envelope = statSync(join(dir, files[0])).size;
+      clearResponseStateMemoryForTests();
+      setResponseStateByteCapForTests(residentCap);
+      setResponseSpillPayloadCapForTests(envelope);
+      rememberResponseState(request, { ...response, id: "resp_fit" });
+      await flushPendingResponseSpillsForTests();
+      expect(expandChained("resp_fit")).toMatchObject({ input: [
+        { role: "user", content: "env" }, ...response.output,
+        { type: "function_call_output", call_id: "call_next", output: "ok" },
+      ] });
+
+      setResponseSpillPayloadCapForTests(envelope - 1);
+      rememberResponseState(request, { ...response, id: "resp_bad" });
+      const followUp = { model: "m", previous_response_id: "resp_bad", input: "next" };
+      expect(expandPreviousResponseInput(followUp)).toBe(followUp);
+      expect(previousResponseReplayFailure(followUp)?.reason).toBe("spill_failed");
+    },
+  );
 
   test("candidate above the spill payload ceiling is tombstoned, not retained", () => {
     setResponseStateByteCapForTests(1024);

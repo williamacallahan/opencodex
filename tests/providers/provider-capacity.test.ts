@@ -346,4 +346,60 @@ describe("configured-weight Codex pool capacity", () => {
       staleQuotaAccounts: 1,
     });
   });
+
+  test("model-scoped custom windows intersect with gating shared windows and preserve scope metadata", () => {
+    const burstReset = NOW + 3_000_000;
+    const earlyWeeklyReset = NOW + 18_000_000;
+    const lateWeeklyReset = NOW + 172_800_000;
+    const result = aggregateCodexPoolCapacity([
+      {
+        isMain: false,
+        weight: 1,
+        paused: false,
+        quota: {
+          weeklyPercent: 60,
+          weeklyResetAt: lateWeeklyReset,
+          customWindows: [{ label: "Fable", percent: 100, resetAt: lateWeeklyReset, scope: "model" }],
+          updatedAt: NOW,
+        },
+      },
+      {
+        isMain: false,
+        weight: 1,
+        paused: false,
+        quota: {
+          weeklyPercent: 100,
+          weeklyResetAt: earlyWeeklyReset,
+          customWindows: [{ label: "Fable", percent: 40, resetAt: lateWeeklyReset, scope: "model" }],
+          updatedAt: NOW,
+        },
+      },
+      {
+        isMain: false,
+        weight: 1,
+        paused: false,
+        quota: {
+          fiveHourPercent: 100,
+          fiveHourResetAt: burstReset,
+          weeklyPercent: 75,
+          weeklyResetAt: lateWeeklyReset,
+          customWindows: [{ label: "Fable", percent: 89, resetAt: lateWeeklyReset, scope: "model" }],
+          updatedAt: NOW,
+        },
+      },
+    ], NOW);
+
+    // Every seat is blocked for Fable (one by Fable itself, one by weekly, one by 5h), so effective Fable is 100%.
+    expect(result.quota?.customWindows).toEqual([{ label: "Fable", percent: 100, scope: "model" }]);
+    const fableAgg = result.aggregation?.customWindows?.find(window => window.label === "Fable");
+    expect(fableAgg).toMatchObject({
+      usedPercent: 100,
+      includedAccounts: 3,
+      excludedAccounts: 0,
+      incomplete: false,
+      nextRecoveryAt: burstReset,
+    });
+    // When the 3rd seat's 5h resets, its remaining 89% Fable sub-limit still binds, restoring 11% of 1 seat (11/3% of pool).
+    expect(fableAgg?.nextRecoveryPercent).toBeCloseTo(11 / 3, 6);
+  });
 });
