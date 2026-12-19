@@ -8,7 +8,7 @@ export type { OcxRuntimeProviderConfig } from "./auth-context-provider";
 export { stripCodexRuntimeProviderFields } from "./auth-context-provider";
 import { bindPoolCreditPolicy, poolCreditHoldResetAt, poolContextCreditHoldResetAt, poolCreditRecoveryNeeded, poolContextCreditRecoveryNeeded, poolCreditRecoveryRetryAt, poolUnavailableUntilKnownHorizon } from "./pool-credit-policy";
 import { TURN_STATE_OWNER, CodexTurnStateOwnerUnavailableError, type TurnStateConstrained, type TurnStateOwner } from "../server/turn-state-handles";
-import { hasFreshPoolReserve, hasVerifiedPoolReserve, poolLunaReserveSelection, modelHasPoolReserve, POOL_RESERVE_UNAVAILABLE_MESSAGE, type PoolCapacityIntent } from "./pool-reserve";
+import { hasFreshPoolReserve, hasVerifiedPoolReserve, poolLunaReserveSelection, withReleasedReserveAffinity, modelHasPoolReserve, POOL_RESERVE_UNAVAILABLE_MESSAGE, type PoolCapacityIntent } from "./pool-reserve";
 import { reserveRefusalHoldUntil } from "./routing/cooldown-math";
 import { adoptLegacyLineageAffinity } from "./routing/thread-affinity";
 import { nextQuotaQueryDelay } from "./quota-query-backoff";
@@ -1467,7 +1467,7 @@ async function resolveCodexAuthContextUnannotated(
       throw new CodexRecoveryWithheldError(resolution.accountId, resolution.retryAt, resolution.detourAccountId);
     }
     const selected = resolution.status === "selected" ? resolution.accountId : null;
-    affinityDecision = selected ? honestAffinityDecision(resolution.affinity, affinityKey, selected, quotaScope, options.modelId, requestScopedMainCredential && config.codexPool?.requestOwnedAffinity !== true) : resolution.affinity;
+    affinityDecision = withReleasedReserveAffinity(selected ? honestAffinityDecision(resolution.affinity, affinityKey, selected, quotaScope, options.modelId, requestScopedMainCredential && config.codexPool?.requestOwnedAffinity !== true) : resolution.affinity, selected, poolSelection.releasedAffinity);
     transientProbe = resolution.status === "selected" ? resolution.transientProbe : undefined;
     // A legacy selector may return a held account to explain a refusal. That sentinel cannot serve a handle.
     if (options.turnStateOwner && (!selected || !isCodexAccountSelectable(config, selected, Date.now(), quotaScope, selectionOptions))) {

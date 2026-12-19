@@ -29,7 +29,10 @@ import { flushConfigDirHardeningForTests } from "../../src/config/paths";
 import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { rebindPoolCreditPolicy } from "../../src/codex/pool-credit-policy";
-import { addFinalRequestLog, type RequestLogContext } from "../../src/server/request-log";
+import { addFinalRequestLog, noteCodexSelectionAffinity, type RequestLogContext } from "../../src/server/request-log";
+import { codexPoolAccountLogLabel } from "../../src/codex/account-label";
+import { promptCacheOutcomeLine } from "../../src/server/prompt-cache-outcome";
+import { clearPoolSeatReleases } from "../../src/lib/pool-seat-release";
 import { readUsageEntries } from "../../src/usage/log";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { codexAccountUnusableReason } from "../../src/codex/account-usability";
@@ -40,7 +43,7 @@ import { handleResponses } from "../../src/server/responses/core";
 import { handleResponsesCompact } from "../../src/server/responses/compact";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { canTryUnknownCodexReserve, markCodexQuotaProbeLeaseDispatched, releaseCodexQuotaScopeProbeLease, tryAcquireCodexQuotaScopeProbeLease } from "../../src/codex/routing/probe-lease";
-import { flushCodexHealthCooldowns, reloadCodexHealthCooldownsForTests, scopedHealthFor, setScopedHealth } from "../../src/codex/routing/health-store";
+import { flushCodexHealthCooldowns, reloadCodexHealthCooldownsForTests, scopedHealthFor, setAccountHealth, setScopedHealth } from "../../src/codex/routing/health-store";
 import { CODEX_QUOTA_PROBE_INTERVAL_MS, codexReserveRefusalHoldMs } from "../../src/codex/routing/cooldown-math";
 
 import { isCodexHealthRowAlive } from "../../src/codex/routing/health-cooldown-store";
@@ -1257,5 +1260,150 @@ describe("sustained Reserve refusal backoff", () => {
     now += CODEX_QUOTA_PROBE_INTERVAL_MS;
     refuse(cfg, B);
     expect(scopedHealthFor(B, "reserve")?.consecutiveFailures).toBe(1);
+  });
+});
+
+describe("Reserve serving affinity release", () => {
+  const headersFor = (thread: string) => new Headers({ "session-id": `sess-${thread}`, "thread-id": thread });
+  const requestShape = {
+    agentId: "absent", parentAgentId: "absent", system: "5".repeat(16),
+    tools: "a".repeat(16), messageCount: 12, firstMessage: "f".repeat(16),
+  };
+  const moveCause = (cfg: OcxConfig, ctx: Awaited<ReturnType<typeof resolveCodexAuthContext>>, fromId: string, conversationId: string) => {
+    clearPoolSeatReleases();
+    const fromLabel = codexPoolAccountLogLabel(fromId, cfg)!;
+    const toLabel = codexPoolAccountLogLabel(ctx.accountId!, cfg)!;
+    promptCacheOutcomeLine({
+      provider: `openai-${fromLabel}`, requestedModel: "gpt-6-luna", servedModel: "gpt-6-luna",
+      usageStatus: "reported", wireParsed: true, nativeCacheWire: true,
+      succeeded: true, locallyAnswered: false, comboParent: false, conversationId,
+      usage: { inputTokens: 80_000, outputTokens: 40, cachedInputTokens: 0 },
+      startedAt: now, finishedAt: now + 6_000,
+    }, { model: "gpt-6-luna", provider: `openai-${fromLabel}`, accountLogLabel: fromLabel, claudeRequestShape: requestShape });
+    const moveCtx: RequestLogContext = {
+      model: "gpt-6-luna", provider: `openai-${toLabel}`, accountLogLabel: toLabel, claudeRequestShape: requestShape,
+    };
+    noteCodexSelectionAffinity(moveCtx, ctx, cfg);
+    const line = promptCacheOutcomeLine({
+      provider: `openai-${toLabel}`, requestedModel: "gpt-6-luna", servedModel: "gpt-6-luna",
+      usageStatus: "reported", wireParsed: true, nativeCacheWire: true,
+      succeeded: true, locallyAnswered: false, comboParent: false, conversationId,
+      usage: { inputTokens: 81_000, outputTokens: 40, cachedInputTokens: 0 },
+      startedAt: now + 60_000, finishedAt: now + 66_000,
+    }, moveCtx);
+    return { moveCtx, cause: /\baccount_move_cause=(\S+)/.exec(line)?.[1] };
+  };
+
+  test("keeps the Reserve binding untouched while the serving seat remains healthy", async () => {
+    reserve(A); reserve(B);
+    const cfg = config();
+    const headers = headersFor("reserve-keep");
+    const key = codexPoolAffinityKey(headers)!;
+    bindThreadAffinity(key, B, now, "reserve");
+    const ctx = await resolveCodexAuthContext(headers, cfg, "pool", { modelId: "gpt-6-luna" });
+    expect(ctx.kind === "pool" && ctx.accountId === B && ctx.poolReserve === true).toBe(true);
+    expect(ctx.affinityDecision).toEqual({ move: "reused", reason: "healthy" });
+    expect(getThreadAffinity(key, "reserve")?.accountId).toBe(B);
+  });
+
+  test("emits pool_usage_limit instead of credential_changed when Reserve seat moves after a quota refusal", async () => {
+    reserve(A); reserve(B);
+    const cfg = config();
+    const headers = headersFor("reserve-refused-to-reserve");
+    const key = codexPoolAffinityKey(headers)!;
+    bindThreadAffinity(key, B, now, "reserve");
+    recordCodexUpstreamOutcome(cfg, B, 429, { modelId: "gpt-reserve", poolReserve: true, now });
+
+    const ctx = await resolveCodexAuthContext(headers, cfg, "pool", { modelId: "gpt-6-luna" });
+    expect(ctx.kind === "pool" && ctx.accountId === A && ctx.poolReserve === true).toBe(true);
+    expect(getThreadAffinity(key, "reserve")).toBeUndefined();
+    expect(ctx.affinityDecision).toEqual({
+      move: "cleared",
+      reason: "quota_refusal",
+      poolMove: { fromAccountId: B, cause: "pool_usage_limit" },
+    });
+    const { moveCtx, cause } = moveCause(cfg, ctx, B, "conv-reserve-refused-to-reserve");
+    expect(moveCtx.poolMove).toEqual({
+      from: codexPoolAccountLogLabel(B, cfg)!,
+      to: codexPoolAccountLogLabel(A, cfg)!,
+      cause: "pool_usage_limit",
+    });
+    expect(cause).toBe("pool_usage_limit");
+  });
+
+  test("emits pool_usage_limit when Reserve refusal leaves no Reserve seats and falls back to ordinary Luna", async () => {
+    ordinary(A, 40); reserve(B);
+    const cfg = config();
+    const headers = headersFor("reserve-refused-to-ordinary");
+    const key = codexPoolAffinityKey(headers)!;
+    bindThreadAffinity(key, B, now, "reserve");
+    recordCodexUpstreamOutcome(cfg, B, 429, { modelId: "gpt-reserve", poolReserve: true, now });
+
+    const ctx = await resolveCodexAuthContext(headers, cfg, "pool", { modelId: "gpt-6-luna" });
+    expect(ctx.kind === "pool" && ctx.accountId === A && ctx.poolReserve !== true).toBe(true);
+    expect(getThreadAffinity(key, "reserve")).toBeUndefined();
+    expect(ctx.affinityDecision).toEqual({
+      move: "rebound",
+      reason: "quota_refusal",
+      poolMove: { fromAccountId: B, cause: "pool_usage_limit" },
+    });
+    const { cause } = moveCause(cfg, ctx, B, "conv-reserve-refused-to-ordinary");
+    expect(cause).toBe("pool_usage_limit");
+  });
+
+  test("emits pool_transient_detour when Reserve seat drops on failover threshold", async () => {
+    reserve(A); reserve(B);
+    const cfg = config();
+    const headers = headersFor("reserve-failover");
+    const key = codexPoolAffinityKey(headers)!;
+    bindThreadAffinity(key, B, now, "reserve");
+    setAccountHealth(B, { consecutiveFailures: 3, lastFailureStatus: 502, lastFailureAt: now });
+
+    const ctx = await resolveCodexAuthContext(headers, cfg, "pool", { modelId: "gpt-6-luna" });
+    expect(ctx.kind === "pool" && ctx.accountId === A && ctx.poolReserve === true).toBe(true);
+    expect(getThreadAffinity(key, "reserve")).toBeUndefined();
+    expect(ctx.affinityDecision).toEqual({
+      move: "cleared",
+      reason: "quota_headroom",
+      poolMove: { fromAccountId: B, cause: "pool_transient_detour" },
+    });
+    const { cause } = moveCause(cfg, ctx, B, "conv-reserve-failover");
+    expect(cause).toBe("pool_transient_detour");
+  });
+
+  test("keeps credential_changed when Reserve seat is paused and omits self-move when included quota returns", async () => {
+    reserve(A); reserve(B);
+    const cfg = config();
+    cfg.pausedCodexAccountIds = [B];
+    const pausedHeaders = headersFor("reserve-paused");
+    const pausedKey = codexPoolAffinityKey(pausedHeaders)!;
+    bindThreadAffinity(pausedKey, B, now, "reserve");
+
+    const pausedCtx = await resolveCodexAuthContext(pausedHeaders, cfg, "pool", { modelId: "gpt-6-luna" });
+    expect(pausedCtx.kind === "pool" && pausedCtx.accountId === A).toBe(true);
+    expect(getThreadAffinity(pausedKey, "reserve")).toBeUndefined();
+    expect(pausedCtx.affinityDecision).toEqual({ move: "cleared", reason: "paused" });
+    expect(moveCause(cfg, pausedCtx, B, "conv-reserve-paused").cause).toBe("credential_changed");
+
+    clearThreadAccountMap();
+    const resetCfg = config();
+    ordinary(B, 20);
+    noReserve(A);
+    const resetHeaders = headersFor("reserve-reset-same-seat");
+    const resetKey = codexPoolAffinityKey(resetHeaders)!;
+    bindThreadAffinity(resetKey, B, now, "reserve");
+    const resetCtx = await resolveCodexAuthContext(resetHeaders, resetCfg, "pool", { modelId: "gpt-6-luna" });
+    expect(resetCtx.kind === "pool" && resetCtx.accountId === B && resetCtx.poolReserve !== true).toBe(true);
+    expect(getThreadAffinity(resetKey, "reserve")).toBeUndefined();
+    expect(resetCtx.affinityDecision?.poolMove).toBeUndefined();
+  });
+
+  test("preserves a healthy Reserve binding when only caller filtering excludes it", () => {
+    reserve(A); reserve(B);
+    const key = "reserve-caller-filtered";
+    bindThreadAffinity(key, B, now, "reserve");
+    const excluded = poolLunaReserveSelection(config(), "gpt-6-luna", "shared", {}, B, key, now);
+    expect(excluded.releasedAffinity).toBeUndefined();
+    expect(getThreadAffinity(key, "reserve")?.accountId).toBe(B);
   });
 });
