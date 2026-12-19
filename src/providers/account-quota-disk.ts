@@ -57,7 +57,10 @@ export const QUOTA_TIMESTAMP_ONLY_COALESCE_MS = 5 * 60_000;
 const KIRO_TIMESTAMP_ONLY_COALESCE_MS = 60_000;
 
 /** Private Anthropic ownership metadata in the existing snapshot, never in quota DTOs. */
-export type AnthropicPersistedQuota = ProviderQuota & { anthropicCredentialGeneration?: string };
+export type AnthropicPersistedQuota = ProviderQuota & {
+  anthropicCredentialGeneration?: string;
+  anthropicSharedRelayedAt?: number;
+};
 
 type DiskFile = {
   version: 1;
@@ -112,6 +115,7 @@ function normalizeQuotaForSignature(
 ): unknown {
   const {
     updatedAt: _updatedAt,
+    anthropicSharedRelayedAt,
     fiveHourPercent,
     weeklyPercent,
     monthlyPercent,
@@ -119,7 +123,7 @@ function normalizeQuotaForSignature(
     displayWindows,
     resetGrant,
     ...rest
-  } = quota;
+  } = quota as AnthropicPersistedQuota;
   const normalizedGrant = resetGrant
     ? (() => {
       const { observedAt, ...grantRest } = resetGrant;
@@ -134,6 +138,7 @@ function normalizeQuotaForSignature(
     normalizeWindowsForSignature(customWindows, percents),
     normalizeWindowsForSignature(displayWindows, percents),
     normalizedGrant,
+    anthropicSharedRelayedAt !== undefined,
   ];
 }
 
@@ -184,6 +189,8 @@ function collectSnapshotTimestamps(
       if (win.passiveObservedAt !== undefined) timestamps.set(`r\0${key}\0dw\0${i}\0p`, win.passiveObservedAt);
     });
     if (quota.resetGrant?.observedAt !== undefined) timestamps.set(`r\0${key}\0rg\0o`, quota.resetGrant.observedAt);
+    const sharedRelayedAt = (quota as AnthropicPersistedQuota).anthropicSharedRelayedAt;
+    if (sharedRelayedAt !== undefined) timestamps.set(`r\0${key}\0sr`, sharedRelayedAt);
   }
   for (const [key, verdict] of Object.entries(kiroVerdicts)) {
     timestamps.set(`v\0${key}\0o`, verdict.observedAt);
@@ -267,11 +274,15 @@ export function readPersistedAccountQuotas(now = Date.now()): Map<string, Provid
         || typeof (quota as KiroPersistedQuota).identity !== "string"
         || !/^[a-f0-9]{64}$/.test((quota as KiroPersistedQuota).identity))) continue;
       if (anthropicKey) {
-        const { anthropicCredentialGeneration, ...bars } = quota as AnthropicPersistedQuota;
+        const { anthropicCredentialGeneration, anthropicSharedRelayedAt, ...bars } = quota as AnthropicPersistedQuota;
         const retained: AnthropicPersistedQuota | null = retainedAnthropicSnapshot(bars, now, age > DISK_MAX_AGE_MS);
         if (!retained) continue;
         // Legacy or malformed ownership remains historical, never bound to today's login.
         if (validAnthropicGen) retained.anthropicCredentialGeneration = anthropicCredentialGeneration;
+        if (validAnthropicGen && typeof anthropicSharedRelayedAt === "number"
+          && Number.isFinite(anthropicSharedRelayedAt) && anthropicSharedRelayedAt > 0 && anthropicSharedRelayedAt <= now) {
+          retained.anthropicSharedRelayedAt = anthropicSharedRelayedAt;
+        }
         rows.set(key, retained);
       } else rows.set(key, quota);
     }

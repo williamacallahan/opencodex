@@ -49,6 +49,7 @@ import {
   getCachedProviderAccountQuota,
   hasPassiveAccountQuota,
   observedAntigravityAccountQuota,
+  overlayAnthropicQuotaHold,
   supportsPerAccountQuota,
 } from "../providers/quota/account-cache";
 import { parseQuotaFailureCode } from "../providers/quota-types";
@@ -69,6 +70,7 @@ import { pooledWindows, current, type PooledAccountInput } from "./pooled";
 import { codexCapacityWeight, retainsPassiveCapacityQuota } from "../providers/codex-capacity";
 import { configuredAnthropicInstance } from "../providers/anthropic-instance";
 import { isAnthropicPoolEnabledFor } from "../oauth/anthropic-pool-config";
+import { anthropicRoutingFor } from "../oauth/anthropic-routing";
 import { emailMaskingEnabled, maskedAccountLabel } from "../lib/privacy";
 import { accountHeadroom, antigravitySharedBlock, pooledFamilyHeadroom } from "./headroom";
 import { antigravityDashboardReport } from "./report-headroom";
@@ -290,7 +292,9 @@ function oauthAccounts(identity: QuotaPoolIdentity, provider: string, now: numbe
   const anthropicPool = anthropic !== undefined && set.accounts.length > 1 && isAnthropicPoolEnabledFor(config, anthropic);
   const agyOnly = provider === ANTIGRAVITY_OAUTH_STORE_KEY && hasPassiveAccountQuota(provider);
   return set.accounts.map(row => {
-    const quota = agyOnly ? observedAntigravityAccountQuota(row.id, row.credential) : getCachedProviderAccountQuota(provider, row.id);
+    const hold = anthropic !== undefined ? anthropicRoutingFor(anthropic).peekAnthropicQuotaHold(row.id, now) : null;
+    const rawQuota = agyOnly ? observedAntigravityAccountQuota(row.id, row.credential) : getCachedProviderAccountQuota(provider, row.id);
+    const quota = overlayAnthropicQuotaHold(rawQuota, hold, now);
     const entry = accountQuotaCache.get(accountCacheKey(provider, row.id));
     const observed = quota ? providerQuotaWindows(quota, "measured", now, agyOnly) : [];
     const ageMs = quota ? now - quota.updatedAt : 0;
@@ -299,6 +303,34 @@ function oauthAccounts(identity: QuotaPoolIdentity, provider: string, now: numbe
       : ageMs <= PASSIVE_OBSERVATION_MAX_AGE_MS
         ? observed.filter(window => antigravitySharedBlock(window, now) !== undefined || window.resetsAt !== undefined)
         : observed.filter(window => antigravitySharedBlock(window, now) !== undefined);
+    if (hold) {
+      if (hold.windows.length === 0) {
+        if (!windows.some(window => window.exhausted === true && window.scopeModel === undefined)) {
+          const refusal = finish({ id: "refusal", kind: "custom", label: "Claude usage limit", exhausted: true, resetMs: hold.quotaResetAt ?? hold.until },
+            "estimated", now, now);
+          if (refusal) windows.push(refusal);
+        }
+      } else {
+        for (const heldWindow of hold.windows) {
+          const id = heldWindow === "five-hour" ? "5h" : "weekly";
+          const existingIndex = windows.findIndex(window => window.id === id);
+          if (existingIndex >= 0 && windows[existingIndex]!.exhausted === true && current(windows[existingIndex]!, now)) continue;
+          const resetAt = (heldWindow === "five-hour" ? quota?.fiveHourResetAt : quota?.weeklyResetAt) ?? hold.windowResets?.[heldWindow];
+          const projected = finish({
+            id,
+            kind: heldWindow === "five-hour" ? "burst_5h" : "weekly",
+            label: heldWindow === "five-hour" ? "5-hour" : "Weekly",
+            usedPercent: 100,
+            exhausted: true,
+            resetMs: resetMs(resetAt),
+          }, "header", now, now);
+          if (projected) {
+            if (existingIndex >= 0) windows[existingIndex] = projected;
+            else windows.push(projected);
+          }
+        }
+      }
+    }
     const shown = displayLabel(row.alias, row.credential.email, false);
     const account: QuotaPoolAccount = {
       provider,

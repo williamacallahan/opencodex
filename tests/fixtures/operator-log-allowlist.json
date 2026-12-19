@@ -317,6 +317,7 @@
   "tests/providers/openrouter-provider-routing.test.ts": ["key-failover"],
   "tests/providers/orcarouter-provider.test.ts": ["opencodex/OAuth refresh"],
   "tests/providers/provider-account-quota-persistence.test.ts": ["quota-disk"],
+  "tests/providers/provider-anthropic-pool-capacity.test.ts": ["anthropic-pool"],
   "tests/providers/provider-anthropic-quota-observation.test.ts": ["anthropic-pool"],
   "tests/providers/provider-completion-test-authority.test.ts": ["opencodex/Provider outbound"],
   "tests/providers/provider-completion-test.test.ts": ["config.json"],

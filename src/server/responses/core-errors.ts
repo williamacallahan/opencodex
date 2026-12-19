@@ -252,12 +252,14 @@ export function anthropicPoolCooldownResponse(
     retryableMessage: string;
     retryAfterSeconds: number | null;
     usageLimit: { readonly resetsAt: number | null } | null;
+    modelFamilyExhausted?: "Fable";
   },
   options: { comboAttempt?: boolean; logCtx?: { errorCode?: string } } = {},
 ): Response {
   if (refusal.usageLimit !== null && !options.comboAttempt) {
     if (options.logCtx) options.logCtx.errorCode = "usage_limit_reached";
-    return markProxyError(formatUsageLimitReachedResponse(refusal.message, refusal.usageLimit.resetsAt, refusal.retryAfterSeconds), refusal.usageLimit.resetsAt === null ? undefined : "usage");
+    const usageKind = refusal.modelFamilyExhausted === "Fable" ? "usage_fable" : refusal.usageLimit.resetsAt === null ? undefined : "usage";
+    return markProxyError(formatUsageLimitReachedResponse(refusal.message, refusal.usageLimit.resetsAt, refusal.retryAfterSeconds), usageKind);
   }
   return markProxyError(formatErrorResponse(429, "rate_limit_error", refusal.retryableMessage,
     refusal.retryAfterSeconds === null ? undefined : { retryAfter: String(refusal.retryAfterSeconds) }));

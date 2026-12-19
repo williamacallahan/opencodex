@@ -2,6 +2,7 @@ import { effectiveCodexAuthAccountId, fetchMainAccountInfoSnapshot, listCodexAut
 import { loadConfig } from "../../config";
 import { configuredAnthropicInstance } from "../anthropic-instance";
 import { isAnthropicPoolEnabledFor } from "../../oauth/anthropic-pool-config";
+import { anthropicRoutingFor } from "../../oauth/anthropic-routing";
 import { credentialGeneration, getAccountCredential, getAccountSet } from "../../oauth/store";
 import { hydrateKiroAccountState, persistKiroAccountState } from "../kiro-account-state-disk";
 import { kiroProbeCurrent, kiroProbeIdentity } from "./kiro-account-probe";
@@ -40,6 +41,7 @@ import {
   getCachedProviderAccountQuota,
   hydrateAccountQuotaCache,
   mayCommitAccountQuotaKey,
+  overlayAnthropicQuotaHold,
   persistAccountQuotaCache,
   readPassiveProviderAccountQuotas,
 } from "./account-cache";
@@ -357,6 +359,12 @@ export async function fetchAnthropicQuota(
       if (age < CODEX_CAPACITY_MAX_QUOTA_AGE_MS) return true;
       return isPassive && age <= PASSIVE_OBSERVATION_MAX_AGE_MS && hasFutureQuotaReset(quota, at);
     };
+    const effectiveAccountQuota = (accountId: string, at: number): ProviderQuota | null =>
+      overlayAnthropicQuotaHold(
+        getCachedProviderAccountQuota(instance, accountId),
+        anthropicRoutingFor(instance).peekAnthropicQuotaHold(accountId, at),
+        at,
+      );
     const rows = roster.accounts.map(row => ({
       isMain: false,
       active: row.id === roster.activeAccountId,
@@ -365,7 +373,7 @@ export async function fetchAnthropicQuota(
       needsReauth: row.needsReauth === true,
       passive: row.credential.refresh === "",
       fiveHourOptional: true,
-      quota: getCachedProviderAccountQuota(instance, row.id),
+      quota: effectiveAccountQuota(row.id, now),
     }));
     const activeIndex = roster.accounts.findIndex(row => row.id === roster.activeAccountId && !row.paused && !row.needsReauth);
     const activeRow = activeIndex >= 0 ? roster.accounts[activeIndex] : undefined;
@@ -412,7 +420,7 @@ export async function fetchAnthropicQuota(
     accountReportProjection.set(quotaReport, { project, isFresh: () => {
       const checkedAt = Date.now();
       return evidence.every(({ id, isPassive, quota }) =>
-        quotaEvidence(getCachedProviderAccountQuota(instance, id), checkedAt, isPassive) === quota);
+        quotaEvidence(effectiveAccountQuota(id, checkedAt), checkedAt, isPassive) === quota);
     } });
     // The pool estimate must never become the reset detector's reading of its active account.
     if (pooled || !activeProbeSucceeded) {

@@ -1062,7 +1062,7 @@ test("a pool whose every account refuses on a spent Fable window advises the Fab
   await send(config, { ...BODY, model: "claude-fable-5-2", stream: false });
   const { response, text } = await send(config, { ...BODY, model: "claude-fable-5-2", stream: false });
   expect(response.status).toBe(429);
-  expect(JSON.parse(text).error.message).toBe("Every account that can serve this model has reached its usage limit. Wait for a reset or choose another model (retry in ~3d).");
+  expect(JSON.parse(text).error.message).toBe("Every account that can serve Fable has reached its Fable usage limit; other Claude models (such as Opus or Sonnet) still have capacity. Wait for a reset or switch models (retry in ~3d).");
   expect(Number(response.headers.get("retry-after"))).toBeGreaterThan(2 * 86_400);
 });
 

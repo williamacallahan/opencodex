@@ -4,7 +4,40 @@ import type { GenerationContext } from "../lib/state-store-sweeper";
 import { credentialGeneration, getAccountCredential } from "./store";
 export type AnthropicRateLimitKind = "shared-quota" | "family-quota" | "transient-rate" | "request-scoped-unknown";
 export type AnthropicQuotaWindow = "five-hour" | "weekly";
+export type AnthropicCooldownSource = "retry-after" | "reset-derived" | "default";
 export type RateLimitHeaders = Pick<Headers, "get">;
+
+export interface AnthropicQuotaHoldSnapshot {
+  readonly until: number;
+  readonly recordedAt: number;
+  readonly quotaResetAt?: number;
+  readonly windows: readonly AnthropicQuotaWindow[];
+  readonly windowResets?: Readonly<Partial<Record<AnthropicQuotaWindow, number>>>;
+}
+
+export interface AnthropicAccountHealthEntry {
+  cooldownUntil: number;
+  cooldownSource: AnthropicCooldownSource;
+  /** Windows whose rejected status established a reset-derived cooldown. */
+  rejectedQuotaWindows?: AnthropicQuotaWindow[];
+  /** Monotonic fence so an older quota probe cannot erase a newer refusal. */
+  cooldownGeneration: number;
+  /** When the refusal was recorded; a usage reading taken earlier must not lift it. */
+  recordedAt: number;
+  /** 429 (shared quota) or 403 (entitlement); only a quota refusal can be lifted by a fresh reading. */
+  refusalStatus: 429 | 403;
+  /** Windows a 429 reported as rejected, whatever set the deadline; empty when it named none. */
+  refusedQuotaWindows: AnthropicQuotaWindow[];
+  /**
+   * When the rejected windows reopen according to upstream's reset headers, kept even when
+   * Retry-After set the deadline. A usage-limit answer reports this, never an admission deadline.
+   */
+  quotaResetAt?: number;
+  /** Per-window upstream reset timestamps so an elapsed 5h hold never inherits a multi-day weekly reset. */
+  windowResets?: Partial<Record<AnthropicQuotaWindow, number>>;
+  /** Store credential generation when recorded; a replacement login without a refresh rotation invalidates the hold. */
+  credentialGeneration?: string;
+}
 export const ANTHROPIC_SHORT_RETRY_MS = 100;
 export const ANTHROPIC_MAX_INLINE_THROTTLE_MS = 1_000;
 /** Slack beyond an advertised client retry delay that a refused account's exclusion and an alternate's token must outlast. */
@@ -93,6 +126,188 @@ export function rejectedWindowsResetAt(headers: RateLimitHeaders | null | undefi
     latest = Math.max(latest, resetAt);
   }
   return latest;
+}
+
+export function rejectedWindowResetsIn(
+  headers: RateLimitHeaders | null | undefined,
+  now: number,
+): Partial<Record<AnthropicQuotaWindow, number>> {
+  const resets: Partial<Record<AnthropicQuotaWindow, number>> = {};
+  if (!headers) return resets;
+  for (const [window, quotaWindow] of [["5h", "five-hour"], ["7d", "weekly"]] as const) {
+    if (headers.get(`anthropic-ratelimit-unified-${window}-status`)?.trim() !== "rejected") continue;
+    const resetAt = Number(headers.get(`anthropic-ratelimit-unified-${window}-reset`)?.trim()) * 1000;
+    if (Number.isFinite(resetAt) && delayUntil(resetAt, now) !== undefined) resets[quotaWindow] = resetAt;
+  }
+  return resets;
+}
+
+export function parseRetryAfterMs(value: string | null | undefined, now: number): number | undefined {
+  const text = value?.trim();
+  if (!text) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(text)) {
+    const seconds = Number(text);
+    if (!Number.isFinite(seconds) || seconds <= 0) return undefined;
+    return delayUntil(now + Math.max(Math.ceil(seconds * 1000), 1), now);
+  }
+  return delayUntil(Date.parse(text), now);
+}
+
+export function recoverableQuotaWindows(entry: AnthropicAccountHealthEntry): readonly AnthropicQuotaWindow[] | null {
+  if (entry.refusalStatus !== 429) return null;
+  if (entry.rejectedQuotaWindows?.length) return entry.rejectedQuotaWindows;
+  if (entry.refusedQuotaWindows.length) return entry.refusedQuotaWindows;
+  return entry.cooldownSource === "reset-derived" ? [] : null;
+}
+
+export function anthropicHealthMatchesCredential(
+  instance: AnthropicInstanceId,
+  accountId: string,
+  entry: AnthropicAccountHealthEntry,
+): boolean {
+  if (entry.credentialGeneration === undefined) return true;
+  const current = getAccountCredential(instance, accountId);
+  return current !== null && credentialGeneration(current) === entry.credentialGeneration;
+}
+
+export function projectAnthropicQuotaHold(
+  instance: AnthropicInstanceId,
+  accountId: string,
+  entry: AnthropicAccountHealthEntry | undefined,
+  now: number,
+): AnthropicQuotaHoldSnapshot | null {
+  if (!entry || entry.refusalStatus !== 429 || entry.cooldownUntil <= now) return null;
+  if (!anthropicHealthMatchesCredential(instance, accountId, entry)) return null;
+  const rawWindows = entry.rejectedQuotaWindows?.length ? entry.rejectedQuotaWindows : entry.refusedQuotaWindows;
+  const windows = rawWindows.filter(window => {
+    const resetAt = entry.windowResets?.[window];
+    return resetAt === undefined || resetAt > now;
+  });
+  if (rawWindows.length > 0 && windows.length === 0) return null;
+  const windowResets: Partial<Record<AnthropicQuotaWindow, number>> = {};
+  for (const window of windows) {
+    const resetAt = entry.windowResets?.[window];
+    if (resetAt !== undefined && resetAt > now) windowResets[window] = resetAt;
+  }
+  const quotaResetAt = windows.length > 0
+    ? (windows.every(window => windowResets[window] !== undefined)
+      ? Math.max(...windows.map(window => windowResets[window]!))
+      : undefined)
+    : (entry.quotaResetAt !== undefined && entry.quotaResetAt > now ? entry.quotaResetAt : undefined);
+  return {
+    until: entry.cooldownUntil,
+    recordedAt: entry.recordedAt,
+    ...(quotaResetAt !== undefined ? { quotaResetAt } : {}),
+    windows,
+    ...(Object.keys(windowResets).length > 0 ? { windowResets } : {}),
+  };
+}
+
+export function pruneAnthropicOpenQuotaWindows(
+  entry: AnthropicAccountHealthEntry,
+  openWindows: ReadonlySet<AnthropicQuotaWindow>,
+  nextGeneration: () => number,
+  now: number,
+): "cleared" | "pruned" | "unchanged" {
+  const windows = recoverableQuotaWindows(entry);
+  if (!windows?.length) return "unchanged";
+  const remaining = windows.filter(window => !openWindows.has(window));
+  if (remaining.length === windows.length) return "unchanged";
+  if (remaining.length === 0) return "cleared";
+  const nextResets: Partial<Record<AnthropicQuotaWindow, number>> = {};
+  for (const window of remaining) {
+    const resetAt = entry.windowResets?.[window];
+    if (resetAt !== undefined) nextResets[window] = resetAt;
+  }
+  const allDated = remaining.every(window => nextResets[window] !== undefined && nextResets[window]! > now);
+  const remainingMaxReset = allDated ? Math.max(...remaining.map(window => nextResets[window]!)) : undefined;
+  if (entry.cooldownSource === "reset-derived") {
+    if (remainingMaxReset === undefined || remainingMaxReset <= now) return "cleared";
+    entry.cooldownUntil = remainingMaxReset;
+  }
+  if (entry.rejectedQuotaWindows) entry.rejectedQuotaWindows = [...remaining];
+  entry.refusedQuotaWindows = [...remaining];
+  entry.windowResets = Object.keys(nextResets).length > 0 ? nextResets : undefined;
+  entry.quotaResetAt = remainingMaxReset;
+  entry.cooldownGeneration = nextGeneration();
+  return "pruned";
+}
+
+export function mergeAnthropicRelayedQuotaHold(
+  liveExisting: AnthropicAccountHealthEntry | undefined,
+  observedAt: number,
+  spentWindows: ReadonlyMap<AnthropicQuotaWindow, number>,
+  credentialGen: string | undefined,
+  nextGeneration: () => number,
+  now: number,
+): AnthropicAccountHealthEntry | null {
+  const activeWindows: AnthropicQuotaWindow[] = [];
+  const incomingResets: Partial<Record<AnthropicQuotaWindow, number>> = {};
+  let maxResetAt = 0;
+  for (const [window, resetAt] of spentWindows) {
+    if (typeof resetAt === "number" && Number.isFinite(resetAt) && resetAt > now) {
+      activeWindows.push(window);
+      incomingResets[window] = resetAt;
+      if (resetAt > maxResetAt) maxResetAt = resetAt;
+    }
+  }
+  if (activeWindows.length === 0 || maxResetAt <= now) return null;
+  if (liveExisting) {
+    if (liveExisting.refusalStatus === 403 || liveExisting.recordedAt > observedAt) return null;
+    const rawExisting = liveExisting.rejectedQuotaWindows?.length
+      ? liveExisting.rejectedQuotaWindows
+      : liveExisting.refusedQuotaWindows;
+    if (rawExisting.length === 0 && liveExisting.cooldownUntil >= maxResetAt) return null;
+    const survivingExisting = rawExisting.filter(window => {
+      const resetAt = liveExisting.windowResets?.[window];
+      return resetAt === undefined || resetAt > now;
+    });
+    const mergedWindows = [...new Set([...survivingExisting, ...activeWindows])];
+    const mergedResets: Partial<Record<AnthropicQuotaWindow, number>> = {};
+    for (const window of mergedWindows) {
+      const resetAt = incomingResets[window] ?? liveExisting.windowResets?.[window];
+      if (resetAt !== undefined && resetAt > now) mergedResets[window] = resetAt;
+    }
+    const allDated = mergedWindows.every(window => mergedResets[window] !== undefined);
+    const quotaResetAt = allDated
+      ? Math.max(...mergedWindows.map(window => mergedResets[window]!))
+      : undefined;
+    const until = liveExisting.cooldownSource === "reset-derived" && quotaResetAt !== undefined
+      ? quotaResetAt
+      : Math.max(liveExisting.cooldownUntil, maxResetAt);
+    if (
+      liveExisting.cooldownUntil === until
+      && liveExisting.quotaResetAt === quotaResetAt
+      && mergedWindows.length === rawExisting.length
+      && mergedWindows.every(window => rawExisting.includes(window) && liveExisting.windowResets?.[window] === mergedResets[window])
+    ) {
+      return null;
+    }
+    return {
+      cooldownUntil: until,
+      cooldownSource: liveExisting.cooldownSource,
+      rejectedQuotaWindows: mergedWindows,
+      cooldownGeneration: nextGeneration(),
+      recordedAt: Math.max(observedAt, liveExisting.recordedAt),
+      refusalStatus: 429,
+      refusedQuotaWindows: mergedWindows,
+      ...(quotaResetAt !== undefined ? { quotaResetAt } : {}),
+      ...(Object.keys(mergedResets).length > 0 ? { windowResets: mergedResets } : {}),
+      ...(credentialGen !== undefined ? { credentialGeneration: credentialGen } : {}),
+    };
+  }
+  return {
+    cooldownUntil: maxResetAt,
+    cooldownSource: "reset-derived",
+    rejectedQuotaWindows: activeWindows,
+    cooldownGeneration: nextGeneration(),
+    recordedAt: observedAt,
+    refusalStatus: 429,
+    refusedQuotaWindows: activeWindows,
+    quotaResetAt: maxResetAt,
+    windowResets: incomingResets,
+    ...(credentialGen !== undefined ? { credentialGeneration: credentialGen } : {}),
+  };
 }
 
 type Deadline = { until: number; generation: string };

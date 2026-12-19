@@ -18,6 +18,7 @@ import type { AnthropicInstanceId } from "../anthropic-instance-id";
 import type { ProviderQuota, ProviderQuotaResetGrant, ProviderQuotaWindow } from "../quota-types";
 import { parseAnthropicCedarEmberPayload } from "./anthropic-cedar-ember-parse";
 import {
+  getCachedProviderAccountQuota,
   recordAnthropicAccountQuotaObservation,
   recordAnthropicAccountResetGrantObservation,
   recordAnthropicFamilyQuotaObservation,
@@ -41,6 +42,7 @@ type ParsedObservation = {
   email: string;
   quota: ProviderQuota;
   open: Set<AnthropicQuotaWindow>;
+  spent: Map<AnthropicQuotaWindow, number>;
   fable?: FableWindow;
   resetGrant?: ProviderQuotaResetGrant;
 };
@@ -53,6 +55,7 @@ function parseObservation(raw: unknown, now: number): ParsedObservation | null {
   if (!email || typeof observedAt !== "number" || !Number.isFinite(observedAt) || observedAt <= 0 || observedAt > now) return null;
   const quota: ProviderQuota = { updatedAt: observedAt };
   const open = new Set<AnthropicQuotaWindow>();
+  const spent = new Map<AnthropicQuotaWindow, number>();
   for (const shared of SHARED_WINDOWS) {
     const percent = entry[shared.percent];
     const resetAt = entry[shared.resetAt];
@@ -63,6 +66,7 @@ function parseObservation(raw: unknown, now: number): ParsedObservation | null {
     quota[shared.percent] = percent;
     quota[shared.resetAt] = resetAt;
     if (percent < 100) open.add(shared.window);
+    else spent.set(shared.window, resetAt);
   }
   let fable: FableWindow | undefined;
   const fablePercent = entry.fablePercent;
@@ -83,7 +87,7 @@ function parseObservation(raw: unknown, now: number): ParsedObservation | null {
   }
   return quota.weeklyPercent === undefined && quota.fiveHourPercent === undefined && resetGrant === undefined
     ? null
-    : { email, quota, open, ...(fable ? { fable } : {}), ...(resetGrant ? { resetGrant } : {}) };
+    : { email, quota, open, spent, ...(fable ? { fable } : {}), ...(resetGrant ? { resetGrant } : {}) };
 }
 
 /**
@@ -111,6 +115,9 @@ export function recordAnthropicQuotaObservations(
     const resetGrant = parsed.resetGrant !== undefined
       && recordAnthropicAccountResetGrantObservation(instance, accountId, parsed.resetGrant, writerGeneration);
     if (shared) anthropicRoutingFor(instance).clearAnthropicAccountCooldownForReading(accountId, parsed.quota.updatedAt, parsed.open);
+    if (parsed.spent.size > 0 && (shared || (getCachedProviderAccountQuota(instance, accountId)?.updatedAt ?? 0) <= parsed.quota.updatedAt)) {
+      anthropicRoutingFor(instance).recordAnthropicRelayedQuotaHold(accountId, parsed.quota.updatedAt, parsed.spent, now);
+    }
     return shared || family || resetGrant ? "recorded" : "stale";
   });
 }

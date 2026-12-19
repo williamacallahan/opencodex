@@ -87,7 +87,7 @@ generation. Failed flushes retry with a capped backoff and the shutdown flush re
 The Codex data also carries
 bounded observation history
 and separately identity-bound main-policy evidence; provider snapshots include Kiro's
-identity-bound exhaustion verdicts and Anthropic's private credential-generation digest in the
+identity-bound exhaustion verdicts and Anthropic's private credential-generation digest (plus optional private `anthropicSharedRelayedAt` timestamp for cold-start shared-hold hydration, coalesced with snapshot timestamps) in the
 existing row snapshot. Anthropic hydration strips that metadata from public quota bars, keeps its
 probe clock at zero, and treats missing or mismatched ownership as historical rather than current
 routing evidence. Only matching current ownership is persisted. Beyond six hours, a future reset keeps only its own window (or current `resetGrant` within `PASSIVE_OBSERVATION_MAX_AGE_MS` and before `validUntil`) for up to eight days; it cannot extend an undated sibling measurement.

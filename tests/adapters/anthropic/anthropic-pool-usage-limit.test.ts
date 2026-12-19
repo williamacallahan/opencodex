@@ -397,3 +397,38 @@ test("idle fill-first threshold rebalance emits poolMove pool_usage_limit and re
   });
   expect(poolSeatReleaseAt(formatAnthropicProviderForLog("anthropic", ids[0]!), now)).toBe(now);
 });
+
+test("Messages usage-limit refusal names Fable and surviving Claude capacity when only Fable is exhausted", async () => {
+  const { normalizeMessagesProxyRefusal } = await import("../../../src/lib/messages-error-body");
+  const ids = await seed(2);
+  const config = configFor(true);
+  const now = Date.now();
+  const second = Math.ceil(now / 1000) * 1000;
+  // Seat 0: shared 5h held for 52m; Seat 1: shared headroom open, Fable persistently spent for 4h.
+  holdOnQuota(config, ids[0]!, 52 * 60, now);
+  observeAnthropicFamilyQuota(ids[1]!, [{ label: "Fable", scope: "model", percent: 100, rejected: true, observedAt: now, resetAt: second + 240 * MINUTE }], now);
+
+  const fableRefusal = anthropicPoolCooldownError(now, null, "claude-fable-5");
+  expect(fableRefusal.usageLimit).toEqual({ resetsAt: second + 52 * MINUTE });
+  expect(fableRefusal.modelFamilyExhausted).toBe("Fable");
+
+  const req = new Request("http://localhost/v1/messages", { method: "POST" });
+  const fableMessages = await normalizeMessagesProxyRefusal(req, anthropicPoolCooldownResponse(fableRefusal));
+  const fableError = await errorOf(fableMessages);
+  expect(String(fableError.message)).toContain("Every account that can serve Fable has reached its Fable usage limit; other Claude models (such as Opus or Sonnet) still have capacity.");
+  expect(String(fableError.message)).toContain("retry in ~52m");
+
+  // Under a strict route pinned solely to Seat 0 (whose shared quota is spent), Fable is not blamed even if Seat 1 outside the route were open.
+  clearAnthropicAccountPoolState();
+  holdOnQuota(config, ids[0]!, 52 * 60, now);
+  const strictPinnedRefusal = anthropicPoolCooldownError(now, { accounts: [ids[0]!], fallback: false, position: 0 }, "claude-fable-5");
+  expect(strictPinnedRefusal.modelFamilyExhausted).toBeUndefined();
+
+  // Once Seat 1 is also held on shared quota, Opus/Sonnet have no capacity either -> generic pool usage guidance.
+  holdOnQuota(config, ids[1]!, 90 * 60, now);
+  const allRefusal = anthropicPoolCooldownError(now, null, "claude-fable-5");
+  expect(allRefusal.modelFamilyExhausted).toBeUndefined();
+  const allMessages = await normalizeMessagesProxyRefusal(req, anthropicPoolCooldownResponse(allRefusal));
+  const allError = await errorOf(allMessages);
+  expect(String(allError.message)).toContain("Every account that can serve this model has reached its usage limit. Wait for a reset or choose another model");
+});

@@ -34,8 +34,11 @@ every caller, and reads only caches other paths filled:
   response headers and `measured` otherwise (`latestCodexQuotaObservationSource`, a read that never
   prunes or clears history).
 - Per-account OAuth quota (Anthropic instances, Kiro, Antigravity, xAI, Cursor, Kimi, Command Code,
-  Devin, DSH, Meta): the last-good per-account cache. In native-only mode, Antigravity uses only
-  observations bound to the account's current agy sign-in. A current `QuotaFailureCode` becomes `failure`.
+  Devin, DSH, Meta): the last-good per-account cache. For configured Anthropic OAuth instances, live
+  429 shared-quota holds (`peekAnthropicQuotaHold`) overlay `100%` onto named rejected `5h`/`weekly`
+  windows (or emit an exhausted `refusal` custom window when the refusal named no window). In native-only
+  mode, Antigravity uses only observations bound to the account's current agy sign-in. A current
+  `QuotaFailureCode` becomes `failure`.
 - Claude CLI: `peekClaudeUsageObservation` in `src/providers/claude-cli-usage-state.ts`, which
   reads the admission snapshot from memory or its file without resolving the sign-in. Only the
   snapshot of the identity the last sign-in read recorded (`claudeSignedInIdentity`) produces a row.
