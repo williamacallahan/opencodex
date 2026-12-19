@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import * as nodeFs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clearComboSelectionState } from "../../src/combos/resolve";
@@ -21,13 +21,15 @@ import { MistralBudgetPacer, resolveMistralTransport } from "../../src/providers
 import { handleResponses } from "../../src/server/responses";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import * as atomicWrite from "../../src/config/atomic-write";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
-import { QUOTA_TEARDOWN_HOOK_MS, teardownQuotaFixture } from "../helpers/quota-settlement";
+import { assertQuotaFixtureDrained, resetQuotaFixtureDrainForTests } from "../helpers/quota-fixture-drain";
+import { QUOTA_TEARDOWN_HOOK_MS, settleQuotaProducers, teardownQuotaFixture, type QuotaSettlement } from "../helpers/quota-settlement";
 import { clearResponseStateForTests, flushResponseState } from "../../src/responses/state";
 import { chatSuccess, responsesSuccess } from "../helpers/combo-failover-upstream";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearCodexUpstreamHealth, clearCodexUpstreamHealthForAccount, getCodexQuotaHealthSnapshot, recordCodexUpstreamOutcome } from "../../src/codex/routing";
-import { clearAccountQuota, flushQuotaObservationsForTests, setAccountQuotaFromParsed } from "../../src/codex/quota";
+import { clearAccountQuota, flushQuotaObservationsForTests, setAccountQuotaFromParsed, settleQuotaPersistenceForTests } from "../../src/codex/quota";
 import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
 import {
   CodexAccountCooldownError, CodexMainAccountHardLockError, CodexMainAccountCreditsOffError,
@@ -96,16 +98,26 @@ function config(baseUrl = "http://127.0.0.1:1/v1"): OcxConfig {
     providers: { a: { adapter: "openai-chat", baseUrl, apiKey: "synthetic-key", allowPrivateNetwork: true } },
     combos: { free: { strategy: "failover", targets: [target], cooldownMs: 100, waitForCooldownMs: 1000 } } };
 }
-beforeEach(() => {
-  previous = process.env.OPENCODEX_HOME;
-  home = mkdtempSync(join(tmpdir(), "ocx-combo-recording-"));
-  process.env.OPENCODEX_HOME = home;
+function setupComboFixture(): void {
+  assertQuotaFixtureDrained();
+  const prevHome = process.env.OPENCODEX_HOME;
+  const nextHome = nodeFs.mkdtempSync(join(tmpdir(), "ocx-combo-recording-"));
+  previous = prevHome;
+  home = nextHome;
+  process.env.OPENCODEX_HOME = nextHome;
   codex = installIsolatedCodexHome("ocx-combo-recording-codex-");
   clearComboSelectionState();
   clearComboTargetCooldowns();
   clearResponseStateForTests();
-});
-afterEach(async () => {
+}
+async function teardownComboFixture(settle?: () => Promise<QuotaSettlement>): Promise<void> {
+  const caseHome = home;
+  const casePrevious = previous;
+  const codexHome = codex;
+  home = "";
+  previous = undefined;
+  codex = undefined;
+  if (!caseHome) return;
   try {
     for (const turn of pendingTurns.splice(0)) {
       if (turn.bodyUsed || !turn.body || turn.body.locked) continue;
@@ -124,18 +136,69 @@ afterEach(async () => {
     // Any case that records quota observations or clears the quota cache queues a debounced write into this home. The
     // shared teardown joins it under a deadline inside the hook budget, restores the environment whatever happens, and
     // removes the home only after a clean settlement; a stalled write keeps the home and fails with its reason.
-    const codexHome = codex;
-    codex = undefined;
     await teardownQuotaFixture({
-      removeDirs: [home],
+      removeDirs: [caseHome],
       codexHome,
+      ...(settle ? { settle } : {}),
       restore: () => {
-        if (previous === undefined) delete process.env.OPENCODEX_HOME;
-        else process.env.OPENCODEX_HOME = previous;
+        if (casePrevious === undefined) delete process.env.OPENCODEX_HOME;
+        else process.env.OPENCODEX_HOME = casePrevious;
       },
     });
   }
-}, QUOTA_TEARDOWN_HOOK_MS);
+}
+beforeEach(() => setupComboFixture());
+afterEach(() => teardownComboFixture(), QUOTA_TEARDOWN_HOOK_MS);
+
+test("control: a forced settlement timeout makes the next case refuse before OPENCODEX_HOME changes", async () => {
+  const timedOutHome = home;
+  const priorHome = previous;
+  const timedOutCodex = codex!;
+  const realWrite = atomicWrite.atomicWriteFileAsync;
+  let releaseWrite!: () => void;
+  const held = new Promise<void>(resolve => { releaseWrite = resolve; });
+  let writeStarted!: () => void;
+  const writing = new Promise<void>(resolve => { writeStarted = resolve; });
+  const writeSpy = spyOn(atomicWrite, "atomicWriteFileAsync").mockImplementation(async (...args: Parameters<typeof realWrite>) => {
+    writeStarted();
+    await held;
+    return realWrite(...args);
+  });
+  let mkdtempSpy: ReturnType<typeof spyOn> | undefined;
+  // A held write needs the async publisher; Windows hardening publishes synchronously and cannot be held.
+  atomicWrite.setWindowsHardeningForTests(false);
+  try {
+    setAccountQuotaFromParsed("held-write", { weeklyPercent: 10 });
+    const failed = teardownComboFixture(() => settleQuotaProducers(300));
+    await writing;
+    await expect(failed).rejects.toThrow(/did not settle within 300ms/);
+    expect(nodeFs.existsSync(timedOutHome)).toBe(true);
+    expect(process.env.OPENCODEX_HOME).toBe(priorHome);
+
+    mkdtempSpy = spyOn(nodeFs, "mkdtempSync");
+    expect(() => setupComboFixture()).toThrow(/previous case left quota producers running/);
+    expect(mkdtempSpy).not.toHaveBeenCalled();
+    expect(process.env.OPENCODEX_HOME).toBe(priorHome);
+    expect(home).toBe("");
+    expect(codex).toBeUndefined();
+
+    // Cases that never received a home skip teardownQuotaFixture so they do not mask the refusal or touch the kept home.
+    await expect(teardownComboFixture()).resolves.toBeUndefined();
+    expect(nodeFs.existsSync(timedOutHome)).toBe(true);
+    expect(process.env.OPENCODEX_HOME).toBe(priorHome);
+  } finally {
+    mkdtempSpy?.mockRestore();
+    releaseWrite();
+    await settleQuotaPersistenceForTests();
+    atomicWrite.setWindowsHardeningForTests(null);
+    writeSpy.mockRestore();
+    resetQuotaFixtureDrainForTests();
+    process.env.OPENCODEX_HOME = timedOutHome;
+    home = timedOutHome;
+    previous = priorHome;
+    codex = timedOutCodex;
+  }
+});
 test("an in-flight cooldown retry cannot initiate an opt-in reprobe", async () => {
   let hits = 0;
   const server = serve(() => {
