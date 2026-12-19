@@ -1,10 +1,10 @@
-import { afterAll, afterEach, beforeAll, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { writeArchiveTotals, writeSegment } from "../helpers/usage-archive-rows";
 import { archiveSegmentFileName, catalogTotalsFileName, identityOf, syncDirectory } from "../../src/usage/archive-binding";
-import type { ArchiveCatalog } from "../../src/usage/archive-catalog";
+import type { ArchiveCatalog, BoundArchiveBinding } from "../../src/usage/archive-catalog";
 import { reachesCatalogSegments } from "../../src/usage/archive-catalog-entries";
 import { closeArchiveCatalogViews, readArchiveCatalogView } from "../../src/usage/archive-catalog-read";
 import { accountedObjectNames } from "../../src/usage/archive-catalog-schema";
@@ -68,24 +68,25 @@ function removeObjects(segmentId: string): void {
 
 const candidateOf = (owner: ArchiveCatalog, segment: PublishedSegment) => owner.archiveExpiryCandidate(segment.segmentId)!;
 
-/** Run `owner`-mode catalog connections with `PRAGMA synchronous = OFF` in place of EXTRA, for the cases that exercise ordering and not durability. */
-function withoutDurableSyncs(): () => void {
+/** Open an `owner`-mode catalog connection with `PRAGMA synchronous = OFF` in place of EXTRA, restoring `Database.prototype.exec` immediately after open. */
+function ownerCatalogWithoutDurableSyncs(binding: BoundArchiveBinding): ArchiveCatalog {
   const realExec = Database.prototype.exec;
   const exec = spyOn(Database.prototype, "exec").mockImplementation(function (this: Database, ...args: Parameters<Database["exec"]>) {
     return realExec.apply(this, args[0] === "PRAGMA synchronous = EXTRA" ? ["PRAGMA synchronous = OFF"] as unknown as typeof args : args);
   } as never);
-  return () => exec.mockRestore();
+  try {
+    return fixture.ownerCatalog(binding);
+  } finally {
+    exec.mockRestore();
+  }
 }
 
 trimDescribe("when a prefix may expire", () => {
   // Five publications and four retirements are about forty catalog commits, each several fsyncs under journal DELETE with
   // synchronous EXTRA: on any platform the case would spend its budget on storage latency. The real catalog operations run
-  // unchanged except for that one pragma; the next describe asserts that production still issues EXTRA on a real disk.
-  let restoreSync: (() => void) | undefined;
-  beforeAll(() => { restoreSync = withoutDurableSyncs(); });
-  afterAll(() => { restoreSync?.(); restoreSync = undefined; });
+  // unchanged except for that one pragma at open; the next describe asserts that production still issues EXTRA on a real disk.
   test("the youngest raw row and the seal time both protect the prefix", () => {
-    const owner = fixture.ownerCatalog(fixture.bound());
+    const owner = ownerCatalogWithoutDurableSyncs(fixture.bound());
     // Every row is far older than the seal: the seal time starts the 31 days.
     const sealed = publishSealedAt(owner, T0, T0 - 200 * DAY, T0 - 100 * DAY);
     // The newest row sits in the middle of the prefix and after the seal: it, not the first or last row, starts the 31 days.
@@ -118,6 +119,26 @@ trimDescribe("when a prefix may expire", () => {
     const forged = { raw: { ...unknown, revision: unknown.revision! }, totals: null };
     expect(refusedAs(() => owner.retireExpiredSegment(forged, T0 + 1000 * DAY))).toBe("not-expired");
     expect(owner.publishedSegments().map(published => published.segmentId)).toEqual([unknown.segmentId]);
+  });
+
+  test("control: the synchronous-OFF override applies only during catalog open and restores on throw", () => {
+    const execBefore = Database.prototype.exec;
+    const binding = fixture.bound();
+    ownerCatalogWithoutDurableSyncs(binding);
+    expect(Database.prototype.exec).toBe(execBefore);
+
+    const db = new Database(":memory:");
+    try {
+      db.exec("PRAGMA synchronous = EXTRA");
+      expect(db.query("PRAGMA synchronous").get()).toEqual({ synchronous: 3 });
+    } finally {
+      db.close();
+    }
+
+    fixture.closeCatalogs();
+    unlinkSync(fixture.catalogPath);
+    expect(() => ownerCatalogWithoutDurableSyncs(binding)).toThrow();
+    expect(Database.prototype.exec).toBe(execBefore);
   });
 });
 
