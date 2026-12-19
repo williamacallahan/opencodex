@@ -8,7 +8,7 @@ import { dirname } from "node:path";
 import { usageBindingMarkerPresent } from "../lib/config-ownership-removal";
 import { activateFencedLedgerAppends, heldLedgerAppends } from "../usage/ledger-append";
 import { sweepLegacyVersionedFilterIndexes } from "../usage/filter-index";
-import { currentUsageLogRevision, usageLedgerAppendFailureStats, usageLogPath } from "../usage/log";
+import { currentUsageLogRevision, flushUsageLedgerAppends, setPlainUsageAppendWorkerEnabled, usageLedgerAppendFailureStats, usageLogPath } from "../usage/log";
 import { cancelLedgerTrim, runLedgerStartup, settleLedgerTrim, usageLedgerLimitApplies, type LedgerTrimTestOptions } from "../usage/ledger-retention";
 import {
   USAGE_LEDGER_STARTUP_REASONS, usageLedgerStartupReasonIsTransient, type UsageLedgerDiskSample, type UsageLedgerRetentionStatus, type UsageLedgerStartupReason,
@@ -117,7 +117,7 @@ async function runStartup(home: string, allowBind: boolean, generation: number):
       }
       if (outcome.kind === "bound") {
         // The grant the run issued is for exactly this binding object; the appender is installed before any row is accepted.
-        activateFencedLedgerAppends(outcome.binding);
+        activateFencedLedgerAppends(outcome.binding, { asyncWorker: true });
         boundActivated = true;
         watchBoundAppender();
         hydrateLocatedRequestLogs(outcome.tail);
@@ -129,6 +129,7 @@ async function runStartup(home: string, allowBind: boolean, generation: number):
         // The pass that the background lifecycle armed may have run before the catalog was ready; this one cannot.
         scheduleArchiveTotalsStartupBuild();
       } else {
+        setPlainUsageAppendWorkerEnabled(true);
         hydrateRequestLogsFromDisk();
         startup = { phase: "idle", ...(outcome.reason === undefined ? {} : { reason: closedReason(outcome.reason) }) };
       }
@@ -162,6 +163,7 @@ export function startUsageLedgerRetention(home: string, maxBytes: number | undef
   startup = undefined;
   const generation = ++startupGeneration;
   if (!allowBind && !usageBindingMarkerPresent(home)) {
+    setPlainUsageAppendWorkerEnabled(true);
     setUsageLedgerAdmissionStatus("ready");
     hydrateRequestLogsFromDisk();
     return;
@@ -202,11 +204,15 @@ export async function stopUsageLedgerRetention(deadlineMs: number = DEFAULT_STOP
   setCatalogTotalsAdmitted(false);
   cancelLedgerTrim();
   let deadline: ReturnType<typeof setTimeout> | undefined;
+  const startedAt = Date.now();
   const settled = await Promise.race([
     Promise.all([settleLedgerTrim(), settleArchiveTotalsPass(), settleArchiveCompression()]).then(() => true),
     new Promise<boolean>(resolve => { deadline = setTimeout(() => resolve(false), Math.max(0, deadlineMs)); }),
   ]);
   clearTimeout(deadline);
+  const remainingMs = Math.max(0, deadlineMs - (Date.now() - startedAt));
+  await flushUsageLedgerAppends(remainingMs);
+  setPlainUsageAppendWorkerEnabled(false);
   lastStopExited = settled;
   if (!settled) console.warn(`[usage-retention] the retention worker had not exited ${deadlineMs} ms after stop; its lease reference keeps the home owned until it does`);
   return settled;

@@ -20,7 +20,7 @@ import { inspectArchiveBinding } from "./archive-catalog";
 import type { LiveIdentity, PublishedCutover } from "./archive-catalog-trim";
 import { canonicalHome, createLivenessCell, type WorkerLeaseTicket } from "./archive-lease";
 import {
-  fencedLedgerAppendsActive, freezeLedgerAppends, heldLedgerAppends, ledgerJournalPending, resumeLedgerAppends, type LedgerAppendFence,
+  fencedLedgerAppendsActive, freezeLedgerAppends, heldLedgerAppends, ledgerJournalPending, quiesceLedgerAppendWorker, resumeLedgerAppends, type LedgerAppendFence,
 } from "./ledger-append";
 import { closeLedgerFd, openLedgerSuccessor } from "./ledger-append-io";
 import { getConfigDir } from "../config";
@@ -242,17 +242,27 @@ async function cutOver(
   session: Session, context: { path: string; configuredHome: string; opId: string; source: LiveIdentity; started: number; deadline: number; finalizeMs: number },
 ): Promise<LedgerTrimOutcome> {
   const { channel } = session;
-  // Cutover turn 1: no file I/O and no await between the lease and deadline checks, the freeze and the command.
-  let fence: LedgerAppendFence;
+  // Cutover turn 1: no file I/O and no await between the lease and deadline checks and the freeze.
+  let fence: LedgerAppendFence | undefined;
   let finalizing: Promise<RetentionReply>;
   try {
     if (currentSpendLedgerOwnerGeneration() !== session.generation) throw new Error("the lease generation changed");
     if (Date.now() > context.deadline) throw new WorkerTimeoutError();
     const frozen = freezeLedgerAppends();
     fence = frozen.fence;
-    if (frozen.detachedFd !== undefined) session.detached = new OwnedFd(frozen.detachedFd);
-    finalizing = channel.request({ type: "finalize", detachedFd: frozen.detachedFd }, context.finalizeMs);
+    let detachedFd = frozen.detachedFd;
+    if (detachedFd === undefined) {
+      detachedFd = await quiesceLedgerAppendWorker(fence, Math.max(1_000, context.deadline - Date.now()));
+      if (detachedFd !== undefined) session.detached = new OwnedFd(detachedFd);
+      if (currentSpendLedgerOwnerGeneration() !== session.generation) throw new Error("the lease generation changed");
+      if (heldLedgerAppends().fence?.epoch !== fence.epoch) throw new Error("the appender fence changed");
+      if (Date.now() > context.deadline) throw new WorkerTimeoutError();
+    } else {
+      session.detached = new OwnedFd(detachedFd);
+    }
+    finalizing = channel.request({ type: "finalize", detachedFd }, context.finalizeMs);
   } catch (error) {
+    if (fence) heldFence = fence;
     const abandoned = await channel.request({ type: "abandon" }, context.finalizeMs).catch(() => undefined);
     const reason = error instanceof WorkerTimeoutError ? "attempt-timeout" : "appender-unavailable";
     // Only a reply that confirms a durable abort lets this be an ordinary deferral. A refused abort, a timeout or a

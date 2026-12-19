@@ -1,9 +1,11 @@
 /**
- * Fenced usage-ledger appender, on the serving thread.
+ * Fenced usage-ledger appender coordinator.
  *
  * While active it owns every write to `usage.jsonl`. A trim can then stop the writes
  * (`freezeLedgerAppends`), swap the file, and let rows that finished meanwhile land in the
- * successor in order and exactly once (`resumeLedgerAppends`). Nothing activates it yet.
+ * successor in order and exactly once (`resumeLedgerAppends`). On production servers,
+ * `src/server/usage-ledger-retention.ts` activates it with `{ asyncWorker: true }` so steady-state
+ * appends run on `usage-ledger-append-worker.ts` without stalling the serving event loop.
  *
  * A row is written only after the spend lease is proved current and the open descriptor is
  * proved to be the file the literal path names. A failed or short write is counted once, never
@@ -55,6 +57,10 @@ import { HeldLedgerJournal, type JournalSliceResult } from "./ledger-append-jour
 import { appendPressure } from "./ledger-append-pressure";
 import { setUsageLedgerPressureProbe } from "./ledger-admission";
 import { HELD_BYTE_LIMIT, HELD_ROW_LIMIT, isJournalNameFailure } from "./ledger-append-journal-file";
+import {
+  closeUsageAppendWorker,
+  runUsageAppendWorkerRequest,
+} from "./ledger-append-worker-client";
 import { takeReplayGrant, type ProvedLive } from "./ledger-replay-grant";
 
 export type { LedgerFileIdentity, LedgerSuccessorHandle } from "./ledger-append-io";
@@ -70,6 +76,11 @@ interface HeldRow {
   readonly onLanded: (row: LandedUsageRow) => void;
 }
 
+interface InFlightRow {
+  readonly row: HeldRow;
+  readonly postedAt: number;
+}
+
 interface Coordinator {
   state: "open" | "frozen";
   readonly path: string;
@@ -77,6 +88,9 @@ interface Coordinator {
   readonly ownerGeneration: number;
   /** The config home the appender was activated for; a row resolved under another one is refused. */
   readonly configHome: string;
+  /** When true, steady-state appends run on `usage-ledger-append-worker` instead of the serving thread. */
+  readonly asyncWorker: boolean;
+  readonly workerConfigId: number;
   /** Only a file that was absent at activation and never opened since may be created. */
   mayCreate: boolean;
   handle: LedgerHandle | null;
@@ -86,6 +100,8 @@ interface Coordinator {
   refusedResumes: number;
   held: HeldRow[];
   heldBytes: number;
+  inFlight: InFlightRow[];
+  inFlightBytes: number;
   draining: boolean;
   /** Only a home bound to an archive journals its held rows; any other holds them in memory as before. */
   readonly journal: HeldLedgerJournal | null;
@@ -99,6 +115,7 @@ interface Coordinator {
 
 let coordinator: Coordinator | null = null;
 let epochCounter = 0; // never reset: a fence from an earlier activation can never match a later one
+let workerConfigCounter = 0;
 let drainWaiters: Array<() => void> = [];
 let releaseHookRegistered = false;
 
@@ -114,7 +131,7 @@ function leaseHeld(active: Coordinator): boolean {
 
 function wakeDrainWaiters(): void { const waiters = drainWaiters; drainWaiters = []; for (const wake of waiters) wake(); }
 
-const idle = (active: Coordinator): boolean => active.held.length === 0 && !active.journal?.pending;
+const idle = (active: Coordinator): boolean => active.held.length === 0 && active.inFlight.length === 0 && !active.journal?.pending;
 
 function notifyIfDrained(): void {
   if (coordinator && !idle(coordinator)) return;
@@ -132,8 +149,9 @@ let appenderListener: { readonly journalLost: () => void; readonly refrozen: () 
 export const setLedgerAppenderListener = (listener: typeof appenderListener): void => { appenderListener = listener; };
 
 /** Turn on the fenced appender for this process's leased home (throws without the lease). A binding journals held rows and needs the grant of its replay, whose proved live file the first open must find. */
-export function activateFencedLedgerAppends(binding?: BoundArchiveBinding): void {
+export function activateFencedLedgerAppends(binding?: BoundArchiveBinding, options?: { asyncWorker?: boolean }): void {
   if (coordinator) return;
+  const asyncWorker = options?.asyncWorker === true;
   const token = mintSpendLedgerStorage("usage.jsonl");
   const path = spendLedgerStoragePath(token);
   const home = { path: dirname(path), identity: spendLedgerStorageHomeIdentity(token) };
@@ -154,25 +172,36 @@ export function activateFencedLedgerAppends(binding?: BoundArchiveBinding): void
     });
   }
   recordOwnedConfigPath(home.path, path);
+  const mayCreate = proved === "absent" || (proved === null && !existsSync(path));
+  const workerConfigId = ++workerConfigCounter;
   coordinator = {
     state: "open",
     path,
     home,
     ownerGeneration: currentSpendLedgerOwnerGeneration(),
     configHome: getConfigDir(),
-    mayCreate: proved === "absent" || (proved === null && !existsSync(path)),
+    asyncWorker,
+    workerConfigId,
+    mayCreate,
     handle: null,
     resumedUnproven: false,
     epoch: 0,
     refusedResumes: 0,
     held: [],
     heldBytes: 0,
+    inFlight: [],
+    inFlightBytes: 0,
     draining: false,
     journal,
     settled: 0,
     countedRow: -1,
     expectedLive: proved,
   };
+  if (asyncWorker) {
+    void runUsageAppendWorkerRequest({ op: "configure", configId: workerConfigId, path, home, mayCreate, expectedLive: proved }).catch(() => {
+      // Errors surface on the next append command if the worker cannot start.
+    });
+  }
   if (!releaseHookRegistered) {
     releaseHookRegistered = true;
     onSpendLedgerOwnerReleased(() => { deactivateFencedLedgerAppends(); });
@@ -184,22 +213,30 @@ export function deactivateFencedLedgerAppends(): { failedRows: number } {
   const active = coordinator;
   if (!active) return { failedRows: 0 };
   coordinator = null;
-  const failedRows = active.journal ? active.journal.lostRows(active.countedRow) : active.held.length;
+  const journalLost = active.journal ? active.journal.lostRows(active.countedRow) : active.held.length;
+  const inFlightRows = active.inFlight.length;
+  const failedRows = journalLost + inFlightRows;
   active.held = [];
   active.heldBytes = 0;
+  active.inFlight = [];
+  active.inFlightBytes = 0;
   active.journal?.close();
   if (active.handle) retire(active.handle);
   active.handle = null;
-  for (let index = 0; index < failedRows; index++) fail({ code: active.journal ? "EJOURNAL_LOST" : "ESHUTDOWN" });
+  if (active.asyncWorker) void closeUsageAppendWorker();
+  for (let index = 0; index < journalLost; index++) fail({ code: active.journal ? "EJOURNAL_LOST" : "ESHUTDOWN" });
+  for (let index = 0; index < inFlightRows; index++) fail({ code: "ESHUTDOWN" });
   wakeDrainWaiters();
   return { failedRows };
 }
 
 export const fencedLedgerAppendsActive = (): boolean => coordinator !== null;
 
-/** What is accepted and not yet gone: for a journaled home, the rows still on disk. */
-const outstanding = (active: Coordinator): { rows: number; bytes: number } =>
-  active.journal ? active.journal.outstanding : { rows: active.held.length, bytes: active.heldBytes };
+/** What is accepted and not yet gone: for a journaled home, the rows still on disk plus any in-flight worker writes. */
+const outstanding = (active: Coordinator): { rows: number; bytes: number } => {
+  const base = active.journal ? active.journal.outstanding : { rows: active.held.length, bytes: active.heldBytes };
+  return { rows: base.rows + active.inFlight.length, bytes: base.bytes + active.inFlightBytes };
+};
 setUsageLedgerPressureProbe(() => coordinator !== null && appendPressure(coordinator.epoch, coordinator.state === "frozen" || (coordinator.journal?.pending ?? coordinator.held.length > 0), outstanding(coordinator)));
 
 /** Beyond the bound the newest row is counted failed and thrown. */
@@ -251,12 +288,86 @@ export function appendFencedLedgerRow(lineWithLF: string, onLanded: (row: Landed
   const row: HeldRow = { bytes: Buffer.from(lineWithLF, "utf-8"), onLanded };
   // A journaled home writes directly only once its journal is gone, callbacks included.
   if (active.state === "open" && active.held.length === 0 && !active.journal?.pending) {
+    if (active.asyncWorker && !active.handle && !active.resumedUnproven) {
+      dispatchWorkerAppend(active, row);
+      return;
+    }
     const outcome = landRow(active, row);
     if (outcome.status === "failed") throw outcome.error;
     if (outcome.status === "refused") admit(active, row);
+    else if (active.asyncWorker && active.handle && !active.resumedUnproven) handHandleBackToWorker(active);
     return;
   }
   admit(active, row);
+}
+
+function invokeOnLanded(row: HeldRow, endOffset: number): void {
+  try {
+    row.onLanded({ endOffset });
+  } catch (error) {
+    // The row is already on disk: report it, never rewrite it and never count it as failed.
+    report(`[usage-ledger] the append hook failed (${ledgerErrorCode(error)})`);
+  }
+}
+
+function removeInFlight(active: Coordinator, entry: InFlightRow): boolean {
+  const index = active.inFlight.indexOf(entry);
+  if (index < 0) return false;
+  active.inFlight.splice(index, 1);
+  active.inFlightBytes = Math.max(0, active.inFlightBytes - entry.row.bytes.length);
+  return true;
+}
+
+function dispatchWorkerAppend(active: Coordinator, row: HeldRow): void {
+  checkRoom(active, row);
+  if (!leaseHeld(active)) {
+    const error = ledgerError("SPEND_LEDGER_OWNER_NOT_HELD");
+    fail(error);
+    throw error;
+  }
+  const postedAt = performance.now();
+  const entry: InFlightRow = { row, postedAt };
+  active.inFlight.push(entry);
+  active.inFlightBytes += row.bytes.length;
+  void runUsageAppendWorkerRequest({ op: "append", configId: active.workerConfigId, bytes: row.bytes, path: active.path, home: active.home }).then(
+    reply => {
+      if (coordinator !== active || !removeInFlight(active, entry)) return;
+      recordStorageWrite("usage_ledger", performance.now() - postedAt, !reply.ok);
+      if (reply.opened) {
+        active.mayCreate = false;
+        active.expectedLive = null;
+      }
+      if (reply.ok && reply.endOffset !== undefined) {
+        active.mayCreate = false;
+        active.expectedLive = null;
+        active.resumedUnproven = false;
+        invokeOnLanded(row, reply.endOffset);
+        if (active.state === "open" && active.held.length > 0) scheduleDrain(active);
+      } else if (!reply.ok) {
+        if (reply.refusedResume) {
+          active.resumedUnproven = false;
+          refuseResume(active);
+          try {
+            if (active.journal) admit(active, row);
+            else requeueFront(active, row);
+          } catch (error) {
+            report(`[usage-ledger] refused-resume row could not be re-held (${ledgerErrorCode(error)})`);
+          }
+        } else {
+          fail(ledgerError(reply.code));
+        }
+      } else {
+        fail(ledgerError("EIO"));
+      }
+      notifyIfDrained();
+    },
+    error => {
+      if (coordinator !== active || !removeInFlight(active, entry)) return;
+      recordStorageWrite("usage_ledger", performance.now() - postedAt, true);
+      fail(error);
+      notifyIfDrained();
+    },
+  );
 }
 
 type LandOutcome =
@@ -348,8 +459,7 @@ export function freezeLedgerAppends(): { fence: LedgerAppendFence; detachedFd: n
   return { fence: { ownerGeneration: active.ownerGeneration, epoch: active.epoch }, detachedFd };
 }
 
-/**
- * Cutover turn 2. No file I/O. Installs a handle from `openLedgerSuccessor`, then drains held rows.
+/** Cutover turn 2. No file I/O. Installs a handle from `openLedgerSuccessor`, then drains held rows.
  * Throws and changes nothing for a stale fence; the caller still owns the descriptor then.
  */
 export function resumeLedgerAppends(fence: LedgerAppendFence, verified: LedgerSuccessorHandle): void {
@@ -359,11 +469,55 @@ export function resumeLedgerAppends(fence: LedgerAppendFence, verified: LedgerSu
     throw ledgerError("ESTALE");
   }
   consumeLedgerSuccessor(verified);
+  // Keep resumedUnproven verification on the serving thread (one syscall check) so no second row
+  // can race behind an unverified descriptor or strand a journaled drain; handHandleBackToWorker
+  // transfers the verified handle to the worker right after it proves out.
   active.handle = handleFor(verified);
   active.resumedUnproven = true;
   active.state = "open";
   active.draining = false;
   scheduleDrain(active);
+}
+
+/**
+ * Drain any in-flight async worker appends and detach the worker's open descriptor for a trim cutover.
+ * Call immediately after `freezeLedgerAppends()` before handing the descriptor to `finalizeTrim`.
+ */
+export async function quiesceLedgerAppendWorker(fence: LedgerAppendFence, timeoutMs = 30_000): Promise<number | undefined> {
+  const active = coordinator;
+  if (!active || active.state !== "frozen" || fence.ownerGeneration !== active.ownerGeneration || fence.epoch !== active.epoch) {
+    throw ledgerError("ESTALE");
+  }
+  if (!active.asyncWorker) return undefined;
+  const reply = await runUsageAppendWorkerRequest({ op: "detach" }, timeoutMs);
+  if (!reply.ok) throw ledgerError(reply.code);
+  return reply.detachedFd;
+}
+
+/** Hand a clean serving-thread handle back to the append worker after verification or drain finishes. */
+function handHandleBackToWorker(active: Coordinator): void {
+  if (!active.asyncWorker || !active.handle || active.state !== "open" || !idle(active)) return;
+  const handle = active.handle;
+  if (handle.torn || !handle.tailSettled) return;
+  active.handle = null;
+  active.resumedUnproven = false;
+  void runUsageAppendWorkerRequest({
+    op: "installSuccessor",
+    configId: active.workerConfigId,
+    opened: { fd: handle.fd, dev: handle.identity.dev, ino: handle.identity.ino, size: BigInt(handle.endOffset) },
+    resumedUnproven: false,
+  }).then(
+    reply => {
+      if (!reply.ok) {
+        closeLedgerFd(handle.fd);
+        report(`[usage-ledger] failed to hand descriptor back to append worker (${reply.code})`);
+      }
+    },
+    () => {
+      closeLedgerFd(handle.fd);
+      report("[usage-ledger] failed to hand descriptor back to append worker (worker error)");
+    },
+  );
 }
 
 function scheduleDrain(active: Coordinator): void {
@@ -393,7 +547,10 @@ function drainSlice(active: Coordinator, epoch: number): void {
   }
   if (!current()) return;
   if (active.held.length > 0) scheduleDrain(active);
-  else notifyIfDrained();
+  else {
+    handHandleBackToWorker(active);
+    notifyIfDrained();
+  }
 }
 
 /**
@@ -433,8 +590,10 @@ function drainJournaled(active: Coordinator, epoch: number): void {
   }
   if (!current()) return;
   active.draining = false;
-  if (result === "done" || idle(active)) notifyIfDrained();
-  else scheduleDrain(active);
+  if (result === "done" || idle(active)) {
+    handHandleBackToWorker(active);
+    notifyIfDrained();
+  } else scheduleDrain(active);
 }
 
 /** A row of the batch reached the ledger: its held entry, if it still has one, runs its hook. */
@@ -474,13 +633,38 @@ export function ledgerJournalPending(): boolean {
   return coordinator?.journal?.pending ?? false;
 }
 
-/** Resolves when no row is held and no journal file remains (tests and shutdown), or at once, unregistered, when `signal` aborts. */
+/** Resolves when no row is held, no worker append is in flight, and no journal file remains. */
 export function heldLedgerAppendsDrained(signal?: AbortSignal): Promise<void> {
   if (!coordinator || idle(coordinator)) return Promise.resolve();
   return new Promise(resolve => {
     drainWaiters.push(resolve);
     signal?.addEventListener("abort", () => { drainWaiters = drainWaiters.filter(waiter => waiter !== resolve); resolve(); }, { once: true });
   });
+}
+
+/** Wait for in-flight fenced worker appends to finish and close the worker's descriptor. */
+export async function flushFencedLedgerAppends(timeoutMs = 5_000): Promise<void> {
+  const active = coordinator;
+  if (!active?.asyncWorker) return;
+  const startedAt = Date.now();
+  // A frozen or journal-lost appender cannot drain held/journaled rows at shutdown; only in-flight
+  // worker writes can still land, so avoid burning the full shutdown deadline waiting on a fence.
+  if (active.state === "open" && !active.journal?.lost && !idle(active)) {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), Math.max(0, timeoutMs));
+    try {
+      await heldLedgerAppendsDrained(abort.signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  } else if (active.inFlight.length > 0) {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (coordinator === active && active.inFlight.length > 0 && Date.now() < deadline) {
+      await Bun.sleep(5);
+    }
+  }
+  const remainingMs = Math.max(0, timeoutMs - (Date.now() - startedAt));
+  if (remainingMs > 0) await closeUsageAppendWorker(remainingMs);
 }
 
 /** `fence` is what a caller must present to resume; it is undefined unless the appender is frozen. */

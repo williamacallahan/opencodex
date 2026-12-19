@@ -5,12 +5,29 @@ import {
 } from "../../lib/spend-ledger-owner";
 import {
   configureSharedSpendLedger,
+  flushSharedSpendJournal,
+  setSharedSpendJournalAsyncWorkerEnabled,
   spendPolicyFromConfig,
   waitForSharedSpendReporterDrain,
 } from "../../lib/spend-reservation-ledger";
 import { warnIfSyncedStateDirectory } from "../../lib/synced-state-location";
+import { flushUsageLedgerAppends } from "../../usage/log";
 import { startUsageLedgerRetention, stopUsageLedgerRetention } from "../usage-ledger-retention";
 import { createUsageFilterIndexIfMissing } from "../../usage/filter-index";
+
+let activeAsyncWorkerServers = 0;
+
+function retainAsyncWorkerMode(): () => void {
+  let released = false;
+  activeAsyncWorkerServers += 1;
+  setSharedSpendJournalAsyncWorkerEnabled(true);
+  return () => {
+    if (released) return;
+    released = true;
+    activeAsyncWorkerServers = Math.max(0, activeAsyncWorkerServers - 1);
+    if (activeAsyncWorkerServers === 0) setSharedSpendJournalAsyncWorkerEnabled(false);
+  };
+}
 
 const failedStartRollbacks = new WeakMap<object, Promise<void>>();
 
@@ -49,6 +66,7 @@ export function acquireSpendLedgerServerLifecycle(configDir: string): SpendLedge
   // Each entry returns whatever the listener's own stop returned. Typed as void-or-promise
   // because the rollback below has to WAIT on it: declaring it `() => void` let the call site
   // compile while statically erasing the promise it needs to await.
+  const releaseAsyncWorkerMode = retainAsyncWorkerMode();
   const failedStartStops: Array<() => void | Promise<void>> = [];
   let released = false;
   let retentionStop: Promise<boolean> | undefined;
@@ -61,6 +79,7 @@ export function acquireSpendLedgerServerLifecycle(configDir: string): SpendLedge
   const release = (): void => {
     if (released) return;
     released = true;
+    releaseAsyncWorkerMode();
     owner.release();
   };
   return {
@@ -73,6 +92,7 @@ export function acquireSpendLedgerServerLifecycle(configDir: string): SpendLedge
       const drainedStop = async (closeActiveConnections?: boolean): Promise<void> => {
         await stop(closeActiveConnections);
         await waitForSharedSpendReporterDrain();
+        await Promise.allSettled([flushSharedSpendJournal(5_000), flushUsageLedgerAppends(5_000)]);
       };
       Object.defineProperty(server, "stop", { configurable: true, value: drainedStop });
       failedStartStops.push(() => drainedStop(true));
@@ -99,6 +119,7 @@ export function acquireSpendLedgerServerLifecycle(configDir: string): SpendLedge
       const settling: Promise<unknown>[] = [];
       // The retention worker holds its own lease reference, so a start that failed after startup began must see it exit first.
       if (retentionHeld) settling.push(stopRetention(5_000));
+      settling.push(flushSharedSpendJournal(5_000), flushUsageLedgerAppends(5_000));
       const failures: unknown[] = [];
       for (const stop of failedStartStops.splice(0).reverse()) {
         try {

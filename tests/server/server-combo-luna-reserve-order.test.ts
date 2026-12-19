@@ -38,7 +38,7 @@ import { buildResponsesWsData, type WsData } from "../../src/server/ws-bridge";
 import type { DataPlaneAdmission } from "../../src/server/auth-cors";
 import type { RequestLogContext } from "../../src/server/request-log";
 import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
-import { readUsageEntries } from "../../src/usage/log";
+import { flushUsageLedgerAppends, readUsageEntries } from "../../src/usage/log";
 import { saveConfig } from "../../src/config";
 import { noteSubagentModelFailure, resetSubagentModelFallbackStateForTests } from "../../src/codex/subagent-model-fallback";
 import { codexAccountUnusableReason } from "../../src/codex/account-usability";
@@ -642,6 +642,7 @@ describe("combo Luna leg order: native Reserve, relay, native ordinary, metered"
       const requestId = response.headers.get("x-opencodex-request-id");
       expect(requestId).toMatch(/^ocx-/);
       expect(getRequestLogEntries().filter(entry => entry.requestId === requestId)).toHaveLength(1);
+      await flushUsageLedgerAppends();
       expect(readUsageEntries().filter(entry => entry.requestId === requestId)).toHaveLength(1);
       expect(calls).toEqual(["native:gpt-reserve"]);
     } finally { await server.stop(true); }

@@ -551,3 +551,24 @@ The actual dispatch commits their count and recovery label once; unsent pending 
 is discarded on process exit and is not usage evidence. See [key attribution](../dashboard-and-usage.md#upstream-key-account-attribution).
 Generic refetches record metadata inside each admitted retry callback, retaining the
 transient recovery reason when present and otherwise the outer recovery reason.
+
+## Off-serving-thread spend journal writes
+
+Low-level spend-journal file safety and I/O live in `src/lib/spend-journal-io.ts`
+(`SpendJournalFileWriter`), shared by `createOwnedFileSpendJournal` and the dedicated
+`src/lib/spend-journal-worker.ts` worker (managed by `src/lib/spend-journal-worker-client.ts`).
+While a server holds the spend-ledger lifecycle (`src/server/index/spend-ledger-lifecycle.ts`),
+`setSharedSpendJournalAsyncWorkerEnabled(true)` routes **observe-only** appends and compactions
+(when `spendCeilingsConfigured(policy)` is `false`) onto the worker thread with bounded FIFO
+queuing (`4,096` ops / `16 MiB`), recording end-to-end latency on the serving thread's
+`spend_journal` metric when the worker replies.
+
+Enforced ceilings (`spendCeilingsConfigured(policy)` is `true`) never acknowledge on enqueue:
+enforced writes continue to run synchronously through `SpendJournalFileWriter` so
+durability-before-admission (`reserve-not-durable`) stays intact. On a live `reconfigure()` from
+observe-only to enforced while worker writes are in flight or the worker holds an open file
+descriptor, the ledger quiesces and closes the worker (`quiesceSpendJournalWorker`) and refuses
+enforced `reserve()` / `reserveSeed()` calls fail-closed (`reserve-not-durable`) until the worker
+finishes draining and closes its handle. Graceful shutdown flushes queued writes before releasing
+the spend-ledger owner lease. `tests/lib/spend-journal-worker.test.ts` covers the stall, replay,
+enforced durability, live transition quiesce, and shutdown-flush guarantees.
