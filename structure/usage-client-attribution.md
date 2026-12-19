@@ -495,8 +495,13 @@ never served from cache, so a served model that never does reports
 90% or more expects what it read, capped at the cached amount, so an ordinary shortfall is never loss.
 A first turn reports
 `fill/no_observed_predecessor`, a later arrival `expired/ttl_elapsed`, another provider
-`moved/cache_domain_changed`, another account `moved/credential_changed`, and a prompt under half
-the previous one `fill/prefix_changed`; none of those carries expected or lost tokens. A turn that
+`moved/cache_domain_changed`, another account `moved/credential_changed` (replaced in
+`src/server/prompt-cache-outcome.ts` with `account_move_cause` — `pool_usage_limit`,
+`pool_transient_detour`, `pool_placement`, `pool_binding_moved`, or `pool_key_rotation` — whenever
+`account_move_class=pool`), and a prompt under half the previous one `fill/prefix_changed`; none of
+those carries expected or lost tokens. `src/server/prompt-cache-observer.ts` persists
+`pool-seat-releases.json` beside `prompt-cache-continuity.json` so usage-limit seat releases survive
+restarts. A turn that
 arrived before the remembered turn finished is not judged and never replaces a later arrival. A
 read counter that is negative or larger than the prompt is not scored. The estimate reads token
 counts, not prefix bytes: it under-counts loss after the horizon and after a compaction that kept a

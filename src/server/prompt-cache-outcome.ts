@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { poolSeatReleaseAt } from "../lib/pool-seat-release";
 import { poolMoveCauseForRelease } from "../codex/routing/thread-affinity";
 import { estimatePromptCacheContinuity, nativePromptCacheOutcome } from "./prompt-cache-observer";
+import type { PoolMoveCause } from "./prompt-cache-reuse";
 import {
   observePromptCacheBreakStreak, PROMPT_CACHE_BREAK_MIN_LOST_TOKENS, PROMPT_CACHE_BREAK_MIN_STREAK, recordPromptCacheBreak,
 } from "./prompt-cache-breaks";
@@ -198,7 +199,7 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   const reboundCause = logCtx?.affinity === "rebound" && logCtx?.affinityReason !== undefined
     && logCtx.affinityReason !== "quota_headroom"
     ? poolMoveCauseForRelease(logCtx.affinityReason, false) : undefined;
-  const accountMoveCause: "pool_usage_limit" | "pool_transient_detour" | "pool_placement" | "pool_binding_moved" | "pool_key_rotation" | "credential_changed" | undefined = moveFrom === undefined ? undefined
+  const accountMoveCause: PoolMoveCause | "credential_changed" | undefined = moveFrom === undefined ? undefined
     : logCtx?.affinityReason === "unusable"
       ? "credential_changed"
       : poolMove
@@ -218,7 +219,9 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
               : logCtx?.affinity === "reused" ? "pool_binding_moved"
               : "credential_changed"));
   const reuse = estimated
-    ? { ...ledgerReuse, reuse_expectation: estimate.reuse_expectation, reuse_reason: estimate.reuse_reason,
+    ? { ...ledgerReuse, reuse_expectation: estimate.reuse_expectation,
+      reuse_reason: estimate.reuse_reason === "credential_changed" && accountMoveCause !== undefined && accountMoveCause !== "credential_changed"
+        ? accountMoveCause : estimate.reuse_reason,
       expected_cached_tokens: estimate.expected_cached_tokens,
       lost_cached_tokens: estimate.expected_cached_tokens === undefined ? undefined : Math.max(0, estimate.expected_cached_tokens - read) }
     : ledgerReuse;

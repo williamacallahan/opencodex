@@ -94,6 +94,7 @@ import {
   isThreadAffinityExpired,
   isThreadAffinityGenerationLive,
   notePendingPoolMove,
+  notePendingReleaseReason,
   peekPendingReleaseReason,
   poolMoveCauseForRelease,
   CODEX_THREAD_AFFINITY_REEVAL_INTERVAL_MS,
@@ -1486,6 +1487,8 @@ export function recordCodexUpstreamOutcome(
       };
       setScopedHealth(accountId, quotaScope, cooldown);
       if (meta.poolReserve && ownsLease && meta.threadId && getThreadAffinity(meta.threadId, quotaScope)?.accountId === accountId) {
+        notePendingReleaseReason(meta.threadId, "quota_refusal");
+        notePendingPoolMove(meta.threadId, { fromAccountId: accountId, cause: "pool_usage_limit" });
         deleteThreadAffinity(meta.threadId, quotaScope);
       }
       if (quotaScope === "shared" && !meta.fixedAccount) {

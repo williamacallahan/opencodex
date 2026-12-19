@@ -237,12 +237,14 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     promptCacheOutcomeLine(served("anthropic-pa1b2c3", 0, "quota"), anthropic("anthropic-pa1b2c3"));
     recordPoolSeatRelease("anthropic-pa1b2c3", T0 + 30_000);
     const moved = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1, "quota"), anthropic("anthropic-pd4e5f6"));
-    expect(outcome(moved)).toBe("moved/credential_changed");
+    expect(outcome(moved)).toBe("moved/pool_usage_limit");
     expect(field(moved, "account_move_cause")).toBe("pool_usage_limit");
+    expect(field(moved, "account_move_class")).toBe("pool");
 
     // A conversation that moved without any release on record keeps the account change as its cause.
     promptCacheOutcomeLine(served("anthropic-pf7a8b9", 0, "manual"), anthropic("anthropic-pf7a8b9"));
     const manual = promptCacheOutcomeLine(served("anthropic-pd4e5f6", 1, "manual"), anthropic("anthropic-pd4e5f6"));
+    expect(outcome(manual)).toBe("moved/credential_changed");
     expect(field(manual, "account_move_cause")).toBe("credential_changed");
 
     // A held turn on the same account names no cause.
@@ -808,6 +810,22 @@ describe("Codex pool routing account_move_cause attribution", () => {
       );
       expect(outcome(nextTurn)).toBe("reuse/token_continuity");
       expect(field(nextTurn, "expected_cached_tokens")).toBe("179968");
+
+      // Pool seat releases persist beside continuity snapshots so post-restart moves stay attributed.
+      promptCacheOutcomeLine(
+        turn({ provider: "anthropic-paa9866", requestedModel: "claude-opus-5-5", servedModel: "claude-opus-5-5", prompt: 60_000, cached: 0, conversationId: "persist-release", startMinute: 0, tookMinutes: 0 }),
+        { model: "claude-opus-5-5", provider: "anthropic-paa9866", claudeRequestShape: shape("rel") },
+      );
+      recordPoolSeatRelease("anthropic-paa9866", T0 + 1 * MINUTE);
+      stopNativePromptCacheObservations();
+      clearPoolSeatReleases();
+      const postRestartMoved = promptCacheOutcomeLine(
+        turn({ provider: "anthropic-p3293af", requestedModel: "claude-opus-5-5", servedModel: "claude-opus-5-5", prompt: 62_000, cached: 0, conversationId: "persist-release", startMinute: 10, tookMinutes: 0 }),
+        { model: "claude-opus-5-5", provider: "anthropic-p3293af", claudeRequestShape: shape("rel") },
+      );
+      expect(outcome(postRestartMoved)).toBe("expired/ttl_elapsed");
+      expect(field(postRestartMoved, "account_move_cause")).toBe("pool_usage_limit");
+      expect(field(postRestartMoved, "account_move_class")).toBe("pool");
 
       const continuity = new PromptCacheContinuity();
       const snapshot = [

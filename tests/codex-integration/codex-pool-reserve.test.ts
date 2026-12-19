@@ -12,7 +12,8 @@ import { applyAccountQuotaFromUpstreamHeaders, clearAccountQuota, getAccountQuot
 import { resetQuotaQueryBackoffForTests } from "../../src/codex/quota-query-backoff";
 import { POOL_RESERVE_FRESHNESS_MS, poolLunaReserveSelection, createPoolReserveWalk } from "../../src/codex/pool-reserve";
 import { clearAccountNeedsReauth } from "../../src/codex/account-runtime-state";
-import { clearCodexAccountCooldown, clearCodexUpstreamHealth, clearThreadAccountMap, getCodexQuotaHealthSnapshot, recordCodexUpstreamOutcome } from "../../src/codex/routing";
+import { clearCodexAccountCooldown, clearCodexUpstreamHealth, clearThreadAccountMap, getCodexQuotaHealthSnapshot, recordCodexUpstreamOutcome, resolveCodexAccountForThreadDetailed } from "../../src/codex/routing";
+import { tryAcquireCodexQuotaScopeProbeLease } from "../../src/codex/routing/probe-lease";
 import { bindThreadAffinity, deleteThreadAffinity, getThreadAffinity } from "../../src/codex/routing/thread-affinity";
 import { forgetCodexFailureWindows, isCodexFailureWindowDegraded, noteCodexFailureWindowSample } from "../../src/codex/routing/failure-window";
 import { codexFailureWindowOutcomeMeta } from "../../src/codex/routing/failure-window";
@@ -1291,7 +1292,7 @@ describe("Reserve serving affinity release", () => {
       usage: { inputTokens: 81_000, outputTokens: 40, cachedInputTokens: 0 },
       startedAt: now + 60_000, finishedAt: now + 66_000,
     }, moveCtx);
-    return { moveCtx, cause: /\baccount_move_cause=(\S+)/.exec(line)?.[1] };
+    return { moveCtx, line, cause: /\baccount_move_cause=(\S+)/.exec(line)?.[1], reuseReason: /\breuse_reason=(\S+)/.exec(line)?.[1] };
   };
 
   test("keeps the Reserve binding untouched while the serving seat remains healthy", async () => {
@@ -1405,5 +1406,71 @@ describe("Reserve serving affinity release", () => {
     const excluded = poolLunaReserveSelection(config(), "gpt-6-luna", "shared", {}, B, key, now);
     expect(excluded.releasedAffinity).toBeUndefined();
     expect(getThreadAffinity(key, "reserve")?.accountId).toBe(B);
+  });
+
+  test("emits pool_usage_limit and keeps shared binding when promoting healthy included affinity to Reserve", async () => {
+    ordinary(A, 12); reserve(B);
+    const cfg = config();
+    const headers = headersFor("promote-shared-to-reserve");
+    const key = codexPoolAffinityKey(headers)!;
+    bindThreadAffinity(key, A, now, "shared");
+
+    const ctx = await resolveCodexAuthContext(headers, cfg, "pool", { modelId: "gpt-6-luna" });
+    expect(ctx.kind === "pool" && ctx.accountId === B && ctx.poolReserve === true).toBe(true);
+    expect(getThreadAffinity(key, "shared")?.accountId).toBe(A);
+    expect(ctx.affinityDecision).toEqual({
+      move: "detour",
+      reason: "quota_headroom",
+      poolMove: { fromAccountId: A, cause: "pool_usage_limit" },
+    });
+    const { moveCtx, cause, reuseReason } = moveCause(cfg, ctx, A, "conv-promote-shared-to-reserve");
+    expect(moveCtx.poolMove).toEqual({
+      from: codexPoolAccountLogLabel(A, cfg)!,
+      to: codexPoolAccountLogLabel(B, cfg)!,
+      cause: "pool_usage_limit",
+    });
+    expect(cause).toBe("pool_usage_limit");
+    expect(reuseReason).toBe("pool_usage_limit");
+  });
+
+  test("keeps credential_changed when a paused shared binding is superseded by Reserve", async () => {
+    ordinary(A, 12); reserve(B);
+    const cfg = config();
+    cfg.pausedCodexAccountIds = [A];
+    const headers = headersFor("paused-shared-to-reserve");
+    const key = codexPoolAffinityKey(headers)!;
+    bindThreadAffinity(key, A, now, "shared");
+
+    const ctx = await resolveCodexAuthContext(headers, cfg, "pool", { modelId: "gpt-6-luna" });
+    expect(ctx.kind === "pool" && ctx.accountId === B && ctx.poolReserve === true).toBe(true);
+    expect(ctx.affinityDecision?.poolMove).toBeUndefined();
+    const res = moveCause(cfg, ctx, A, "conv-paused-shared-to-reserve");
+    expect(res.cause).toBe("credential_changed");
+    expect(res.reuseReason).toBe("credential_changed");
+  });
+
+  test("records pending pool move when leased Reserve discovery 429 deletes reserve affinity even on fixedAccount", () => {
+    ordinary(A, 40); reserve(B);
+    const cfg = config();
+    const key = "reserve-leased-429-fixed";
+    bindThreadAffinity(key, B, now, "reserve");
+    const leased = tryAcquireCodexQuotaScopeProbeLease(B, "reserve", now, true);
+    expect(leased).toBeTruthy();
+    recordCodexUpstreamOutcome(cfg, B, 429, {
+      modelId: "gpt-reserve",
+      poolReserve: true,
+      fixedAccount: true,
+      threadId: key,
+      probeLeaseId: leased!,
+      probeQuotaScope: "reserve",
+      now,
+    });
+    expect(getThreadAffinity(key, "reserve")).toBeUndefined();
+    const next = resolveCodexAccountForThreadDetailed(key, cfg, now + 1000, "shared");
+    expect(next.status === "selected" && next.affinity).toEqual({
+      move: "rebound",
+      reason: "quota_refusal",
+      poolMove: { fromAccountId: B, cause: "pool_usage_limit" },
+    });
   });
 });

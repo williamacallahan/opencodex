@@ -1650,6 +1650,10 @@ export async function preparePassthroughExchange(
         onResponse: (response, ctx, sent) => { adoptCodexWsStage(response, logCtx); captureAffinityResponse(response, ctx, sent, ctx.kind !== "main"); },
         onMove: retry => {
           admissionState.authCtx = retry.authCtx;
+          if (logCtx.poolMove) {
+            if (!logCtx.accountLogLabel || logCtx.poolMove.from === logCtx.accountLogLabel) delete logCtx.poolMove;
+            else logCtx.poolMove = { ...logCtx.poolMove, to: logCtx.accountLogLabel };
+          }
           request = retry.request;
           refreshRequestToolAliases(request);
           refreshUndeclaredToolGuard(request, retry.wireFlags);

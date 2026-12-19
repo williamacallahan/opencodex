@@ -6,7 +6,8 @@ import { isCachePositionReachable, type CachePosition, type CacheTtl, type Prefi
 export const promptCacheReuseLimits = Object.freeze({ records: 16384, accountsPerPrefix: 8, pendingTickets: 64, pendingBytes: 64 * 1024 * 1024 });
 type CoverageReason = "tracking_horizon" | "startup" | "capacity_evicted" | "worker_backlog"
   | "unsupported_shape" | "hash_unavailable" | "unmeasured_anchor" | "prefill_unconfirmed";
-export type ReuseReason = CoverageReason | PrefixUnsupportedReason | "same_account_anchor" | "shared_cache_domain" | "cache_domain_changed" | "credential_changed" | "ttl_elapsed"
+export type PoolMoveCause = "pool_usage_limit" | "pool_transient_detour" | "pool_placement" | "pool_binding_moved" | "pool_key_rotation";
+export type ReuseReason = CoverageReason | PrefixUnsupportedReason | PoolMoveCause | "same_account_anchor" | "shared_cache_domain" | "cache_domain_changed" | "credential_changed" | "ttl_elapsed"
   | "prefill_overlap" | "no_observed_predecessor" | "prefill_unconfirmed" | "history_unavailable"
   | "lookback_gap" | "breakpoints_removed" | "prefix_changed" | "hidden_account" | "predecessor_pending"
   | "send_unavailable" | "epoch_changed"

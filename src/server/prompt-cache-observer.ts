@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "no
 import { join } from "node:path";
 import { getConfigDir } from "../config/paths";
 import { isTestHomeGuardArmed } from "../lib/test-home-guard";
+import { exportPoolSeatReleases, importPoolSeatReleases, setPoolSeatReleaseObserver } from "../lib/pool-seat-release";
 import { isRec } from "../claude/inbound-records";
 import { didRunOptionalShutdownHooks, registerOptionalAsyncFlushHook, registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
 import { spawnWorker } from "../lib/worker-embed";
@@ -67,6 +68,7 @@ const digest = (text: string) => createHash("sha256").update(text).digest("hex")
 const utf8Encoder = new TextEncoder();
 const CONTINUITY_FLUSH_DELAY_MS = 30_000;
 const CONTINUITY_MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
+const POOL_SEAT_RELEASES_MAX_SNAPSHOT_BYTES = 64 * 1024;
 let testContinuitySnapshotPath: string | undefined;
 
 export function setContinuityPersistencePathForTests(path: string | undefined): void {
@@ -76,6 +78,11 @@ export function setContinuityPersistencePathForTests(path: string | undefined): 
 function continuitySnapshotPath(): string | undefined {
   if (testContinuitySnapshotPath !== undefined) return testContinuitySnapshotPath;
   return isTestHomeGuardArmed() ? undefined : join(getConfigDir(), "prompt-cache-continuity.json");
+}
+
+function poolSeatReleaseSnapshotPath(): string | undefined {
+  const file = continuitySnapshotPath();
+  return file === undefined ? undefined : join(file, "..", "pool-seat-releases.json");
 }
 
 const handoffLimits = { binaryChunkBytes: 1048576, stringChunkUnits: 262144, chunkOverheadBytes: 256 };
@@ -98,6 +105,7 @@ class NativeCacheObserver {
   readonly detachContinuityFlush = registerOptionalAsyncFlushHook("prompt-cache-continuity", async () => { this.flushContinuity(); });
   continuityFlushTimer?: ReturnType<typeof setTimeout>;
   continuityDirty = false;
+  poolSeatReleasesDirty = false;
   worker?: Worker;
   workerProgress?: { completed: Uint32Array<SharedArrayBuffer>; posted: number };
   deadline?: ReturnType<typeof setTimeout>;
@@ -111,6 +119,12 @@ class NativeCacheObserver {
 
   constructor() {
     this.loadContinuity();
+    this.loadPoolSeatReleases();
+    setPoolSeatReleaseObserver(() => {
+      if (!poolSeatReleaseSnapshotPath()) return;
+      this.poolSeatReleasesDirty = true;
+      this.schedulePersistenceFlush();
+    });
   }
 
   loadContinuity(): void {
@@ -125,9 +139,19 @@ class NativeCacheObserver {
     }
   }
 
-  scheduleContinuityFlush(): void {
-    if (!continuitySnapshotPath()) return;
-    this.continuityDirty = true;
+  loadPoolSeatReleases(): void {
+    const file = poolSeatReleaseSnapshotPath();
+    if (!file) return;
+    try {
+      if (statSync(file).size > POOL_SEAT_RELEASES_MAX_SNAPSHOT_BYTES) return;
+      const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+      importPoolSeatReleases(parsed);
+    } catch {
+      // Missing or invalid release snapshot starts fresh without blocking startup.
+    }
+  }
+
+  schedulePersistenceFlush(): void {
     if (this.continuityFlushTimer) return;
     this.continuityFlushTimer = setTimeout(() => {
       this.continuityFlushTimer = undefined;
@@ -136,22 +160,37 @@ class NativeCacheObserver {
     this.continuityFlushTimer.unref();
   }
 
+  scheduleContinuityFlush(): void {
+    if (!continuitySnapshotPath()) return;
+    this.continuityDirty = true;
+    this.schedulePersistenceFlush();
+  }
+
+  writeSnapshot(file: string, payload: unknown): void {
+    try {
+      mkdirSync(join(file, ".."), { recursive: true, mode: 0o700 });
+      const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
+      writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
+      renameSync(tmp, file);
+    } catch {
+      // Continuity persistence is best-effort telemetry; never fail shutdown or turns on I/O errors.
+    }
+  }
+
   flushContinuity(): void {
     if (this.continuityFlushTimer) {
       clearTimeout(this.continuityFlushTimer);
       this.continuityFlushTimer = undefined;
     }
-    const file = continuitySnapshotPath();
-    if (!file || !this.continuityDirty) return;
-    this.continuityDirty = false;
-    try {
-      const dir = join(file, "..");
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
-      writeFileSync(tmp, JSON.stringify(this.continuity.exportSnapshot()), { mode: 0o600 });
-      renameSync(tmp, file);
-    } catch {
-      // Continuity persistence is best-effort telemetry; never fail shutdown or turns on I/O errors.
+    const continuityFile = continuitySnapshotPath();
+    if (continuityFile && this.continuityDirty) {
+      this.continuityDirty = false;
+      this.writeSnapshot(continuityFile, this.continuity.exportSnapshot());
+    }
+    const releaseFile = poolSeatReleaseSnapshotPath();
+    if (releaseFile && this.poolSeatReleasesDirty) {
+      this.poolSeatReleasesDirty = false;
+      this.writeSnapshot(releaseFile, exportPoolSeatReleases());
     }
   }
 
@@ -450,6 +489,7 @@ class NativeCacheObserver {
     if (!send.hashPending) this.release(send);
   }
   close(): void {
+    setPoolSeatReleaseObserver(undefined);
     this.detachShutdown();
     this.detachContinuityFlush();
     this.flushContinuity();

@@ -199,22 +199,35 @@ export function poolLunaReserveSelection(
   }
   const withRelease = <T extends { options: CodexAccountUsabilityOptions; quotaScope: CodexQuotaScope | undefined; reserve: boolean; discovery?: boolean }>(result: T) =>
     releasedAffinity ? { ...result, releasedAffinity } : result;
+  const reservePromotion = (): ReleasedReserveAffinity | undefined => {
+    if (releasedAffinity || (serving && !isThreadAffinityExpired(serving, now) && isThreadAffinityGenerationLive(serving))
+      || affinityKey === undefined || excludeId || quotaScope === undefined || quotaScope === "reserve") return releasedAffinity;
+    const prior = getThreadAffinity(affinityKey, quotaScope);
+    if (!prior || isThreadAffinityExpired(prior, now) || !isThreadAffinityGenerationLive(prior)) return undefined;
+    const reason: CodexAffinityReason = codexAccountBlockReason(config, prior.accountId, now, quotaScope, options) ?? "quota_headroom";
+    const cause = poolMoveCauseForRelease(reason, shouldFailover(config, prior.accountId, now));
+    return cause ? { fromAccountId: prior.accountId, reason, poolMove: { fromAccountId: prior.accountId, cause }, kept: true } : undefined;
+  };
+  const withReservePromotion = <T extends { options: CodexAccountUsabilityOptions; quotaScope: CodexQuotaScope | undefined; reserve: boolean; discovery?: boolean }>(result: T) => {
+    const promotion = reservePromotion();
+    return promotion ? { ...result, releasedAffinity: promotion } : result;
+  };
   if (verified.size === 0 && unknown.size === 0 && !verifiedOnly) return withRelease(unchanged);
   if (verified.size > 0 && getEligiblePoolAccounts(config, excludeId, now, "reserve", reserveOptions).length > 0) {
-    return withRelease({ options: reserveOptions, quotaScope: "reserve", reserve: true });
+    return withReservePromotion({ options: reserveOptions, quotaScope: "reserve", reserve: true });
   }
   const discoveryOptions = { ...reserveOptions, modelEligibleAccountIds: unknown };
   if (unknown.size > 0 && getEligiblePoolAccounts(config, excludeId, now, "reserve", discoveryOptions).length > 0) {
-    return withRelease({ options: discoveryOptions, quotaScope: "reserve", reserve: true, discovery: true });
+    return withReservePromotion({ options: discoveryOptions, quotaScope: "reserve", reserve: true, discovery: true });
   }
   const includedOnly: CodexAccountUsabilityOptions = { ...options, poolCapacity: "included" };
   return withRelease(getEligiblePoolAccounts(config, excludeId, now, quotaScope, includedOnly).length > 0
     ? { ...unchanged, options: includedOnly } : unchanged);
 }
 
-interface ReleasedReserveAffinity { fromAccountId: string; reason: CodexAffinityReason; poolMove?: CodexPoolMove }
+interface ReleasedReserveAffinity { fromAccountId: string; reason: CodexAffinityReason; poolMove?: CodexPoolMove; kept?: true }
 
-/** Carry a released Reserve binding onto the selection decision without claiming an unbound replacement. */
+/** Carry a released Reserve binding (or kept non-Reserve binding promoted to Reserve) onto the decision. */
 export function withReleasedReserveAffinity(
   decision: CodexAffinityDecision | undefined,
   selected: string | null,
@@ -222,7 +235,7 @@ export function withReleasedReserveAffinity(
 ): CodexAffinityDecision | undefined {
   if (!selected || !released || released.fromAccountId === selected || decision?.poolMove) return decision;
   return {
-    move: decision?.move === "new_bind" || decision?.move === "rebound" ? "rebound" : "cleared",
+    move: released.kept ? "detour" : decision?.move === "new_bind" || decision?.move === "rebound" ? "rebound" : "cleared",
     reason: released.reason,
     ...(released.poolMove ? { poolMove: released.poolMove } : {}),
   };
