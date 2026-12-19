@@ -466,7 +466,10 @@
       "title": "Responses Spend Reservations",
       "scope": "Credential-hop and durable spend reservations, and what a spent budget tells the client.",
       "documents": [
-        "src/lib/"
+        "src/lib/",
+        "src/lib/spend-journal-io.ts",
+        "src/lib/spend-journal-worker-client.ts",
+        "src/lib/spend-journal-worker.ts"
       ]
     },
     {
@@ -1066,6 +1069,8 @@
         "src/usage/ledger-append-journal-file.ts",
         "src/usage/ledger-append-journal.ts",
         "src/usage/ledger-append-replay.ts",
+        "src/usage/ledger-append-worker-client.ts",
+        "src/usage/ledger-append-worker.ts",
         "src/usage/ledger-append.ts"
       ]
     },

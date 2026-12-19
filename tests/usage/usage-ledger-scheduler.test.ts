@@ -284,7 +284,7 @@ trimDescribe("usage ledger trim scheduler", () => {
     expect(whole.subarray(0, original.length).equals(original)).toBe(true);
     expect(whole.subarray(original.length).toString()).toContain('"requestId":"crossing"');
     append("after");
-    expect(readFileSync(fixture.ledger).toString()).toContain('"requestId":"after"');
+    await until(() => readFileSync(fixture.ledger).toString().includes('"requestId":"after"'), "post-trim row");
     expect(usageLedgerRetentionStatus().enforcement).toBe("paused");
   });
 
@@ -520,7 +520,7 @@ trimDescribe("usage ledger trim scheduler", () => {
 
     expect(inferenceRefused()).toBe(false);
     append("while-cleanup");
-    expect(readFileSync(fixture.ledger).toString()).toContain('"requestId":"while-cleanup"');
+    await until(() => readFileSync(fixture.ledger).toString().includes('"requestId":"while-cleanup"'), "row written while cleanup outstanding");
     await until(() => usageLedgerRetentionStatus().publicationEpoch === 1 && idle(), "the trim once cleanup succeeded");
 
     // Neither a trim nor an expiry pass ran between the outstanding cleanup and the resolution that proved it gone.

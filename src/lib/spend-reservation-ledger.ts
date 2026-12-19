@@ -53,7 +53,7 @@
  *    that are re-applied to an EXISTING file rather than trusted from its creation.
  */
 
-import { appendFileSync, chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync, type BigIntStats, type Stats } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 // Definition-site import, not the ../config barrel -- same reasoning as
@@ -65,10 +65,37 @@ import type { OcxSpendConfig, OcxSpendScopeConfig } from "../types/config";
 import { resolvePoolAliases } from "./spend-pool-continuity";
 import { hashSpendAlias, validatePoolAliasOwners } from "./spend-pool-alias-validation";
 import { assertNotRealHomeUnderTest } from "./test-home-guard";
-// Windows chmod does not remove inherited ACEs; this is the repository's icacls path.
-import { hardenSecretPath } from "./windows-secret-acl";
 import { recordStorageWrite } from "./runtime-telemetry-store";
+import { registerOptionalAsyncFlushHook } from "./optional-shutdown-hooks";
+import {
+  assertSafeLedgerFile,
+  hardenLedgerFile,
+  inspectSafeLedgerFile,
+  ledgerEntryExists,
+  setSpendJournalFaultForTests,
+  SpendJournalFileWriter,
+  SpendLedgerFileRefusedError,
+  type SpendJournalFaultStep,
+  type SpendLedgerFileRefusal,
+  type SpendLedgerFileRole,
+} from "./spend-journal-io";
+import {
+  canEnqueueSpendJournalOp,
+  flushSpendJournalWorker,
+  hasActiveSpendJournalWorker,
+  hasPendingSpendJournalWorkerOps,
+  quiesceSpendJournalWorker,
+  runSpendJournalWorkerRequest,
+} from "./spend-journal-worker-client";
 import { assertSpendLedgerOwnerHeld, assertStorageOwned, bindSpendLedgerOwnerHome, mintSpendLedgerStorage, onSpendLedgerOwnerReleased, resetSpendLedgerOwnerBindingForTest, SpendLedgerOwnerError, spendLedgerOwnerSnapshot, spendLedgerStoragePath, type SpendLedgerStorage } from "./spend-ledger-owner";
+
+export {
+  setSpendJournalFaultForTests,
+  SpendLedgerFileRefusedError,
+  type SpendJournalFaultStep,
+  type SpendLedgerFileRefusal,
+  type SpendLedgerFileRole,
+};
 
 // The singleton belongs to the state directory it was built for. Releasing ownership hands that
 // directory to whoever comes next, so the in-memory copy goes with it and the next construction
@@ -396,310 +423,54 @@ export interface SpendJournal {
 }
 
 /**
- * Re-apply owner-only permissions to a file that already exists.
- *
- * `mode` in a write option is honoured only when the file is CREATED, so a journal that was
- * created loose -- by an older build, a restored backup, or a lax umask -- would keep its
- * mode forever. Best-effort by design: a non-owner cannot chmod, and failing every append
- * over it would be worse than the loose mode it is fixing.
- *
- * `force` marks the points where the WINDOWS ACL can actually be wrong: creation, compaction,
- * and each process's replay. Windows chmod cannot drop inherited ACEs, so icacls is the real
- * boundary there, and its memo keys on the file's ctime -- which every append changes. Running
- * it per reservation would therefore spawn a process per send while protecting nothing an
- * append can alter. On POSIX the mode is checked on every write and repaired the moment it
- * drifts, which costs one stat.
- */
-function hardenLedgerFile(path: string, options: { readonly force?: boolean } = {}): void {
-  if (process.platform === "win32") {
-    if (options.force) hardenSecretPath(path, { required: false });
-    return;
-  }
-  try {
-    if ((statSync(path).mode & 0o777) === 0o600) return;
-    chmodSync(path, 0o600);
-  } catch { /* best-effort: a non-owner cannot chmod */ }
-}
-
-/**
- * Fault injection for the journal's own filesystem steps. Internal test contract, not config.
- *
- * The compaction cleanup only runs when a step after the exclusive create fails, and there is no
- * portable way to make a validate, harden or rename fail on demand. Without a seam the cleanup
- * would ship asserted by reading alone, which is how a failure path stays broken.
- */
-export type SpendJournalFaultStep = "stat" | "create" | "write" | "validate" | "harden" | "rename";
-
-let journalFaultForTests: ((step: SpendJournalFaultStep, temp: string) => void) | undefined;
-
-export function setSpendJournalFaultForTests(
-  fault: ((step: SpendJournalFaultStep, temp: string) => void) | undefined,
-): void {
-  journalFaultForTests = fault;
-}
-
-/**
- * Does a directory entry exist here, whatever it points at?
- *
- * `existsSync` follows the link, so a symlink whose target is absent reads as "no file" and an
- * append then creates that target somewhere else entirely. The entry itself is what decides
- * whether the safety check runs.
- */
-function ledgerEntryExists(path: string): boolean {
-  try {
-    journalFaultForTests?.("stat", path);
-    lstatSync(path);
-    return true;
-  } catch (error) {
-    // Only a genuinely absent entry is absent. Treating every failure as "no file" meant a
-    // permission denial or an I/O error skipped assertSafeLedgerFile entirely and let the
-    // append proceed against whatever is actually there, which is the case that check exists
-    // for. An entry we cannot inspect is a refusal, not an empty slot.
-    //
-    // Raised as the module's typed error rather than the raw fs error: the path and errno of a
-    // state file are not something a client should be handed.
-    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return false;
-    throw new SpendLedgerOwnerError(
-      "SPEND_LEDGER_OWNER_UNAVAILABLE",
-      "Spend-ledger storage could not be inspected safely.",
-      { cause: error },
-    );
-  }
-}
-
-/** Which ledger file a refusal is about. A role, never a path: the path names the user's home. */
-export type SpendLedgerFileRole = "journal" | "journal-compaction" | "salt";
-
-/** The one condition that refused the file, so a report can say which guard fired. */
-export type SpendLedgerFileRefusal =
-  | "not-regular-file"
-  | "symbolic-link"
-  | "extra-hard-link"
-  | "foreign-owner"
-  | "invalid-salt";
-
-/**
- * A ledger file failed a safety condition.
- *
- * The guard is unchanged; this only says which file role and which condition refused it. Issue
- * #6314 sat for days on "could not be opened safely" because the same sentence covered five
- * conditions and two files, and the one that fired (a second hard link to the journal, most
- * likely held briefly by a cloud-sync daemon) could only be found with an instrumented build.
- * Role and condition are fixed vocabulary, so the message carries no path, salt, alias or
- * request content.
- */
-export class SpendLedgerFileRefusedError extends SpendLedgerOwnerError {
-  constructor(readonly role: SpendLedgerFileRole, readonly refusal: SpendLedgerFileRefusal) {
-    super(
-      "SPEND_LEDGER_OWNER_UNAVAILABLE",
-      `Spend-ledger storage could not be opened safely (${role}: ${refusal}).`
-        + (refusal === "extra-hard-link"
-          ? " Another directory entry links to this file; if the opencodex state directory is inside an iCloud Drive or other synced folder, move it out."
-          : ""),
-    );
-    this.name = "SpendLedgerFileRefusedError";
-  }
-}
-
-function refusalForLedgerStat(stat: Stats | BigIntStats): SpendLedgerFileRefusal | undefined {
-  if (stat.isSymbolicLink()) return "symbolic-link";
-  if (!stat.isFile()) return "not-regular-file";
-  if (Number(stat.nlink) !== 1) return "extra-hard-link";
-  if (process.platform !== "win32" && Number(stat.uid) !== process.getuid!()) return "foreign-owner";
-  return undefined;
-}
-
-function inspectSafeLedgerFile(path: string, role: SpendLedgerFileRole): BigIntStats | null {
-  let stat: BigIntStats;
-  try {
-    journalFaultForTests?.("stat", path);
-    stat = lstatSync(path, { bigint: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return null;
-    throw new SpendLedgerOwnerError(
-      "SPEND_LEDGER_OWNER_UNAVAILABLE",
-      "Spend-ledger storage could not be inspected safely.",
-      { cause: error },
-    );
-  }
-  const refusal = refusalForLedgerStat(stat);
-  if (refusal !== undefined) throw new SpendLedgerFileRefusedError(role, refusal);
-  return stat;
-}
-
-function ledgerFileRefusal(path: string): SpendLedgerFileRefusal | undefined {
-  return refusalForLedgerStat(lstatSync(path));
-}
-
-function assertSafeLedgerFile(path: string, role: SpendLedgerFileRole): void {
-  const refusal = ledgerFileRefusal(path);
-  if (refusal !== undefined) throw new SpendLedgerFileRefusedError(role, refusal);
-}
-
-/**
  * The production journal. Its location comes from the owned state directory and every touch
  * proves that ownership, so there is no entrypoint here that writes a caller-chosen path.
  */
 export function createOwnedFileSpendJournal(storage: SpendLedgerStorage): SpendJournal {
   assertStorageOwned(storage);
   const path = spendLedgerStoragePath(storage);
-  const dir = dirname(path);
-  let dirEnsured = false;
-  let appendFd: number | undefined;
-  let appendDev: bigint | undefined;
-  let appendIno: bigint | undefined;
+  const writer = new SpendJournalFileWriter(path);
   const closeAppendFd = (): void => {
     openJournalClosers.delete(closeAppendFd);
-    if (appendFd === undefined) return;
-    const fd = appendFd;
-    appendFd = undefined;
-    appendDev = undefined;
-    appendIno = undefined;
-    try { closeSync(fd); } catch { /* best effort */ }
-  };
-  const ensureDir = (): string => {
-    if (dirEnsured) return dir;
-    // The guard runs before any mutation so a rejected write leaves nothing behind.
-    assertNotRealHomeUnderTest(dir);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    dirEnsured = true;
-    return dir;
-  };
-  const writeBufferAll = (fd: number, payload: Buffer): void => {
-    let offset = 0;
-    while (offset < payload.byteLength) {
-      offset += writeSync(fd, payload, offset, payload.byteLength - offset);
-    }
-  };
-  const appendLines = (lines: readonly string[]): void => {
-    if (lines.length === 0) return;
-    const startedAt = performance.now();
-    let failed = true;
-    try {
-      assertStorageOwned(storage);
-      ensureDir();
-      const before = inspectSafeLedgerFile(path, "journal");
-      const text = `${lines.join("\n")}\n`;
-      if (process.platform === "win32") {
-        const created = before === null;
-        appendFileSync(path, text, { encoding: "utf8", mode: 0o600 });
-        assertSafeLedgerFile(path, "journal");
-        hardenLedgerFile(path, { force: created });
-        failed = false;
-        return;
-      }
-      const payload = Buffer.from(text, "utf8");
-      if (before !== null && appendFd !== undefined && before.dev === appendDev && before.ino === appendIno) {
-        if ((Number(before.mode) & 0o777) !== 0o600) {
-          try { chmodSync(path, 0o600); } catch { /* best-effort: a non-owner cannot chmod */ }
-        }
-        try {
-          writeBufferAll(appendFd, payload);
-          failed = false;
-          return;
-        } catch {
-          closeAppendFd();
-          // Fall through to reopen on a stale handle; real I/O errors rethrow below.
-        }
-      }
-      closeAppendFd();
-      let fd: number;
-      const flags = constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0);
-      try {
-        fd = openSync(path, flags, 0o600);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
-          dirEnsured = false;
-          ensureDir();
-          fd = openSync(path, flags, 0o600);
-        } else {
-          throw error;
-        }
-      }
-      try {
-        const opened = fstatSync(fd, { bigint: true });
-        const refusal = refusalForLedgerStat(opened);
-        if (refusal !== undefined) throw new SpendLedgerFileRefusedError("journal", refusal);
-        if ((Number(opened.mode) & 0o777) !== 0o600) {
-          try { chmodSync(path, 0o600); } catch { /* best-effort: a non-owner cannot chmod */ }
-        }
-        writeBufferAll(fd, payload);
-        appendFd = fd;
-        appendDev = opened.dev;
-        appendIno = opened.ino;
-        openJournalClosers.add(closeAppendFd);
-        failed = false;
-      } catch (error) {
-        try { closeSync(fd); } catch { /* best effort */ }
-        throw error;
-      }
-    } finally {
-      recordStorageWrite("spend_journal", performance.now() - startedAt, failed);
-    }
+    writer.close();
   };
   return {
     read(): string[] {
       assertStorageOwned(storage);
-      if (inspectSafeLedgerFile(path, "journal") === null) return [];
-      // Replay is once per process and is the moment a journal inherited from an older build
-      // or a restored backup first passes through here.
-      hardenLedgerFile(path, { force: true });
-      return readFileSync(path, "utf8").split("\n").filter((line) => line.length > 0);
+      return writer.read();
     },
     append(line: string): void {
-      appendLines([line]);
+      const startedAt = performance.now();
+      let failed = true;
+      try {
+        assertStorageOwned(storage);
+        writer.appendLines([line]);
+        openJournalClosers.add(closeAppendFd);
+        failed = false;
+      } finally {
+        recordStorageWrite("spend_journal", performance.now() - startedAt, failed);
+      }
     },
     appendMany(lines: readonly string[]): void {
-      appendLines(lines);
+      if (lines.length === 0) return;
+      const startedAt = performance.now();
+      let failed = true;
+      try {
+        assertStorageOwned(storage);
+        writer.appendLines(lines);
+        openJournalClosers.add(closeAppendFd);
+        failed = false;
+      } finally {
+        recordStorageWrite("spend_journal", performance.now() - startedAt, failed);
+      }
     },
     rewrite(lines: string[]): void {
       const startedAt = performance.now();
       let failed = true;
       try {
         assertStorageOwned(storage);
-        ensureDir();
-        closeAppendFd();
-        // Same directory, so the rename is atomic on the same filesystem: a crash mid-compaction
-        // leaves either the old journal or the new one, never a half-written ledger.
-        inspectSafeLedgerFile(path, "journal");
-        const temp = `${path}.compact-${process.pid}-${randomBytes(6).toString("hex")}`;
-        // The creation is INSIDE the cleanup, not before it. The name carries random bytes, so a
-        // failure anywhere after the entry exists used to leave a uniquely named file and the next
-        // attempt made another: repeated failures accumulated instead of overwriting one fixed
-        // name. Only an entry this call created is removed, so a name that turned out to belong to
-        // something else is left alone, and the original journal and the primary error survive.
-        let fd: number | undefined;
-        let created = false;
-        let renamed = false;
-        try {
-          // Exclusive create FIRST, so "this entry is ours" is a fact rather than a guess about
-          // which error a combined write threw. EEXIST leaves created false and the name is left
-          // alone; every failure after this point is cleaned because the entry is provably ours,
-          // including a write that stopped partway through.
-          journalFaultForTests?.("create", temp);
-          fd = openSync(temp, "wx", 0o600);
-          created = true;
-          journalFaultForTests?.("write", temp);
-          writeFileSync(fd, lines.length > 0 ? `${lines.join("\n")}\n` : "", { encoding: "utf8" });
-          closeSync(fd);
-          fd = undefined;
-          journalFaultForTests?.("validate", temp);
-          assertSafeLedgerFile(temp, "journal-compaction");
-          journalFaultForTests?.("harden", temp);
-          hardenLedgerFile(temp, { force: true });
-          journalFaultForTests?.("rename", temp);
-          renameSync(temp, path);
-          renamed = true;
-        } finally {
-          if (fd !== undefined) {
-            try { closeSync(fd); } catch { /* the compaction failure is the one to report */ }
-          }
-          if (created && !renamed) {
-            try { unlinkSync(temp); } catch { /* same */ }
-          }
-        }
-        assertSafeLedgerFile(path, "journal");
-        hardenLedgerFile(path, { force: true });
+        openJournalClosers.delete(closeAppendFd);
+        writer.rewrite(lines);
         failed = false;
       } finally {
         recordStorageWrite("spend_journal", performance.now() - startedAt, failed);
@@ -856,6 +627,12 @@ export function createSpendReservationLedger(options: {
    * reacquire describes a journal another writer may have changed in between.
    */
   readonly assertOwnedAccounting?: () => void;
+  /**
+   * Optional path and enable predicate for routing observe-only journal appends and compaction
+   * through `spend-journal-worker`. Enforced ceilings always write synchronously before admission.
+   */
+  readonly asyncWorkerPath?: string;
+  readonly asyncWorkerEnabled?: () => boolean;
 } = {}): SpendReservationLedger {
   // Mutable because the ceilings are operator configuration, and configuration is reloadable.
   // The three bounds below are read through functions for the same reason: a value captured
@@ -866,6 +643,15 @@ export function createSpendReservationLedger(options: {
   const now = options.now ?? (() => Date.now());
   const salt = options.salt ?? "";
   const assertOwnedAccounting = options.assertOwnedAccounting;
+  const asyncWorkerPath = options.asyncWorkerPath;
+  const asyncWorkerEnabled = options.asyncWorkerEnabled;
+  let inFlightWorkerOps = 0;
+  let compactionInFlight = false;
+  let compactionEpoch = 0;
+  let workerQuiescing = false;
+  let workerQuiesceEpoch = 0;
+  const useAsyncWorker = (enforced = spendCeilingsConfigured(policy)): boolean =>
+    asyncWorkerPath !== undefined && (asyncWorkerEnabled?.() ?? false) && !enforced && !workerQuiescing;
   const maxTrackedScopes = (): number => policy.maxTrackedScopes ?? DEFAULT_MAX_TRACKED_SCOPES;
   const maxTrackedSends = (): number => policy.maxTrackedSends ?? DEFAULT_MAX_TRACKED_SENDS;
   const compactAfterRecords = (): number => policy.compactAfterRecords ?? DEFAULT_COMPACT_AFTER_RECORDS;
@@ -988,11 +774,53 @@ export function createSpendReservationLedger(options: {
   };
 
   /**
-   * Returns whether the record reached storage. With no journal there is nothing to fail,
-   * and the caller's durability question is vacuously satisfied.
+   * Returns whether the record reached storage (or was queued on the observe-only worker).
+   * With no journal there is nothing to fail, and the caller's durability question is vacuously satisfied.
    */
-  const append = (record: JournalRecord): boolean => {
+  const recordAsyncAppendFailure = (count: number, postedAt: number, epochAtPost: number): void => {
+    inFlightWorkerOps = Math.max(0, inFlightWorkerOps - 1);
+    recordStorageWrite("spend_journal", performance.now() - postedAt, true);
+    persistFailures += 1;
+    // Never append failed observe-only records at the tail of pendingRecords (which would reorder
+    // them behind newer settles or checkpoints); surface degradation via persistFailures only.
+    if (!compactionInFlight && compactionEpoch === epochAtPost) {
+      recordsOnDisk = Math.max(0, recordsOnDisk - count);
+    }
+  };
+
+  const postAsyncAppend = (records: readonly JournalRecord[]): boolean => {
+    const lines = records.map(record => JSON.stringify(record));
+    const bytes = lines.reduce((sum, line) => sum + Buffer.byteLength(line, "utf8") + 1, 0);
+    if (!canEnqueueSpendJournalOp(bytes)) {
+      persistFailures += 1;
+      return false;
+    }
+    const postedAt = performance.now();
+    const epochAtPost = compactionEpoch;
+    inFlightWorkerOps += 1;
+    recordsOnDisk += records.length;
+    void runSpendJournalWorkerRequest({ op: "appendLines", path: asyncWorkerPath!, lines }, bytes).then(
+      reply => {
+        if (!reply.ok) {
+          recordAsyncAppendFailure(records.length, postedAt, epochAtPost);
+          return;
+        }
+        inFlightWorkerOps = Math.max(0, inFlightWorkerOps - 1);
+        recordStorageWrite("spend_journal", performance.now() - postedAt, false);
+      },
+      () => {
+        recordAsyncAppendFailure(records.length, postedAt, epochAtPost);
+      },
+    );
+    return true;
+  };
+
+  const append = (record: JournalRecord, enforced = spendCeilingsConfigured(policy)): boolean => {
     if (!journal) return true;
+    if (enforced && (workerQuiescing || (asyncWorkerPath !== undefined && hasPendingSpendJournalWorkerOps(asyncWorkerPath)))) {
+      return false;
+    }
+    if (useAsyncWorker(enforced)) return postAsyncAppend([record]);
     try {
       journal.append(JSON.stringify(record));
       recordsOnDisk += 1;
@@ -1006,10 +834,14 @@ export function createSpendReservationLedger(options: {
     }
   };
 
-  const appendRecords = (records: readonly JournalRecord[]): boolean => {
+  const appendRecords = (records: readonly JournalRecord[], enforced = spendCeilingsConfigured(policy)): boolean => {
     if (records.length === 0) return true;
-    if (records.length === 1) return append(records[0]!);
+    if (records.length === 1) return append(records[0]!, enforced);
     if (!journal) return true;
+    if (enforced && (workerQuiescing || (asyncWorkerPath !== undefined && hasPendingSpendJournalWorkerOps(asyncWorkerPath)))) {
+      return false;
+    }
+    if (useAsyncWorker(enforced)) return postAsyncAppend(records);
     if (journal.appendMany) {
       try {
         journal.appendMany(records.map(record => JSON.stringify(record)));
@@ -1022,7 +854,7 @@ export function createSpendReservationLedger(options: {
       }
     }
     for (const record of records) {
-      if (!append(record)) return false;
+      if (!append(record, enforced)) return false;
     }
     return true;
   };
@@ -1033,17 +865,20 @@ export function createSpendReservationLedger(options: {
     if (pendingRecords.length === 1 && append(record)) pendingRecords.shift();
   };
 
-  const flushPending = (): boolean => {
+  const flushPending = (enforced = spendCeilingsConfigured(policy)): boolean => {
+    if (workerQuiescing) return false;
+    if (enforced && asyncWorkerPath !== undefined && hasPendingSpendJournalWorkerOps(asyncWorkerPath)) return false;
     if (pendingRecords.length === 0) return true;
+    if (useAsyncWorker(enforced)) return false;
     if (journal?.appendMany && pendingRecords.length > 1) {
-      if (appendRecords(pendingRecords)) {
+      if (appendRecords(pendingRecords, enforced)) {
         pendingRecords.length = 0;
         return true;
       }
       return false;
     }
     while (pendingRecords.length > 0) {
-      if (!append(pendingRecords[0]!)) return false;
+      if (!append(pendingRecords[0]!, enforced)) return false;
       pendingRecords.shift();
     }
     return true;
@@ -1391,9 +1226,40 @@ export function createSpendReservationLedger(options: {
   const compact = (at: number): void => {
     const rewrite = journal?.rewrite;
     // Restore shipped compaction semantics; corruption refusal persists until clean replay.
-    if (!journal || !rewrite || pendingRecords.length > 0 || recordsOnDisk < compactAfterRecords()) return;
+    if (!journal || !rewrite || workerQuiescing || compactionInFlight || pendingRecords.length > 0 || recordsOnDisk < compactAfterRecords()) return;
+    if (useAsyncWorker()) {
+      // Wait for all earlier observe-only appends to settle so compaction never overtakes a failure.
+      if (inFlightWorkerOps > 0) return;
+      const line = JSON.stringify(checkpointRecord(at));
+      const bytes = Buffer.byteLength(line, "utf8") + 1;
+      if (!canEnqueueSpendJournalOp(bytes)) {
+        persistFailures += 1;
+        return;
+      }
+      const postedAt = performance.now();
+      compactionInFlight = true;
+      void runSpendJournalWorkerRequest({ op: "rewrite", path: asyncWorkerPath!, lines: [line] }, bytes).then(
+        reply => {
+          compactionInFlight = false;
+          recordStorageWrite("spend_journal", performance.now() - postedAt, !reply.ok);
+          if (reply.ok) {
+            compactionEpoch += 1;
+            recordsOnDisk = 1;
+          } else {
+            persistFailures += 1;
+          }
+        },
+        () => {
+          compactionInFlight = false;
+          recordStorageWrite("spend_journal", performance.now() - postedAt, true);
+          persistFailures += 1;
+        },
+      );
+      return;
+    }
     try {
       rewrite.call(journal, [JSON.stringify(checkpointRecord(at))]);
+      compactionEpoch += 1;
       recordsOnDisk = 1;
     } catch (error) {
       if (error instanceof SpendLedgerOwnerError) throw error;
@@ -1641,13 +1507,13 @@ export function createSpendReservationLedger(options: {
     reserve(request: SpendReservationRequest): SpendReservationDecision {
       assertOwnedAccounting?.();
       retryCleanup();
-      const pendingDurable = flushPending(); // Observe-only admissions also retry ordinary repair debt.
       const tokens = sanitizeTokens(request.inputTokens) + sanitizeTokens(request.outputCeilingTokens);
       const at = request.at ?? now();
       const send = aliasFor("send", request.sendId);
       const refs = refsFor(request.scopes);
       const admissionLimit = (scope: SpendScope) => (request.admissionPolicy ?? policy)[scope].maxTokens;
       const enforced = refs.some((ref) => admissionLimit(ref.scope) !== undefined);
+      const pendingDurable = flushPending(enforced); // Observe-only admissions also retry ordinary repair debt.
 
       // A send id this ledger already knows is REFUSED. Returning success while booking
       // nothing -- the old behaviour -- let one id authorise an unlimited number of physical
@@ -1702,8 +1568,8 @@ export function createSpendReservationLedger(options: {
       const dispatchNow = request.alreadySent === true && request.dispatchImmediately === true;
       const dispatchRecord: JournalRecord | undefined = dispatchNow ? { v: 1, kind: "dispatch", send, at } : undefined;
       const durable = dispatchRecord
-        ? (pendingRecords.length === 0 && (journal?.appendMany ? appendRecords([record, dispatchRecord]) : append(record)))
-        : append(record);
+        ? (pendingRecords.length === 0 && (journal?.appendMany ? appendRecords([record, dispatchRecord], enforced) : append(record, enforced)))
+        : append(record, enforced);
       if (!durable && enforced && request.alreadySent !== true) {
         return { reserved: false, denial: { reason: "reserve-not-durable", sendId: request.sendId } };
       }
@@ -1833,16 +1699,44 @@ export function createSpendReservationLedger(options: {
 
     reconfigure(next: SpendReservationPolicy): void {
       assertOwnedAccounting?.();
-      retryCleanup();
+      const wasEnforced = spendCeilingsConfigured(policy);
+      const nextEnforced = spendCeilingsConfigured(next);
+      if (
+        !wasEnforced
+        && nextEnforced
+        && asyncWorkerPath !== undefined
+        && (inFlightWorkerOps > 0 || compactionInFlight || hasActiveSpendJournalWorker())
+      ) {
+        // Quiesce any observe-only worker writes before synchronous enforced writes touch the file.
+        workerQuiescing = true;
+        const epoch = ++workerQuiesceEpoch;
+        void quiesceSpendJournalWorker(asyncWorkerPath).then(quiesced => {
+          if (workerQuiesceEpoch === epoch && quiesced) workerQuiescing = false;
+        });
+      }
       policy = next;
       poolContinuity = resolvePoolAliases(policy.poolAliases, salt, policy.canonicalProviderIds);
       lastScopeSweepAt = -Infinity;
       nextScopeExpiryAt = -Infinity;
+      if (!workerQuiescing) retryCleanup();
     },
   };
   Object.defineProperty(ledger, BATCHABLE_SPEND_LEDGER, { value: true });
   return ledger;
 }
+
+let sharedSpendJournalAsyncWorkerEnabled = false;
+
+/** Enable or disable the off-serving-thread worker for observe-only spend-journal writes. */
+export function setSharedSpendJournalAsyncWorkerEnabled(enabled: boolean): void {
+  sharedSpendJournalAsyncWorkerEnabled = enabled;
+}
+
+/** Flush queued observe-only spend-journal worker writes and close its file handle. */
+export function flushSharedSpendJournal(timeoutMs = 5_000): Promise<void> {
+  return flushSpendJournalWorker(timeoutMs);
+}
+registerOptionalAsyncFlushHook("spend-journal-worker", () => flushSharedSpendJournal(5_000));
 
 /** Drain only an already-constructed ledger; shutdown must not open an unused journal. */
 export function waitForSharedSpendReporterDrain(): Promise<void> {
@@ -1945,6 +1839,8 @@ export function sharedSpendLedger(): SpendReservationLedger {
       salt: loadOrCreateSpendLedgerSalt(saltStorage),
       policy: sharedPolicy,
       assertOwnedAccounting,
+      asyncWorkerPath: spendLedgerStoragePath(journalStorage),
+      asyncWorkerEnabled: () => sharedSpendJournalAsyncWorkerEnabled,
     });
   }
   return sharedLedger;

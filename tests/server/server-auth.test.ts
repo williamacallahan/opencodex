@@ -48,7 +48,7 @@ import {
 import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
 import { setRelayPlatformForTests } from "../../src/server/responses/passthrough-delivery";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
-import { readUsageEntries } from "../../src/usage/log";
+import { flushUsageLedgerAppends, readUsageEntries } from "../../src/usage/log";
 import { handleManagementAPI } from "../../src/server/management-api";
 import { handleResponses, handleResponsesCompact } from "../../src/server/responses";
 import type { OcxConfig } from "../../src/types";
@@ -208,6 +208,7 @@ describe("Responses request identity handoff", () => {
       expect(requestId).not.toBe("caller-injected-value");
       await response.text();
       expect(getRequestLogEntries().filter(entry => entry.requestId === requestId)).toHaveLength(1);
+      await flushUsageLedgerAppends();
       expect(readUsageEntries().filter(entry => entry.requestId === requestId)).toHaveLength(1);
     } finally {
       await stopPoolRetryHarness(harness);
@@ -287,6 +288,7 @@ describe("Responses request identity handoff", () => {
       releaseTerminal();
       while (!(await reader.read()).done) { /* drain */ }
       expect(getRequestLogEntries().filter(entry => entry.requestId === requestId)).toHaveLength(1);
+      await flushUsageLedgerAppends();
       expect(readUsageEntries().filter(entry => entry.requestId === requestId)).toHaveLength(1);
     } finally {
       await stopPoolRetryHarness(harness);
@@ -308,6 +310,7 @@ describe("Responses request identity handoff", () => {
       expect(requestId).not.toBe("upstream-spoofed-value");
       await response.text();
       expect(getRequestLogEntries().filter(entry => entry.requestId === requestId)).toHaveLength(1);
+      await flushUsageLedgerAppends();
       expect(readUsageEntries().filter(entry => entry.requestId === requestId)).toHaveLength(1);
     } finally {
       await stopPoolRetryHarness(harness);

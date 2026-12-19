@@ -161,7 +161,7 @@ describe("usage ledger startup", () => {
     expect((await retention(server)).phase).toBe("idle");
     expect((await chat(server)).status).toBe(200);
     expect(upstreamRequests).toBe(1);
-    expect(rowsIn(ledgerBytes())).toBe(rowsIn(LEDGER) + 1);
+    await until(() => rowsIn(ledgerBytes()) === rowsIn(LEDGER) + 1, "usage row written by worker");
     expect(ledgerBytes().startsWith(LEDGER)).toBe(true);
   });
 

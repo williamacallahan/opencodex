@@ -12,7 +12,11 @@ import { recordOwnedConfigPath } from "../lib/config-ownership";
 import { redactSecretString, sanitizeLogMetadataString } from "../lib/redact";
 import { upstreamDiagnosticLogFields, upstreamDiagnosticLogProjection, type UpstreamErrorDiagnostics } from "../server/request-log-terminal-status";
 import { recordUsageLedgerAppendFailure } from "./ledger-append-accounting";
-import { appendFencedLedgerRow, fencedLedgerAppendsActive, type LandedUsageRow } from "./ledger-append";
+import { appendFencedLedgerRow, fencedLedgerAppendsActive, flushFencedLedgerAppends, type LandedUsageRow } from "./ledger-append";
+import { closeUsageAppendWorker, runUsageAppendWorkerRequest } from "./ledger-append-worker-client";
+import { HELD_BYTE_LIMIT, HELD_ROW_LIMIT } from "./ledger-append-journal-file";
+import { recordStorageWrite } from "../lib/runtime-telemetry-store";
+import { registerOptionalAsyncFlushHook } from "../lib/optional-shutdown-hooks";
 import { usageLedgerAdmissionStatus } from "./ledger-admission";
 import { currentLedgerPublication, type LedgerPublication } from "./ledger-publication";
 import { readLocatedUsageTail } from "./usage-tail";
@@ -1219,6 +1223,51 @@ export function setUsageLedgerAppendHook(hook: ((endOffset?: number) => void) | 
   afterUsageLedgerAppend = hook;
 }
 
+let plainAppendWorkerEnabled = false;
+let plainOwnershipRecordedDir: string | null = null;
+let plainInFlightRows = 0;
+let plainInFlightBytes = 0;
+const plainInFlightWaiters: Array<() => void> = [];
+
+function notifyPlainDrained(): void {
+  if (plainInFlightRows > 0) return;
+  const waiters = plainInFlightWaiters.splice(0);
+  for (const wake of waiters) wake();
+}
+
+/** Enable or disable the off-serving-thread worker for plain (unbound) `usage.jsonl` appends. */
+export function setPlainUsageAppendWorkerEnabled(enabled: boolean): void {
+  plainAppendWorkerEnabled = enabled;
+  if (!enabled) plainOwnershipRecordedDir = null;
+}
+
+/** Flush queued plain and fenced usage-ledger worker appends and close the worker descriptor. */
+export async function flushPlainUsageAppends(timeoutMs = 5_000): Promise<void> {
+  const startedAt = Date.now();
+  if (plainInFlightRows > 0) {
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(() => {
+        const index = plainInFlightWaiters.indexOf(wake);
+        if (index >= 0) plainInFlightWaiters.splice(index, 1);
+        resolve();
+      }, Math.max(0, timeoutMs));
+      const wake = () => { clearTimeout(timer); resolve(); };
+      plainInFlightWaiters.push(wake);
+    });
+  }
+  const remainingMs = Math.max(0, timeoutMs - (Date.now() - startedAt));
+  if (remainingMs > 0) await closeUsageAppendWorker(remainingMs);
+}
+
+/** Flush whichever usage-ledger append path is active (fenced or plain). */
+export async function flushUsageLedgerAppends(timeoutMs = 5_000): Promise<void> {
+  const startedAt = Date.now();
+  await flushFencedLedgerAppends(timeoutMs);
+  const remainingMs = Math.max(0, timeoutMs - (Date.now() - startedAt));
+  if (remainingMs > 0) await flushPlainUsageAppends(remainingMs);
+}
+registerOptionalAsyncFlushHook("usage-ledger-append", () => flushUsageLedgerAppends(5_000));
+
 /** `onLanded` runs once the row is on disk, with the byte offset in the live file just past it; only the fenced appender reports one. */
 export function appendUsageEntry(entry: PersistedUsageEntry, onLanded?: (row: LandedUsageRow) => void): void {
   const normalized = normalizeUsageEntry(entry);
@@ -1238,6 +1287,43 @@ export function appendUsageEntry(entry: PersistedUsageEntry, onLanded?: (row: La
   }
   const path = usageLogPath();
   const now = Date.now();
+  if (plainAppendWorkerEnabled) {
+    const dir = getConfigDir();
+    const bytes = Buffer.byteLength(line, "utf-8");
+    if (plainInFlightRows >= HELD_ROW_LIMIT || plainInFlightBytes + bytes > HELD_BYTE_LIMIT) {
+      const error = Object.assign(new Error("usage ledger ENOBUFS"), { code: "ENOBUFS" });
+      recordUsageLedgerAppendFailure(error, now);
+      throw error;
+    }
+    if (plainOwnershipRecordedDir !== dir) {
+      recordOwnedConfigPath(dir, path);
+      plainOwnershipRecordedDir = dir;
+    }
+    const postedAt = performance.now();
+    plainInFlightRows += 1;
+    plainInFlightBytes += bytes;
+    void runUsageAppendWorkerRequest({ op: "plainAppend", dir, path, line }).then(
+      reply => {
+        plainInFlightRows = Math.max(0, plainInFlightRows - 1);
+        plainInFlightBytes = Math.max(0, plainInFlightBytes - bytes);
+        recordStorageWrite("usage_ledger", performance.now() - postedAt, !reply.ok);
+        if (!reply.ok) {
+          recordUsageLedgerAppendFailure(Object.assign(new Error(reply.error), { code: reply.code }), Date.now());
+        } else {
+          afterUsageLedgerAppend?.();
+        }
+        notifyPlainDrained();
+      },
+      error => {
+        plainInFlightRows = Math.max(0, plainInFlightRows - 1);
+        plainInFlightBytes = Math.max(0, plainInFlightBytes - bytes);
+        recordStorageWrite("usage_ledger", performance.now() - postedAt, true);
+        recordUsageLedgerAppendFailure(error, Date.now());
+        notifyPlainDrained();
+      },
+    );
+    return;
+  }
   const doAppend = (): void => {
     ensureUsageLogDir(now);
     const filePermissionsCurrent = usageLogPermissionCheckIsCurrent(ensuredUsageLogFile, path, now);
