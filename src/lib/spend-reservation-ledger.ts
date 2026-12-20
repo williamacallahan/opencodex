@@ -650,6 +650,13 @@ export function createSpendReservationLedger(options: {
   let compactionEpoch = 0;
   let workerQuiescing = false;
   let workerQuiesceEpoch = 0;
+  let workerQuiesceRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearWorkerQuiesceRetry = (): void => {
+    if (workerQuiesceRetryTimer !== undefined) {
+      clearTimeout(workerQuiesceRetryTimer);
+      workerQuiesceRetryTimer = undefined;
+    }
+  };
   const useAsyncWorker = (enforced = spendCeilingsConfigured(policy)): boolean =>
     asyncWorkerPath !== undefined && (asyncWorkerEnabled?.() ?? false) && !enforced && !workerQuiescing;
   const maxTrackedScopes = (): number => policy.maxTrackedScopes ?? DEFAULT_MAX_TRACKED_SCOPES;
@@ -1708,11 +1715,33 @@ export function createSpendReservationLedger(options: {
         && (inFlightWorkerOps > 0 || compactionInFlight || hasActiveSpendJournalWorker())
       ) {
         // Quiesce any observe-only worker writes before synchronous enforced writes touch the file.
+        clearWorkerQuiesceRetry();
         workerQuiescing = true;
         const epoch = ++workerQuiesceEpoch;
-        void quiesceSpendJournalWorker(asyncWorkerPath).then(quiesced => {
-          if (workerQuiesceEpoch === epoch && quiesced) workerQuiescing = false;
-        });
+        const attemptQuiesce = (remainingAttempts: number): void => {
+          void quiesceSpendJournalWorker(asyncWorkerPath, 2_000).then(quiesced => {
+            if (workerQuiesceEpoch !== epoch) return;
+            if (quiesced || !hasActiveSpendJournalWorker()) {
+              clearWorkerQuiesceRetry();
+              workerQuiescing = false;
+              retryCleanup();
+              return;
+            }
+            if (remainingAttempts <= 1) {
+              // Fail closed while an active worker may still touch the file.
+              clearWorkerQuiesceRetry();
+              console.warn("[spend-ledger] observe-only worker did not quiesce; keeping enforced writes paused until it exits");
+              return;
+            }
+            workerQuiesceRetryTimer = setTimeout(() => {
+              workerQuiesceRetryTimer = undefined;
+              if (workerQuiesceEpoch !== epoch) return;
+              attemptQuiesce(remainingAttempts - 1);
+            }, 250);
+            workerQuiesceRetryTimer.unref?.();
+          });
+        };
+        attemptQuiesce(10);
       }
       policy = next;
       poolContinuity = resolvePoolAliases(policy.poolAliases, salt, policy.canonicalProviderIds);

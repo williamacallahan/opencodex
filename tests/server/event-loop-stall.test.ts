@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { startEventLoopStallMonitor } from "../../src/server/event-loop-stall";
+import { BODY_PHASE_BUCKETS_SECONDS, EVENT_LOOP_DELAY_BUCKETS_SECONDS } from "../../src/lib/runtime-telemetry-store";
 
 function harness(memory?: () => { rss: number; heapUsed: number }) {
   let clock = 0;
@@ -73,5 +74,10 @@ describe("event loop stall monitor", () => {
     const monitor = harness();
     monitor.stop();
     expect(monitor.cancelled()).toBe(true);
+  });
+
+  test("event-loop delay histogram covers sub-10ms buckets separately from body phases", () => {
+    expect(EVENT_LOOP_DELAY_BUCKETS_SECONDS.slice(0, 4)).toEqual([0.0005, 0.001, 0.0025, 0.005]);
+    expect(BODY_PHASE_BUCKETS_SECONDS[0]).toBe(0.01);
   });
 });

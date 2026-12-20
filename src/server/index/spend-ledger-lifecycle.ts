@@ -11,6 +11,7 @@ import {
   waitForSharedSpendReporterDrain,
 } from "../../lib/spend-reservation-ledger";
 import { warnIfSyncedStateDirectory } from "../../lib/synced-state-location";
+import { boundedSettle } from "../../lib/optional-shutdown-hooks";
 import { flushUsageLedgerAppends } from "../../usage/log";
 import { startUsageLedgerRetention, stopUsageLedgerRetention } from "../usage-ledger-retention";
 import { createUsageFilterIndexIfMissing } from "../../usage/filter-index";
@@ -91,7 +92,7 @@ export function acquireSpendLedgerServerLifecycle(configDir: string): SpendLedge
       const stop = server.stop.bind(server);
       const drainedStop = async (closeActiveConnections?: boolean): Promise<void> => {
         await stop(closeActiveConnections);
-        await waitForSharedSpendReporterDrain();
+        await boundedSettle(waitForSharedSpendReporterDrain(), 5_000);
         await Promise.allSettled([flushSharedSpendJournal(5_000), flushUsageLedgerAppends(5_000)]);
       };
       Object.defineProperty(server, "stop", { configurable: true, value: drainedStop });

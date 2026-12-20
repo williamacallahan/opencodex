@@ -1,4 +1,5 @@
 import { spawnWorker } from "./worker-embed";
+import { createWorkerRestartBackoff } from "./worker-client-backoff";
 import type { SpendJournalWorkerCommand, SpendJournalWorkerReply } from "./spend-journal-worker";
 
 /** A wedged disk must not hang callers forever; the worker is replaced and pending ops report failure. */
@@ -10,17 +11,21 @@ export const SPEND_JOURNAL_MAX_QUEUED_OPS = 4_096;
 export const SPEND_JOURNAL_MAX_QUEUED_BYTES = 16 * 1024 * 1024;
 
 interface Pending {
+  control: boolean;
   path: string | undefined;
   bytes: number;
   resolve(reply: SpendJournalWorkerReply): void;
   reject(error: Error): void;
   timer: ReturnType<typeof setTimeout>;
+  waitTimer?: ReturnType<typeof setTimeout>;
 }
 
 let worker: Worker | undefined;
 let retiring: Promise<void> | undefined;
 let nextId = 1;
 let queuedBytes = 0;
+let backoffEnabled = true;
+const restartBackoff = createWorkerRestartBackoff();
 const pending = new Map<number, Pending>();
 const drainWaiters: Array<() => void> = [];
 
@@ -35,6 +40,7 @@ function removePending(id: number): Pending | undefined {
   if (!entry) return undefined;
   pending.delete(id);
   clearTimeout(entry.timer);
+  if (entry.waitTimer) clearTimeout(entry.waitTimer);
   queuedBytes = Math.max(0, queuedBytes - entry.bytes);
   notifyIfDrained();
   return entry;
@@ -51,6 +57,7 @@ function dropWorker(reason: Error): void {
   const dead = worker;
   worker = undefined;
   if (dead) {
+    if (pending.size > 0 && backoffEnabled) restartBackoff.recordFailure();
     const gone = new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, RETIRE_GRACE_MS);
       timer.unref?.();
@@ -65,6 +72,7 @@ function dropWorker(reason: Error): void {
 function workerEnded(ended: Worker, reason: Error): void {
   if (worker !== ended) return;
   worker = undefined;
+  if (pending.size > 0 && backoffEnabled) restartBackoff.recordFailure();
   rejectAllPending(reason);
 }
 
@@ -73,6 +81,7 @@ function ensureWorker(): Worker {
   const spawned = spawnWorker(new URL("./spend-journal-worker.ts", import.meta.url).href, "spend-journal-worker");
   spawned.onmessage = (event: MessageEvent<SpendJournalWorkerReply>) => {
     const entry = removePending(event.data.id);
+    if (entry && event.data.ok && !entry.control) restartBackoff.recordSuccess();
     entry?.resolve(event.data);
   };
   spawned.onerror = (event) => {
@@ -107,20 +116,28 @@ export function runSpendJournalWorkerRequest(
   bytes = 0,
   timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
 ): Promise<SpendJournalWorkerReply> {
+  const control = command.op === "close" || command.op === "setTestHold";
   return new Promise<SpendJournalWorkerReply>((resolve, reject) => {
     const id = nextId++;
     const trackedBytes = Math.max(0, bytes);
     const timer = setTimeout(() => dropWorker(new Error("spend journal worker request timed out")), Math.max(1, timeoutMs));
-    pending.set(id, {
+    const entry: Pending = {
+      control,
       path: "path" in command ? command.path : undefined,
       bytes: trackedBytes,
       resolve,
       reject,
       timer,
-    });
+    };
+    pending.set(id, entry);
     queuedBytes += trackedBytes;
     const post = () => {
       if (!pending.has(id)) return;
+      if (!worker && !control && backoffEnabled && restartBackoff.isCircuitOpen()) {
+        removePending(id);
+        reject(Object.assign(new Error("spend journal worker circuit open after repeated crashes"), { code: "ESPEND_WORKER_BACKOFF" }));
+        return;
+      }
       try {
         ensureWorker().postMessage({ ...command, id });
       } catch (error) {
@@ -128,8 +145,30 @@ export function runSpendJournalWorkerRequest(
         reject(error instanceof Error ? error : new Error(String(error)));
       }
     };
-    if (retiring) void retiring.then(post);
-    else post();
+    const scheduleOrPost = () => {
+      if (!pending.has(id)) return;
+      if (!worker && !control && backoffEnabled) {
+        if (restartBackoff.isCircuitOpen()) {
+          removePending(id);
+          reject(Object.assign(new Error("spend journal worker circuit open after repeated crashes"), { code: "ESPEND_WORKER_BACKOFF" }));
+          return;
+        }
+        const delayMs = restartBackoff.remainingDelayMs();
+        if (delayMs > 0) {
+          if (delayMs >= Math.max(1, timeoutMs)) {
+            removePending(id);
+            reject(Object.assign(new Error("spend journal worker backing off after crash"), { code: "ESPEND_WORKER_BACKOFF" }));
+            return;
+          }
+          entry.waitTimer = setTimeout(() => { entry.waitTimer = undefined; post(); }, delayMs);
+          entry.waitTimer.unref?.();
+          return;
+        }
+      }
+      post();
+    };
+    if (retiring) void retiring.then(scheduleOrPost);
+    else scheduleOrPost();
   });
 }
 
@@ -140,16 +179,42 @@ export function runSpendJournalWorkerRequest(
  */
 export async function quiesceSpendJournalWorker(path?: string, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): Promise<boolean> {
   if (!worker && !retiring && pending.size === 0) return true;
+  const deadline = Date.now() + Math.max(0, timeoutMs);
   if (retiring) {
-    await retiring;
-    if (!worker && pending.size === 0) return true;
+    const initialBudget = deadline - Date.now();
+    if (initialBudget > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          retiring,
+          new Promise<void>(resolve => { timer = setTimeout(resolve, initialBudget); timer.unref?.(); }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    if (!worker && pending.size === 0 && !retiring) return true;
   }
-  if (timeoutMs <= 0) return false;
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return false;
   try {
-    const reply = await runSpendJournalWorkerRequest(path === undefined ? { op: "close" } : { op: "close", path }, 0, timeoutMs);
+    const reply = await runSpendJournalWorkerRequest(path === undefined ? { op: "close" } : { op: "close", path }, 0, remaining);
     return reply.ok;
   } catch {
-    // Only report quiesced once the terminating worker has actually fired close.
+    // If the worker was terminated mid-close, wait briefly for exit confirmation before returning false.
+    const waitRetire = retiring;
+    const retireBudget = deadline - Date.now();
+    if (waitRetire && retireBudget > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          waitRetire,
+          new Promise<void>(resolve => { timer = setTimeout(resolve, retireBudget); timer.unref?.(); }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
     return !retiring && !worker;
   }
 }
@@ -184,4 +249,10 @@ export function terminateSpendJournalWorkerForTests(): void {
   if (!dead) return;
   dead.terminate();
   workerEnded(dead, new Error("spend journal worker exited"));
+}
+
+/** Test seam: toggle restart backoff delay/circuit breaker and clear recorded failures. */
+export function setSpendJournalWorkerBackoffForTests(enabled: boolean): void {
+  backoffEnabled = enabled;
+  restartBackoff.reset();
 }

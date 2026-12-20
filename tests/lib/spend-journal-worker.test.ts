@@ -13,7 +13,11 @@ import {
   sharedSpendLedger,
   SPEND_LEDGER_JOURNAL_FILENAME,
 } from "../../src/lib/spend-reservation-ledger";
-import { setSpendJournalWorkerHoldForTests } from "../../src/lib/spend-journal-worker-client";
+import {
+  setSpendJournalWorkerBackoffForTests,
+  setSpendJournalWorkerHoldForTests,
+  terminateSpendJournalWorkerForTests,
+} from "../../src/lib/spend-journal-worker-client";
 import {
   acquireSpendLedgerOwner,
   mintSpendLedgerStorage,
@@ -227,5 +231,47 @@ describe("spend-journal worker", () => {
       .split("\n")
       .map(line => parseSpendJournalRecord(line)?.kind);
     expect(kinds).toEqual(["reserve"]);
+  });
+
+  test("reconfigure to enforced recovers cleanly if the observe-only worker crashes during quiesce", async () => {
+    ownedHome("ocx-spend-worker-quiesce-crash-");
+    setSharedSpendJournalAsyncWorkerEnabled(true);
+    setSpendJournalWorkerBackoffForTests(false);
+    try {
+      const ledger = sharedSpendLedger();
+      holdBuffer = new SharedArrayBuffer(4);
+      Atomics.store(new Int32Array(holdBuffer), 0, 1);
+      await setSpendJournalWorkerHoldForTests(holdBuffer);
+
+      expect(ledger.reserve({
+        sendId: "obs-crash",
+        scopes: { poolId: "openai" },
+        inputTokens: 10,
+        outputCeilingTokens: 10,
+      }).reserved).toBe(true);
+
+      ledger.reconfigure({
+        ...DEFAULT_SPEND_RESERVATION_POLICY,
+        pool: { maxTokens: 500 },
+      });
+      // Crash the worker while quiesce is waiting instead of releasing the hold cleanly.
+      terminateSpendJournalWorkerForTests();
+      releaseHold(holdBuffer);
+      holdBuffer = null;
+
+      let admitted = false;
+      await until(() => {
+        admitted = ledger.reserve({
+          sendId: "enf-after-crash",
+          scopes: { poolId: "openai" },
+          inputTokens: 20,
+          outputCeilingTokens: 20,
+        }).reserved;
+        return admitted;
+      }, "enforced reserve admitted after quiesce worker crash");
+      expect(admitted).toBe(true);
+    } finally {
+      setSpendJournalWorkerBackoffForTests(true);
+    }
   });
 });

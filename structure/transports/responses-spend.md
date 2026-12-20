@@ -569,6 +569,6 @@ durability-before-admission (`reserve-not-durable`) stays intact. On a live `rec
 observe-only to enforced while worker writes are in flight or the worker holds an open file
 descriptor, the ledger quiesces and closes the worker (`quiesceSpendJournalWorker`) and refuses
 enforced `reserve()` / `reserveSeed()` calls fail-closed (`reserve-not-durable`) until the worker
-finishes draining and closes its handle. Graceful shutdown flushes queued writes before releasing
-the spend-ledger owner lease. `tests/lib/spend-journal-worker.test.ts` covers the stall, replay,
-enforced durability, live transition quiesce, and shutdown-flush guarantees.
+finishes draining and closes its handle (if the initial quiesce reports a terminating worker, bounded retries clear `workerQuiescing` once the worker exits so enforced writes cannot wedge). Shared exponential restart backoff and a sliding-window circuit breaker live in `src/lib/worker-client-backoff.ts` (reused by `spend-journal-worker-client.ts`, `usage-ledger-append-worker-client.ts`, and `quota-store-client.ts`). Graceful shutdown flushes queued writes before releasing
+the spend-ledger owner lease. `tests/lib/spend-journal-worker.test.ts` and `tests/lib/worker-client-backoff.test.ts` cover the stall, replay,
+enforced durability, live transition quiesce, backoff/circuit-breaker, and shutdown-flush guarantees.

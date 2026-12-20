@@ -103,6 +103,9 @@ function reserveSeatEvidence(account: NonNullable<OcxConfig["codexAccounts"]>[nu
   if (!pinned && !holdsPoolReserveWindow(id) && canTryUnknownCodexReserve(id, now)) return "unknown";
 }
 
+/** Bound Reserve walk wall-clock deadline so a hung upstream cannot stall a single request indefinitely. */
+export const MAX_RESERVE_WALK_DEADLINE_MS = 15_000;
+
 /** Freeze membership, not entitlement: the picker rechecks these seats before every move. */
 export interface PoolReserveWalk { remaining: Set<string>; movesSent: number; transientRetries: number; hasHeldSeat: boolean }
 export function createPoolReserveWalk(config: OcxConfig, now = Date.now()): PoolReserveWalk {

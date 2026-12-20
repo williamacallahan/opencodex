@@ -29,6 +29,7 @@ import { renewMainQuotaDispatchForAttempt } from "../../codex/main-account-cache
 import { isCanonicalOpenAiForwardProvider, requiresStreamingResponses } from "../../providers/openai-tiers";
 import { isLocalUpstream } from "../../lib/local-upstream";
 import { resolveConnectTimeoutMs } from "../../stall-timeout";
+import { MAX_RESERVE_WALK_DEADLINE_MS } from "../../codex/pool-reserve";
 import { codexSafetyBufferingFilterOptions, terminalStatusFromParsed } from "../relay";
 import { imageGenToolCallAliases } from "../responses-image-gen-repair";
 import { copyPreviousResponseReplayProvenance, rememberResponseState, isBodyNonPersistable } from "../../responses/state";
@@ -1024,7 +1025,7 @@ export async function preparePassthroughExchange(
     const preOutputRefusals = new PoolPreOutputRefusals();
     const firstPoolContext = admissionState.authCtx;
     const reserveSeats = options.poolCapacityIntent === "reserve-only" ? options.reserveWalk?.remaining : undefined;
-    const reserveDeadline = reserveSeats ? Date.now() + (connectMs || resolveConnectTimeoutMs(undefined)) : undefined;
+    const reserveDeadline = reserveSeats ? Date.now() + Math.min(connectMs || resolveConnectTimeoutMs(undefined), MAX_RESERVE_WALK_DEADLINE_MS) : undefined;
     const preOutputRefusalHold = poolPreOutputRefusalHold(firstPoolContext, route.provider, connectMs, options.comboAttempt, parsed, req.headers, options.poolCapacityIntent);
     const onContinuationDispatch = createNativeContinuationDispatch(sendBudgetState, logCtx);
     const releaseCodexInFlight = usesCodexForwardPoolAuth(firstPoolContext, route.provider)

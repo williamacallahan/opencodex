@@ -21,15 +21,9 @@ import {
   type RequestLogEntry,
 } from "../../src/server/request-log";
 import {
-  BODY_PHASES,
-  EVENT_LOOP_DELAY_BUCKETS_SECONDS,
-  MEMORY_SEGMENTS,
-  POOL_ACCOUNT_STATES,
-  POOL_METRIC_NAMES,
-  RESPONSE_SPILL_OUTCOMES,
-  RESPONSE_STATE_LOCATIONS,
-  STORAGE_WRITE_DURATION_BUCKETS_SECONDS,
-  STORAGE_WRITE_STORES,
+  BODY_PHASES, BODY_PHASE_BUCKETS_SECONDS, EVENT_LOOP_DELAY_BUCKETS_SECONDS, MEMORY_SEGMENTS,
+  POOL_ACCOUNT_STATES, POOL_METRIC_NAMES, RESPONSE_SPILL_OUTCOMES, RESPONSE_STATE_LOCATIONS,
+  STORAGE_WRITE_DURATION_BUCKETS_SECONDS, STORAGE_WRITE_STORES,
 } from "../../src/lib/runtime-telemetry-store";
 import {
   createRequestMetricsOwner,
@@ -42,7 +36,7 @@ import {
 } from "../../src/server/request-metrics";
 import { startServer } from "../../src/server";
 import type { OcxConfig } from "../../src/types";
-import { readUsageEntries, type AttemptRecoveryKind } from "../../src/usage/log";
+import { flushUsageLedgerAppends, readUsageEntries, type AttemptRecoveryKind } from "../../src/usage/log";
 import { ManagementRequest } from "../helpers/management-auth";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -504,7 +498,7 @@ describe("request metrics aggregation", () => {
       + runtimeScalars
       + MEMORY_SEGMENTS.length
       + perHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS)
-      + BODY_PHASES.length * perHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS)
+      + BODY_PHASES.length * perHistogram(BODY_PHASE_BUCKETS_SECONDS)
       + RESPONSE_STATE_LOCATIONS.length * 2
       + RESPONSE_SPILL_OUTCOMES.length
       + STORAGE_WRITE_STORES.length * perHistogram(STORAGE_WRITE_DURATION_BUCKETS_SECONDS)
@@ -806,6 +800,7 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       expect(row.spend?.settled).toBe(1);
       expect(row.spend?.unresolved).toBe(0);
       expect(rows).toHaveLength(1);
+      await flushUsageLedgerAppends();
       expect(readUsageEntries().filter(entry => entry.requestId === row.requestId)).toHaveLength(1);
       expect(getActiveTurnCount()).toBe(before);
       expect(sends).toBe(1);
@@ -974,10 +969,11 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       }
       expect(row.spend).toMatchObject({ sends: 1, settled: 1, unresolved: 0 });
       expect(rows).toHaveLength(1);
-      expect(readUsageEntries().filter(entry => entry.requestId === row.requestId)).toHaveLength(1);
       expect(sends).toBe(1);
       expect(wire.some(payload => payload.includes("upstream_reset"))).toBe(false);
       expect(getActiveTurnCount()).toBe(0);
+      await flushUsageLedgerAppends();
+      expect(readUsageEntries().filter(entry => entry.requestId === row.requestId)).toHaveLength(1);
     } finally {
       socket?.close(); inspection.mockRestore();
       finalized.dispose(); disposeRows();

@@ -469,7 +469,8 @@
         "src/lib/",
         "src/lib/spend-journal-io.ts",
         "src/lib/spend-journal-worker-client.ts",
-        "src/lib/spend-journal-worker.ts"
+        "src/lib/spend-journal-worker.ts",
+        "src/lib/worker-client-backoff.ts"
       ]
     },
     {
@@ -1069,6 +1070,7 @@
         "src/usage/ledger-append-journal-file.ts",
         "src/usage/ledger-append-journal.ts",
         "src/usage/ledger-append-replay.ts",
+        "src/usage/ledger-append-plain.ts",
         "src/usage/ledger-append-worker-client.ts",
         "src/usage/ledger-append-worker.ts",
         "src/usage/ledger-append.ts"

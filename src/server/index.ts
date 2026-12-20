@@ -749,7 +749,7 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
     configurable: true,
     value: async (closeActiveConnections?: boolean): Promise<void> => {
       // Scheduling stops and the worker is cancelled now; the wait for its exit joins the listener shutdown below.
-      const usageRetentionStopped = spendLedgerLifecycle.stopRetention(config.shutdownTimeoutMs ?? 5000);
+      const usageRetentionStopped = spendLedgerLifecycle.stopRetention(Math.min(config.shutdownTimeoutMs ?? 5000, 10_000));
       backgroundLifecycle?.revokeClientFanout();
       remoteWorkspaceStopping = true;
       liveCallBindings.clear();

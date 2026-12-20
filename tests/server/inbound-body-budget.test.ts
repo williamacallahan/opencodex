@@ -308,4 +308,21 @@ describe("inbound body budget", () => {
       assertEmpty(budget);
     });
   }
+
+  test("abortQueuedWaiters releases queued callers with null without disturbing active leases", async () => {
+    const budget = createInboundBodyBudget(100);
+    const holder = await budget.acquire(100, freshSignal());
+    assert.ok(holder);
+    const w1 = budget.acquire(50, freshSignal(), 60_000, 10);
+    const w2 = budget.acquire(50, freshSignal(), 60_000, 20);
+    expect(budget.snapshot().queuedRequests).toBe(2);
+    expect(budget.abortQueuedWaiters()).toBe(2);
+    expect(await w1).toBeNull();
+    expect(await w2).toBeNull();
+    expect(budget.rejectedCount()).toBe(2);
+    expect(budget.snapshot()).toEqual({ reservedBytes: 100, activeLeases: 1, queuedRequests: 0 });
+    expect(budget.queueBytes()).toEqual({ queuedBytes: 0, waitingWireBytes: 0 });
+    holder.release();
+    assertEmpty(budget);
+  });
 });
