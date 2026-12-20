@@ -10,9 +10,14 @@ self.onmessage = (event: MessageEvent<PrefixWorkerRequest>) => {
     const { id, chunks, encoding, completed } = event.data;
     let reply: PrefixWorkerReply;
     try {
-      const bytes = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.byteLength, 0));
-      let offset = 0;
-      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+      let bytes: Uint8Array;
+      if (chunks.length === 1) {
+        bytes = chunks[0]!;
+      } else {
+        bytes = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.byteLength, 0));
+        let offset = 0;
+        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+      }
       reply = { id, prefix: await walkPromptCachePrefix(bytes, encoding) };
     } catch (error) {
       // Walk failures are typed results; an exception here is a defect, so name it without prompt bytes.

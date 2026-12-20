@@ -47,8 +47,9 @@ import {
   buildAnthropicMessagesPassthroughRequest,
 } from "../adapters/anthropic/passthrough";
 import { requestAttributionLogFields } from "./request-attribution";
-import { isEventStream, MessagesIntegrityError, NativeMessagesIntegrity, publicStrictMessagesResponse, type NativeMessagesRequest } from "./messages-native-integrity";
-import { decodeRequestBody, logRequestBodyUploadTimeout, readBoundedJsonRequestBody, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyUploadTimeoutError, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError } from "./request-decompress";
+import { createStrictSseFrameBridge, isEventStream, MessagesIntegrityError, NativeMessagesIntegrity, publicStrictMessagesResponse, type NativeMessagesRequest } from "./messages-native-integrity";
+import { buildStrictMessagesShape, buildStrictMessagesToolScopeBody, buildStrictMetadataBody, estimateStrictScanInputTokens, type StrictMessagesBodyScan } from "./claude-messages-byte-scan";
+import { decodeRequestBody, logRequestBodyUploadTimeout, readBoundedStrictMessagesBody, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyUploadTimeoutError, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError } from "./request-decompress";
 import { claudeCodeAgentId, effortFromOutputConfig, nativeAnthropicProjection, resolveInboundModel } from "../claude/inbound";
 import { oauthSessionKeyFromParts } from "../oauth/session-affinity-key";
 import { claudeRequestShape } from "./claude-request-shape";
@@ -222,13 +223,25 @@ export interface HandleNativeMessagesOptions {
   modelScope?: AdmissionModelScope;
   integrity?: NativeMessagesIntegrity;
   strictWireBytes?: number;
+  strictToolScopeBody?: Rec;
   sizes?: TurnStringSizes;
+}
+
+function hasRestrictedModelScope(scope: AdmissionModelScope | undefined): boolean {
+  return scope !== undefined && (scope.models.length > 0 || (scope.allOf?.some(hasRestrictedModelScope) ?? false));
 }
 
 /** Enter the same managed lifecycle before any Messages transformation, for either endpoint. */
 export async function handleStrictNativeMessages(
   options: Pick<HandleNativeMessagesOptions, "req" | "config" | "logCtx" | "logIds" | "translatorBudget" | "modelScope" | "sizes"> & {
     preRead?: { wire: Uint8Array; body: unknown };
+    preReadStrict?: {
+      wire: Uint8Array;
+      decoded: Uint8Array;
+      scan: StrictMessagesBodyScan;
+      route?: RouteResult;
+      releaseDecoded?: () => void;
+    };
   },
 ): Promise<Response> {
   const { req, config, translatorBudget } = options;
@@ -236,23 +249,65 @@ export async function handleStrictNativeMessages(
     createFinalRequestLog(options.logIds, options.logCtx).finish(response.status, { closeReason: "non_stream" });
     return response;
   };
+  let releaseDecoded: (() => void) | undefined = options.preReadStrict?.releaseDecoded;
   try {
     if (config.claudeCode?.strictPassthrough !== true) throw new MessagesIntegrityError();
-    let wire: Uint8Array | undefined = options.preRead?.wire;
-    let body: unknown = options.preRead ? options.preRead.body : await readBoundedJsonRequestBody(req, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes), translatorBudget, {
-      retainWire(bytes) { translatorBudget.chargeRetained(bytes.byteLength, { kind: "request_copies" }); wire = bytes; },
-      onRead: wireBytes => recordRequestBodyRead(options.logCtx, wireBytes),
-      offThread: true,
-      sizes: options.sizes,
-    });
-    if (!wire || !isRec(body) || typeof body.model !== "string" || !body.model) {
-      return refuse(anthropicErrorResponse(400, "Strict Messages requires a JSON object with a model"));
-    }
-    const route = routeModel(config, body.model);
+    let wire: Uint8Array | undefined;
+    let body: Rec | undefined;
+    let requestedModel = "";
+    let route: RouteResult;
+    let strictToolScopeBody: Rec | undefined;
     const selector = { strict: true };
-    if (route.modelId !== body.model || nativeMessagesDeclineReason(route, body, config, selector)) throw new MessagesIntegrityError();
-    assertRouteAllowedByScope(options.modelScope, clientFacingModelLabel(body.model), route);
-    assertClientNamedModelEnabled(config, clientFacingModelLabel(body.model), route, body.model);
+    if (options.preRead) {
+      wire = options.preRead.wire;
+      const preBody = options.preRead.body;
+      if (!wire || !isRec(preBody) || typeof preBody.model !== "string" || !preBody.model) {
+        return refuse(anthropicErrorResponse(400, "Strict Messages requires a JSON object with a model"));
+      }
+      body = preBody;
+      requestedModel = preBody.model;
+      route = routeModel(config, requestedModel);
+      if (route.modelId !== requestedModel || nativeMessagesDeclineReason(route, body, config, selector)) throw new MessagesIntegrityError();
+    } else {
+      let decoded: Uint8Array;
+      let scan: StrictMessagesBodyScan;
+      if (options.preReadStrict) {
+        wire = options.preReadStrict.wire;
+        decoded = options.preReadStrict.decoded;
+        scan = options.preReadStrict.scan;
+      } else {
+        const read = await readBoundedStrictMessagesBody(req, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes), translatorBudget, {
+          onRead: wireBytes => recordRequestBodyRead(options.logCtx, wireBytes),
+        });
+        releaseDecoded = read.releaseDecodedObservation;
+        translatorBudget.chargeRetained(read.wire.byteLength, { kind: "request_copies" });
+        wire = read.wire;
+        decoded = read.decoded;
+        scan = read.scan;
+      }
+      if (!wire || !scan.isObject || typeof scan.model !== "string" || !scan.model) {
+        return refuse(anthropicErrorResponse(400, "Strict Messages requires a JSON object with a model"));
+      }
+      requestedModel = scan.model;
+      route = options.preReadStrict?.route ?? routeModel(config, requestedModel);
+      body = buildStrictMetadataBody(scan);
+      if (route.modelId !== requestedModel || nativeMessagesDeclineReason(route, body, config, selector)) throw new MessagesIntegrityError();
+      const isCountTokensReq = new URL(req.url).pathname === "/v1/messages/count_tokens"
+        || new URL(req.url).pathname === "/strict/v1/messages/count_tokens";
+      if (!isCountTokensReq) {
+        options.logCtx.claudeRequestShape ??= buildStrictMessagesShape(req.headers, decoded, scan);
+        if (options.logCtx.usageLogInputTokens === undefined) {
+          options.logCtx.spendInputEstimateTokens = estimateStrictScanInputTokens(scan, requestedModel);
+        }
+      }
+      if (hasRestrictedModelScope(options.modelScope)) {
+        strictToolScopeBody = buildStrictMessagesToolScopeBody(decoded, scan);
+      }
+      releaseDecoded?.();
+      releaseDecoded = undefined;
+    }
+    assertRouteAllowedByScope(options.modelScope, clientFacingModelLabel(requestedModel), route);
+    assertClientNamedModelEnabled(config, clientFacingModelLabel(requestedModel), route, requestedModel);
     // The log context carries the attribution admission computed; the snapshot is re-bounded.
     const integrity = new NativeMessagesIntegrity(req, wire, body, requestAttributionLogFields(options.logCtx));
     if (integrity.countTokens) {
@@ -269,9 +324,13 @@ export async function handleStrictNativeMessages(
     options.logCtx.conversationId ??= normalizeLogConversationId(rawSessionId);
     const strictWireBytes = wire.byteLength;
     wire = undefined;
-    const { preRead: _droppedPreRead, ...passOptions } = options;
-    const nextOptions: HandleNativeMessagesOptions = { ...passOptions, route, body, requestedModel: body.model, selector, integrity, sessionKey, strictWireBytes };
+    const { preRead: _droppedPreRead, preReadStrict: _droppedPreReadStrict, ...passOptions } = options;
+    const nextOptions: HandleNativeMessagesOptions = {
+      ...passOptions, route, body, requestedModel, selector, integrity, sessionKey, strictWireBytes,
+      ...(strictToolScopeBody ? { strictToolScopeBody } : {}),
+    };
     body = undefined;
+    strictToolScopeBody = undefined;
     options = undefined as unknown as typeof options;
     return await handleNativeMessages(nextOptions);
   } catch (error) {
@@ -286,6 +345,9 @@ export async function handleStrictNativeMessages(
     return refuse(anthropicErrorResponse(oversized ? 413 : 400,
       oversized ? "Strict Messages request exceeds the body limit" : "Strict Messages request or route is incompatible; no transformation was sent",
       "invalid_request_error"));
+  } finally {
+    releaseDecoded?.();
+    releaseDecoded = undefined;
   }
 }
 
@@ -489,12 +551,13 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   const isCountTokens = integrity?.countTokens === true;
   const retainedRequest: { body?: Rec; request?: NativeMessagesRequest } = { body: executionOptions.body };
   let initialBody: Rec | undefined = executionOptions.body;
+  let strictToolScopeBody: Rec | undefined = executionOptions.strictToolScopeBody;
   const finishLog = observeNativePromptCacheFinish(logCtx, finishNative);
   const onFirstOutput = executionOptions.onFirstOutput ?? (logIds ? () => recordFirstOutput(logCtx, logIds.start) : undefined);
   executionOptions = undefined as unknown as NativeMessagesExecution;
   const nativeInstance = configuredAnthropicInstance(config, route.providerName);
   const requestedStream = initialBody.stream === true;
-  const declaredInlineTools = Array.isArray(initialBody.tools) && initialBody.tools.length === 0
+  const declaredInlineTools = !isStrictIntegrity && Array.isArray(initialBody.tools) && initialBody.tools.length === 0
     ? nativeMessagesInlineToolNames(initialBody) : undefined;
   logCtx.inboundProtocol = "messages";
   logCtx.model = route.modelId;
@@ -517,7 +580,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
   }
   // Reserve spend the way native Chat does: an input estimate that never enters usage, and the
   // caller's own output ceiling.
-  if (!isCountTokens && logCtx.usageLogInputTokens === undefined) {
+  if (!isCountTokens && logCtx.usageLogInputTokens === undefined && logCtx.spendInputEstimateTokens === undefined) {
     logCtx.spendInputEstimateTokens = estimateClaudeRequestTokens(initialBody, requestedModel, undefined, sizes ?? TurnStringSizes.of(translatorBudget));
   }
   if (!isCountTokens && typeof initialBody.max_tokens === "number" && initialBody.max_tokens > 0) {
@@ -595,7 +658,8 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
     return fail(401, "Configured Anthropic OAuth instance is unavailable", "authentication_error");
   }
 
-  const toolScopeDenial = nativeMessagesToolScopeDenial(modelScope, route.providerName, requestedModel, initialBody);
+  const toolScopeDenial = nativeMessagesToolScopeDenial(modelScope, route.providerName, requestedModel, strictToolScopeBody ?? initialBody);
+  strictToolScopeBody = undefined;
   if (toolScopeDenial) {
     projectAdmissionModelDeniedLog(toolScopeDenial, logCtx);
     finishLog(403, toolScopeDenial.message);
@@ -1291,7 +1355,14 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
       return retainUpstreamMessagesRequestId(retryable, response.headers);
     }
     const strictSource = response;
-    response = await publicStrictMessagesResponse(response, dispatchMask, upstream.signal);
+    const strictSse = response.ok && response.body !== null && isEventStream(response.headers);
+    const sseBridge = strictSse ? createStrictSseFrameBridge() : undefined;
+    response = await publicStrictMessagesResponse(
+      response,
+      dispatchMask,
+      upstream.signal,
+      sseBridge ? { sseFrameSink: sseBridge.sink } : undefined,
+    );
     const headers = response.headers;
     const sse = isEventStream(headers);
     const guard = resolvePassthroughBodyGuard(config, upstream.signal);
@@ -1307,10 +1378,14 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
       finally { releaseStreamTurn(); }
     }, { ...guard, onPrefill: nativePromptCacheObservation(logCtx),
       ...(sse && onFirstOutput ? { onFirstOutput } : {}),
-      verbatim: { status: response.status, inspectSse: sse, contentEncoding: headers.get("content-encoding") } });
+      verbatim: {
+        status: response.status,
+        inspectSse: sse,
+        contentEncoding: headers.get("content-encoding"),
+        ...(sse && sseBridge ? { preDecodedFrames: sseBridge.consumer } : {}),
+      } });
     if (!relayed) { cleanupAbort(); releaseStreamTurn(); finishLog(response.status); }
-    // Records first output once the tap has seen a content frame; the chunks pass on untouched.
-    const strictOut = new Response(relayed && sse ? watchFirstOutput(relayed) : relayed, { status: response.status, headers });
+    const strictOut = new Response(relayed, { status: response.status, headers });
     carryAnthropicRefusalCredential(strictSource, strictOut);
     return strictOut;
   }

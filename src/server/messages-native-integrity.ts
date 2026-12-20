@@ -13,6 +13,8 @@ import { copyForwardedClientHeaders, isGatewayAttributionHeader } from "../lib/p
 import type { RequestAttribution } from "./request-attribution";
 import { createGunzip, createInflate, type Zlib } from "node:zlib";
 import type { Transform } from "node:stream";
+import { hasUpstreamRewriters } from "../plugins/upstream-hooks";
+import type { PreDecodedSseFrames } from "./messages-shared";
 import { BoundedSseFrameBuffer, MAX_CLIENT_SSE_FRAME_BYTES, joinSseFrameBytes, type BoundedSseFrame } from "./sse-frame-buffer";
 
 const HOP_HEADERS = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"];
@@ -44,6 +46,8 @@ function streamDecoder(coding: string): (Transform & Zlib) | undefined {
 
 /** Bytes of wire data a coded stream may hold while its decoded frames are still being inspected. */
 const MAX_HELD_WIRE_BYTES = 2 * MAX_CLIENT_SSE_FRAME_BYTES;
+/** Caps pending decoded frame entries held between wire chunk releases on a coded stream. */
+const MAX_PENDING_SSE_FRAMES = 4096;
 /** Keeps one `feed()` under the framer's per-call frame cap whatever the upstream chunk size. */
 const FEED_SLICE_BYTES = 8 * 1024;
 
@@ -82,6 +86,49 @@ function maskedBlock(block: Uint8Array, mask: CredentialMask): Uint8Array | unde
   return safe === text ? undefined : Buffer.from(safe);
 }
 
+export interface StrictSseFrameSink {
+  push(block: Uint8Array, delivered: boolean): void;
+  isStopped(): boolean;
+}
+
+export interface StrictSseFrameBridge {
+  sink: StrictSseFrameSink;
+  consumer: PreDecodedSseFrames;
+}
+
+/** Coordinates single-decompression SSE frame delivery between credential screening and usage observation. */
+export function createStrictSseFrameBridge(): StrictSseFrameBridge {
+  let queue: Array<{ block: Uint8Array; delivered: boolean }> = [];
+  let listener: ((block: Uint8Array, delivered: boolean) => void) | undefined;
+  let stopped = false;
+  return {
+    sink: {
+      isStopped: () => stopped,
+      push(block, delivered) {
+        if (stopped) return;
+        queue.push({ block, delivered });
+      },
+    },
+    consumer: {
+      attach(onFrame) { listener = onFrame; },
+      drain() {
+        if (stopped || !listener || queue.length === 0) return;
+        const pending = queue;
+        queue = [];
+        for (let i = 0; i < pending.length && !stopped; i += 1) {
+          const frame = pending[i]!;
+          listener(frame.block, frame.delivered);
+        }
+      },
+      stop() {
+        stopped = true;
+        queue.length = 0;
+        listener = undefined;
+      },
+    },
+  };
+}
+
 /**
  * A successful strict SSE stream is relayed as-is unless a frame carries a sent
  * credential. An identity stream masks that frame before it is enqueued. A coded stream cannot be edited
@@ -90,15 +137,27 @@ function maskedBlock(block: Uint8Array, mask: CredentialMask): Uint8Array | unde
  * aborted when a frame is credential-bearing, the decoder fails, or a cap is hit. Cost on a clean stream:
  * one delimiter scan and one copy into the framer per decoded byte, one literal credential scan per frame.
  */
-function screenStrictSseBody(body: ReadableStream<Uint8Array>, coding: string, mask: CredentialMask): ReadableStream<Uint8Array> | undefined {
+function screenStrictSseBody(
+  body: ReadableStream<Uint8Array>,
+  coding: string,
+  mask: CredentialMask,
+  sseFrameSink?: StrictSseFrameSink,
+): ReadableStream<Uint8Array> | undefined {
   const decoder = coding === "" || coding === "identity" ? null : streamDecoder(coding);
   if (decoder === undefined) return undefined;
   const framer = new BoundedSseFrameBuffer(MAX_CLIENT_SSE_FRAME_BYTES, { terminalFramingException: false });
   const reader = body.getReader();
+  const pendingFrames: Array<{ block: Uint8Array; delivered: boolean }> = [];
   const screen = (frames: BoundedSseFrame[], out: Uint8Array[]): void => {
     for (const { block, delimiter } of frames) {
       const safe = maskedBlock(block, mask);
       if (safe && decoder) throw new Error("Upstream SSE error frame withheld");
+      if (sseFrameSink && !sseFrameSink.isStopped()) {
+        const clean = safe ?? block;
+        if (clean.byteLength > 0 && pendingFrames.length < MAX_PENDING_SSE_FRAMES) {
+          pendingFrames.push({ block: decoder ? clean.slice() : clean, delivered: true });
+        }
+      }
       if (decoder) continue;
       // One chunk per frame keeps the client-visible chunking of an unscreened stream.
       out.push(joinSseFrameBytes([safe ?? block, delimiter]));
@@ -112,7 +171,20 @@ function screenStrictSseBody(body: ReadableStream<Uint8Array>, coding: string, m
     if (rest.byteLength === 0) return;
     const safe = maskedBlock(rest, mask);
     if (safe && decoder) throw new Error("Upstream SSE error frame withheld");
+    if (sseFrameSink && !sseFrameSink.isStopped()) {
+      const clean = safe ?? rest;
+      if (clean.byteLength > 0 && pendingFrames.length < MAX_PENDING_SSE_FRAMES) {
+        pendingFrames.push({ block: decoder ? clean.slice() : clean, delivered: false });
+      }
+    }
     if (!decoder) out.push(safe ?? rest);
+  };
+  const flushVerifiedFrames = (): void => {
+    if (pendingFrames.length === 0) return;
+    if (sseFrameSink && !sseFrameSink.isStopped()) {
+      for (const frame of pendingFrames) sseFrameSink.push(frame.block, frame.delivered);
+    }
+    pendingFrames.length = 0;
   };
   let decodedBytes = 0;
   let decodeFailure: unknown;
@@ -167,9 +239,11 @@ function screenStrictSseBody(body: ReadableStream<Uint8Array>, coding: string, m
             finishFrames(out);
             release(out, true);
           }
+          if (out.length > 0 || read?.done) flushVerifiedFrames();
           for (const bytes of out.splice(0)) controller.enqueue(bytes);
           if (sourceError) {
             // An upstream cut discards the unfinished frame and held coded bytes: none was verified.
+            pendingFrames.length = 0;
             decoder?.destroy();
             controller.error(sourceError.error);
             return;
@@ -179,17 +253,23 @@ function screenStrictSseBody(body: ReadableStream<Uint8Array>, coding: string, m
           return;
         }
       } catch (error) {
+        pendingFrames.length = 0;
         decoder?.destroy();
         void reader.cancel(error).catch(() => {});
         controller.error(error);
       }
     },
-    cancel(reason) { decoder?.destroy(); return reader.cancel(reason); },
+    cancel(reason) { pendingFrames.length = 0; decoder?.destroy(); return reader.cancel(reason); },
   });
 }
 
 /** Retain the original entity and coding unless a public error contains a sent credential. */
-export async function publicStrictMessagesResponse(response: Response, mask: CredentialMask, signal: AbortSignal): Promise<Response> {
+export async function publicStrictMessagesResponse(
+  response: Response,
+  mask: CredentialMask,
+  signal: AbortSignal,
+  options?: { sseFrameSink?: StrictSseFrameSink },
+): Promise<Response> {
   const headers = messagesEndToEndHeaders(response.headers);
   for (const [name, value] of response.headers) {
     if (!headers.has(name)) continue;
@@ -221,7 +301,7 @@ export async function publicStrictMessagesResponse(response: Response, mask: Cre
     }
   }
   if (response.ok && response.body && isEventStream(response.headers)) {
-    const screened = screenStrictSseBody(response.body, response.headers.get("content-encoding")?.trim().toLowerCase() ?? "", mask);
+    const screened = screenStrictSseBody(response.body, response.headers.get("content-encoding")?.trim().toLowerCase() ?? "", mask, options?.sseFrameSink);
     if (!screened) {
       void response.body.cancel().catch(() => {});
       headers.delete("content-encoding"); headers.set("content-type", "text/plain");
@@ -243,6 +323,8 @@ export type NativeMessagesRequest = Omit<AnthropicMessagesPassthroughRequest, "b
 export class NativeMessagesIntegrity {
   readonly countTokens: boolean;
   #wire: Buffer | null;
+  #issuedView: Uint8Array | null = null;
+  #issuedCopy = true;
   readonly #headers: Headers;
   /** The caller's own headers and admitted attribution, read only for the provider's opted-in gateway metadata. */
   readonly #callerHeaders: Headers;
@@ -301,12 +383,19 @@ export class NativeMessagesIntegrity {
   /** Release retained ingress wire bytes once outbound upload commits or aborts. */
   releaseWire(): void {
     this.#wire = null;
+    this.#issuedView = null;
   }
 
   build(provider: OcxProviderConfig, model: string, body: Record<string, unknown>): NativeMessagesRequest {
     if (!this.#wire) throw new MessagesIntegrityError();
+    const copy = hasUpstreamRewriters();
+    const wireBody = copy
+      ? new Uint8Array(this.#wire)
+      : new Uint8Array(this.#wire.buffer as ArrayBuffer, this.#wire.byteOffset, this.#wire.byteLength);
+    this.#issuedCopy = copy;
+    this.#issuedView = copy ? null : wireBody;
     return {
-      ...this.target(provider, model, body), body: new Uint8Array(this.#wire),
+      ...this.target(provider, model, body), body: wireBody,
       wireBody: body, droppedBetas: false, droppedBetaNames: [], droppedUnrecognizedBetas: 0, strippedOpaqueState: false,
     };
   }
@@ -328,9 +417,16 @@ export class NativeMessagesIntegrity {
         // Never sanitize the final comparison: a rewriter could nominate a changed field.
         if (headers.get("connection") === "close") headers.delete("connection");
         const proxy = (init as RequestInit & { proxy?: string | false }).proxy;
+        const rewritersActive = hasUpstreamRewriters();
+        // Fail closed if a rewriter registered after build() handed out a zero-copy view.
+        if (!this.#issuedCopy && rewritersActive) throw new MessagesIntegrityError();
+        const sameWireView = !this.#issuedCopy
+          && !rewritersActive
+          && this.#issuedView !== null
+          && bytes === this.#issuedView;
         if (url !== expected.url || init.method !== "POST" || init.redirect !== "manual"
           || (init as RequestInit & { decompress?: boolean }).decompress !== false
-          || !(bytes instanceof Uint8Array) || !wire.equals(bytes)
+          || !(bytes instanceof Uint8Array) || (!sameWireView && !wire.equals(bytes))
           || [...headers].length !== [...expectedHeaders].length
           || [...expectedHeaders].some(([key, value]) => headers.get(key) !== value)
           || (typeof proxy === "string" && !/^https?:\/\//i.test(proxy))

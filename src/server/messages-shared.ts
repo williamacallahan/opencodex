@@ -25,7 +25,7 @@ import {
   type ClaudeThinkingProjection,
 } from "../lib/claude-request-projection";
 import { redactSecretString } from "../lib/redact";
-import { sseFieldValue } from "../lib/sse-decoder";
+import { sseFieldOffset, sseFieldValue } from "../lib/sse-decoder";
 import { countCjk, estimateTokensFromCharacterCounts } from "../lib/token-estimate";
 import { isTranslatorBudgetExceededError } from "../lib/translator-budget";
 import { httpStatusFromTerminalError } from "../lib/errors";
@@ -84,6 +84,12 @@ export function isHarmlessSseTail(tail: string): boolean {
   }
 }
 
+export interface PreDecodedSseFrames {
+  attach(onFrame: (block: Uint8Array, delivered: boolean) => void): void;
+  drain(): void;
+  stop(): void;
+}
+
 export interface PassthroughBodyGuard {
   /** Idle window in ms — raw upstream-byte inactivity while a read is pending. 0 disables. */
   stallMs: number;
@@ -97,7 +103,7 @@ export interface PassthroughBodyGuard {
    */
   eofTolerant?: boolean;
   /** Strict relay preserves wire bytes; decoding is bounded usage observation only. */
-  verbatim?: { status: number; inspectSse: boolean; contentEncoding?: string | null };
+  verbatim?: { status: number; inspectSse: boolean; contentEncoding?: string | null; preDecodedFrames?: PreDecodedSseFrames };
   onPrefill?: ((message: unknown) => void) & { usage?: (usage: OcxUsage | undefined) => void };
   /** One-shot callback fired as soon as the first generation SSE event is decoded (including compressed SSE). */
   onFirstOutput?: () => void;
@@ -168,14 +174,37 @@ export function tapAnthropicSseForLog(
   // event line is absent): clients and the non-stream fold dispatch on the event name.
   const named = (event: string | null, data: Rec, type: string) => data.type === type && (event === null || event === type);
   const inspectFrame = (frame: string, delivered = true) => {
-    const lines = frame.split("\n");
+    const normalized = frame.includes("\r") ? frame.replace(/\r\n?/g, "\n") : frame;
     // SSE dispatches on the last event field of a frame.
     // The value is used as SSE delivers it (one leading space stripped, nothing trimmed).
-    const event = lines.map(l => sseFieldValue(l, "event")).findLast((v): v is string => v !== null) ?? null;
-    const dataLine = lines
-      .map(l => sseFieldValue(l, "data"))
-      .filter((v): v is string => v !== null)
-      .join("\n");
+    let event: string | null = null;
+    let firstData: string | null = null;
+    let dataParts: string[] | undefined;
+    let lineStart = 0;
+    const len = normalized.length;
+    while (lineStart <= len) {
+      let lineEnd = normalized.indexOf("\n", lineStart);
+      if (lineEnd === -1) lineEnd = len;
+      if (lineEnd > lineStart) {
+        const eventStart = sseFieldOffset(normalized, lineStart, lineEnd, "event");
+        if (eventStart >= 0) {
+          event = normalized.slice(eventStart, lineEnd);
+        } else {
+          const dataStart = sseFieldOffset(normalized, lineStart, lineEnd, "data");
+          if (dataStart >= 0) {
+            const val = normalized.slice(dataStart, lineEnd);
+            if (firstData === null) firstData = val;
+            else {
+              dataParts ??= [firstData];
+              dataParts.push(val);
+            }
+          }
+        }
+      }
+      if (lineEnd === len) break;
+      lineStart = lineEnd + 1;
+    }
+    const dataLine = dataParts ? dataParts.join("\n") : (firstData ?? "");
     if (!dataLine) return;
     // Fast prefilter for the hot content_block_delta path once first output is already recorded
     // and no upstream error frame has been observed: avoids JSON.parse on every streamed token delta.
@@ -263,6 +292,9 @@ export function tapAnthropicSseForLog(
   // client has not seen a blank line after, so the caller restores one. tailClean: nothing but
   // comments or a ping is left undelimited, so no message event was cut off.
   const flushTail = (): { terminalInTail: boolean; tailClean: boolean } => {
+    if (guard?.verbatim?.inspectSse && guard.verbatim.preDecodedFrames) {
+      return { terminalInTail: false, tailClean: true };
+    }
     if (guard?.verbatim && !guard.verbatim.inspectSse) {
       const text = verbatimJson + decoder.decode();
       verbatimJson = "";
@@ -307,9 +339,11 @@ export function tapAnthropicSseForLog(
   let inspectionWriter: WritableStreamDefaultWriter<BufferSource> | undefined;
   let inspectionReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let inspectionDone: Promise<void> | undefined;
+  const preDecodedFrames = guard?.verbatim?.inspectSse ? guard.verbatim.preDecodedFrames : undefined;
   const stopInspection = () => {
     if (inspectionStopped) return;
     inspectionStopped = true;
+    preDecodedFrames?.stop();
     verbatimJson = "";
     takeFrame();
     heldCr = false;
@@ -325,25 +359,34 @@ export function tapAnthropicSseForLog(
     if (guard?.verbatim?.inspectSse) inspect(chunk);
     else verbatimJson += decoder.decode(chunk, { stream: true });
   };
-  const coding = guard?.verbatim?.contentEncoding?.trim().toLowerCase();
-  if (coding && coding !== "identity") {
-    try {
-      if (coding !== "gzip" && coding !== "deflate") throw new Error("Unsupported content coding");
-      const stream = new DecompressionStream(coding);
-      inspectionWriter = stream.writable.getWriter();
-      const reader = stream.readable.getReader();
-      inspectionReader = reader;
-      inspectionDone = (async () => {
-        try {
-          while (!inspectionStopped) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            inspectDecoded(value);
-          }
-        } catch { stopInspection(); }
-        finally { reader.releaseLock(); }
-      })();
-    } catch { stopInspection(); }
+  if (preDecodedFrames) {
+    preDecodedFrames.attach((block, delivered) => {
+      if (inspectionStopped || settled) return;
+      inspectionBytes += block.byteLength;
+      if (inspectionBytes > inspectionLimit) { stopInspection(); return; }
+      inspectFrame(Buffer.from(block.buffer, block.byteOffset, block.byteLength).toString("utf8"), delivered);
+    });
+  } else {
+    const coding = guard?.verbatim?.contentEncoding?.trim().toLowerCase();
+    if (coding && coding !== "identity") {
+      try {
+        if (coding !== "gzip" && coding !== "deflate") throw new Error("Unsupported content coding");
+        const stream = new DecompressionStream(coding);
+        inspectionWriter = stream.writable.getWriter();
+        const reader = stream.readable.getReader();
+        inspectionReader = reader;
+        inspectionDone = (async () => {
+          try {
+            while (!inspectionStopped) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              inspectDecoded(value);
+            }
+          } catch { stopInspection(); }
+          finally { reader.releaseLock(); }
+        })();
+      } catch { stopInspection(); }
+    }
   }
   const reader = upstream.getReader();
   let settled = false;
@@ -457,6 +500,10 @@ export function tapAnthropicSseForLog(
               onClientAbort();
               return;
             }
+            if (preDecodedFrames && !inspectionStopped) {
+              preDecodedFrames.drain();
+              if (settled) return;
+            }
             if (inspectionWriter && !inspectionStopped) {
               try { await inspectionWriter.close(); await inspectionDone; }
               catch { stopInspection(); }
@@ -516,7 +563,8 @@ export function tapAnthropicSseForLog(
           if (!guard?.verbatim) inspect(value);
           else if (!inspectionStopped) {
             try {
-              if (inspectionWriter) {
+              if (preDecodedFrames) preDecodedFrames.drain();
+              else if (inspectionWriter) {
                 const chunk = value.buffer instanceof ArrayBuffer
                   ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : new Uint8Array(value);
                 await inspectionWriter.write(chunk);

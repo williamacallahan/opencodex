@@ -2,6 +2,7 @@ import { cyberPolicyTerminalError } from "../lib/errors";
 import { sseDataPayload } from "./sse-payload-rewrite";
 
 export const MAX_CLIENT_SSE_FRAME_BYTES = 4 * 1024 * 1024;
+const RETAINED_SCRATCH_MAX_BYTES = 16 * 1024;
 
 export const EMPTY_BYTES = new Uint8Array(0);
 
@@ -182,10 +183,11 @@ export class BoundedSseFrameBuffer {
   private takeCandidate(): Uint8Array {
     if (this.candidateBytes === 0) return EMPTY_BYTES;
     const block = this.candidate.slice(0, this.candidateBytes);
-    // Release the working allocation after each complete frame. This avoids
-    // retaining a rare multi-MiB frame allocation for the rest of a long-lived
-    // stream; normal small-frame allocation remains bounded by feed's frame cap.
-    this.candidate = EMPTY_BYTES;
+    // Keep a small reusable scratch slab across normal frames to avoid per-event 4 KiB allocations,
+    // while still releasing rare oversized (>16 KiB) frame buffers immediately.
+    if (this.candidate.byteLength > RETAINED_SCRATCH_MAX_BYTES) {
+      this.candidate = EMPTY_BYTES;
+    }
     this.candidateBytes = 0;
     return block;
   }
@@ -224,16 +226,50 @@ export class BoundedSseFrameBuffer {
       this.pendingLineFeed = false;
       let retainedThrough = index;
       while (index < totalLength) {
-        const delimiterLength = sseDelimiterLengthAt(index, totalLength, byteAt);
-        if (delimiterLength === undefined) break;
+        let delimiterLength: number | undefined;
+        if (tailLength === 0) {
+          const first = chunk[index]!;
+          if (first !== 10 && first !== 13) {
+            index += 1;
+            continue;
+          }
+          let next = index + 1;
+          if (next >= totalLength) break;
+          if (first === 13 && chunk[next] === 10) next += 1;
+          if (next >= totalLength) break;
+          const second = chunk[next]!;
+          if (second !== 10 && second !== 13) {
+            index += 1;
+            continue;
+          }
+          next += 1;
+          if (second === 13 && next < totalLength && chunk[next] === 10) next += 1;
+          delimiterLength = next - index;
+        } else {
+          delimiterLength = sseDelimiterLengthAt(index, totalLength, byteAt);
+          if (delimiterLength === undefined) break;
+        }
         if (delimiterLength > 0) {
           if (completedFrames >= this.maxFramesPerFeed) {
             this.clear();
             this.disposed = true;
             throw new SseFrameCountLimitError(this.maxFramesPerFeed);
           }
-          retainRange(retainedThrough, index);
-          const block = this.takeCandidate();
+          let block: Uint8Array;
+          if (this.candidateBytes === 0 && retainedThrough >= tailLength) {
+            const blockStart = retainedThrough - tailLength;
+            const blockEnd = index - tailLength;
+            const blockLength = blockEnd - blockStart;
+            if (blockLength > this.maxFrameBytes) {
+              this.clear();
+              this.disposed = true;
+              throw new SseFrameTooLargeError(this.maxFrameBytes);
+            }
+            block = blockLength === 0 ? EMPTY_BYTES : chunk.subarray(blockStart, blockEnd);
+          } else {
+            retainRange(retainedThrough, index);
+            block = this.takeCandidate();
+          }
           const delimiter = delimiterBytesAt(index, delimiterLength, byteAt);
           frames.push({ block, delimiter });
           completedFrames += 1;
