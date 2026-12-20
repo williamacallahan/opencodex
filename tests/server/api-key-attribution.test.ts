@@ -10,7 +10,7 @@ import { resetUsageAggregateCacheForTests } from "../../src/server/management/us
 import { resetUsageColdRebuildForTests, settleUsageColdRebuildForTests } from "../../src/usage/cold-rebuild-slot";
 import { settledUsageResponse } from "../helpers/usage-cold-read";
 import * as usageLedgerScannerModule from "../../src/usage/ledger-scanner";
-import { appendUsageEntry, normalizeUsageEntryForTest, usageLogPath, type PersistedUsageEntry } from "../../src/usage/log";
+import { appendUsageEntry, flushUsageLedgerAppends, normalizeUsageEntryForTest, usageLogPath, type PersistedUsageEntry } from "../../src/usage/log";
 import type { OcxConfig } from "../../src/types";
 import { removeTreeAfterBackgroundWork } from "../helpers/remove-tree";
 import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
@@ -49,7 +49,14 @@ function remoteConfig(): OcxConfig {
   };
 }
 
-function usageRows(): PersistedUsageEntry[] {
+async function sendAttributionRequest(url: URL, init: RequestInit): Promise<Response> {
+  const response = await fetch(url, init);
+  await response.text();
+  return response;
+}
+
+async function usageRows(): Promise<PersistedUsageEntry[]> {
+  await flushUsageLedgerAppends();
   if (!existsSync(usageLogPath())) return [];
   return readFileSync(usageLogPath(), "utf-8")
     .split("\n")
@@ -160,14 +167,14 @@ describe("attribution reaches usage.jsonl", () => {
     saveConfig(remoteConfig());
     const server = startServer(0);
     try {
-      await fetch(new URL("/v1/chat/completions", server.url), {
+      await sendAttributionRequest(new URL("/v1/chat/completions", server.url), {
         method: "POST",
         headers: { "content-type": "application/json", "x-opencodex-api-key": "ocx_data_attributionone",
           originator: "codex_cli_rs", "user-agent": "private-client-marker" },
         body: JSON.stringify({ model: "test/gpt-test", messages: [{ role: "user", content: "hello" }] }),
       });
       // The raw User-Agent is kept separately as request attribution (tests/usage/request-attribution.test.ts).
-      expect(usageRows().at(-1)?.client).toBe("codex_cli");
+      expect((await usageRows()).at(-1)?.client).toBe("codex_cli");
     } finally {
       await server.stop(true);
     }
@@ -179,12 +186,12 @@ describe("attribution reaches usage.jsonl", () => {
     try {
       for (const userAgent of ["claude-cli/2.1.282 (external, cli)",
         "claude-cli/2.1.282 (external, claude-desktop)", "opencode/1.2.3 runtime/bun"]) {
-        await fetch(new URL("/v1/chat/completions", server.url), {
+        await sendAttributionRequest(new URL("/v1/chat/completions", server.url), {
           method: "POST", headers: { "content-type": "application/json", "x-opencodex-api-key": "ocx_data_attributionone", "user-agent": userAgent },
           body: JSON.stringify({ model: "test/gpt-test", messages: [{ role: "user", content: "hello" }] }),
         });
       }
-      expect(usageRows().slice(-3).map(row => row.client)).toEqual(["claude_code", "claude_desktop", "opencode"]);
+      expect((await usageRows()).slice(-3).map(row => row.client)).toEqual(["claude_code", "claude_desktop", "opencode"]);
       expect(consoleLogs.lines("warn").filter(line => line.includes("upstream failure")).map(line => /caller=(\S+)/.exec(line)?.[1]))
         .toEqual(["claude-code:via-opencodex", "claude-code:via-opencodex", "opencode:via-opencodex"]);
     } finally {
@@ -195,7 +202,7 @@ describe("attribution reaches usage.jsonl", () => {
   test("traffic before, during, and after rotation stays in one apiKeyId bucket", async () => {
     saveConfig(remoteConfig());
     const server = startServer(0);
-    const send = (token: string) => fetch(new URL("/v1/chat/completions", server.url), {
+    const send = (token: string) => sendAttributionRequest(new URL("/v1/chat/completions", server.url), {
       method: "POST",
       headers: { "content-type": "application/json", "x-opencodex-api-key": token },
       body: JSON.stringify({ model: "test/gpt-test", messages: [{ role: "user", content: "hi" }] }),
@@ -217,7 +224,7 @@ describe("attribution reaches usage.jsonl", () => {
       await manage("/api/keys/rotate/commit", "POST", { id: "key-one", rotationId });
       await send(pendingKey);
       expect((await send("ocx_data_attributionone")).status).toBe(401);
-      expect(usageRows().slice(-3).map(row => row.apiKeyId)).toEqual(["key-one", "key-one", "key-one"]);
+      expect((await usageRows()).slice(-3).map(row => row.apiKeyId)).toEqual(["key-one", "key-one", "key-one"]);
     } finally {
       await server.stop(true);
     }
@@ -227,7 +234,7 @@ describe("attribution reaches usage.jsonl", () => {
     saveConfig(remoteConfig());
     const server = startServer(0);
     try {
-      await fetch(new URL("/v1/chat/completions", server.url), {
+      await sendAttributionRequest(new URL("/v1/chat/completions", server.url), {
         method: "POST",
         headers: { "content-type": "application/json", "x-opencodex-api-key": "ocx_data_attributiontwo" },
         body: JSON.stringify({ model: "test/gpt-test", messages: [{ role: "user", content: "hi" }] }),
@@ -236,7 +243,7 @@ describe("attribution reaches usage.jsonl", () => {
       // The round trip is the point. addRequestLog REBUILDS the persisted row
       // field by field, so a field that only reaches /api/logs would look correct
       // in memory and never land here — which is where the rollup reads from.
-      const rows = usageRows();
+      const rows = await usageRows();
       expect(rows.length).toBeGreaterThan(0);
       const row = rows.at(-1)!;
       expect(row.apiKeyId).toBe("key-two");
@@ -251,12 +258,13 @@ describe("attribution reaches usage.jsonl", () => {
     saveConfig(remoteConfig());
     const server = startServer(0);
     try {
-      await fetch(new URL("/v1/chat/completions", server.url), {
+      await sendAttributionRequest(new URL("/v1/chat/completions", server.url), {
         method: "POST",
         headers: { "content-type": "application/json", "x-opencodex-api-key": "ocx_data_attributionone" },
         body: JSON.stringify({ model: "test/gpt-test", messages: [{ role: "user", content: "hi" }] }),
       });
 
+      await flushUsageLedgerAppends();
       const payload = await keysGet(server);
       const rows = payload.keys as Array<Record<string, unknown>>;
       const one = rows.find(r => r.id === "key-one")!;
@@ -273,12 +281,12 @@ describe("attribution reaches usage.jsonl", () => {
     saveConfig(remoteConfig());
     const server = startServer(0);
     try {
-      await fetch(new URL("/v1/messages", server.url), {
+      await sendAttributionRequest(new URL("/v1/messages", server.url), {
         method: "POST",
         headers: { "content-type": "application/json", "x-opencodex-api-key": "ocx_data_attributionone" },
         body: JSON.stringify({ model: "test/gpt-test", max_tokens: 1, messages: [{ role: "user", content: "hi" }] }),
       });
-      const row = usageRows().at(-1);
+      const row = (await usageRows()).at(-1);
       expect(row?.apiKeyId).toBe("key-one");
       expect(row?.inboundProtocol).toBe("messages");
     } finally {
@@ -293,17 +301,17 @@ describe("attribution reaches usage.jsonl", () => {
       // Compact and images emit request logs too. Attribution that covers only
       // the three obvious protocols undercounts, and an undercount is worse than
       // no count when the number is used to decide whether a key is safe to delete.
-      await fetch(new URL("/v1/responses/compact", server.url), {
+      await sendAttributionRequest(new URL("/v1/responses/compact", server.url), {
         method: "POST",
         headers: { "content-type": "application/json", "x-opencodex-api-key": "ocx_data_attributionone" },
         body: JSON.stringify({ model: "test/gpt-test", input: "hi" }),
       });
-      await fetch(new URL("/v1/images/generations", server.url), {
+      await sendAttributionRequest(new URL("/v1/images/generations", server.url), {
         method: "POST",
         headers: { "content-type": "application/json", "x-opencodex-api-key": "ocx_data_attributionone" },
         body: JSON.stringify({ model: "test/gpt-test", prompt: "hi" }),
       });
-      const attributed = usageRows().filter(r => r.apiKeyId === "key-one");
+      const attributed = (await usageRows()).filter(r => r.apiKeyId === "key-one");
       expect(attributed.length).toBeGreaterThanOrEqual(2);
       expect(attributed.every(r => r.admissionKind === "configured")).toBe(true);
       // Images carry no protocol from the closed set, and inventing one would
@@ -320,12 +328,12 @@ describe("attribution reaches usage.jsonl", () => {
     saveConfig(config);
     const server = startServer(0);
     try {
-      await fetch(new URL("/v1/chat/completions", server.url), {
+      await sendAttributionRequest(new URL("/v1/chat/completions", server.url), {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ model: "test/gpt-test", messages: [{ role: "user", content: "hi" }] }),
       });
-      const row = usageRows().at(-1);
+      const row = (await usageRows()).at(-1);
       expect(row?.admissionKind).toBe("loopback");
       // Never a sentinel in the id field: a hand-edited entry named `loopback`
       // would otherwise absorb every unauthenticated request.
@@ -340,12 +348,12 @@ describe("attribution reaches usage.jsonl", () => {
     saveConfig(remoteConfig());
     const server = startServer(0);
     try {
-      await fetch(new URL("/v1/chat/completions", server.url), {
+      await sendAttributionRequest(new URL("/v1/chat/completions", server.url), {
         method: "POST",
         headers: { "content-type": "application/json", "x-opencodex-api-key": "env-data-secret" },
         body: JSON.stringify({ model: "test/gpt-test", messages: [{ role: "user", content: "hi" }] }),
       });
-      const row = usageRows().at(-1);
+      const row = (await usageRows()).at(-1);
       expect(row?.admissionKind).toBe("environment");
       expect(row?.apiKeyId).toBeUndefined();
     } finally {
@@ -362,13 +370,13 @@ describe("attribution reaches usage.jsonl", () => {
       // and an `every(...)` assertion over zero new rows passes vacuously. So
       // each request must be shown to ADD a row, and that row must carry the id.
       for (const path of ["/v1/alpha/search", "/v1/realtime/calls"]) {
-        const before = usageRows().length;
-        await fetch(new URL(path, server.url), {
+        const before = (await usageRows()).length;
+        await sendAttributionRequest(new URL(path, server.url), {
           method: "POST",
           headers: { "content-type": "application/json", "x-opencodex-api-key": "ocx_data_attributionone" },
           body: JSON.stringify({ model: "test/gpt-test", input: "hi", query: "hi" }),
-        }).catch(() => undefined);
-        const rows = usageRows();
+        });
+        const rows = await usageRows();
         expect(rows.length).toBeGreaterThan(before);
         const added = rows.at(-1)!;
         expect(added.apiKeyId).toBe("key-one");
@@ -387,7 +395,7 @@ describe("attribution reaches usage.jsonl", () => {
     try {
       const target = new URL("/v1/responses", server.url);
       target.protocol = "ws:";
-      const before = usageRows().length;
+      const before = (await usageRows()).length;
       const settled = await new Promise<boolean>(resolve => {
         const socket = new WebSocket(target, {
           headers: { "X-OpenCodex-API-Key": "ocx_data_attributiontwo", originator: "Codex Desktop" },
@@ -403,7 +411,7 @@ describe("attribution reaches usage.jsonl", () => {
         const timer = setTimeout(() => done(false), 5_000);
       });
       expect(settled).toBe(true);
-      const rows = usageRows();
+      const rows = await usageRows();
       expect(rows.length).toBeGreaterThan(before);
       const added = rows.at(-1)!;
       expect(added.apiKeyId).toBe("key-two");
@@ -418,11 +426,12 @@ describe("attribution reaches usage.jsonl", () => {
     saveConfig(remoteConfig());
     const server = startServer(0);
     try {
-      await fetch(new URL("/v1/chat/completions", server.url), {
+      await sendAttributionRequest(new URL("/v1/chat/completions", server.url), {
         method: "POST",
         headers: { "content-type": "application/json", "x-opencodex-api-key": "ocx_data_attributionone" },
         body: JSON.stringify({ model: "test/gpt-test", messages: [{ role: "user", content: "hi" }] }),
       });
+      await flushUsageLedgerAppends();
       const before = await keysGet(server);
       expect(((before.keys as Array<Record<string, unknown>>)[0]!.usage as Record<string, number>).totalRequests).toBeGreaterThan(0);
 
@@ -658,14 +667,14 @@ describe("attribution reaches usage.jsonl", () => {
     saveConfig(config);
     const server = startServer(0);
     try {
-      await fetch(new URL("/v1/chat/completions", server.url), {
+      await sendAttributionRequest(new URL("/v1/chat/completions", server.url), {
         method: "POST",
         headers: { "content-type": "application/json", "x-opencodex-api-key": "ocx_data_longid" },
         body: JSON.stringify({ model: "test/gpt-test", messages: [{ role: "user", content: "hi" }] }),
       });
       // The metadata cap would truncate this to 64 characters, and the rollup
       // looks up the configured id — so a live key would report zero usage.
-      expect(usageRows().at(-1)?.apiKeyId).toBe(longId);
+      expect((await usageRows()).at(-1)?.apiKeyId).toBe(longId);
       const payload = await keysGet(server);
       const rows = payload.keys as Array<Record<string, unknown>>;
       expect((rows[0]!.usage as Record<string, number>).totalRequests).toBeGreaterThan(0);
@@ -682,18 +691,19 @@ describe("attribution reaches usage.jsonl", () => {
         ["/v1/responses", { model: "test/gpt-test", input: "hi" }],
         ["/v1/chat/completions", { model: "test/gpt-test", messages: [{ role: "user", content: "hi" }] }],
       ] as const) {
-        await fetch(new URL(path, server.url), {
+        await sendAttributionRequest(new URL(path, server.url), {
           method: "POST",
           headers: { "content-type": "application/json", "x-opencodex-api-key": "ocx_data_attributionone" },
           body: JSON.stringify(body),
         });
       }
-      const protocols = usageRows().map(r => r.inboundProtocol);
+      const rows = await usageRows();
+      const protocols = rows.map(r => r.inboundProtocol);
       expect(protocols).toContain("responses");
       expect(protocols).toContain("chat");
       // Both leave `surface` unset, which is exactly why widening that enum
       // could not have separated them.
-      expect(usageRows().every(r => r.surface === undefined)).toBe(true);
+      expect(rows.every(r => r.surface === undefined)).toBe(true);
     } finally {
       await server.stop(true);
     }

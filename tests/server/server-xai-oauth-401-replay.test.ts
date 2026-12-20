@@ -6,7 +6,7 @@ import { saveConfig } from "../../src/config";
 import { XAI_OAUTH_DISCOVERY_URL } from "../../src/oauth/xai";
 import { saveCredential } from "../../src/oauth/store";
 import { XAI_GROK_CLI_BASE_URL } from "../../src/providers/xai-transport";
-import { readUsageEntries, usageLogPath } from "../../src/usage/log";
+import { flushUsageLedgerAppends, readUsageEntries, usageLogPath } from "../../src/usage/log";
 import { startServer } from "../../src/server";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
@@ -210,6 +210,7 @@ describe("xAI OAuth Responses opt-in upstream 401 replay", () => {
       expect(json.output?.find(item => item.type === "message")?.content?.[0]?.text).toBe("ok after refresh");
       expect(observed.counts.refresh).toBe(1);
       expect(observed.chatAuth).toEqual(["Bearer rejected-access", "Bearer fresh-access"]);
+      await flushUsageLedgerAppends();
       const attempt = readUsageEntries().at(-1)?.attempts?.[0];
       expect(attempt?.credentialSource).toBe("grok-oauth");
       expect(attempt?.sendCount).toBe(2);
@@ -260,6 +261,7 @@ describe("xAI OAuth Responses opt-in upstream 401 replay", () => {
       });
       expect(response.status).toBe(200);
       await response.json();
+      await flushUsageLedgerAppends();
       const entry = readUsageEntries().at(-1);
       expect(entry?.inboundProtocol).toBe("chat");
       expect(entry?.attempts?.[0]?.credentialSource).toBe("xai-api-key");
@@ -315,6 +317,7 @@ describe("xAI OAuth Responses opt-in upstream 401 replay", () => {
       expect(response.status).toBe(200);
       await response.json();
       expect(seenAuth).toEqual([`Bearer ${firstKey}`, `Bearer ${secondKey}`]);
+      await flushUsageLedgerAppends();
       const entries = readUsageEntries();
       expect(entries).toHaveLength(1);
       const attempts = entries[0]?.attempts;
@@ -356,8 +359,10 @@ describe("xAI OAuth Responses opt-in upstream 401 replay", () => {
     try {
       const response = await post(server);
       expect(response.status).toBe(401);
+      await response.text();
       expect(chatCalls).toBe(1);
       expect(refreshCalls).toBe(0);
+      await flushUsageLedgerAppends();
       expect(readUsageEntries().at(-1)?.attempts?.[0]?.credentialSource).toBe("xai-api-key");
     } finally {
       await server.stop(true);

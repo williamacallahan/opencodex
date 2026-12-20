@@ -14,7 +14,7 @@ import * as requestPacing from "../../src/providers/request-pacing";
 import { createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
 import { ANTIGRAVITY_VALIDATION_REQUIRED_PREFIX } from "../../src/adapters/google-errors";
 import { bindNativeHarnessConfig } from "../../src/lib/native-harness";
-import { readUsageEntries } from "../../src/usage/log";
+import { flushUsageLedgerAppends, readUsageEntries } from "../../src/usage/log";
 import { clearGenericFailoverHealth, eligibleFailoverAccounts, genericFailoverRetryAfterSeconds, rotateAntigravityAccountOnAuthRefusal } from "../../src/oauth/generic-account-failover";
 import {
   durableReplayCredentialIdentity,
@@ -500,11 +500,12 @@ describe("Google Antigravity OAuth upstream 401 replay", () => {
     try {
       const response = await postResponses(server);
       expect(response.status).toBe(200);
-      await response.text();
+      expect(await response.text()).toContain("ok after google refresh");
       expect(observed.requestPaths).toEqual(["/v1internal:generateContent", "/v1internal:generateContent"]);
       expect(observed.chatAuth).toEqual(["Bearer rejected-access", "Bearer access-b"]);
       expect(observed.chatProjects).toEqual(["initial-project-id", "project-b"]);
       expect(observed.counts.refresh).toBe(0);
+      await flushUsageLedgerAppends();
       expect(readUsageEntries().at(-1)?.attempts?.some(attempt => attempt.recoveryKinds.includes("oauth-account-403"))).toBe(true);
     } finally { await server.stop(true); }
   });
