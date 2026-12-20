@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { constants, createGzip, gunzipSync } from "node:zlib";
+import { createIsolatedTestEnvironment } from "../../scripts/test";
 import { saveConfig } from "../../src/config";
 import { publicStrictMessagesResponse } from "../../src/server/messages-native-integrity";
 import { occupyEveryDecodeSlot } from "../helpers/decode-slots";
@@ -24,13 +25,13 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { startTruncatedSseUpstream } from "../helpers/truncated-sse-upstream";
 import { configureSharedSpendLedger, sharedSpendLedger, spendPolicyFromConfig, waitForSharedSpendReporterDrain } from "../../src/lib/spend-reservation-ledger";
 import { drainAndRemoveFixtureRoots } from "../helpers/fixture-teardown";
-import { firstRetainingPath } from "../helpers/heap-retaining-path";
+import { payloadReleaseCases } from "../helpers/messages-payload-release";
+import { helperPath, repoRoot } from "../helpers/repo-root";
+import { spawnTestChild } from "../helpers/spawn-test-child";
+import { INTERNAL_DEADLINE_MS, SPAWN_BUDGET_MS } from "../helpers/test-budget";
 import { saveMessagesListenerConfig } from "../helpers/messages-listener-config";
 import { registerUpstreamRewriter } from "../../src/plugins/upstream-hooks";
 import { activeRegistryMetrics } from "../../src/server/lifecycle";
-import { createTranslatorBudget } from "../../src/lib/translator-budget";
-import { routeModel } from "../../src/router";
-import { handleNativeMessages, handleStrictNativeMessages } from "../../src/server/messages-native";
 
 interface Seen {
   path: string;
@@ -1380,139 +1381,36 @@ describe("a strict refusal inspection ends when the caller cancels during its de
 });
 
 describe("native messages payload release once upstream SSE commits", () => {
-  const sseStart = new TextEncoder().encode(
-    'event: message_start\ndata: {"type":"message_start","message":{"id":"m_gc","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}\n\n',
-  );
-  const sseDone = new TextEncoder().encode(
-    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
-  );
-
-  // This proves JavaScript ownership only: a heap snapshot lists every strong path through the proxy's JS objects but
-  // cannot show that native backing storage held through another view was released, so "no recorded path" is not
-  // universal proof that the bytes are freeable. It replaces a collection race, whose outcome depended on host load.
-  const ANCHOR = "__payloadReleaseAnchor";
-  // A closure over one value only: a closure written inline in the dispatch function shares that function's scope, which
-  // would keep every other payload variable in it alive too and blur which retention a control stands for.
-  const holdOnly = (value: object) => () => value;
-  const TARGETS = { strict: ["body", "wire", "outbound"], managed: ["body", "outbound"] } as const;
-
-  // The controls retain one target through a closure on the live response and must
-  // be found with their path, so the detector is shown to fail on a real retention rather than pass vacuously.
-  type Control = "body" | "wire";
-  const cases: Array<{ lane: "strict" | "managed"; control?: Control }> = [
-    { lane: "strict" }, { lane: "managed" },
-    { lane: "strict", control: "body" }, { lane: "strict", control: "wire" }, { lane: "managed", control: "body" },
-  ];
-  for (const { lane, control } of cases) {
+  for (const [index, { lane, control }] of payloadReleaseCases.entries()) {
     const retained = control === "wire" ? "wire" : "body";
     const title = control
       ? `control: ${lane} passthrough with only the ${retained} retained by the live response is reported with its path`
       : `${lane} passthrough releases retained request body and wire buffer before streaming completes`;
     test(title, async () => {
-      const upstreamHold = Promise.withResolvers<void>();
-      let server: ReturnType<typeof Bun.serve> | undefined;
+      // Bun isolates globals, but a debug snapshot walks the whole worker heap, including earlier files.
+      // A fresh process keeps each measurement independent of those files and of previous snapshots.
+      const isolated = createIsolatedTestEnvironment();
+      const output = join(isolated.root, "payload-release.json");
+      let canRemove = true;
       try {
-        server = Bun.serve({
-          hostname: "127.0.0.1",
-          port: 0,
-          fetch() {
-            return new Response(new ReadableStream<Uint8Array>({
-              async start(controller) {
-                controller.enqueue(sseStart);
-                await upstreamHold.promise;
-                controller.enqueue(sseDone);
-                controller.close();
-              },
-            }), { status: 200, headers: { "content-type": "text/event-stream" } });
-          },
-        });
-        const config: OcxConfig = {
-          defaultProvider: "anth",
-          providers: {
-            anth: {
-              adapter: "anthropic",
-              authMode: "key",
-              apiKey: "fixture-anth-key",
-              baseUrl: `http://127.0.0.1:${server.port}`,
-              allowPrivateNetwork: true,
-              models: ["claude-sonnet-4-6"],
-            },
-          },
-          protocols: { rollout: { managedMessagesNative: true } },
-          claudeCode: lane === "strict" ? { strictPassthrough: true } : undefined,
-        };
-        releaseSpendHome ??= acquireOwnedSpendHome();
-        saveConfig(config);
-
-        const witness: Record<string, unknown> = {};
-        const dispatch = async (): Promise<Response> => {
-          const padding = "x".repeat(64 * 1024);
-          const body: Record<string, unknown> = {
-            model: "claude-sonnet-4-6",
-            max_tokens: 16,
-            stream: true,
-            messages: [{ role: "user", content: padding }],
-          };
-          const jsonText = JSON.stringify(body);
-          const wire = new TextEncoder().encode(jsonText);
-          witness.body = body;
-          const retain = (response: Response): Response => {
-            if (control === "body") Object.defineProperty(response, "retainedByControl", { value: holdOnly(body) });
-            if (control === "wire") Object.defineProperty(response, "retainedByControl", { value: holdOnly(wire) });
-            return response;
-          };
-          const translatorBudget = createTranslatorBudget();
-          const logCtx = { model: "claude-sonnet-4-6", provider: "anth" };
-          if (lane === "strict") {
-            witness.wire = wire;
-            translatorBudget.chargeRetained(wire.byteLength, { kind: "request_copies" });
-            const req = new Request("http://localhost/v1/messages", {
-              method: "POST",
-              headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
-            });
-            const response = await handleStrictNativeMessages({
-              req, config, logCtx, translatorBudget, preRead: { wire, body },
-            });
-            return retain(response);
-          }
-          const req = new Request("http://localhost/v1/messages", {
-            method: "POST",
-            headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
-          });
-          const route = routeModel(config, "claude-sonnet-4-6");
-          const response = await handleNativeMessages({
-            req, config, logCtx, route, body, requestedModel: "claude-sonnet-4-6", translatorBudget,
-          });
-          return retain(response);
-        };
-
-        const outboundFetch = globalThis.fetch;
-        const origin = `http://127.0.0.1:${server.port}`;
-        globalThis.fetch = Object.assign((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-          // Only the fixture server's outbound payload is kept, in the witness (never expanded by the walk), not init or a call history.
-          const url = input instanceof Request ? input.url : String(input);
-          if (url.startsWith(origin) && init?.body !== undefined && init.body !== null) witness.outbound = init.body;
-          return outboundFetch(input, init);
-        }, { preconnect: outboundFetch.preconnect }) as typeof fetch;
-        let response: Response;
-        try { response = await dispatch(); } finally { globalThis.fetch = outboundFetch; }
-        expect(response.status).toBe(200);
-        const reader = response.body!.getReader();
-        const firstChunk = await reader.read();
-        expect(firstChunk.done).toBe(false);
-        (globalThis as Record<string, unknown>)[ANCHOR] = { response, reader, witness };
-        const path = firstRetainingPath(ANCHOR, TARGETS[lane]);
+        const child = await spawnTestChild(
+          [process.execPath, "--no-env-file", helperPath("messages-payload-release.ts"), String(index), output],
+          { cwd: repoRoot(), env: isolated.env, deadlineMs: INTERNAL_DEADLINE_MS },
+        );
+        canRemove = child.reaped;
+        expect(child, child.stderr).toMatchObject({ exitCode: 0, signal: null, timedOut: false, reaped: true, pipesClosed: true });
+        const lines = [child.stdout, child.stderr].flatMap(text => text.split(/\r?\n/).filter(Boolean));
+        expect(unexpectedLines(lines, ALLOWED_LOGS)).toEqual([]);
+        const { status, done, path } = JSON.parse(readFileSync(output, "utf8"));
+        expect(status).toBe(200);
+        expect(done).toBe(false);
         if (control) {
           expect(path).toContain(`payload ${retained} is still reachable`);
           expect(path).toContain("retainedByControl");
         } else expect(path).toBeUndefined();
-        upstreamHold.resolve();
-        while (!(await reader.read()).done) { /* drain SSE stream */ }
       } finally {
-        delete (globalThis as Record<string, unknown>)[ANCHOR];
-        upstreamHold.resolve();
-        await server?.stop(true);
+        if (canRemove) isolated.cleanup();
       }
-    });
+    }, SPAWN_BUDGET_MS);
   }
 });
