@@ -915,6 +915,7 @@ let exportRetryable = false;
 let exportInFlight: Promise<QuotaHandoffResult> | undefined;
 /** When the last durability checkpoint for the mark was requested; spaces them by the mark's interval. */
 let highWaterCheckpointAt: number | undefined;
+let lastWrittenHighWaterSeq: number | undefined;
 let highWaterCheckpointInFlight = false;
 let highWaterCheckpointRun: Promise<void> = Promise.resolve();
 /** Ownership the marker and the database do not settle (or an export that ended this process's authority). */
@@ -1225,13 +1226,21 @@ function noteOwnedCommit(dir: string, durable: boolean): void {
   if (durable) ownedStore.durableCommitSeq = ownedStore.commitSeq;
   const now = performance.now();
   if (highWaterCheckpointAt !== undefined && now - highWaterCheckpointAt < HIGH_WATER_INTERVAL_MS) return;
-  if (!durable) { requestDurableHighWater(dir); return; }
+  if (!durable) {
+    if (ownedStore.durableCommitSeq === ownedStore.commitSeq && lastWrittenHighWaterSeq === ownedStore.commitSeq) return;
+    requestDurableHighWater(dir);
+    return;
+  }
   scheduleDurableHighWater(dir);
 }
 
 function scheduleDurableHighWater(dir: string): void {
   highWaterCheckpointAt = performance.now();
-  scheduleHighWater(dir, currentDurableHighWater, { onFailed: warnHighWaterNotWritten });
+  const targetSeq = ownedStore?.durableCommitSeq;
+  scheduleHighWater(dir, currentDurableHighWater, {
+    onWritten: () => { if (targetSeq !== undefined) lastWrittenHighWaterSeq = Math.max(lastWrittenHighWaterSeq ?? -1, targetSeq); },
+    onFailed: warnHighWaterNotWritten,
+  });
 }
 
 function currentDurableHighWater(): { storeId: string; commitSeq: number } | undefined {
@@ -1252,7 +1261,8 @@ function requestDurableHighWater(dir: string): Promise<void> {
   highWaterCheckpointAt = performance.now();
   highWaterCheckpointRun = runQuotaStoreRequest({ op: "checkpoint", dir }).then((reply) => {
     if (reply.durableCommitSeq === undefined || ownedStore !== store) return;
-    store.durableCommitSeq = Math.max(store.durableCommitSeq ?? 0, reply.durableCommitSeq);
+    if (reply.durableCommitSeq <= (store.durableCommitSeq ?? -1) && lastWrittenHighWaterSeq === reply.durableCommitSeq) return;
+    store.durableCommitSeq = Math.max(store.durableCommitSeq ?? -1, reply.durableCommitSeq);
     scheduleDurableHighWater(dir);
   }).catch(warnHighWaterNotWritten).finally(() => { highWaterCheckpointInFlight = false; });
   return highWaterCheckpointRun;
@@ -1522,6 +1532,7 @@ export function restartQuotaCacheForTests(): void {
   exportRetryable = false;
   exportInFlight = undefined;
   highWaterCheckpointAt = undefined;
+  lastWrittenHighWaterSeq = undefined;
   highWaterCheckpointInFlight = false;
   supersedeHighWater();
   ownershipHold = undefined;

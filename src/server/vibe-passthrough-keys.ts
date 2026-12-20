@@ -6,6 +6,7 @@ import { createHash, randomInt } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteFile, getConfigDir } from "../config";
+import { atomicWriteFileAsync, windowsHardeningApplies } from "../config/atomic-write";
 import { withConfigDirHardeningSettled } from "../config/paths";
 import { apiKeyAccountLogLabel } from "../codex/account-label";
 import { VIBE_PROVIDER_ID } from "../lib/native-harness";
@@ -103,10 +104,14 @@ function schedulePersistParks(now: number): Promise<void> {
   const snapshot: Record<string, number> = Object.fromEntries(persistedParks);
   const payload = JSON.stringify({ version: 1, savedAt: now, parks: snapshot });
   persistQueue = persistQueue.then(async () => {
+    const file = join(configDir, COOLDOWN_FILENAME);
+    const shouldWrite = () => persistEpoch === epoch && hydratedConfigDir === configDir;
     await withConfigDirHardeningSettled(configDir, () => {
-      if (persistEpoch !== epoch || hydratedConfigDir !== configDir) return;
-      atomicWriteFile(join(configDir, COOLDOWN_FILENAME), payload);
+      if (windowsHardeningApplies() && shouldWrite()) atomicWriteFile(file, payload);
     });
+    if (!windowsHardeningApplies() && shouldWrite()) {
+      await atomicWriteFileAsync(file, payload, undefined, undefined, { ownershipRoot: configDir, shouldCommit: shouldWrite });
+    }
   }).catch(() => {});
   return persistQueue;
 }

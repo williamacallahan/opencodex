@@ -129,7 +129,8 @@ describe("spend-journal worker", () => {
     expect(replayed.snapshot("pool", "openai")).toMatchObject({ settled: 100, reserved: 0, unresolved: 0 });
 
     const metrics = snapshotRuntimeTelemetryCounters().storageWriteDuration.spend_journal;
-    expect(metrics.count).toBe(3);
+    // Observe-only micro-batching coalesces the 3 rapid writes into a single worker IPC/syscall batch.
+    expect(metrics.count).toBe(1);
     expect(metrics.sum).toBeGreaterThanOrEqual(0.2);
   });
 

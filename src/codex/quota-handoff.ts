@@ -64,7 +64,7 @@ export function writeOwnerMarker(dir: string, marker: QuotaOwnerMarker): void {
  * seconds of commits is not detectable; anything older is.
  */
 const HIGH_WATER_FILENAME = "codex-quota-highwater.json";
-export const HIGH_WATER_INTERVAL_MS = 30_000;
+export const HIGH_WATER_INTERVAL_MS = 5 * 60_000;
 export type QuotaHighWater = { kind: "absent" } | { kind: "unreadable" } | { kind: "found"; storeId: string; commitSeq: number };
 
 export function readHighWater(dir: string): QuotaHighWater {

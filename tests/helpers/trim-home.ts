@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireSpendLedgerOwner, mintSpendLedgerStorage, type SpendLedgerOwnerLease } from "../../src/lib/spend-ledger-owner";
+import { successorLimit } from "../../src/usage/ledger-retention-engine";
 import { setArchiveStorageProbeForTests } from "../../src/usage/archive-binding";
 import { setCatalogTotalsAdmitted, setUsageLedgerAdmissionStatus } from "../../src/usage/ledger-admission";
 import { bindArchiveStore, openArchiveCatalog, type ArchiveCatalog, type BoundArchiveBinding } from "../../src/usage/archive-catalog";
@@ -17,7 +18,7 @@ export { ARCHIVE_MOUNT, HOME_MOUNT };
 export const testWorker = (): Worker => new Worker(new URL("./trim-test-worker.ts", import.meta.url).href, { env: { ...process.env } });
 export { archiveHostCapable, ArchiveHostUnsupportedError, trimDescribe, trimTest };
 export const MAX_BYTES = 1024 * 1024;
-export const SUCCESSOR_LIMIT = Math.floor(MAX_BYTES * 0.9);
+export const SUCCESSOR_LIMIT = successorLimit(MAX_BYTES);
 
 /** One ~1 KiB row; the padding makes a few hundred rows exceed the one-MiB ceiling. */
 export function row(id: string, pad = 900, timestamp?: number): string {

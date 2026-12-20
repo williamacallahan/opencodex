@@ -26,9 +26,10 @@
  * A running process does not re-read other processes' rows later.
  */
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { atomicWriteFile } from "../config/atomic-write";
-import { withConfigMutationLockSync } from "../config/mutation-lock";
+import { atomicWriteFile, atomicWriteFileAsync } from "../config/atomic-write";
+import { withConfigMutationLockAsync, withConfigMutationLockSync } from "../config/mutation-lock";
 import { getConfigDir } from "../config/paths";
 
 export interface PersistableCooldown {
@@ -42,7 +43,7 @@ type StoredRow = Omit<PersistableCooldown, "revision">;
 
 export const MAX_RELAY_COOLDOWN_MS = 5 * 60_000;
 const FILE = "combo-cooldowns.json";
-const FLUSH_DELAY_MS = 250;
+const FLUSH_DELAY_MS = 1_000;
 const MAX_FLUSH_DELAY_MS = 4_000;
 const MAX_LOAD_ATTEMPTS = 3;
 const SHUTDOWN_ATTEMPTS = 5;
@@ -52,15 +53,7 @@ function errorCode(error: unknown): string | undefined {
   return error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : undefined;
 }
 
-/** Valid rows of the file. Missing file or unparsable JSON is empty; other read errors throw. */
-function readStoredRows(path: string): Record<string, StoredRow> {
-  let text: string;
-  try {
-    text = readFileSync(path, "utf8");
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return {};
-    throw error;
-  }
+function parseStoredRows(text: string): Record<string, StoredRow> {
   let parsed: unknown;
   try { parsed = JSON.parse(text); } catch { return {}; }
   const rows: Record<string, StoredRow> = {};
@@ -78,12 +71,27 @@ function readStoredRows(path: string): Record<string, StoredRow> {
   return rows;
 }
 
+/** Valid rows of the file. Missing file or unparsable JSON is empty; other read errors throw. */
+function readStoredRows(path: string): Record<string, StoredRow> {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return {};
+    throw error;
+  }
+  return parseStoredRows(text);
+}
+
 export class PersistedCooldownMap<V extends PersistableCooldown> extends Map<string, V> {
   private loadedFor: string | undefined;
   private failedLoadDir: string | undefined;
   private failedLoads = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private delayMs = FLUSH_DELAY_MS;
+  private asyncFlushInFlight = false;
+  private flushEpoch = 0;
+  private clearAllEpoch = 0;
   private scheduledDir: string | undefined;
   private readonly dirty = new Set<string>();
   private readonly tombstones = new Set<string>();
@@ -146,8 +154,103 @@ export class PersistedCooldownMap<V extends PersistableCooldown> extends Map<str
   private schedule(): void {
     this.scheduledDir ??= getConfigDir();
     if (this.timer) return;
-    this.timer = setTimeout(() => { this.timer = undefined; this.flush(); }, this.delayMs);
+    this.timer = setTimeout(() => { this.timer = undefined; void this.flushAsync(); }, this.delayMs);
     (this.timer as { unref?: () => void }).unref?.();
+  }
+
+  /** Async timer flush: avoids blocking the serving thread on config mutation lock or atomic fsync. */
+  async flushAsync(): Promise<boolean> {
+    if (!this.pending()) return true;
+    if (this.asyncFlushInFlight) {
+      if (!this.timer) this.schedule();
+      return false;
+    }
+    this.asyncFlushInFlight = true;
+    const dir = this.scheduledDir ?? getConfigDir();
+    const path = join(dir, FILE);
+    // Snapshot pending mutations and epochs before awaiting so sync flushes or concurrent writes are never clobbered.
+    const snapFlushEpoch = this.flushEpoch;
+    const snapClearAllEpoch = this.clearAllEpoch;
+    const snapDirty = new Map<string, number>();
+    const snapDropped = new Set<string>();
+    for (const key of this.dirty) {
+      const own = super.get(key);
+      if (own) snapDirty.set(key, own.revision);
+      else snapDropped.add(key);
+    }
+    const snapClamped = new Map(this.clamped);
+    const snapTombstones = new Set(this.tombstones);
+    const snapClearedPrefixes = new Set(this.clearedPrefixes);
+    const snapClearAll = this.clearAll;
+    try {
+      await withConfigMutationLockAsync(async () => {
+        if (this.flushEpoch !== snapFlushEpoch) return;
+        let text: string | undefined;
+        try { text = await readFile(path, "utf8"); } catch (error) {
+          const code = errorCode(error);
+          if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+        }
+        if (this.flushEpoch !== snapFlushEpoch) return;
+        const file = text !== undefined ? parseStoredRows(text) : {};
+        const beforeSerialized = JSON.stringify(file);
+        const now = Date.now();
+        const out: Record<string, StoredRow> = {};
+        const clearedPrefixes = [...snapClearedPrefixes];
+        if (!snapClearAll) {
+          for (const [key, row] of Object.entries(file)) {
+            const clamp = snapClamped.get(key);
+            if (clamp) row.cooldownUntil = row.cooldownUntil === clamp.previous ? clamp.until
+              : Math.min(row.cooldownUntil, now + MAX_RELAY_COOLDOWN_MS);
+            if (row.cooldownUntil > now && !snapTombstones.has(key)
+              && !clearedPrefixes.some(prefix => key.startsWith(prefix))) out[key] = row;
+          }
+        }
+        for (const [key, rev] of snapDirty) {
+          const own = super.get(key);
+          if (!own || own.revision !== rev || own.cooldownUntil <= now) continue;
+          const other = out[key];
+          const { revision: _revision, ...row } = own;
+          out[key] = other && other.cooldownUntil > row.cooldownUntil ? other : row;
+        }
+        const serialized = JSON.stringify(out);
+        if (serialized !== beforeSerialized || text === undefined) {
+          await mkdir(dir, { recursive: true });
+          await atomicWriteFileAsync(path, serialized, undefined, undefined, {
+            ownershipRoot: dir,
+            shouldCommit: () => this.flushEpoch === snapFlushEpoch,
+          });
+        }
+      }, dir);
+    } catch {
+      this.asyncFlushInFlight = false;
+      this.delayMs = Math.min(this.delayMs * 2, MAX_FLUSH_DELAY_MS);
+      if (!this.timer && this.pending()) this.schedule();
+      return false;
+    }
+    this.asyncFlushInFlight = false;
+    if (this.flushEpoch === snapFlushEpoch) {
+      for (const key of snapDropped) {
+        if (!super.get(key)) this.dirty.delete(key);
+      }
+      for (const [key, rev] of snapDirty) {
+        if (super.get(key)?.revision === rev) this.dirty.delete(key);
+      }
+      for (const [key, clamp] of snapClamped) {
+        const cur = this.clamped.get(key);
+        if (cur && cur.previous === clamp.previous && cur.until === clamp.until) this.clamped.delete(key);
+      }
+      for (const key of snapTombstones) this.tombstones.delete(key);
+      for (const prefix of snapClearedPrefixes) this.clearedPrefixes.delete(prefix);
+      if (snapClearAll && this.clearAllEpoch === snapClearAllEpoch) this.clearAll = false;
+    }
+    if (this.pending()) {
+      this.delayMs = FLUSH_DELAY_MS;
+      if (!this.timer) this.schedule();
+    } else {
+      this.scheduledDir = undefined;
+      this.delayMs = FLUSH_DELAY_MS;
+    }
+    return true;
   }
 
   /** Write pending changes now. Returns false, keeping them and rescheduling, if the write could not run. */
@@ -191,11 +294,13 @@ export class PersistedCooldownMap<V extends PersistableCooldown> extends Map<str
       if (!this.timer) this.schedule();
       return false;
     }
+    this.flushEpoch += 1;
     this.dirty.clear();
     this.clamped.clear();
     this.tombstones.clear();
     this.clearedPrefixes.clear();
     this.clearAll = false;
+    this.clearAllEpoch += 1;
     this.scheduledDir = undefined;
     this.delayMs = FLUSH_DELAY_MS;
     return true;
@@ -247,6 +352,7 @@ export class PersistedCooldownMap<V extends PersistableCooldown> extends Map<str
     this.tombstones.clear();
     this.clearedPrefixes.clear();
     this.clearAll = true;
+    this.clearAllEpoch += 1;
     this.schedule();
   }
 

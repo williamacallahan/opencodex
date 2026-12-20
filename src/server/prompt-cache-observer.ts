@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { atomicWriteFileAsync } from "../config/atomic-write";
 import { getConfigDir } from "../config/paths";
 import { isTestHomeGuardArmed } from "../lib/test-home-guard";
 import { exportPoolSeatReleases, importPoolSeatReleases, setPoolSeatReleaseObserver } from "../lib/pool-seat-release";
@@ -66,7 +68,7 @@ interface ObservedSend {
 }
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 const utf8Encoder = new TextEncoder();
-const CONTINUITY_FLUSH_DELAY_MS = 30_000;
+const CONTINUITY_FLUSH_DELAY_MS = 60_000;
 const CONTINUITY_MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
 const POOL_SEAT_RELEASES_MAX_SNAPSHOT_BYTES = 64 * 1024;
 let testContinuitySnapshotPath: string | undefined;
@@ -102,10 +104,12 @@ class NativeCacheObserver {
   readonly bindings = new WeakMap<RequestLogContext, ObservedSend>();
   readonly pending = new Map<number, ObservedSend>();
   readonly detachShutdown = registerOptionalShutdownHook("prompt-cache-observations", () => stopNativePromptCacheObservations());
-  readonly detachContinuityFlush = registerOptionalAsyncFlushHook("prompt-cache-continuity", async () => { this.flushContinuity(); });
+  readonly detachContinuityFlush = registerOptionalAsyncFlushHook("prompt-cache-continuity", async () => { await this.flushContinuityAsync(); });
   continuityFlushTimer?: ReturnType<typeof setTimeout>;
   continuityDirty = false;
   poolSeatReleasesDirty = false;
+  snapshotWriteQueue: Promise<void> = Promise.resolve();
+  snapshotEpoch = 0;
   worker?: Worker;
   workerProgress?: { completed: Uint32Array<SharedArrayBuffer>; posted: number };
   deadline?: ReturnType<typeof setTimeout>;
@@ -155,7 +159,7 @@ class NativeCacheObserver {
     if (this.continuityFlushTimer) return;
     this.continuityFlushTimer = setTimeout(() => {
       this.continuityFlushTimer = undefined;
-      this.flushContinuity();
+      void this.flushContinuityAsync();
     }, CONTINUITY_FLUSH_DELAY_MS);
     this.continuityFlushTimer.unref();
   }
@@ -166,7 +170,44 @@ class NativeCacheObserver {
     this.schedulePersistenceFlush();
   }
 
+  writeSnapshotAsync(file: string, payload: unknown): Promise<void> {
+    const epoch = this.snapshotEpoch;
+    this.snapshotWriteQueue = this.snapshotWriteQueue.then(async () => {
+      try {
+        if (this.snapshotEpoch !== epoch) return;
+        const serialized = JSON.stringify(payload);
+        await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+        await atomicWriteFileAsync(file, serialized, undefined, undefined, {
+          shouldCommit: () => this.snapshotEpoch === epoch,
+        });
+      } catch {
+        // Continuity persistence is best-effort telemetry; never fail shutdown or turns on I/O errors.
+      }
+    });
+    return this.snapshotWriteQueue;
+  }
+
+  flushContinuityAsync(): Promise<void> {
+    if (this.continuityFlushTimer) {
+      clearTimeout(this.continuityFlushTimer);
+      this.continuityFlushTimer = undefined;
+    }
+    const writes: Promise<void>[] = [];
+    const continuityFile = continuitySnapshotPath();
+    if (continuityFile && this.continuityDirty) {
+      this.continuityDirty = false;
+      writes.push(this.writeSnapshotAsync(continuityFile, this.continuity.exportSnapshot()));
+    }
+    const releaseFile = poolSeatReleaseSnapshotPath();
+    if (releaseFile && this.poolSeatReleasesDirty) {
+      this.poolSeatReleasesDirty = false;
+      writes.push(this.writeSnapshotAsync(releaseFile, exportPoolSeatReleases()));
+    }
+    return writes.length === 0 ? Promise.resolve() : Promise.all(writes).then(() => undefined);
+  }
+
   writeSnapshot(file: string, payload: unknown): void {
+    this.snapshotEpoch += 1;
     try {
       mkdirSync(join(file, ".."), { recursive: true, mode: 0o700 });
       const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
@@ -489,6 +530,7 @@ class NativeCacheObserver {
     if (!send.hashPending) this.release(send);
   }
   close(): void {
+    this.snapshotEpoch += 1;
     setPoolSeatReleaseObserver(undefined);
     this.detachShutdown();
     this.detachContinuityFlush();

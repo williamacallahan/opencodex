@@ -86,6 +86,7 @@ import {
   hasPendingSpendJournalWorkerOps,
   quiesceSpendJournalWorker,
   runSpendJournalWorkerRequest,
+  SPEND_JOURNAL_MAX_QUEUED_BYTES,
 } from "./spend-journal-worker-client";
 import { assertSpendLedgerOwnerHeld, assertStorageOwned, bindSpendLedgerOwnerHome, mintSpendLedgerStorage, onSpendLedgerOwnerReleased, resetSpendLedgerOwnerBindingForTest, SpendLedgerOwnerError, spendLedgerOwnerSnapshot, spendLedgerStoragePath, type SpendLedgerStorage } from "./spend-ledger-owner";
 
@@ -107,6 +108,7 @@ function closeAllOpenSpendJournals(): void {
   }
 }
 onSpendLedgerOwnerReleased(() => {
+  disposeAllObserveBatches();
   closeAllOpenSpendJournals();
   sharedLedger = undefined;
 });
@@ -611,6 +613,14 @@ const scopeKey = (scope: SpendScope, alias: string): string => scope + "\0" + al
 const sanitizeTokens = (value: number): number =>
   Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
 
+const OBSERVE_BATCH_DELAY_MS = 50;
+const OBSERVE_BATCH_MAX_LINES = 64;
+const OBSERVE_BATCH_MAX_BYTES = 32 * 1024;
+const observeBatchFlushers = new Set<() => void>();
+const observeBatchDisposers = new Set<() => void>();
+const flushAllObserveBatches = (): void => { for (const flush of [...observeBatchFlushers]) flush(); };
+const disposeAllObserveBatches = (): void => { for (const dispose of [...observeBatchDisposers]) dispose(); };
+
 export function createSpendReservationLedger(options: {
   readonly journal?: SpendJournal;
   readonly policy?: SpendReservationPolicy;
@@ -650,13 +660,12 @@ export function createSpendReservationLedger(options: {
   let compactionEpoch = 0;
   let workerQuiescing = false;
   let workerQuiesceEpoch = 0;
+  let pendingObserveLines: string[] = [];
+  let pendingObserveBytes = 0;
+  let observeBatchTimer: ReturnType<typeof setTimeout> | undefined;
   let workerQuiesceRetryTimer: ReturnType<typeof setTimeout> | undefined;
-  const clearWorkerQuiesceRetry = (): void => {
-    if (workerQuiesceRetryTimer !== undefined) {
-      clearTimeout(workerQuiesceRetryTimer);
-      workerQuiesceRetryTimer = undefined;
-    }
-  };
+  const clearObserveBatchTimer = (): void => { if (observeBatchTimer !== undefined) { clearTimeout(observeBatchTimer); observeBatchTimer = undefined; } };
+  const clearWorkerQuiesceRetry = (): void => { if (workerQuiesceRetryTimer !== undefined) { clearTimeout(workerQuiesceRetryTimer); workerQuiesceRetryTimer = undefined; } };
   const useAsyncWorker = (enforced = spendCeilingsConfigured(policy)): boolean =>
     asyncWorkerPath !== undefined && (asyncWorkerEnabled?.() ?? false) && !enforced && !workerQuiescing;
   const maxTrackedScopes = (): number => policy.maxTrackedScopes ?? DEFAULT_MAX_TRACKED_SCOPES;
@@ -795,39 +804,70 @@ export function createSpendReservationLedger(options: {
     }
   };
 
-  const postAsyncAppend = (records: readonly JournalRecord[]): boolean => {
-    const lines = records.map(record => JSON.stringify(record));
-    const bytes = lines.reduce((sum, line) => sum + Buffer.byteLength(line, "utf8") + 1, 0);
+  const flushObserveBatch = (): boolean => {
+    clearObserveBatchTimer();
+    if (pendingObserveLines.length === 0) return true;
+    const lines = pendingObserveLines, bytes = pendingObserveBytes;
+    pendingObserveLines = []; pendingObserveBytes = 0;
+    if (asyncWorkerPath === undefined) return true;
     if (!canEnqueueSpendJournalOp(bytes)) {
       persistFailures += 1;
+      recordsOnDisk = Math.max(0, recordsOnDisk - lines.length);
+      recordStorageWrite("spend_journal", 0, true);
       return false;
     }
-    const postedAt = performance.now();
-    const epochAtPost = compactionEpoch;
+    const postedAt = performance.now(), epochAtPost = compactionEpoch;
     inFlightWorkerOps += 1;
-    recordsOnDisk += records.length;
-    void runSpendJournalWorkerRequest({ op: "appendLines", path: asyncWorkerPath!, lines }, bytes).then(
+    void runSpendJournalWorkerRequest({ op: "appendLines", path: asyncWorkerPath, lines }, bytes).then(
       reply => {
-        if (!reply.ok) {
-          recordAsyncAppendFailure(records.length, postedAt, epochAtPost);
-          return;
-        }
+        if (!reply.ok) { recordAsyncAppendFailure(lines.length, postedAt, epochAtPost); return; }
         inFlightWorkerOps = Math.max(0, inFlightWorkerOps - 1);
         recordStorageWrite("spend_journal", performance.now() - postedAt, false);
       },
-      () => {
-        recordAsyncAppendFailure(records.length, postedAt, epochAtPost);
-      },
+      () => { recordAsyncAppendFailure(lines.length, postedAt, epochAtPost); },
     );
+    return true;
+  };
+  const disposeObserveBatch = (): void => {
+    clearObserveBatchTimer();
+    clearWorkerQuiesceRetry();
+    pendingObserveLines = [];
+    pendingObserveBytes = 0;
+    observeBatchFlushers.delete(flushObserveBatch);
+    observeBatchDisposers.delete(disposeObserveBatch);
+  };
+  if (asyncWorkerPath !== undefined) {
+    observeBatchFlushers.add(flushObserveBatch);
+    observeBatchDisposers.add(disposeObserveBatch);
+  }
+
+  const postAsyncAppend = (records: readonly JournalRecord[]): boolean => {
+    const lines = records.map(record => JSON.stringify(record));
+    const bytes = lines.reduce((sum, line) => sum + Buffer.byteLength(line, "utf8") + 1, 0);
+    if (pendingObserveBytes + bytes > SPEND_JOURNAL_MAX_QUEUED_BYTES || !canEnqueueSpendJournalOp(pendingObserveBytes + bytes)) {
+      persistFailures += 1;
+      return false;
+    }
+    for (const line of lines) pendingObserveLines.push(line);
+    pendingObserveBytes += bytes;
+    recordsOnDisk += records.length;
+    if (pendingObserveLines.length >= OBSERVE_BATCH_MAX_LINES || pendingObserveBytes >= OBSERVE_BATCH_MAX_BYTES) return flushObserveBatch();
+    if (observeBatchTimer === undefined) {
+      observeBatchTimer = setTimeout(() => { observeBatchTimer = undefined; flushObserveBatch(); }, OBSERVE_BATCH_DELAY_MS);
+      observeBatchTimer.unref?.();
+    }
     return true;
   };
 
   const append = (record: JournalRecord, enforced = spendCeilingsConfigured(policy)): boolean => {
     if (!journal) return true;
+    const useWorker = useAsyncWorker(enforced);
+    if (!useWorker && pendingObserveLines.length > 0) flushObserveBatch();
     if (enforced && (workerQuiescing || (asyncWorkerPath !== undefined && hasPendingSpendJournalWorkerOps(asyncWorkerPath)))) {
       return false;
     }
-    if (useAsyncWorker(enforced)) return postAsyncAppend([record]);
+    if (!useWorker && asyncWorkerPath !== undefined && hasPendingSpendJournalWorkerOps(asyncWorkerPath)) return false;
+    if (useWorker) return postAsyncAppend([record]);
     try {
       journal.append(JSON.stringify(record));
       recordsOnDisk += 1;
@@ -845,10 +885,13 @@ export function createSpendReservationLedger(options: {
     if (records.length === 0) return true;
     if (records.length === 1) return append(records[0]!, enforced);
     if (!journal) return true;
+    const useWorker = useAsyncWorker(enforced);
+    if (!useWorker && pendingObserveLines.length > 0) flushObserveBatch();
     if (enforced && (workerQuiescing || (asyncWorkerPath !== undefined && hasPendingSpendJournalWorkerOps(asyncWorkerPath)))) {
       return false;
     }
-    if (useAsyncWorker(enforced)) return postAsyncAppend(records);
+    if (!useWorker && asyncWorkerPath !== undefined && hasPendingSpendJournalWorkerOps(asyncWorkerPath)) return false;
+    if (useWorker) return postAsyncAppend(records);
     if (journal.appendMany) {
       try {
         journal.appendMany(records.map(record => JSON.stringify(record)));
@@ -1234,6 +1277,8 @@ export function createSpendReservationLedger(options: {
     const rewrite = journal?.rewrite;
     // Restore shipped compaction semantics; corruption refusal persists until clean replay.
     if (!journal || !rewrite || workerQuiescing || compactionInFlight || pendingRecords.length > 0 || recordsOnDisk < compactAfterRecords()) return;
+    if (pendingObserveLines.length > 0 && !flushObserveBatch()) return;
+    if (recordsOnDisk < compactAfterRecords()) return;
     if (useAsyncWorker()) {
       // Wait for all earlier observe-only appends to settle so compaction never overtakes a failure.
       if (inFlightWorkerOps > 0) return;
@@ -1712,8 +1757,9 @@ export function createSpendReservationLedger(options: {
         !wasEnforced
         && nextEnforced
         && asyncWorkerPath !== undefined
-        && (inFlightWorkerOps > 0 || compactionInFlight || hasActiveSpendJournalWorker())
+        && (pendingObserveLines.length > 0 || inFlightWorkerOps > 0 || compactionInFlight || hasActiveSpendJournalWorker())
       ) {
+        flushObserveBatch();
         // Quiesce any observe-only worker writes before synchronous enforced writes touch the file.
         clearWorkerQuiesceRetry();
         workerQuiescing = true;
@@ -1758,11 +1804,13 @@ let sharedSpendJournalAsyncWorkerEnabled = false;
 
 /** Enable or disable the off-serving-thread worker for observe-only spend-journal writes. */
 export function setSharedSpendJournalAsyncWorkerEnabled(enabled: boolean): void {
+  if (!enabled) flushAllObserveBatches();
   sharedSpendJournalAsyncWorkerEnabled = enabled;
 }
 
 /** Flush queued observe-only spend-journal worker writes and close its file handle. */
 export function flushSharedSpendJournal(timeoutMs = 5_000): Promise<void> {
+  flushAllObserveBatches();
   return flushSpendJournalWorker(timeoutMs);
 }
 registerOptionalAsyncFlushHook("spend-journal-worker", () => flushSharedSpendJournal(5_000));
@@ -1906,6 +1954,7 @@ export function spendLedgerDiagnosticsSnapshot(): {
  * durable record and the next construction replays it.
  */
 export function resetSharedSpendLedgerForTest(): void {
+  disposeAllObserveBatches();
   closeAllOpenSpendJournals();
   sharedLedger = undefined;
   sharedPolicy = DEFAULT_SPEND_RESERVATION_POLICY;
