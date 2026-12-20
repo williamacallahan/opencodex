@@ -4,7 +4,7 @@
  * reader counts of rows the ledger no longer holds. Every case here replaces the ledger on disk and installs the
  * cutover in the middle of the read it is about, then reads what a consumer sees.
  */
-import { appendRows, catalogRows, getJson, stageCatalogLedger, trimOnce } from "../helpers/usage-catalog-http";
+import { appendRows, catalogRows, getJson, refillCatalogLedger, stageCatalogLedger, trimOnce } from "../helpers/usage-catalog-http";
 import { TrimHome, trimDescribe, trimTest } from "../helpers/trim-home";
 import { deactivateFencedLedgerAppends } from "../../src/usage/ledger-append";
 import { Database } from "bun:sqlite";
@@ -595,11 +595,16 @@ trimDescribe("the filter index carried across a real trim", () => {
     const carried = await filtered();
     expect(carried.filterIndex).toMatchObject({ ingestPasses: 1, ingestedRows: 60 });
     const carriedBody = (await answered()).body;
-    // A second cut is carried from the generation the first one published.
-    await appendRows(2000, 360);
+    // Index the refill before appending a short unread tail so the second trim keeps both kinds of row.
+    const refillStart = 2000;
+    const refillRows = await refillCatalogLedger(fixture, refillStart);
+    expect((await filtered()).filterIndex).toMatchObject({ ingestPasses: 1, ingestedRows: refillRows });
+    const unindexedRows = 20;
+    await appendRows(refillStart + refillRows, unindexedRows);
     await trimOnce(fixture);
     const again = await filtered();
-    expect(again.filterIndex).toMatchObject({ ingestPasses: 1, ingestedRows: 360 });
+    expect(again.filterIndex).toMatchObject({ ingestPasses: 1, ingestedRows: unindexedRows });
+    expect(again.filterIndex?.totalRows).toBeGreaterThan(unindexedRows);
     const againBody = (await answered()).body;
     const carriedExact = exact(again, fixture);
     const rebuilt = await fresh(fixture);
@@ -661,7 +666,7 @@ trimDescribe("the filter index carried across a real trim", () => {
   test("a filtered read after two cuts is not carried: it still answers usage_rebuilding until the rebuild publishes", () => withTrimHome(async fixture => {
     await filtered();
     await trimOnce(fixture);
-    await appendRows(1300, 380);
+    await refillCatalogLedger(fixture, 1300);
     await trimOnce(fixture);
     expect(await getJson(FILTERED)).toMatchObject({ status: 503, body: { error: "usage_rebuilding" } });
     await settleUsageColdRebuildForTests();

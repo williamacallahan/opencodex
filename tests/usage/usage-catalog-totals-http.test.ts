@@ -18,7 +18,7 @@ import { publishSegment } from "../helpers/published-segment";
 import { HOME_MOUNT, TrimHome } from "../helpers/trim-home";
 import { archiveRows, jsonl, writeArchiveTotals, writeSegment } from "../helpers/usage-archive-rows";
 import {
-  FIRST_AT, HOUR, WINDOW, appendRows, archiveGet, attachTotals, attempt, catalogRows, expectByHour, expectFigures, oracle, prefixOf, rowsGet, segmentName,
+  FIRST_AT, HOUR, WINDOW, archiveGet, attachTotals, attempt, catalogRows, expectByHour, expectFigures, oracle, prefixOf, refillCatalogLedger, rowsGet, segmentName,
   stageCatalogLedger, trimOnce, trimmedSegmentName,
 } from "../helpers/usage-catalog-http";
 
@@ -71,7 +71,7 @@ trimDescribe("archive reads of a trimmed home", () => {
   test("two trims are each folded once, and the second prefix's rows are read", async () => {
     stageCatalogLedger(fixture);
     const first = await trimOnce(fixture);
-    await appendRows(1300, 600);
+    await refillCatalogLedger(fixture, 1300);
     const second = await trimOnce(fixture);
     for (const id of [first, second]) await attachTotals(fixture, id);
     const prefixes = [prefixOf(fixture, first), prefixOf(fixture, second)];

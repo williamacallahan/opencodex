@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { acquireSpendLedgerOwner, spendLedgerOwnerSnapshot } from "../../src/lib/spend-ledger-owner";
@@ -61,6 +61,21 @@ export async function trimOnce(fixture: TrimHome): Promise<string> {
 export async function appendRows(from: number, count: number): Promise<void> {
   for (let index = from; index < from + count; index++) appendFencedLedgerRow(`${JSON.stringify(catalogRow(index))}\n`, () => undefined);
   await heldLedgerAppendsDrained();
+}
+
+/** Fill the successor past the trim ceiling with complete rows and verify they reached disk. */
+export async function refillCatalogLedger(fixture: TrimHome, from: number): Promise<number> {
+  let bytes = statSync(fixture.ledger).size;
+  expect(bytes).toBeLessThanOrEqual(MAX_BYTES);
+  let appended = 0;
+  for (; bytes <= MAX_BYTES; appended++) {
+    const line = `${JSON.stringify(catalogRow(from + appended))}\n`;
+    appendFencedLedgerRow(line, () => undefined);
+    bytes += Buffer.byteLength(line);
+  }
+  await heldLedgerAppendsDrained();
+  expect(statSync(fixture.ledger).size).toBe(bytes);
+  return appended;
 }
 
 export const prefixOf = (fixture: TrimHome, segmentId: string): string => {
