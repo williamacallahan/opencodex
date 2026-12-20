@@ -21,8 +21,8 @@ import type { LeaseAuthority } from "./archive-lease";
 import { FENCED_DELTA_LIMIT_BYTES, USAGE_LEDGER_RETENTION_TARGET_RATIO, USAGE_LEDGER_TRIM_ATTEMPT_MS, usageLedgerTrimPreparationHeadroom } from "./retention-contract";
 import { USAGE_LEDGER_MAX_LINE_BYTES } from "./ledger-scanner";
 import {
-  LF, OwnedFd, RowTimeBounds, copyRange, firstBoundaryAtOrAfter, hashRange, lastBoundaryBefore, newCopyTarget, openExclusive,
-  openReadOnly, readFully, revisionOf, sizeOf, writeFully, type CopyTarget,
+  LF, OwnedFd, RowTimeBounds, copyRange, firstBoundaryAtOrAfter, hashMatchingRanges, lastBoundaryBefore, newCopyTarget,
+  openExclusive, openReadOnly, readFully, revisionOf, sizeOf, syncCopyTarget, writeFully, type CopyTarget,
 } from "./ledger-retention-files";
 import {
   abortAndClean, lstatOrUndefined, recordCreated, liveIdentityOf, livePathOf, observeLive, onHomeMount, prefixIsRecorded, prefixPathOf, sameLiveIdentity, successorPathOf,
@@ -279,7 +279,7 @@ async function stageSuccessor(attempt: Attempt): Promise<void> {
   if (head === undefined) throw new Deferred("source-changed");
   await copyRange(source.file.fd, source.cut, head, target, () => ensureAlive(attempt));
   attempt.stagedEof = head;
-  fdatasyncSync(file.fd);
+  syncCopyTarget(target);
   checkpoint?.("successor-staged");
 }
 
@@ -312,10 +312,8 @@ async function verifyStaged(attempt: Attempt): Promise<void> {
     throw error;
   }
   const stagedLength = attempt.stagedEof - source.cut;
-  const [fromSource, fromSuccessor] = [
-    await hashRange(source.file.fd, source.cut, stagedLength, check), await hashRange(successor.file.fd, 0, stagedLength, check),
-  ];
-  if (fromSource === undefined || fromSource !== fromSuccessor || fromSuccessor !== successor.target.hash.copy().digest("hex")) {
+  const verified = await hashMatchingRanges(source.file.fd, source.cut, successor.file.fd, stagedLength, check);
+  if (verified === undefined || verified !== successor.target.hash.copy().digest("hex")) {
     throw new Deferred("verification-failed");
   }
 }
@@ -337,7 +335,7 @@ async function catchUp(attempt: Attempt): Promise<void> {
   const size = sizeOf(source.file.fd);
   if (size - source.cut > limit) throw new Deferred("successor-too-large");
   if (size - attempt.stagedEof > FENCED_DELTA_LIMIT_BYTES) throw new Deferred("oversized-final-delta");
-  fdatasyncSync(successor!.file.fd);
+  syncCopyTarget(successor!.target);
 }
 
 function stillTheLedger(attempt: Attempt): void {

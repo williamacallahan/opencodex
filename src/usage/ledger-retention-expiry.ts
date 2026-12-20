@@ -22,10 +22,11 @@ export type ArchiveExpiryDeferral =
 
 export type ArchiveExpiryOutcome =
   /**
-   * `nextExpiryAtMs` is the earliest key still waiting, an obstructed one included; at or before the cutoff it means more is due.
+   * `nextExpiryAtMs` is the earliest key still waiting, including an obstructed segment.
+   * `moreDue` means the next unexamined segment is strictly older than this pass's cutoff.
    * `obstruction` is why the first due segment this pass could not take was skipped, whether or not another was removed.
    */
-  | { kind: "settled"; removed: number; nextExpiryAtMs?: number; obstruction?: ArchiveExpiryDeferral }
+  | { kind: "settled"; removed: number; nextExpiryAtMs?: number; moreDue?: true; obstruction?: ArchiveExpiryDeferral }
   /** Nothing was removed past `removed`; with a recorded deletion pending it is the reason that one is stuck, otherwise the first obstruction. */
   | { kind: "deferred"; removed: number; reason: ArchiveExpiryDeferral };
 
@@ -97,7 +98,13 @@ export function expireArchive(
   const finish = (next: { expiresAfterMs: number } | undefined): ArchiveExpiryOutcome => {
     if (removed === 0 && obstruction) return deferred(0, obstruction.reason);
     const waiting = [obstruction?.expiresAfterMs, next?.expiresAfterMs].filter((at): at is number => at !== undefined);
-    return { kind: "settled", removed, ...(waiting.length > 0 ? { nextExpiryAtMs: Math.min(...waiting) } : {}), ...(obstruction ? { obstruction: obstruction.reason } : {}) };
+    return {
+      kind: "settled",
+      removed,
+      ...(waiting.length > 0 ? { nextExpiryAtMs: Math.min(...waiting) } : {}),
+      ...(next && next.expiresAfterMs < nowMs ? { moreDue: true } : {}),
+      ...(obstruction ? { obstruction: obstruction.reason } : {}),
+    };
   };
   if (!alive()) return deferred(0, "lease-not-held");
   // An unresolved trim owns the store's objects until it settles, a recorded deletion included.

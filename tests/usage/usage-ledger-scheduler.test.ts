@@ -288,25 +288,54 @@ trimDescribe("usage ledger trim scheduler", () => {
     expect(usageLedgerRetentionStatus().enforcement).toBe("paused");
   });
 
-  /** Two published segments, both due for expiry by the clock the pass is given (31 days after sealing is already behind it). */
-  async function twoDueSegments(more: Record<string, unknown> = {}): Promise<string[]> {
+  /** Publish the requested number of segments and give the expiry worker a clock after their retention window. */
+  async function dueSegments(more: Record<string, unknown> = {}, count = 2): Promise<string[]> {
     const DAY = 86_400_000;
     const clock = { wallMs: () => Date.now() + 40 * DAY, monotonicMs: () => performance.now() };
-    writeFileSync(fixture.ledger, ledgerOf(2_000_000));
+    const prefixCapBytes = 600 * 1024;
+    writeFileSync(fixture.ledger, ledgerOf(2_000_000 + (count - 2) * prefixCapBytes));
     // No pass may run while the cuts are made; the test starts the first one itself. A segment whose direct totals build found the
     // worker busy with the second cut is built by the ordinary pass, so that pass runs at a short interval here.
-    passTiming = { ...FAST, prefixCapBytes: 600 * 1024, totalsStartupDelayMs: 100, totalsIntervalMs: 100, ...more };
+    passTiming = { ...FAST, prefixCapBytes, totalsStartupDelayMs: 100, totalsIntervalMs: 100, ...more };
     const spawn = recording(() => expiryWorker());
     passOptions = { spawn, clock };
     startOwner(LIMIT, spawn, passTiming, { clock });
-    await until(() => (usageLedgerRetentionStatus().publicationEpoch ?? 0) >= 2 && idle(), "two cuts");
+    await until(() => (usageLedgerRetentionStatus().publicationEpoch ?? 0) >= count && idle(), "all cuts");
     await until(async () => (await listed()).segments.every(entry => entry.catalog?.totals !== undefined), "totals", 60_000);
     const both = (await listed()).segments.map(entry => entry.path);
-    expect(both).toHaveLength(2);
+    expect(both).toHaveLength(count);
     return both;
   }
   let passTiming: Record<string, unknown> = FAST;
   let passOptions: LedgerTrimTestOptions = {};
+
+  test("expiry continues a capped backlog at the first retry interval, then checks the empty archive the next day", async () => {
+    const paths = await dueSegments({}, 5);
+    const liveBefore = readFileSync(fixture.ledger);
+    expect(await stopUsageLedgerRetention()).toBe(true);
+    deactivateFencedLedgerAppends();
+
+    const day = 86_400_000;
+    const firstMs = 50;
+    const followupMs = 60_000;
+    let now = Date.now();
+    startOwner(LIMIT, testWorker, {
+      ...FAST, expiryFirstMs: firstMs, expiryRetryMs: [followupMs], maxSleepMs: FAST.tickMs, nowMs: () => now,
+    }, { clock: passOptions.clock });
+    const next = (): number | undefined => usageLedgerRetentionStatus().expiry?.nextAtMs;
+    await until(() => next() === now + firstMs, "the initial expiry timer");
+    now += firstMs;
+    await until(async () => (await listed()).segments.length === 1 && (next() ?? 0) > now, "the first bounded pass");
+    expect(paths.filter(path => existsSync(path))).toHaveLength(1);
+    expect(next()).toBe(now + followupMs);
+
+    now += followupMs;
+    await until(async () => (await listed()).segments.length === 0 && (next() ?? 0) > now, "the follow-up expiry pass");
+    expect(next()).toBe(now + day);
+    expect(paths.some(path => existsSync(path))).toBe(false);
+    expect(readFileSync(fixture.ledger)).toEqual(liveBefore);
+  }, 120_000);
+
   /** The first pass after the limit is set again, held at `step`. A pass that finds the worker busy with a totals build is retried at once, not a minute later. */
   async function holdNextPass(step: string): Promise<void> {
     setUsageLedgerStartupTestOptions(passOptions, { expiryRetryMs: [50], ...passTiming, expiryFirstMs: 50 });
@@ -317,7 +346,7 @@ trimDescribe("usage ledger trim scheduler", () => {
   }
 
   test("clearing the limit between two due retirements leaves the second segment in the catalog and on disk", async () => {
-    const both = await twoDueSegments();
+    const both = await dueSegments();
     await holdNextPass("slot-cleared");
     setUsageLedgerRetention(undefined);
     touch(".expiry-go");
@@ -330,7 +359,7 @@ trimDescribe("usage ledger trim scheduler", () => {
   }, 120_000);
 
   test("clearing the limit after a candidate was verified and before its retirement is written retires nothing", async () => {
-    const both = await twoDueSegments();
+    const both = await dueSegments();
     await holdNextPass("verified");
     setUsageLedgerRetention(undefined);
     touch(".expiry-go");
@@ -341,7 +370,7 @@ trimDescribe("usage ledger trim scheduler", () => {
   }, 120_000);
 
   test("a retirement recorded before a stop is finished at the next start although the limit is cleared, and a second due segment is untouched", async () => {
-    const both = await twoDueSegments();
+    const both = await dueSegments();
     await holdNextPass("retired");
     const stopping = stopUsageLedgerRetention();
     touch(".expiry-go");
@@ -528,7 +557,7 @@ trimDescribe("usage ledger trim scheduler", () => {
   }, 60_000);
 
   test("an expiry pass running when the ledger's proof is lost retires nothing further", async () => {
-    const both = await twoDueSegments();
+    const both = await dueSegments();
     await holdNextPass("slot-cleared");
     refreezeAppender();
     // The drain write fails on a later turn; the pass is released only once the appender has frozen again and told the scheduler.
@@ -542,7 +571,7 @@ trimDescribe("usage ledger trim scheduler", () => {
   }, 120_000);
 
   test("setting the limit again while an expiry pass runs arms no second timer; the ordinary first pass follows the one that runs", async () => {
-    const both = await twoDueSegments({ expiryRetryMs: [50] });
+    const both = await dueSegments({ expiryRetryMs: [50] });
     await holdNextPass("verified");
     setUsageLedgerRetention(undefined);
     setUsageLedgerRetention(LIMIT);
@@ -560,7 +589,7 @@ trimDescribe("usage ledger trim scheduler", () => {
   }, 120_000);
 
   test("a reconcile pass that times out once at a paused start is retried and then clears the recorded deletion", async () => {
-    const both = await twoDueSegments();
+    const both = await dueSegments();
     await holdNextPass("retired");
     const stopping = stopUsageLedgerRetention();
     touch(".expiry-go");
@@ -581,7 +610,7 @@ trimDescribe("usage ledger trim scheduler", () => {
   }, 120_000);
 
   test("a recorded deletion whose pass failed is finished after the limit is cleared, without a restart", async () => {
-    const both = await twoDueSegments();
+    const both = await dueSegments();
     passTiming = { ...passTiming, expiryRetryMs: [50] };
     await holdNextPass("retired");
     rmSync(`${fixture.home}.expiry-hold`, { force: true });

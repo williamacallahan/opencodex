@@ -164,6 +164,13 @@ export interface CopyTarget {
 
 export const newCopyTarget = (fd: number): CopyTarget => ({ fd, hash: createHash("sha256"), length: 0, unsynced: 0 });
 
+/** Flush only the bytes written since the last copy sync. */
+export function syncCopyTarget(target: CopyTarget): void {
+  if (target.unsynced === 0) return;
+  fdatasyncSync(target.fd);
+  target.unsynced = 0;
+}
+
 /**
  * Copy `[from, to)` of `sourceFd` onto the end of `target` in chunks of at most 1 MiB. A chunk that would
  * take the unsynced backlog past 8 MiB is preceded by a sync, so the backlog never exceeds it, and the
@@ -182,16 +189,38 @@ export async function copyRange(
     const chunk = buffer.subarray(0, read);
     onChunk?.(chunk);
     target.hash.update(chunk);
-    if (target.unsynced + read > MAX_UNSYNCED_BYTES) {
-      fdatasyncSync(target.fd);
-      target.unsynced = 0;
-    }
+    if (target.unsynced + read > MAX_UNSYNCED_BYTES) syncCopyTarget(target);
     writeFully(target.fd, chunk, read, target.length);
     target.length += read;
     target.unsynced += read;
     position += read;
     await yieldToLoop();
   }
+}
+
+/** Read both staged ranges back and hash the matching bytes. A mismatch or a short read is unverified. */
+export async function hashMatchingRanges(
+  sourceFd: number, cut: number, successorFd: number, length: number, check: ChunkCheck,
+): Promise<string | undefined> {
+  const successorRevision = revisionOf(fstatSync(successorFd, { bigint: true }));
+  const hash = createHash("sha256");
+  const source = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
+  const successor = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
+  for (let position = 0; position < length;) {
+    const want = Math.min(source.length, length - position);
+    check();
+    if (readFully(sourceFd, source, cut + position, want) < want) return undefined;
+    check();
+    if (readFully(successorFd, successor, position, want) < want) return undefined;
+    const verified = source.subarray(0, want);
+    if (!verified.equals(successor.subarray(0, want))) return undefined;
+    hash.update(verified);
+    position += want;
+    await yieldToLoop();
+  }
+  // An already-compared chunk can change while we read the rest. The source can still grow by appending.
+  if (revisionOf(fstatSync(successorFd, { bigint: true })) !== successorRevision) return undefined;
+  return hash.digest("hex");
 }
 
 /** SHA-256 of `[from, from + length)` of a descriptor, read in chunks; undefined when the file is shorter. */

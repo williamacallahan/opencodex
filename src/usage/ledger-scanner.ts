@@ -143,12 +143,14 @@ export type UsageLedgerRowTime =
   | { readonly kind: "row"; readonly timestamp: number };
 
 const rowTimeDecoder = new TextDecoder("utf-8", { fatal: true });
+const omitUpstreamDiagnostics = () => ({});
 
 /** One LF-framed raw row to its timestamp, under the scanner's own rules: blank lines, strict UTF-8, JSON, and row normalization. */
 export function usageLedgerRowTime(row: Buffer): UsageLedgerRowTime {
   if (row.length === 0 || isJsonWhitespace(row, row.length)) return { kind: "blank" };
   try {
-    const entry = normalizePersistedUsageRow(JSON.parse(rowTimeDecoder.decode(row)));
+    // Diagnostics can read credential stores and have no effect on the timestamp.
+    const entry = normalizePersistedUsageRow(JSON.parse(rowTimeDecoder.decode(row)), omitUpstreamDiagnostics);
     return entry && Number.isSafeInteger(entry.timestamp) ? { kind: "row", timestamp: entry.timestamp } : { kind: "invalid" };
   } catch {
     return { kind: "invalid" };

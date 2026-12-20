@@ -31,7 +31,7 @@ export interface SchedulerTiming {
   readonly jitterRatio: number;
   /** The first expiry pass runs this long after startup proof. */
   readonly expiryFirstMs: number;
-  /** The fixed cadence between expiry passes. */
+  /** The cadence when a pass leaves no known due candidates. */
   readonly expiryIdleMs: number;
   /** Wait between resolutions while one is owed for a frozen appender. */
   readonly owedRetryMs: number;
@@ -348,7 +348,7 @@ function resumeExpiry(s: Running): void {
   armExpiry(0);
 }
 
-/** A fixed cadence: the first pass a minute after startup proof, then daily, and the backoff after a deferral or timeout. One pass at a time. */
+/** One pass at a time. Continue a due backlog at the first retry interval and check an idle archive daily. */
 async function expire(): Promise<void> {
   const s = running;
   if (!s || s.fenced || s.expiryRunning || !usageLedgerLimitApplies(limit)) return;
@@ -363,7 +363,7 @@ async function expire(): Promise<void> {
       s.expiryStep = 0;
       const obstruction: UsageLedgerStartupReason | undefined = outcome.obstruction;
       if (obstruction) s.expiry.deferredReason = obstruction; else delete s.expiry.deferredReason;
-      next = timing.expiryIdleMs;
+      next = outcome.moreDue ? jittered(timing.expiryRetryMs[0] ?? MINUTE_MS) : timing.expiryIdleMs;
     } else {
       const reason: UsageLedgerStartupReason = outcome.reason;
       s.expiry.deferredReason = reason;

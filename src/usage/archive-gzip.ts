@@ -66,7 +66,6 @@ export async function streamGunzipFd(options: StreamGunzipFdOptions): Promise<St
   }
 
   const gunzip = createGunzip({ chunkSize: GZIP_STREAM_CHUNK_BYTES });
-  const readBuffer = Buffer.allocUnsafe(chunkBytes);
 
   let decompressedBytes = 0;
   let compressedBytesRead = 0;
@@ -136,13 +135,14 @@ export async function streamGunzipFd(options: StreamGunzipFdOptions): Promise<St
       throwIfAborted(signal);
       shouldContinue?.();
       const requested = Math.min(chunkBytes, scanEnd - compressedBytesRead);
+      const readBuffer = Buffer.allocUnsafe(requested);
       const read = readSync(fd, readBuffer, 0, requested, compressedBytesRead);
       if (read === 0) {
         throw new Error("unexpected short read from compressed archive segment");
       }
       compressedBytesRead += read;
-      // Copy slice so async zlib consumers never alias `readBuffer` across iterations.
-      const slice = Buffer.from(readBuffer.subarray(0, read));
+      // A short read must keep unread backing bytes out of the callback's buffer.
+      const slice = read === requested ? readBuffer : Buffer.from(readBuffer.subarray(0, read));
       onCompressedChunk?.(slice);
       if (!gunzip.write(slice) && !finished && !stoppedEarly) {
         await new Promise<void>(resolve => {
@@ -224,7 +224,6 @@ export async function writeGzipRangeFromFd(options: WriteGzipRangeOptions): Prom
 
   const gzip = createGzip({ chunkSize: GZIP_STREAM_CHUNK_BYTES });
   const hash = createHash("sha256");
-  const readBuffer = Buffer.allocUnsafe(chunkBytes);
 
   let compressedBytes = 0;
   let uncompressedBytes = 0;
@@ -284,6 +283,7 @@ export async function writeGzipRangeFromFd(options: WriteGzipRangeOptions): Prom
       throwIfAborted(signal);
       shouldContinue?.();
       const requested = Math.min(chunkBytes, endOffset - position);
+      const readBuffer = Buffer.allocUnsafe(requested);
       const read = readSync(sourceFd, readBuffer, 0, requested, position);
       if (read <= 0) {
         const currentSize = Number(fstatSync(sourceFd, { bigint: true }).size);
@@ -291,7 +291,7 @@ export async function writeGzipRangeFromFd(options: WriteGzipRangeOptions): Prom
       }
       position += read;
       uncompressedBytes += read;
-      const slice = Buffer.from(readBuffer.subarray(0, read));
+      const slice = read === requested ? readBuffer : Buffer.from(readBuffer.subarray(0, read));
       hash.update(slice);
       onSourceChunk?.(slice);
       if (!gzip.write(slice) && !finished) {

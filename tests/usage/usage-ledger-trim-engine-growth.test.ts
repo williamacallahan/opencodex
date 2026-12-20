@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { closeSync, openSync, readFileSync, readSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, futimesSync, openSync, readFileSync, readSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { usageLedgerTrimPreparationHeadroom } from "../../src/usage/retention-contract";
 import { servingThreadLease } from "../../src/usage/archive-lease";
@@ -9,6 +9,7 @@ import {
 } from "../../src/usage/ledger-append";
 import { openLedgerSuccessor, setLedgerWriteStepForTests } from "../../src/usage/ledger-append-io";
 import { prepareTrim, type TrimCheckpoint, type TrimInput } from "../../src/usage/ledger-retention-engine";
+import { COPY_CHUNK_BYTES, hashMatchingRanges } from "../../src/usage/ledger-retention-files";
 import { FENCED_DELTA_LIMIT_BYTES } from "../../src/usage/retention-contract";
 import { MAX_BYTES, SUCCESSOR_LIMIT, TrimHome, row, rowsFrom, trimDescribe } from "../helpers/trim-home";
 
@@ -102,5 +103,64 @@ trimDescribe("the staged prefix between its hash check and the rename", () => {
     expect(readFileSync(fixture.ledger).equals(before)).toBe(true);
     expect(fixture.durable(binding, catalog => catalog.publishedSegments().length)).toBe(0);
     expect(fixture.prefixFiles()).toEqual([]);
+  });
+});
+
+trimDescribe("the staged successor before both files are verified", () => {
+  test("refuses a same-length rewrite of a successor chunk already compared", async () => {
+    const successor = join(fixture.home, "staged-successor");
+    const original = Buffer.alloc(2 * COPY_CHUNK_BYTES + 11, 0x6d);
+    const replacement = Buffer.from("n");
+    writeFileSync(fixture.ledger, original);
+    writeFileSync(successor, original);
+    const sourceFd = openSync(fixture.ledger, "r");
+    const successorFd = openSync(successor, "r+");
+    try {
+      let checks = 0;
+      const digest = await hashMatchingRanges(sourceFd, 0, successorFd, original.length, () => {
+        // The third check starts the second source read, after the first successor chunk was compared.
+        if (++checks !== 3) return;
+        expect(writeSync(successorFd, replacement, 0, replacement.length, 0)).toBe(replacement.length);
+        futimesSync(successorFd, 1, 1);
+      });
+      expect(readFileSync(successor)[0]).toBe(replacement[0]);
+      expect(readFileSync(fixture.ledger).equals(original)).toBe(true);
+      expect(digest).toBeUndefined();
+    } finally {
+      closeSync(sourceFd);
+      closeSync(successorFd);
+    }
+  });
+
+  test.each(["source", "successor", "both"] as const)("aborts when a same-length rewrite changes %s", async rewritten => {
+    const { binding, input } = stage(name => {
+      if (name !== "successor-staged") return;
+      const cut = input.catalog.lastTrim()!.plan.cutOffset;
+      const successor = join(fixture.home, fixture.successorFiles()[0]!);
+      const offset = 100;
+      expect(expectedSource[cut + offset]).toBe("m".charCodeAt(0));
+      expect(readFileSync(successor)[offset]).toBe(expectedSource[cut + offset]);
+      if (rewritten !== "successor") expectedSource[cut + offset] = replacement[0]!;
+      const files = [
+        { path: fixture.ledger, position: cut + offset, rewrite: rewritten !== "successor" },
+        { path: successor, position: offset, rewrite: rewritten !== "source" },
+      ];
+      for (const { path, position, rewrite } of files) {
+        if (!rewrite) continue;
+        const fd = openSync(path, "r+");
+        try {
+          expect(writeSync(fd, replacement, 0, replacement.length, position)).toBe(replacement.length);
+        } finally {
+          closeSync(fd);
+        }
+      }
+    });
+    const expectedSource = readFileSync(fixture.ledger);
+    const replacement = Buffer.from("n");
+    expect(await prepareTrim(input)).toEqual({ kind: "deferred", reason: "verification-failed", cleanup: "confirmed" });
+    expect(readFileSync(fixture.ledger).equals(expectedSource)).toBe(true);
+    expect(fixture.durable(binding, catalog => catalog.publishedSegments())).toEqual([]);
+    expect(fixture.prefixFiles()).toEqual([]);
+    expect(fixture.successorFiles()).toEqual([]);
   });
 });
