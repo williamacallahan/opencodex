@@ -23,7 +23,6 @@ import {
   ENTITLEMENT_PREFERRED_NATIVE_OPENAI_MODELS, codexModelEntitlementStateForAccount,
   resetCodexModelEntitlementCacheForTests,
 } from "../../src/codex/model-entitlements";
-import { DEFAULT_SUBAGENT_MODELS, SUBAGENT_MODELS_VERSION } from "../../src/config/subagent-models";
 
 const TERRA = "gpt-6.1-terra";
 const LADDER = ["low", "medium", "high", "xhigh", "max", "ultra"];
@@ -134,9 +133,7 @@ describe("GPT-6.1 Terra native catalog", () => {
     expect(nativeReasoningEfforts(TERRA)).toEqual(LADDER);
   });
 
-  test("keeps the Sol template and subagent defaults without a roster migration", () => {
+  test("keeps GPT-6.1 Sol as the configured-native capability template", () => {
     expect(CONFIGURED_NATIVE_OPENAI_TEMPLATE_MODEL).toBe("gpt-6.1-sol");
-    expect(DEFAULT_SUBAGENT_MODELS).toEqual(["gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna"]);
-    expect(SUBAGENT_MODELS_VERSION).toBe(3);
   });
 });

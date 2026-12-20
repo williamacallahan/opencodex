@@ -6,13 +6,12 @@ import {
   NATIVE_GPT61_SOL_MODEL,
 } from "../codex/catalog/native-models";
 
-export const SUBAGENT_MODELS_VERSION = 3;
+export const SUBAGENT_MODELS_VERSION = 4;
 
-/**
- * Native featured defaults: Astra, the current Sol (GPT-6.1) and Luna. Codex advertises at most
- * five picker-visible rows. Only Sol received a 6.1 release, so Astra and Luna stay on GPT-6.
- */
-export const DEFAULT_SUBAGENT_MODELS = [NATIVE_GPT6_ASTRA_MODEL, NATIVE_GPT61_SOL_MODEL, NATIVE_GPT6_LUNA_MODEL];
+// Roster choices, not built-in catalog entries: discovery supplies their native metadata.
+const GPT63_ASTRA = "gpt-6.3-astra";
+const GPT62_SOL = "gpt-6.2-sol";
+export const DEFAULT_SUBAGENT_MODELS = [GPT63_ASTRA, GPT62_SOL, NATIVE_GPT6_LUNA_MODEL];
 
 /** Bare native families the version-2 upgrade removes from a roster. */
 const RETIRED_ROSTER_FAMILY = /^gpt-5\.[56](?:-|$)/;
@@ -40,19 +39,12 @@ function upgradeRetiredRosterRows(models: readonly string[]): string[] {
   return upgraded.length === 0 && models.length > 0 ? [...DEFAULT_SUBAGENT_MODELS] : upgraded;
 }
 
-/**
- * Version 3: GPT-6 Sol gives its roster slot to GPT-6.1 Sol, in place, once. Only the bare id
- * moves; a routed or account-qualified id keeps its exact spelling. GPT-6 Sol stays a supported
- * model, so a user who adds it back afterwards keeps it.
- */
-function upgradeSolTo61(models: readonly string[]): string[] {
-  const upgraded: string[] = [];
-  for (const model of models) {
-    const next = model === NATIVE_GPT6_SOL_MODEL ? NATIVE_GPT61_SOL_MODEL : model;
-    if (!upgraded.includes(next)) upgraded.push(next);
-  }
-  return upgraded;
-}
+// Version 4 supersedes the version-3 Sol upgrade. Exact matches leave qualified ids alone.
+const ROSTER_V4_REPLACEMENTS: ReadonlyMap<string, string> = new Map([
+  [NATIVE_GPT6_ASTRA_MODEL, GPT63_ASTRA],
+  [NATIVE_GPT6_SOL_MODEL, GPT62_SOL],
+  [NATIVE_GPT61_SOL_MODEL, GPT62_SOL],
+]);
 
 /** One-time upgrades; later user edits (including removing Astra) remain authoritative. */
 export function migrateSubagentModels(config: OcxConfig): boolean {
@@ -62,7 +54,8 @@ export function migrateSubagentModels(config: OcxConfig): boolean {
     if (config.subagentModels === undefined) {
       config.subagentModels = [...DEFAULT_SUBAGENT_MODELS];
     } else {
-      const retained = [...new Set([NATIVE_GPT6_ASTRA_MODEL, ...config.subagentModels])].slice(0, 5);
+      const withoutOldAstra = config.subagentModels.filter(model => model !== NATIVE_GPT6_ASTRA_MODEL);
+      const retained = [...new Set([GPT63_ASTRA, ...withoutOldAstra])].slice(0, 5);
       // Cap first: do not rescue a fifth old choice. Retained 5.5 belongs at the bottom.
       config.subagentModels = retained.filter(model => model !== "gpt-5.5");
       if (retained.includes("gpt-5.5")) config.subagentModels.push("gpt-5.5");
@@ -71,7 +64,9 @@ export function migrateSubagentModels(config: OcxConfig): boolean {
   if (version < 2 && config.subagentModels !== undefined) {
     config.subagentModels = upgradeRetiredRosterRows(config.subagentModels);
   }
-  if (config.subagentModels !== undefined) config.subagentModels = upgradeSolTo61(config.subagentModels);
+  if (config.subagentModels !== undefined) {
+    config.subagentModels = [...new Set(config.subagentModels.map(model => ROSTER_V4_REPLACEMENTS.get(model) ?? model))];
+  }
   config.subagentModelsVersion = SUBAGENT_MODELS_VERSION;
   return true;
 }
