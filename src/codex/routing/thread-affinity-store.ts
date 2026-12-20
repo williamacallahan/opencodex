@@ -11,6 +11,7 @@ import { initializeConfigOwnership, recordOwnedConfigPath } from "../../lib/conf
 import { sameFileIdentity, type FileIdentity } from "../../lib/file-identity";
 import { isPassiveRead } from "../../lib/passive-read";
 import { assertPrivateSqliteEntryOrMissing, assertPrivateSqliteSidecars, preparePrivateSqliteDatabase } from "../../lib/private-sqlite-path";
+import { recordStorageWrite } from "../../lib/runtime-telemetry-store";
 import {
   assertStorageOwned,
   currentSpendLedgerOwnerGeneration,
@@ -697,6 +698,7 @@ function prune(db: Database, now: number, capRows = true): void {
 }
 function pruneOnly(s: Scope): boolean {
   if (!s.db || s.disabled) return false;
+  const startedAt = performance.now();
   try {
     assertStorageOwned(s.token);
     assertWritableFile(s.token, s.file);
@@ -705,34 +707,44 @@ function pruneOnly(s: Scope): boolean {
     if (!s.poisoned) applyTouches(s, s.db);
     prune(s.db, Date.now());
     s.db.exec("COMMIT");
+    recordStorageWrite("affinity", performance.now() - startedAt, false);
     return true;
   } catch {
     try { s.db.exec("ROLLBACK"); } catch { /* no transaction */ }
+    recordStorageWrite("affinity", performance.now() - startedAt, true);
     warning();
     return false;
   }
 }
 /** Write the live last-used time of every touched row; UPDATE-only, so it never creates or revives a row. */
 function applyTouches(s: Scope, db: Database): void {
-  for (const t of s.threads.values()) {
-    const row = reader?.thread(t.key, t.scope);
-    if (row?.identityFence)
-      db.query(
-        "UPDATE threads SET last_used_at=max(last_used_at, ?) WHERE row_key=? AND scope=? AND account_id=? AND fence=?",
-      ).run(
-        row.lastUsedAt,
-        t.rowKey,
-        t.scope,
-        row.accountId,
-        row.identityFence,
-      );
+  if (s.threads.size > 0) {
+    const updateThread = db.query(
+      "UPDATE threads SET last_used_at=max(last_used_at, ?) WHERE row_key=? AND scope=? AND account_id=? AND fence=?",
+    );
+    for (const t of s.threads.values()) {
+      const row = reader?.thread(t.key, t.scope);
+      if (row?.identityFence) {
+        updateThread.run(
+          row.lastUsedAt,
+          t.rowKey,
+          t.scope,
+          row.accountId,
+          row.identityFence,
+        );
+      }
+    }
   }
-  for (const t of s.issuers.values()) {
-    const row = reader?.issuer(t.key);
-    if (row)
-      db.query(
-        "UPDATE issuers SET last_used_at=max(last_used_at, ?) WHERE row_key=? AND account_id=? AND fence IS ?",
-      ).run(row.lastUsedAt, t.rowKey, row.accountId, row.fence ?? null);
+  if (s.issuers.size > 0) {
+    const updateIssuer = db.query(
+      "UPDATE issuers SET last_used_at=max(last_used_at, ?) WHERE row_key=? AND account_id=? AND fence IS ?",
+    );
+    for (const t of s.issuers.values()) {
+      const row = reader?.issuer(t.key);
+      if (row) {
+        updateIssuer.run(row.lastUsedAt, t.rowKey, row.accountId, row.fence ?? null);
+      }
+    }
   }
 }
 /**
@@ -743,90 +755,95 @@ function flush(s: Scope, clean: boolean): boolean {
   if (!s.db || s.disabled || s.poisoned || (!clean && isPassiveRead())) return false;
   cancelBatch(s);
   const db = s.db;
-  for (let attempt = 0; attempt < 2; attempt++) try {
-    assertStorageOwned(s.token);
-    assertWritableFile(s.token, s.file);
-    db.exec("BEGIN IMMEDIATE");
-    // Touches go before the log as well as after it, so the pruning between chunks sees the live
-    // last-used times and cannot evict a pin that is in use but persisted with an old timestamp.
-    applyTouches(s, db);
-    for (let i = 0; i < s.log.length; i++) {
-      const op = s.log[i]!;
-      if (op.args.length) db.query(op.sql).run(...op.args);
-      else db.exec(op.sql);
-      // Touches before every chunk prune, so rows this chunk inserted carry their live last-used time.
-      if ((i + 1) % BATCH_SIZE === 0) {
-        applyTouches(s, db);
-        prune(db, Date.now());
-      }
-    }
-    // Again after the log: rows the log just inserted take their live last-used time.
-    applyTouches(s, db);
-    prune(db, Date.now(), s.log.length > 0 || clean);
-    // Both 1.0 and 1 read as the number 1 in v1. Its final UPDATE writes INTEGER 1;
-    // only a snapshot-aware shutdown writes REAL 1 and a fresh negative rowid (the secret uses a positive rowid).
-    // Read the 64-bit generation as text so it never rounds through a JavaScript number.
-    const shutdown = clean ? db.query<{ generation: string }, []>(
-      "UPDATE meta SET value=1.0, rowid=-1-abs(random()) WHERE name='clean' RETURNING CAST(rowid AS TEXT) AS generation",
-    ).get() : null;
-    db.exec("COMMIT");
-    if (shutdown && servingIdentity?.durableKey && s.secret && timingSafeEqual(servingIdentity.durableKey, s.secret)) {
-      const now = Date.now();
-      const pins = Array.from(comboSnapshot?.rows() ?? servingIdentity.unclaimedComboPins?.pins ?? []).filter(pin => pin.at <= now && pin.at >= now - TTL);
-      const evidence = Array.from(comboSnapshot?.evidence() ?? servingIdentity.unclaimedComboPins?.evidence ?? []).filter(row => row.at <= now && row.at >= now - TTL);
-      if (pins.length || evidence.length) withComboTable(s, true, table => {
-        table.exec("DELETE FROM combo_pins; DELETE FROM combo_evidence");
-        const insert = table.query("INSERT INTO combo_pins VALUES (?,?,?,?,?,?,?,?,?)");
-        for (const pin of pins) insert.run(shutdown.generation, pin.lane, pin.comboId, pin.provider, pin.model, pin.at, pin.responseDigest, pin.store ?? null, pin.proofs ?? null);
-        const issued = table.query("INSERT INTO combo_evidence VALUES (?,?,?,?,?,?,?)");
-        for (const row of evidence)
-          issued.run(shutdown.generation, row.digest, row.comboId, row.at, row.provider, row.model, row.store);
-      });
-      const tsHandles = Array.from(turnStateSnapshot?.handles() ?? servingIdentity.unclaimedTurnState?.handles ?? [])
-        .filter(row => Number.isSafeInteger(row.expiresAt) && row.expiresAt > now && row.expiresAt <= now + TURN_STATE_SNAPSHOT_MAX_TTL_MS)
-        .slice(-TURN_STATE_SNAPSHOT_LIMIT);
-      const tsAdvisory = Array.from(turnStateSnapshot?.advisory() ?? servingIdentity.unclaimedTurnState?.advisory ?? [])
-        .filter(row => Number.isSafeInteger(row.expiresAt) && row.expiresAt > now && row.expiresAt <= now + TURN_STATE_SNAPSHOT_MAX_TTL_MS)
-        .slice(-TURN_STATE_SNAPSHOT_LIMIT);
-      if (tsHandles.length || tsAdvisory.length) withTurnStateTable(s, true, table => {
-        table.exec("DELETE FROM turn_state_handles");
-        const encKey = turnStateSnapshotKey(s.secret!);
-        const insert = table.query("INSERT INTO turn_state_handles VALUES (?,?,?,?,?,?,?,?)");
-        const writeRows = (kind: "h" | "a", list: StoredTurnStateEntry[]) => {
-          for (const row of list) {
-            const { iv, ciphertext, tag } = encryptTurnStateValue(
-              encKey,
-              turnStateAad(shutdown.generation, kind, row.key, row.binding, row.expiresAt),
-              row.value,
-            );
-            insert.run(shutdown.generation, kind, row.key, row.binding, row.expiresAt, iv, ciphertext, tag);
-          }
-        };
-        writeRows("h", tsHandles);
-        writeRows("a", tsAdvisory);
-      });
-    }
-    s.log = [];
-    s.threads.clear();
-    s.issuers.clear();
-    if (s.persistedThreads.size > 2048) s.persistedThreads.clear();
-    if (s.persistedIssuers.size > 2048) s.persistedIssuers.clear();
-    s.failures = 0;
-    return true;
-  } catch (error) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const startedAt = performance.now();
     try {
-      db.exec("ROLLBACK");
-    } catch {
-      /* preserve failure */
+      assertStorageOwned(s.token);
+      assertWritableFile(s.token, s.file);
+      db.exec("BEGIN IMMEDIATE");
+      // Touches go before the log as well as after it, so the pruning between chunks sees the live
+      // last-used times and cannot evict a pin that is in use but persisted with an old timestamp.
+      applyTouches(s, db);
+      for (let i = 0; i < s.log.length; i++) {
+        const op = s.log[i]!;
+        if (op.args.length) db.query(op.sql).run(...op.args);
+        else db.exec(op.sql);
+        // Touches before every chunk prune, so rows this chunk inserted carry their live last-used time.
+        if ((i + 1) % BATCH_SIZE === 0) {
+          applyTouches(s, db);
+          prune(db, Date.now());
+        }
+      }
+      // Again after the log: rows the log just inserted take their live last-used time.
+      applyTouches(s, db);
+      prune(db, Date.now(), s.log.length > 0 || clean);
+      // Both 1.0 and 1 read as the number 1 in v1. Its final UPDATE writes INTEGER 1;
+      // only a snapshot-aware shutdown writes REAL 1 and a fresh negative rowid (the secret uses a positive rowid).
+      // Read the 64-bit generation as text so it never rounds through a JavaScript number.
+      const shutdown = clean ? db.query<{ generation: string }, []>(
+        "UPDATE meta SET value=1.0, rowid=-1-abs(random()) WHERE name='clean' RETURNING CAST(rowid AS TEXT) AS generation",
+      ).get() : null;
+      db.exec("COMMIT");
+      recordStorageWrite("affinity", performance.now() - startedAt, false);
+      if (shutdown && servingIdentity?.durableKey && s.secret && timingSafeEqual(servingIdentity.durableKey, s.secret)) {
+        const now = Date.now();
+        const pins = Array.from(comboSnapshot?.rows() ?? servingIdentity.unclaimedComboPins?.pins ?? []).filter(pin => pin.at <= now && pin.at >= now - TTL);
+        const evidence = Array.from(comboSnapshot?.evidence() ?? servingIdentity.unclaimedComboPins?.evidence ?? []).filter(row => row.at <= now && row.at >= now - TTL);
+        if (pins.length || evidence.length) withComboTable(s, true, table => {
+          table.exec("DELETE FROM combo_pins; DELETE FROM combo_evidence");
+          const insert = table.query("INSERT INTO combo_pins VALUES (?,?,?,?,?,?,?,?,?)");
+          for (const pin of pins) insert.run(shutdown.generation, pin.lane, pin.comboId, pin.provider, pin.model, pin.at, pin.responseDigest, pin.store ?? null, pin.proofs ?? null);
+          const issued = table.query("INSERT INTO combo_evidence VALUES (?,?,?,?,?,?,?)");
+          for (const row of evidence)
+            issued.run(shutdown.generation, row.digest, row.comboId, row.at, row.provider, row.model, row.store);
+        });
+        const tsHandles = Array.from(turnStateSnapshot?.handles() ?? servingIdentity.unclaimedTurnState?.handles ?? [])
+          .filter(row => Number.isSafeInteger(row.expiresAt) && row.expiresAt > now && row.expiresAt <= now + TURN_STATE_SNAPSHOT_MAX_TTL_MS)
+          .slice(-TURN_STATE_SNAPSHOT_LIMIT);
+        const tsAdvisory = Array.from(turnStateSnapshot?.advisory() ?? servingIdentity.unclaimedTurnState?.advisory ?? [])
+          .filter(row => Number.isSafeInteger(row.expiresAt) && row.expiresAt > now && row.expiresAt <= now + TURN_STATE_SNAPSHOT_MAX_TTL_MS)
+          .slice(-TURN_STATE_SNAPSHOT_LIMIT);
+        if (tsHandles.length || tsAdvisory.length) withTurnStateTable(s, true, table => {
+          table.exec("DELETE FROM turn_state_handles");
+          const encKey = turnStateSnapshotKey(s.secret!);
+          const insert = table.query("INSERT INTO turn_state_handles VALUES (?,?,?,?,?,?,?,?)");
+          const writeRows = (kind: "h" | "a", list: StoredTurnStateEntry[]) => {
+            for (const row of list) {
+              const { iv, ciphertext, tag } = encryptTurnStateValue(
+                encKey,
+                turnStateAad(shutdown.generation, kind, row.key, row.binding, row.expiresAt),
+                row.value,
+              );
+              insert.run(shutdown.generation, kind, row.key, row.binding, row.expiresAt, iv, ciphertext, tag);
+            }
+          };
+          writeRows("h", tsHandles);
+          writeRows("a", tsAdvisory);
+        });
+      }
+      s.log = [];
+      s.threads.clear();
+      s.issuers.clear();
+      if (s.persistedThreads.size > 2048) s.persistedThreads.clear();
+      if (s.persistedIssuers.size > 2048) s.persistedIssuers.clear();
+      s.failures = 0;
+      return true;
+    } catch (error) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        /* preserve failure */
+      }
+      recordStorageWrite("affinity", performance.now() - startedAt, true);
+      s.persistedThreads.clear();
+      s.persistedIssuers.clear();
+      if (attempt === 0 && error instanceof Error && "code" in error && error.code === "SQLITE_FULL" && pruneOnly(s)) continue;
+      if (++s.failures >= 3) poison(s);
+      else warning();
+      // Deleting expired rows does not depend on the failed batch; keep the retention bound.
+      pruneOnly(s);
+      return false;
     }
-    s.persistedThreads.clear();
-    s.persistedIssuers.clear();
-    if (attempt === 0 && error instanceof Error && "code" in error && error.code === "SQLITE_FULL" && pruneOnly(s)) continue;
-    if (++s.failures >= 3) poison(s);
-    else warning();
-    // Deleting expired rows does not depend on the failed batch; keep the retention bound.
-    pruneOnly(s);
-    return false;
   }
   return false;
 }

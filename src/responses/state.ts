@@ -584,6 +584,7 @@ function ensureLoaded(): void {
       /* best-effort cleanup only; snapshot loading must remain independent */
     }
   }
+  let snapshotUnreadable = false;
   try {
     if (existsSync(path)) {
       // Bound the read BEFORE parse: the 24 MiB write cap constrains snapshots
@@ -594,8 +595,10 @@ function ensureLoaded(): void {
       if (!stat.isFile()) {
         // Symlink to a FIFO/device (e.g. /dev/zero): reading would block or
         // return unbounded input. Only regular files are ever parsed.
+        snapshotUnreadable = true;
       } else if (stat.size > SNAPSHOT_FILE_MAX_BYTES) {
         admissionCounters.snapshotOversizedRefusals += 1;
+        snapshotUnreadable = true;
       } else {
         const raw = JSON.parse(readFileSync(path, "utf-8")) as { version?: unknown; states?: unknown };
         if ((raw.version === 1 || raw.version === 2) && Array.isArray(raw.states)) {
@@ -624,10 +627,12 @@ function ensureLoaded(): void {
       }
     }
   } catch {
-    /* missing/corrupt snapshot: start empty */
+    snapshotUnreadable = true;
   }
-  try { recoverOrphanedResponseSpills(ownedSpillFileNames()); } catch { /* best effort */ }
+  if (!snapshotUnreadable) try { recoverOrphanedResponseSpills(ownedSpillFileNames()); } catch { /* best effort */ }
+  const loadedCount = states.size;
   pruneResponses();
+  if (states.size < loadedCount) schedulePersist();
 }
 
 /** Every file name the process still needs: live stubs, deferred unlinks, and queued publications. */
@@ -918,6 +923,9 @@ function pruneResponses(at = now()): void {
 
 /** Periodic TTL-only sweep; count/byte eviction remains owned by mutation paths. */
 export function sweepExpiredResponseStates(at = now()): number {
+  if (!loaded) {
+    try { const s = statSync(snapshotPath()); if (s.isFile() && at - s.mtimeMs > RESPONSE_TTL_MS) ensureLoaded(); } catch { /* absent/unreadable */ }
+  }
   const removed = expireOldEntries(at);
   // The disk ceiling needs a caller that does not depend on traffic. The return
   // value stays the TTL count so this function's existing contract is unchanged.

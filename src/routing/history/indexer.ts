@@ -420,7 +420,7 @@ function destroyAndRecreate(path: string, reason: string): Database {
   fresh.exec(`PRAGMA journal_size_limit = ${HISTORY_WAL_SIZE_LIMIT_BYTES}`);
   fresh.exec("PRAGMA synchronous = NORMAL");
   fresh.exec("PRAGMA cache_size = -32768; PRAGMA temp_store = MEMORY");
-  fresh.exec("PRAGMA busy_timeout = 5000");
+  fresh.exec("PRAGMA busy_timeout = 0");
   resetAndCreateSchema(fresh);
   setMeta(fresh, HISTORY_META_KEYS.lastError, reason);
   db = fresh;
@@ -448,7 +448,7 @@ function openIndexDb(): Database {
     // not data; FULL would sync the WAL on every commit on the serving thread.
     handle.exec("PRAGMA synchronous = NORMAL");
     handle.exec("PRAGMA cache_size = -32768; PRAGMA temp_store = MEMORY");
-    handle.exec("PRAGMA busy_timeout = 5000");
+    handle.exec("PRAGMA busy_timeout = 0");
     // An index from another schema version is discarded by the first refresh. Applying this
     // version's DDL to it first would build new indexes over the old file on the event loop.
     const storedVersion = storedSchemaVersion(handle);
@@ -457,10 +457,10 @@ function openIndexDb(): Database {
       try {
         if (lstatSync(`${path}-wal`).size > HISTORY_WAL_SIZE_LIMIT_BYTES) {
           const startedAt = performance.now();
-          handle.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+          handle.exec("PRAGMA wal_checkpoint(PASSIVE)");
           recordStorageWrite("routing_history", performance.now() - startedAt, false);
         }
-      } catch { /* WAL absent or busy reader defers truncation */ }
+      } catch { /* WAL absent or busy reader defers checkpoint */ }
     }
     if (storedVersion === null) {
       // Fresh database: record the schema version so the next refresh treats
@@ -741,7 +741,7 @@ function rebuildFromLedger(reason: string, caller: RefreshCaller): void {
  * ceiling. A routing-time read stops after one pass; a reader repeats passes with the serving
  * thread released between them (`refreshWaitingForWorker`).
  */
-export const ROUTING_TAIL_INGEST_MAX_BYTES = 8 * 1024 * 1024;
+export const ROUTING_TAIL_INGEST_MAX_BYTES = 2 * 1024 * 1024;
 /** One reader pass: above the indexed-row ceiling so a row always fits, small enough to stay short. */
 export const READER_TAIL_PASS_BYTES = 2 * 1024 * 1024;
 
@@ -966,25 +966,32 @@ async function rebuildManually(lifetime: number): Promise<RequestHistoryIndexMet
   if (lifetime !== indexLifetime) throw new RequestHistoryIndexClosedError();
   while (workerRebuild) await workerRebuild.promise.catch(() => undefined);
   if (lifetime !== indexLifetime) throw new RequestHistoryIndexClosedError();
-  openIndexDb();
-  const revision = sourceIdentity();
-  if (revision !== null && Number(revision.size) >= workerRebuildMinBytes) {
-    workerFailure = null;
-    const rebuild = startWorkerRebuild("manual rebuild requested", revision);
-    if (rebuild) {
-      try {
-        await rebuild.promise;
-        if (lifetime !== indexLifetime) throw new RequestHistoryIndexClosedError();
-        return refreshWaitingForWorker(true);
-      } catch (error) {
-        // A close is final; any other worker failure falls back to the inline rebuild below.
-        if (lifetime !== indexLifetime || error instanceof RequestHistoryIndexClosedError) throw error;
+  try {
+    openIndexDb();
+    const revision = sourceIdentity();
+    if (revision !== null && Number(revision.size) >= workerRebuildMinBytes) {
+      workerFailure = null;
+      const rebuild = startWorkerRebuild("manual rebuild requested", revision);
+      if (rebuild) {
+        try {
+          await rebuild.promise;
+          if (lifetime !== indexLifetime) throw new RequestHistoryIndexClosedError();
+          return refreshWaitingForWorker(true);
+        } catch (error) {
+          // A close is final; any other worker failure falls back to the inline rebuild below.
+          if (lifetime !== indexLifetime || error instanceof RequestHistoryIndexClosedError) throw error;
+        }
+        openIndexDb();
+        return metaFor(fullRebuild("manual rebuild requested", sourceIdentity()));
       }
-      openIndexDb();
-      return metaFor(fullRebuild("manual rebuild requested", sourceIdentity()));
     }
+    return metaFor(fullRebuild("manual rebuild requested", revision));
+  } catch (error) {
+    if (isHistoryIndexContended(error)) {
+      throw new RequestHistoryIndexBusyError("request-history index has a competing writer");
+    }
+    throw error;
   }
-  return metaFor(fullRebuild("manual rebuild requested", revision));
 }
 
 function queryRows(

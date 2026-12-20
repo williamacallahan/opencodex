@@ -30,7 +30,7 @@ export const AGY_CACHE_LIFETIME_MS = 30 * 60_000;
 export const MAX_AGY_AFFINITY_ENTRIES = 2_000;
 export const MAX_AGY_AFFINITY_FILE_BYTES = 1_048_576;
 
-const WRITE_DELAY_MS = 1_000;
+const WRITE_DELAY_MS = 5_000;
 const TOUCH_WRITE_DELAY_MS = 5 * 60_000;
 const PRUNE_INTERVAL_MS = 60_000;
 const FILENAME = "agy-session-affinity.sqlite";
@@ -228,7 +228,7 @@ function evictOldest(
 export async function flushAgySessionAffinity(): Promise<void> {
   for (const store of stores) {
     await store.flush();
-    store.checkpoint();
+    await store.checkpointAsync();
   }
 }
 
@@ -304,6 +304,7 @@ export class AgySessionAffinityStore {
           for (const digest of droppedDigests) this.deltas.queueDelete(digest);
           this.scheduleWrite(WRITE_DELAY_MS);
         }
+        handle.close(false);
       } catch {
         handle.close(false);
       }
@@ -416,6 +417,7 @@ export class AgySessionAffinityStore {
   }
 
   checkpoint(): void { this.backend?.checkpoint(); }
+  async checkpointAsync(): Promise<void> { await this.backend?.checkpointAsync(); }
 
   private async flushWrite(home: string, handle: SessionAffinitySqliteHandle): Promise<void> {
     if (this.loadedHome !== home || this.backend !== handle || !this.dirty) return;
@@ -433,7 +435,8 @@ export class AgySessionAffinityStore {
       const targetPath = agyAffinityPath(home);
       if (this.write) await this.write(targetPath, JSON.stringify({ version: 1, ...delta }));
       if (this.loadedHome !== home || this.backend !== handle) return;
-      handle.commitDelta(delta);
+      await handle.commitDeltaAsync(delta);
+      if (this.loadedHome !== home || this.backend !== handle) return;
       for (const row of delta.upserts) {
         if (this.entries.has(row.sessionDigest)) {
           this.persistedTouchAt.set(row.sessionDigest, Math.max(this.persistedTouchAt.get(row.sessionDigest) ?? -Infinity, row.lastUsedAt));

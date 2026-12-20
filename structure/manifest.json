@@ -468,6 +468,8 @@
       "documents": [
         "src/lib/",
         "src/lib/spend-journal-io.ts",
+        "src/lib/session-affinity-worker-client.ts",
+        "src/lib/session-affinity-worker.ts",
         "src/lib/spend-journal-worker-client.ts",
         "src/lib/spend-journal-worker.ts",
         "src/lib/worker-client-backoff.ts"

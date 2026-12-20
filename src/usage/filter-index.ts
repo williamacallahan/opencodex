@@ -1358,6 +1358,19 @@ function candidatePager(
   const startCursor = (query.afterOffset ?? 0) - 1;
   const plan = usageCandidateStatements(query, snapshot, generationId, true);
   let windowProbe = plan.windowProbe;
+  const hasSelectiveFilter = query.provider !== null
+    || query.model !== null
+    || (query.apiKeyId !== null && query.apiKeyId !== undefined)
+    || Boolean(query.clientAddress)
+    || (query.sourceFilter?.device !== undefined && query.sourceFilter.device.kind !== "all")
+    || (query.sourceFilter?.client !== undefined && query.sourceFilter.client !== "all");
+  const needWindowBounds = query.window !== undefined
+    && !hasSelectiveFilter
+    && plan.branches.length > 0
+    && (snapshot.minTimestamp === null || snapshot.minTimestamp < query.window.since
+      || snapshot.maxTimestamp === null || snapshot.maxTimestamp > query.window.until);
+  let windowBoundsChecked = !needWindowBounds;
+  let windowMaxOffset: number | null = null;
   const branches = plan.branches.map(branch => ({
     sql: branch.sql,
     values: branch.values,
@@ -1372,6 +1385,28 @@ function candidatePager(
   let cursor = startCursor;
   const fillPage = (db: Database): number[] => {
     assertPageReadable(db, path, snapshot.generation);
+    if (!windowBoundsChecked && query.window) {
+      windowBoundsChecked = true;
+      windowProbe = undefined;
+      const bounds = db.query(
+        "SELECT MIN(byte_offset) AS minOffset, MAX(byte_offset) AS maxOffset"
+        + " FROM usage_rows INDEXED BY idx_usage_rows_timestamp"
+        + " WHERE generation_id = ? AND timestamp BETWEEN ? AND ? AND byte_offset >= ? AND byte_offset < ?",
+      ).get(generationId, query.window.since, query.window.until, query.afterOffset ?? 0, snapshot.indexedOffset) as {
+        minOffset: number | null;
+        maxOffset: number | null;
+      } | null;
+      if (bounds?.minOffset == null || bounds?.maxOffset == null) {
+        branches.length = 0;
+      } else {
+        const minCursor = bounds.minOffset - 1;
+        if (minCursor > cursor) cursor = minCursor;
+        for (const branch of branches) {
+          if (minCursor > branch.fetchCursor) branch.fetchCursor = minCursor;
+        }
+        windowMaxOffset = bounds.maxOffset;
+      }
+    }
     if (windowProbe) {
       if (!db.query(windowProbe.sql).get(...windowProbe.values)) branches.length = 0;
       windowProbe = undefined;
@@ -1386,6 +1421,10 @@ function candidatePager(
       // Refill only a branch that ran dry, so a candidate fetched once is never fetched again.
       for (const branch of branches) {
         if (branch.head < branch.pending.length || branch.exhausted) continue;
+        if (windowMaxOffset !== null && branch.fetchCursor >= windowMaxOffset) {
+          branch.exhausted = true;
+          continue;
+        }
         branch.pending.length = 0;
         branch.head = 0;
         // Looked up per borrow: a statement belongs to one connection, and the shared one can be replaced.
@@ -1398,13 +1437,19 @@ function candidatePager(
         for (const row of rows) {
           // A branch that ignored its own bound cannot re-offer an already fetched offset.
           if (row.byteOffset <= branch.fetchCursor) continue;
+          if (windowMaxOffset !== null && row.byteOffset > windowMaxOffset) {
+            branch.exhausted = true;
+            break;
+          }
           branch.fetchCursor = row.byteOffset;
           branch.pending.push(row.byteOffset);
           accepted += 1;
         }
         // A short page is the end; so is a page that made no progress, which stops a branch
         // that returns the same rows from spinning the merge without advancing the cursor.
-        if (rows.length < CANDIDATE_PAGE_SIZE || accepted === 0) branch.exhausted = true;
+        if (rows.length < CANDIDATE_PAGE_SIZE || accepted === 0 || (windowMaxOffset !== null && branch.fetchCursor >= windowMaxOffset)) {
+          branch.exhausted = true;
+        }
       }
       let lowest: number | null = null;
       for (const branch of branches) {

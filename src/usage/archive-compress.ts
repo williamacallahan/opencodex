@@ -8,12 +8,12 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readSync,
-  renameSync, statSync, unlinkSync, utimesSync, writeSync, type BigIntStats,
+  closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync,
+  statSync, unlinkSync, type BigIntStats,
 } from "node:fs";
+import { open as openAsync, rename as renameAsync, unlink as unlinkAsync, utimes as utimesAsync } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { getConfigDir } from "../config";
-import { syncDirectory } from "./archive-binding";
 import { hashAndMeasureGunzipFd, writeGzipRangeFromFd } from "./archive-gzip";
 import {
   archiveSegmentName, archiveTotalsName, noteArchiveChanged, parseArchiveSegmentName, usageArchiveDirectory,
@@ -42,21 +42,25 @@ const lstatOrUndefined = (path: string): BigIntStats | undefined => {
 const openNoFollowReadOnly = (path: string): number =>
   openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 
-const openExclusiveTemp = (path: string): number =>
-  openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+const openExclusiveTempAsync = (path: string) =>
+  openAsync(path, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
 
-function writeAllSync(fd: number, data: Uint8Array): void {
-  let offset = 0;
-  while (offset < data.length) {
-    const written = writeSyncCompat(fd, data, offset);
-    offset += written;
+async function syncDirectoryAsync(dir: string): Promise<void> {
+  const handle = await openAsync(dir, constants.O_RDONLY);
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
   }
 }
 
-function writeSyncCompat(fd: number, data: Uint8Array, offset: number): number {
-  const written = writeSync(fd, data, offset, data.length - offset, offset);
-  if (written <= 0) throw new Error("short write while writing archive totals file");
-  return written;
+async function writeAllAsync(handle: Awaited<ReturnType<typeof openAsync>>, data: Uint8Array): Promise<void> {
+  let offset = 0;
+  while (offset < data.length) {
+    const { bytesWritten } = await handle.write(data, offset, data.length - offset, offset);
+    if (bytesWritten <= 0) throw new Error("short write while writing archive totals file");
+    offset += bytesWritten;
+  }
 }
 
 async function hashFdRanges(fd: number, size: number, signal?: AbortSignal): Promise<string> {
@@ -79,26 +83,26 @@ async function hashFdRanges(fd: number, size: number, signal?: AbortSignal): Pro
   return hash.digest("hex");
 }
 
-function writeTotalsAtomically(totalsPath: string, totals: ArchiveTotalsFile): void {
+async function writeTotalsAtomically(totalsPath: string, totals: ArchiveTotalsFile): Promise<void> {
   const dir = dirname(totalsPath);
   const tmpPath = join(dir, `.${basename(totalsPath)}.tmp.${randomUUID()}`);
   const payload = Buffer.from(JSON.stringify(totals));
   let renamed = false;
-  const fd = openExclusiveTemp(tmpPath);
   try {
-    writeAllSync(fd, payload);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  try {
-    renameSync(tmpPath, totalsPath);
+    const handle = await openExclusiveTempAsync(tmpPath);
+    try {
+      await writeAllAsync(handle, payload);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await renameAsync(tmpPath, totalsPath);
     renamed = true;
-    syncDirectory(dir);
+    await syncDirectoryAsync(dir);
   } finally {
     if (!renamed) {
       try {
-        unlinkSync(tmpPath);
+        await unlinkAsync(tmpPath);
       } catch {
         // best-effort temp cleanup
       }
@@ -208,12 +212,12 @@ export async function compressArchiveSegmentFile(
         }
       };
       try {
-        const tmpFd = openExclusiveTemp(tmpPath);
+        const tmpHandle = await openExclusiveTempAsync(tmpPath);
         let compressedBytes: number;
         try {
           const written = await writeGzipRangeFromFd({
             sourceFd,
-            destFd: tmpFd,
+            destFd: tmpHandle.fd,
             startOffset: 0,
             endOffset: sourceSize,
             ...(options.signal ? { signal: options.signal } : {}),
@@ -224,13 +228,13 @@ export async function compressArchiveSegmentFile(
           }
           sourceSha256 = written.uncompressedSha256;
           compressedBytes = written.compressedBytes;
-          fsyncSync(tmpFd);
+          await tmpHandle.sync();
         } finally {
-          closeSync(tmpFd);
+          await tmpHandle.close();
         }
 
         // Preserve original segment modification/access timestamps before moving into place.
-        utimesSync(tmpPath, Number(sourceStat.atimeNs) / 1e9, Number(sourceStat.mtimeNs) / 1e9);
+        await utimesAsync(tmpPath, Number(sourceStat.atimeNs) / 1e9, Number(sourceStat.mtimeNs) / 1e9);
 
         const verifyFd = openNoFollowReadOnly(tmpPath);
         try {
@@ -251,9 +255,9 @@ export async function compressArchiveSegmentFile(
         }
         options.onStage?.("verified-tmp", { jsonlPath, gzPath, tmpPath, totalsPath });
         checkContinue();
-        renameSync(tmpPath, gzPath);
+        await renameAsync(tmpPath, gzPath);
         tmpRemoved = true;
-        syncDirectory(dir);
+        await syncDirectoryAsync(dir);
       } finally {
         removeTemp();
       }
@@ -275,7 +279,7 @@ export async function compressArchiveSegmentFile(
         ...(existingOldTotals.version === ARCHIVE_TOTALS_FORMAT_VERSION ? { source: gzSource } : {}),
       };
       checkContinue();
-      writeTotalsAtomically(totalsPath, updatedTotals);
+      await writeTotalsAtomically(totalsPath, updatedTotals);
     } else {
       const existingGzTotals = await readArchiveTotals(gzPath, sourceSize, options.signal);
       checkContinue();
@@ -286,7 +290,7 @@ export async function compressArchiveSegmentFile(
             throw new Error(`could not build matching totals for compressed segment ${gzName}`);
           }
           checkContinue();
-          writeTotalsAtomically(totalsPath, built);
+          await writeTotalsAtomically(totalsPath, built);
         }
       }
     }
@@ -302,8 +306,8 @@ export async function compressArchiveSegmentFile(
       return { kind: "skipped", reason: "changed" };
     }
     checkContinue();
-    unlinkSync(jsonlPath);
-    syncDirectory(dir);
+    await unlinkAsync(jsonlPath);
+    await syncDirectoryAsync(dir);
     noteArchiveChanged();
 
     return { kind: "compressed", segment: gzName, originalBytes: sourceSize, compressedBytes: Number(gzStat.size) };
