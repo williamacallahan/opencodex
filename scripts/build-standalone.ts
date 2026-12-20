@@ -46,6 +46,7 @@ const WORKER_ENTRIES: Record<string, string> = {
   "usage-ledger-append-worker": join(repoRoot, "src", "usage", "ledger-append-worker.ts"),
   "spend-journal-worker": join(repoRoot, "src", "lib", "spend-journal-worker.ts"),
   "session-affinity-worker": join(repoRoot, "src", "lib", "session-affinity-worker.ts"),
+  "codex-affinity-worker": join(repoRoot, "src", "codex", "routing", "codex-affinity-worker.ts"),
   "windows-native-principal-worker": join(repoRoot, "src", "lib", "windows-native-principal-worker.ts"),
 };
 const GEN_FILE = join(repoRoot, "src", "generated", "worker-bundles.gen.ts");

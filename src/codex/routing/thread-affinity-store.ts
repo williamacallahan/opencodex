@@ -10,8 +10,20 @@ import { getConfigDir } from "../../config/paths";
 import { initializeConfigOwnership, recordOwnedConfigPath } from "../../lib/config-ownership";
 import { sameFileIdentity, type FileIdentity } from "../../lib/file-identity";
 import { isPassiveRead } from "../../lib/passive-read";
+import { boundedSettle, registerOptionalAsyncFlushHook } from "../../lib/optional-shutdown-hooks";
 import { assertPrivateSqliteEntryOrMissing, assertPrivateSqliteSidecars, preparePrivateSqliteDatabase } from "../../lib/private-sqlite-path";
 import { recordStorageWrite } from "../../lib/runtime-telemetry-store";
+import type {
+  CodexAffinityIssuerTouch,
+  CodexAffinityThreadTouch,
+  CodexAffinityWorkerReply,
+} from "./codex-affinity-worker";
+import {
+  closeCodexAffinityWorkerScope,
+  commitCodexAffinityViaWorker,
+  pruneCodexAffinityViaWorker,
+  shutdownCodexAffinityWorker,
+} from "./codex-affinity-worker-client";
 import {
   assertStorageOwned,
   currentSpendLedgerOwnerGeneration,
@@ -140,6 +152,7 @@ type Scope = {
   consulted: Set<string>;
   batch?: { timer: ReturnType<typeof setTimeout>; full: boolean; touchOnly: boolean };
   pruneTimer?: ReturnType<typeof setInterval>;
+  flushChain?: Promise<void>;
 };
 const BATCH_SIZE = 256;
 const LOG_FLUSH_DELAY_MS = 15_000;
@@ -201,6 +214,7 @@ function retire(): void {
   if (s.db && !s.poisoned) carried = { home: s.home, anchors: s.anchors, threadKeys: s.threadKeys, issuerKeys: s.issuerKeys };
   cancelBatch(s);
   if (s.pruneTimer) clearInterval(s.pruneTimer);
+  closeCodexAffinityWorkerScope(spendLedgerStoragePath(s.token));
   try {
     s.db?.close();
   } catch {
@@ -449,8 +463,8 @@ function open(s: Scope): void {
     s.snapshotGeneration = snapshotGeneration;
     s.pruneTimer = setInterval(() => {
       if (current === s) {
-        if (s.poisoned || isPassiveRead()) pruneOnly(s);
-        else flush(s, false);
+        if (s.poisoned || isPassiveRead()) dispatchAsyncPrune(s);
+        else dispatchAsyncFlush(s);
       }
     }, 60 * 60_000);
     s.pruneTimer.unref();
@@ -678,7 +692,7 @@ function scheduleFlush(s: Scope): void {
   cancelBatch(s);
   const timer = setTimeout(() => {
     s.batch = undefined;
-    if (current === s) flush(s, false);
+    if (current === s) dispatchAsyncFlush(s);
   }, full ? 0 : touchOnly ? TOUCH_FLUSH_DELAY_MS : LOG_FLUSH_DELAY_MS);
   timer.unref();
   s.batch = { timer, full, touchOnly };
@@ -695,6 +709,106 @@ function prune(db: Database, now: number, capRows = true): void {
       db.exec("DELETE FROM issuers WHERE rowid IN (SELECT rowid FROM issuers ORDER BY last_used_at DESC, row_key LIMIT -1 OFFSET 2048)");
     }
   }
+}
+function snapshotTouches(s: Scope): {
+  threadTouches: CodexAffinityThreadTouch[];
+  issuerTouches: CodexAffinityIssuerTouch[];
+} {
+  const threadTouches: CodexAffinityThreadTouch[] = [];
+  for (const t of s.threads.values()) {
+    const row = reader?.thread(t.key, t.scope);
+    if (row?.identityFence) {
+      threadTouches.push({
+        rowKey: t.rowKey,
+        scope: t.scope,
+        accountId: row.accountId,
+        fence: row.identityFence,
+        lastUsedAt: row.lastUsedAt,
+      });
+    }
+  }
+  const issuerTouches: CodexAffinityIssuerTouch[] = [];
+  for (const t of s.issuers.values()) {
+    const row = reader?.issuer(t.key);
+    if (row) {
+      issuerTouches.push({
+        rowKey: t.rowKey,
+        accountId: row.accountId,
+        fence: row.fence ?? null,
+        lastUsedAt: row.lastUsedAt,
+      });
+    }
+  }
+  return { threadTouches, issuerTouches };
+}
+function applyWorkerReply(s: Scope, reply: CodexAffinityWorkerReply): void {
+  if (!reply.ok && reply.error === "superseded") return;
+  recordStorageWrite("affinity", reply.durationMs, !reply.ok);
+  if (reply.ok) {
+    if (current === s) s.failures = 0;
+    return;
+  }
+  if (current !== s) return;
+  s.persistedThreads.clear();
+  s.persistedIssuers.clear();
+  if (++s.failures >= 3) poison(s);
+  else warning();
+}
+function queueWorkerWork(s: Scope, run: () => Promise<CodexAffinityWorkerReply>): void {
+  const previous = s.flushChain ?? Promise.resolve();
+  const next = previous.then(async () => {
+    if (current !== s || s.disabled || !s.file) return;
+    try {
+      assertStorageOwned(s.token);
+      applyWorkerReply(s, await run());
+    } catch {
+      recordStorageWrite("affinity", 0, true);
+      if (current === s) {
+        s.persistedThreads.clear();
+        s.persistedIssuers.clear();
+        if (++s.failures >= 3) poison(s);
+        else warning();
+      }
+    }
+  });
+  s.flushChain = next;
+  void next.finally(() => { if (s.flushChain === next) s.flushChain = undefined; });
+}
+function dispatchAsyncPrune(s: Scope): void {
+  if (!s.db || s.disabled || !s.file) return;
+  const dbPath = spendLedgerStoragePath(s.token);
+  const fileIdentity = { dev: s.file.dev, ino: s.file.ino };
+  const nowMs = Date.now();
+  const { threadTouches, issuerTouches } = s.poisoned
+    ? { threadTouches: [], issuerTouches: [] }
+    : snapshotTouches(s);
+  queueWorkerWork(s, () =>
+    pruneCodexAffinityViaWorker({ dbPath, fileIdentity, nowMs, threadTouches, issuerTouches }),
+  );
+}
+function dispatchAsyncFlush(s: Scope): void {
+  if (!s.db || s.disabled || s.poisoned || !s.file || isPassiveRead()) return;
+  cancelBatch(s);
+  const ops = s.log.map((op) => ({ sql: op.sql, args: op.args }));
+  const { threadTouches, issuerTouches } = snapshotTouches(s);
+  if (ops.length === 0 && threadTouches.length === 0 && issuerTouches.length === 0) return;
+  s.log = [];
+  s.threads.clear();
+  s.issuers.clear();
+  if (s.persistedThreads.size > 2048) s.persistedThreads.clear();
+  if (s.persistedIssuers.size > 2048) s.persistedIssuers.clear();
+  const dbPath = spendLedgerStoragePath(s.token);
+  const fileIdentity = { dev: s.file.dev, ino: s.file.ino };
+  queueWorkerWork(s, () =>
+    commitCodexAffinityViaWorker({
+      dbPath,
+      fileIdentity,
+      ops,
+      threadTouches,
+      issuerTouches,
+      capRows: ops.length > 0,
+    }),
+  );
 }
 function pruneOnly(s: Scope): boolean {
   if (!s.db || s.disabled) return false;
@@ -760,6 +874,7 @@ function flush(s: Scope, clean: boolean): boolean {
     try {
       assertStorageOwned(s.token);
       assertWritableFile(s.token, s.file);
+      if (clean) db.exec("PRAGMA busy_timeout = 2000");
       db.exec("BEGIN IMMEDIATE");
       // Touches go before the log as well as after it, so the pruning between chunks sees the live
       // last-used times and cannot evict a pin that is in use but persisted with an old timestamp.
@@ -843,6 +958,10 @@ function flush(s: Scope, clean: boolean): boolean {
       // Deleting expired rows does not depend on the failed batch; keep the retention bound.
       pruneOnly(s);
       return false;
+    } finally {
+      if (clean) {
+        try { db.exec("PRAGMA busy_timeout = 0"); } catch { /* handle may be closed */ }
+      }
     }
   }
   return false;
@@ -897,6 +1016,12 @@ onSpendLedgerOwnerAcquired(home => {
     if (turnStateSnapshot) turnStateSnapshot.restore(turnStateRows);
     else servingIdentity.unclaimedTurnState = turnStateRows;
   }
+});
+// Drain any in-flight worker flushes before sync lease-release writes clean=1.0.
+registerOptionalAsyncFlushHook("codex-affinity", async () => {
+  const s = current;
+  if (s?.flushChain) await boundedSettle(s.flushChain, 2_000);
+  await shutdownCodexAffinityWorker(2_000);
 });
 // Commit clean before closing; a later close failure cannot undo that commit.
 onSpendLedgerOwnerReleasing(() => {
@@ -1256,6 +1381,9 @@ export function recordIssuersCleared(): void {
 }
 export function flushCodexAffinityStoreForTests(): void {
   if (current && !isPassiveRead()) flush(current, false);
+}
+export async function awaitCodexAffinityWorkerFlushesForTests(): Promise<void> {
+  while (current?.flushChain) await current.flushChain;
 }
 export function resetCodexAffinityStoreForTests(): void {
   if (current) {

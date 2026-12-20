@@ -9,7 +9,7 @@ import { codexConversationKeyFor } from "../../src/codex/lineage";
 import { acquireSpendLedgerOwner, type SpendLedgerOwnerLease } from "../../src/lib/spend-ledger-owner";
 import { runPassiveRead } from "../../src/lib/passive-read";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
-import { adoptStoredIssuer, adoptStoredThreadRows, codexAffinityIdentityFence, CODEX_UNKNOWN_CONVERSATION_STATE_ISSUER, flushCodexAffinityStoreForTests, recordAccountPinsCleared, recordAllCleared, recordIssuerSet, recordIssuerDelete, recordThreadDelete, recordThreadBind, recordThreadTouch, registerCodexAffinityLiveState, resetCodexAffinityStoreForTests } from "../../src/codex/routing/thread-affinity-store";
+import { adoptStoredIssuer, adoptStoredThreadRows, awaitCodexAffinityWorkerFlushesForTests, codexAffinityIdentityFence, CODEX_UNKNOWN_CONVERSATION_STATE_ISSUER, flushCodexAffinityStoreForTests, recordAccountPinsCleared, recordAllCleared, recordIssuerSet, recordIssuerDelete, recordThreadDelete, recordThreadBind, recordThreadTouch, registerCodexAffinityLiveState, resetCodexAffinityStoreForTests } from "../../src/codex/routing/thread-affinity-store";
 
 let home: string;
 let prior: string | undefined;
@@ -240,7 +240,7 @@ test("lease acquisition prunes expired rows without affinity access", () => {
   const check = new Database(path()); expect(check.query("SELECT count(*) AS count FROM threads").get()).toEqual({ count: 0 }); check.close();
 });
 
-test("poisoned store prunes on its hourly timer", () => {
+test("poisoned store prunes on its hourly timer", async () => {
   const originalInterval = globalThis.setInterval; let tick: (() => void) | undefined;
   globalThis.setInterval = ((fn: () => void, ms: number) => { if (ms === 3600000) tick = fn; return originalInterval(fn, ms); }) as typeof setInterval;
   try {
@@ -249,6 +249,7 @@ test("poisoned store prunes on its hourly timer", () => {
     try { for (let i = 0; i < 16385; i++) recordAccountPinsCleared("other-account"); } finally { console.warn = warn; }
     expect(tick).toBeDefined(); const realNow = Date.now; Date.now = () => realNow() + 25 * 60 * 60_000;
     try { tick!(); } finally { Date.now = realNow; }
+    await awaitCodexAffinityWorkerFlushesForTests();
     const check = new Database(path()); expect(check.query("SELECT count(*) AS count FROM threads").get()).toEqual({ count: 0 }); expect(check.query("SELECT value FROM meta WHERE name='clean'").get()).toEqual({ value: 0 }); check.close();
   } finally { globalThis.setInterval = originalInterval; }
 });
