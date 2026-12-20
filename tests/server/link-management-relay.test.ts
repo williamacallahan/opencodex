@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OcxConfig } from "../../src/types";
 import { withConfigDirHardeningSettled } from "../../src/config/paths";
+import { settleBackgroundWork } from "../../src/lib/background-work";
 import { hardenSecretPath } from "../../src/lib/windows-secret-acl";
 import { isPassiveRead } from "../../src/lib/passive-read";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
@@ -22,8 +23,11 @@ import { linkStorePath } from "../../src/link/paths";
 import { writeLinkStore } from "../../src/link/store";
 import { parseHomeCodexSettingsDocument } from "../../src/link/codex-settings";
 import { LINK_MANAGEMENT_READ_PATHS } from "../../src/link/management-routes";
+import { runListenerShutdown } from "../../src/server/lifecycle";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
-import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { markQuotaFixtureUndrained } from "../helpers/quota-fixture-drain";
+import { QUOTA_SETTLEMENT_DEADLINE_MS, QUOTA_TEARDOWN_HOOK_MS, teardownQuotaFixture } from "../helpers/quota-settlement";
+import { SERVER_BUDGET_MS } from "../helpers/test-budget";
 import { Database } from "bun:sqlite";
 import { settleUsageColdRebuildForTests } from "../../src/usage/cold-rebuild-slot";
 import { usageFilterIndexPath } from "../../src/usage/filter-index";
@@ -43,13 +47,14 @@ const READ_QUERY: Record<string, string> = { "/api/providers/keys": "?name=mock"
 
 const previous = {
   home: process.env.OPENCODEX_HOME,
-  codexHome: process.env.CODEX_HOME,
   apiToken: process.env.OPENCODEX_API_AUTH_TOKEN,
   adminToken: process.env.OPENCODEX_ADMIN_AUTH_TOKEN,
 };
+const realFetch = globalThis.fetch;
 let testHome = "";
 let codexHome: IsolatedCodexHome | null = null;
 let server: { stop(closeActiveConnections?: boolean): Promise<void>; url: URL } | null = null;
+let startupRollbackFailed = false;
 /** Every request a Home handler sends to a provider upstream lands here. */
 let upstream: ReturnType<typeof Bun.serve> | null = null;
 let upstreamHits = 0;
@@ -63,15 +68,13 @@ let restoreWatchers: Array<() => void> = [];
  * any fetch, child process or file mutation made inside a passive read, whatever started it.
  */
 function watchHomeEffects(): void {
-  const originalFetch = globalThis.fetch;
   globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     if (isPassiveRead()) passiveEffects.push(`fetch ${url}`);
-    if (/^https?:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])[:/]/.test(url)) return originalFetch(input, init);
+    if (/^https?:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])[:/]/.test(url)) return realFetch(input, init);
     externalCalls.push(url);
     return Promise.resolve(Response.json({ error: "fixture upstream" }, { status: 503 }));
   }) as typeof fetch;
-  restoreWatchers.push(() => { globalThis.fetch = originalFetch; });
   const wrap = (target: object, names: string[], label: string, mutates: (args: unknown[]) => boolean = () => true) => {
     for (const name of names) {
       const original = (target as Record<string, (...args: unknown[]) => unknown>)[name]!;
@@ -188,6 +191,7 @@ guardOperatorLogs({
 });
 
 beforeEach(async () => {
+  codexHome = installIsolatedCodexHome("ocx-link-mgmt-codex-");
   testHome = mkdtempSync(join(tmpdir(), "ocx-link-mgmt-"));
   process.env.OPENCODEX_HOME = testHome;
   process.env.OPENCODEX_API_AUTH_TOKEN = ENV_KEY;
@@ -204,7 +208,6 @@ beforeEach(async () => {
       return Response.json({ object: "list", data: [{ id: "live-a", object: "model" }, { id: "live-b", object: "model" }] });
     },
   });
-  codexHome = installIsolatedCodexHome("ocx-link-mgmt-codex-");
   writeFileSync(join(codexHome.path, "opencodex-catalog.json"), JSON.stringify({ models: [{ slug: "mock/test-model" }] }));
   writeFileSync(join(codexHome.path, "config.toml"), "");
   saveCodexAccountCredential("pool-expired", {
@@ -228,29 +231,51 @@ beforeEach(async () => {
     }],
   });
   saveConfig(config());
-  const { startServer } = await import("../../src/server");
-  server = startServer(0);
-});
+  const { startServer, waitForFailedStartRollback } = await import("../../src/server");
+  try {
+    server = startServer(0);
+  } catch (error) {
+    await waitForFailedStartRollback(error).catch(rollbackError => {
+      startupRollbackFailed = true;
+      throw new AggregateError([error, rollbackError], "Home fixture startup and listener cleanup failed", { cause: error });
+    });
+    throw error;
+  }
+  // The expired fixture account can refresh during startup. Let that work finish while its
+  // fetch and log guards are active and before a passive read measures the Home's state.
+  const startup = await settleBackgroundWork({ timeoutMs: QUOTA_SETTLEMENT_DEADLINE_MS });
+  if (!startup.settled) throw new Error(`Home fixture still starting: ${startup.pending.join(", ")}`);
+}, SERVER_BUDGET_MS);
 
 afterEach(async () => {
-  if (server) await server.stop(true);
-  server = null;
-  await upstream?.stop(true);
-  upstream = null;
-  for (const restore of restoreWatchers.splice(0).reverse()) restore();
-  codexHome?.restore();
-  codexHome = null;
-  if (previous.home === undefined) delete process.env.OPENCODEX_HOME;
-  else process.env.OPENCODEX_HOME = previous.home;
-  if (previous.codexHome === undefined) delete process.env.CODEX_HOME;
-  else process.env.CODEX_HOME = previous.codexHome;
-  if (previous.apiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
-  else process.env.OPENCODEX_API_AUTH_TOKEN = previous.apiToken;
-  if (previous.adminToken === undefined) delete process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
-  else process.env.OPENCODEX_ADMIN_AUTH_TOKEN = previous.adminToken;
-  if (testHome) removeTreeWithRetry(testHome);
-  testHome = "";
-});
+  if (!codexHome && !testHome) return;
+  await runListenerShutdown([
+    async () => { await server?.stop(true); },
+    async () => { await upstream?.stop(true); },
+  ], listenersStopped => teardownQuotaFixture({
+    removeDirs: testHome ? [testHome] : [],
+    codexHome,
+    realFetch,
+    settle: listenersStopped && !startupRollbackFailed ? undefined : async () => {
+      markQuotaFixtureUndrained("Home fixture listener cleanup did not complete");
+      return { settled: false };
+    },
+    restore: () => {
+      for (const restore of restoreWatchers.splice(0).reverse()) restore();
+      if (previous.home === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = previous.home;
+      if (previous.apiToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN;
+      else process.env.OPENCODEX_API_AUTH_TOKEN = previous.apiToken;
+      if (previous.adminToken === undefined) delete process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
+      else process.env.OPENCODEX_ADMIN_AUTH_TOKEN = previous.adminToken;
+      server = null;
+      upstream = null;
+      startupRollbackFailed = false;
+      codexHome = null;
+      testHome = "";
+    },
+  }));
+}, QUOTA_TEARDOWN_HOOK_MS);
 
 describe("Remote Link management relay on the Home", () => {
   test("prompt cache diagnostics has the same authentication as project diagnostics", async () => {

@@ -13,6 +13,7 @@ import { spawnSync } from "node:child_process";
 import { connect } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
+import { flushNativeMainStartupReleases } from "../../src/codex/native-profile-startup";
 import { saveConfig } from "../../src/config";
 import { startServer, waitForFailedStartRollback } from "../../src/server";
 import { runListenerShutdown } from "../../src/server/lifecycle";
@@ -90,7 +91,23 @@ async function freePort(): Promise<number> {
 async function startLoopbackTestServer(loopbackPort: number) {
   const publicPort = await findAvailablePort(0, "0.0.0.0", { reservedPort: loopbackPort });
   expect(publicPort).not.toBe(loopbackPort);
-  return startServer(publicPort);
+  try {
+    return startServer(publicPort);
+  } catch (error) {
+    await settleFailedListenerStart(error).catch(rollbackError => {
+      throw new AggregateError([error, rollbackError], "Loopback fixture startup and listener cleanup failed", { cause: error });
+    });
+    throw error;
+  }
+}
+
+/** Failed starts release the spend ledger and native-main owner on separate flights. */
+async function settleFailedListenerStart(error: unknown): Promise<void> {
+  try {
+    await waitForFailedStartRollback(error);
+  } finally {
+    await flushNativeMainStartupReleases();
+  }
 }
 
 /** Fresh auxiliary draws one hub start may take; see startHubIngressServer. */
@@ -121,7 +138,7 @@ async function startHubIngressServer(
     try {
       return { server: startServer(0), managementPort, loopbackPort };
     } catch (error) {
-      await waitForFailedStartRollback(error);
+      await settleFailedListenerStart(error);
       const auxiliaryPortTaken = error instanceof AuxiliaryListenerBindError && isAddrInUse(error.cause);
       if (!auxiliaryPortTaken || draw >= AUXILIARY_PORT_DRAWS) throw error;
     }
@@ -288,8 +305,8 @@ describe("hub management ingress", () => {
     const loopbackPort = await freePort();
     const publicPort = await findAvailablePort(0, "127.0.0.1", { reservedPort: loopbackPort });
     saveConfig(hubIngressConfig(managementPort, loopbackPort));
+    let failure: unknown;
     try {
-      let failure: unknown;
       try { startServer(publicPort); } catch (error) { failure = error; }
       expect(failure).toBeInstanceOf(AuxiliaryListenerBindError);
       expect(failure).toMatchObject({ listener: "hub.managementIngress", port: managementPort, hostname: "127.0.0.1" });
@@ -299,7 +316,7 @@ describe("hub management ingress", () => {
         await rebound.stop(true);
       }
     } finally {
-      await squatter.stop(true);
+      await runListenerShutdown([() => squatter.stop(true)], () => settleFailedListenerStart(failure));
     }
   });
 
@@ -861,8 +878,8 @@ describe("unauthenticated loopback listener", () => {
       fetch: () => new Response("occupied"),
     });
     saveConfig(baseConfig(loopbackPort));
+    let failure: unknown;
     try {
-      let failure: unknown;
       try { startServer(publicPort); } catch (error) { failure = error; }
       expect(failure).toBeInstanceOf(AuxiliaryListenerBindError);
       expect(failure).toMatchObject({ listener: "unauthenticatedLoopbackListener", port: loopbackPort, hostname: "127.0.0.1" });
@@ -876,7 +893,7 @@ describe("unauthenticated loopback listener", () => {
       expect(rebound.port).toBe(publicPort);
       await rebound.stop(true);
     } finally {
-      await squatter.stop(true);
+      await runListenerShutdown([() => squatter.stop(true)], () => settleFailedListenerStart(failure));
     }
   });
 
@@ -1151,9 +1168,20 @@ describe("loopback companion listener", () => {
     // process holding the port.
     const port = await freePort();
     saveConfig(companionConfig("127.0.0.1"));
-    expect(() => startServer(port)).toThrow(/a port-less listener binds 127\.0\.0\.1/);
-    // Nothing was bound: the refusal lands before the public listener opens.
-    const rebound = Bun.serve({ port, hostname: "127.0.0.1", fetch: () => new Response("ok") });
-    await rebound.stop(true);
+    let failure: unknown;
+    try {
+      startServer(port);
+    } catch (error) {
+      failure = error;
+    }
+    try {
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).message).toMatch(/a port-less listener binds 127\.0\.0\.1/);
+      // Nothing was bound: the refusal lands before the public listener opens.
+      const rebound = Bun.serve({ port, hostname: "127.0.0.1", fetch: () => new Response("ok") });
+      await rebound.stop(true);
+    } finally {
+      await settleFailedListenerStart(failure);
+    }
   }, SERVER_BUDGET_MS);
 });
