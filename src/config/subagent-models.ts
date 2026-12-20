@@ -65,7 +65,18 @@ export function migrateSubagentModels(config: OcxConfig): boolean {
     config.subagentModels = upgradeRetiredRosterRows(config.subagentModels);
   }
   if (config.subagentModels !== undefined) {
-    config.subagentModels = [...new Set(config.subagentModels.map(model => ROSTER_V4_REPLACEMENTS.get(model) ?? model))];
+    const upgraded: string[] = [];
+    const seen = new Set<string>();
+    for (const model of config.subagentModels) {
+      const next = ROSTER_V4_REPLACEMENTS.get(model) ?? model;
+      // Preserve version 3's broader deduplication only for rosters that haven't run it.
+      if (version < 3 || next === GPT63_ASTRA || next === GPT62_SOL) {
+        if (seen.has(next)) continue;
+        seen.add(next);
+      }
+      upgraded.push(next);
+    }
+    config.subagentModels = upgraded;
   }
   config.subagentModelsVersion = SUBAGENT_MODELS_VERSION;
   return true;

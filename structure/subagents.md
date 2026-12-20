@@ -287,11 +287,11 @@ list becomes Astra only, and an unset list receives the fresh defaults.
 Version 2 drops bare `gpt-5.5` and `gpt-5.6` rows, but keeps the slots for Sol and Luna by replacing
 `gpt-5.6-sol` and `gpt-5.6-luna` with their GPT-6 successors. A roster left empty receives the defaults.
 Version 4 supersedes the version-3 Sol upgrade: it replaces bare `gpt-6-sol` and `gpt-6.1-sol` with
-`gpt-6.2-sol`, and bare `gpt-6-astra` with `gpt-6.3-astra`, in place. The first occurrence wins if
-several entries resolve to the same ID. Routed and account-qualified IDs keep their spelling.
-`subagentModelsVersion: 4` records completion, so later edits (including clearing the list) persist. The migration rebases on the latest disk config under the existing
-mutation lock; failed persistence degrades to an in-memory roster for that run without a stale
-whole-config overwrite. Existing disabled-model visibility rules remain unchanged.
+`gpt-6.2-sol`, and bare `gpt-6-astra` with `gpt-6.3-astra`, in place. The first entry for each
+replacement wins. A version-3 roster keeps all other entries, including repeated qualified IDs.
+`subagentModelsVersion: 4` records completion, so later edits (including clearing the list) persist.
+The migration rebases on disk under the existing lock. If persistence fails, that run uses the
+upgraded roster in memory without writing a stale snapshot. Disabled-model visibility is unchanged.
 
 Quota-aware fallback walks a configured chain when the featured model is exhausted, probing
 availability on a bounded interval (default 60 s, `src/codex/subagent-model-fallback.ts`). It rewrites

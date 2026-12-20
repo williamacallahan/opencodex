@@ -135,6 +135,8 @@ describe("subagent roster defaults and one-time upgrades", () => {
       ["gpt-6.2-sol", "combo/gpt-6.1-sol", "gpt-6.3-astra", "pool/gpt-6-astra"]],
     [["gpt-6-sol", "openai/gpt-6-sol", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-astra"],
       ["gpt-6.2-sol", "openai/gpt-6-sol", "gpt-6.3-astra"]],
+    [["pool/gpt-6-astra", "gpt-6.1-sol", "pool/gpt-6-astra", "gpt-6-sol"],
+      ["pool/gpt-6-astra", "gpt-6.2-sol", "pool/gpt-6-astra"]],
     [["combo/gpt-6.2-sol", "gpt-6-luna", "combo/gpt-6.3-astra"],
       ["combo/gpt-6.2-sol", "gpt-6-luna", "combo/gpt-6.3-astra"]],
     [[], []],
