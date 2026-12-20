@@ -7,7 +7,6 @@ import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountQuota, updateAccountQuota } from "../../src/codex/auth-api";
 import { clearCodexUpstreamHealth, clearThreadAccountMap } from "../../src/codex/routing";
 import { CODEX_FORWARD_BASE_URL } from "../../src/providers/openai-tiers";
-import { PROVIDER_REGISTRY } from "../../src/providers/registry";
 import {
   PLAINTEXT_V2_AGENT_MESSAGE_RESTORE_OVERFLOW_MESSAGE,
   PLAINTEXT_V2_COLLABORATION_NAMESPACE,
@@ -16,6 +15,7 @@ import { clearResponseStateForTests, expandPreviousResponseInput } from "../../s
 import { handleResponses } from "../../src/server/responses";
 import type { OcxConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { installProviderRegistryFixture } from "../helpers/provider-registry-fixture";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const originalFetch = globalThis.fetch;
@@ -737,8 +737,7 @@ describe("plaintext v2 agent messages at the Responses server boundary", () => {
     takeInheritedSpendHome();
     const fixtureId = "plaintext-v2-bounded-json-fixture";
     const fixtureModel = "fixture-model";
-    const mutableRegistry = PROVIDER_REGISTRY as unknown as Array<Record<string, unknown>>;
-    mutableRegistry.push({
+    const restore = installProviderRegistryFixture({
       id: fixtureId,
       label: "Plaintext V2 bounded JSON fixture",
       baseUrl: CODEX_FORWARD_BASE_URL,
@@ -761,10 +760,18 @@ describe("plaintext v2 agent messages at the Responses server boundary", () => {
     } as OcxConfig;
 
     try {
+      // An ordinary JSON reply also rejects oversized tool calls. Verify this model actually
+      // reframes an in-bounds reply for a streaming HTTP client before checking the refusal.
+      const request = () => collaborationRequest({ model: `${fixtureId}/${fixtureModel}` });
+      globalThis.fetch = (async () => Response.json(completedResponsePayload())) as typeof fetch;
+      const valid = await handleResponses(request(), fixtureConfig, { model: "", provider: "" });
+      expect(valid.headers.get("content-type")).toContain("text/event-stream");
+      expect(await valid.text()).toContain("data: [DONE]");
+
       for (const inboundTransport of [undefined, "websocket"] as const) {
         globalThis.fetch = (async () => Response.json(overLimitResponsePayload())) as typeof fetch;
         const response = await handleResponses(
-          collaborationRequest({ model: `${fixtureId}/${fixtureModel}` }),
+          request(),
           fixtureConfig,
           { model: "", provider: "" },
           inboundTransport
@@ -781,8 +788,7 @@ describe("plaintext v2 agent messages at the Responses server boundary", () => {
         expect(clientBody).not.toContain("data: [DONE]");
       }
     } finally {
-      const index = mutableRegistry.findIndex(entry => entry.id === fixtureId);
-      if (index >= 0) mutableRegistry.splice(index, 1);
+      restore();
     }
   });
 

@@ -20,8 +20,9 @@ import { buildCatalogEntries, resetCatalogRuntimeStateForTests } from "../../src
 import { clearModelCache, setCached } from "../../src/codex/model-cache";
 import { NEUTRAL_IDENTITY_LINE } from "../../src/adapters/identity";
 import { getModelMetadata } from "../../src/generated/model-metadata";
-import { PROVIDER_REGISTRY } from "../../src/providers/registry";
+import { PROVIDER_REGISTRY, type ProviderRegistryEntry } from "../../src/providers/registry";
 import { registryModelIdKeys } from "../../src/providers/registry/model-ids";
+import { installProviderRegistryFixture } from "../helpers/provider-registry-fixture";
 import type { RawEntry } from "../../src/codex/catalog";
 import type { OcxConfig } from "../../src/types";
 
@@ -124,14 +125,13 @@ describe("slug-codec primitives", () => {
 describe("routeModel decode (proxy layer)", () => {
   const fixtureId = "slug-codec-registry-fixture";
   const fixtureBaseUrl = "https://slug-codec-registry.fixture.example/v1";
-  const mutableRegistry = PROVIDER_REGISTRY as unknown as Array<Record<string, unknown>>;
 
   function withSyntheticRegistryEntry(
-    fields: Record<string, unknown>,
+    fields: Partial<ProviderRegistryEntry>,
     assertion: (config: OcxConfig) => void,
   ): void {
     // A disposable row prevents decode tests from changing any shipped provider metadata.
-    mutableRegistry.push({
+    const restore = installProviderRegistryFixture({
       id: fixtureId,
       label: "Slug codec registry fixture",
       adapter: "openai-chat",
@@ -155,8 +155,7 @@ describe("routeModel decode (proxy layer)", () => {
     try {
       assertion(config);
     } finally {
-      const index = mutableRegistry.findIndex(entry => entry.id === fixtureId);
-      if (index >= 0) mutableRegistry.splice(index, 1);
+      restore();
     }
   }
 
@@ -191,9 +190,7 @@ describe("routeModel decode (proxy layer)", () => {
   });
 
   test("every classified direct registry map independently seeds selector decoding", () => {
-    // All fifteen, not only the ones the old hand-written list omitted. The eight it did carry
-    // are now reached through the same classification as the rest, so they belong in the public
-    // route-level table too rather than resting on helper-level parity alone.
+    // A distinct native ID per map proves which fields contribute at the public routing boundary.
     const cases = [
       ["modelWireDefaults", "openai-chat"],
       ["modelResponsesUpstreamStreaming", false],
@@ -204,6 +201,7 @@ describe("routeModel decode (proxy layer)", () => {
       ["modelContextWindows", 100_000],
       ["modelDisplayNames", "Synthetic display name"],
       ["modelInputModalities", ["text"]],
+      ["modelCapabilities", { supportsReasoning: true }],
       ["modelMaxOutputTokens", 8_000],
       ["modelReasoningEfforts", ["low"]],
       ["modelDefaultReasoningEfforts", "low"],

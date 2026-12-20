@@ -16,7 +16,6 @@ import { enrichProviderFromRegistry, providerConfigSeed } from "../../src/provid
 import {
   getProviderRegistryEntry,
   providerModelResponsesTerminalRepair,
-  PROVIDER_REGISTRY,
 } from "../../src/providers/registry";
 import { createResponsesPassthroughAdapter as createResponsesPassthroughAdapterProduction } from "../../src/adapters/openai-responses";
 import { resolveWireProtocolOverride } from "../../src/server/adapter-resolve";
@@ -26,6 +25,7 @@ import type { ResponsesTerminalRepairScheduler } from "../../src/server/response
 import { sendResponseToWebSocket } from "../../src/server/ws-bridge";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { installProviderRegistryFixture } from "../helpers/provider-registry-fixture";
 import { withTestTranslatorBudget } from "../helpers/translator-budget";
 
 const createResponsesPassthroughAdapter = (...args: Parameters<typeof createResponsesPassthroughAdapterProduction>) =>
@@ -165,7 +165,7 @@ describe("DeepSeek wire selection is scoped to the inbound protocol", () => {
   });
 
   test("terminal repair rejects a fractional grace that normalizes to zero", () => {
-    const entry = PROVIDER_REGISTRY.find(candidate => candidate.id === "deepseek");
+    const entry = getProviderRegistryEntry("deepseek");
     const policy = entry?.modelResponsesTerminalRepair?.[MODEL];
     if (!policy) throw new Error("missing DeepSeek terminal-repair fixture");
     const originalGraceMs = policy.graceMs;
@@ -625,10 +625,10 @@ describe("the bounded-JSON mechanism stays alive behind a synthetic registry ent
   const FIXTURE_ID = "bounded-json-fixture";
   const FIXTURE_MODEL = "fixture-model";
   const FIXTURE_BASE = "https://bounded-json.fixture.example";
-  const mutableRegistry = PROVIDER_REGISTRY as unknown as Array<Record<string, unknown>>;
+  let restoreRegistry: (() => void) | undefined;
 
   beforeEach(() => {
-    mutableRegistry.push({
+    restoreRegistry = installProviderRegistryFixture({
       id: FIXTURE_ID,
       label: "Bounded JSON fixture",
       baseUrl: FIXTURE_BASE,
@@ -640,10 +640,13 @@ describe("the bounded-JSON mechanism stays alive behind a synthetic registry ent
     });
   });
   afterEach(() => {
-    dropSpendHome();
-    globalThis.fetch = originalFetch;
-    const index = mutableRegistry.findIndex(entry => entry.id === FIXTURE_ID);
-    if (index >= 0) mutableRegistry.splice(index, 1);
+    try {
+      dropSpendHome();
+    } finally {
+      globalThis.fetch = originalFetch;
+      restoreRegistry?.();
+      restoreRegistry = undefined;
+    }
   });
 
   function fixtureProvider(overrides?: Partial<OcxProviderConfig>): OcxProviderConfig {
