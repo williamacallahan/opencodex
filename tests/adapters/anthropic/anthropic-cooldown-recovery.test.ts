@@ -139,9 +139,10 @@ describe("Anthropic reset-derived cooldown recovery", () => {
     expect(getAnthropicAccountHealthSnapshot(id)?.cooldownSource).toBe("default");
   });
 
-  test("credential replacement while the probe is in flight retains the cooldown", async () => {
+  test("an in-flight quota probe cannot clear a replacement credential's cooldown", async () => {
     const id = await seed();
     rotateAnthropicAccountOn429(config, id, null, null, Date.now(), rejected(Date.now() + 60 * 60_000));
+    expect(getAnthropicAccountHealthSnapshot(id)?.cooldownSource).toBe("reset-derived");
     let started!: () => void;
     const dispatched = new Promise<void>(resolve => { started = resolve; });
     let finish!: (response: Response) => void;
@@ -157,11 +158,15 @@ describe("Anthropic reset-derived cooldown recovery", () => {
       accountId: "upstream-account",
       email: "recovery@example.test",
     });
+    expect(getAnthropicAccountHealthSnapshot(id)).toBeNull();
+    const refusedAt = Date.now();
+    const cooldownUntil = refusedAt + 3600_000;
+    recordAnthropicAccount429(config, id, "3600", refusedAt, rejected(cooldownUntil));
     finish(quotaResponse(0, 0));
     const [row] = await pending;
     expect(row?.unavailable).toBe(true);
     expect(getCachedProviderAccountQuota("anthropic", id)).toBeNull();
-    expect(getAnthropicAccountHealthSnapshot(id)?.cooldownSource).toBe("reset-derived");
+    expect(getAnthropicAccountHealthSnapshot(id)).toEqual({ cooldownSource: "retry-after", cooldownUntil });
   });
 
   test("an older quota probe cannot erase a newer 429 generation", async () => {

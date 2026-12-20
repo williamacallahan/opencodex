@@ -20,8 +20,10 @@ export interface AnthropicAccountHealthEntry {
   cooldownSource: AnthropicCooldownSource;
   /** Windows whose rejected status established a reset-derived cooldown. */
   rejectedQuotaWindows?: AnthropicQuotaWindow[];
-  /** Monotonic fence so an older quota probe cannot erase a newer refusal. */
+  /** Monotonic fence so an older quota probe cannot overwrite changed window evidence. */
   cooldownGeneration: number;
+  /** Identifies the refusal that earned probe backoff, even after a window reopens. */
+  readonly refusalGeneration: number;
   /** When the refusal was recorded; a usage reading taken earlier must not lift it. */
   recordedAt: number;
   /** 429 (shared quota) or 403 (entitlement); only a quota refusal can be lifted by a fresh reading. */
@@ -283,11 +285,13 @@ export function mergeAnthropicRelayedQuotaHold(
     ) {
       return null;
     }
+    const cooldownGeneration = nextGeneration();
     return {
       cooldownUntil: until,
       cooldownSource: liveExisting.cooldownSource,
       rejectedQuotaWindows: mergedWindows,
-      cooldownGeneration: nextGeneration(),
+      cooldownGeneration,
+      refusalGeneration: cooldownGeneration,
       recordedAt: Math.max(observedAt, liveExisting.recordedAt),
       refusalStatus: 429,
       refusedQuotaWindows: mergedWindows,
@@ -296,11 +300,13 @@ export function mergeAnthropicRelayedQuotaHold(
       ...(credentialGen !== undefined ? { credentialGeneration: credentialGen } : {}),
     };
   }
+  const cooldownGeneration = nextGeneration();
   return {
     cooldownUntil: maxResetAt,
     cooldownSource: "reset-derived",
     rejectedQuotaWindows: activeWindows,
-    cooldownGeneration: nextGeneration(),
+    cooldownGeneration,
+    refusalGeneration: cooldownGeneration,
     recordedAt: observedAt,
     refusalStatus: 429,
     refusedQuotaWindows: activeWindows,

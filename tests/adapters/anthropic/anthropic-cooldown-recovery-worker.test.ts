@@ -4,7 +4,7 @@
  * this proxy. A read that keeps the cooldown backs off; a lifted or replaced refusal forgets it.
  */
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { createAnthropicInstanceFixture, INSTANCE_FIXTURE_INSTANCES, type AnthropicInstanceFixture } from "../../helpers/anthropic-instance-fixture";
+import { anthropicInstanceBarrier, createAnthropicInstanceFixture, INSTANCE_FIXTURE_INSTANCES, type AnthropicInstanceFixture } from "../../helpers/anthropic-instance-fixture";
 import {
   ANTHROPIC_COOLDOWN_RECOVERY_PROBE_MAX_MS,
   ANTHROPIC_COOLDOWN_RECOVERY_PROBE_MIN_MS,
@@ -30,10 +30,11 @@ function rejected(windows: readonly ("5h" | "7d")[], resetAt: number): Headers {
 }
 
 /** Fake usage endpoint; counts dispatched reads. */
-function usage(fiveHour: number, weekly: number): { reads: number } {
+function usage(fiveHour: number, weekly: number, beforeResponse?: () => Promise<void>): { reads: number } {
   const counter = { reads: 0 };
   globalThis.fetch = (async () => {
     counter.reads += 1;
+    await beforeResponse?.();
     const resetsAt = new Date(Date.now() + HOUR).toISOString();
     return Response.json({
       five_hour: { utilization: fiveHour, resets_at: resetsAt },
@@ -118,10 +119,38 @@ test("a newer refusal replaces the earned backoff and is read on the next sweep"
   const counter = usage(0, 100);
   await runAnthropicCooldownRecoveryProbes(f.config, start);
   expect(counter.reads).toBe(1);
+  expect(dueAnthropicCooldownRecoveryProbes(f.config, start)).toEqual([]);
 
-  routing.recordAnthropicAccount429(f.config, id, String(4 * 24 * 3600), Date.now(), rejected(["5h", "7d"], Date.now() + 4 * DAY));
-  await runAnthropicCooldownRecoveryProbes(f.config, Date.now());
+  routing.recordAnthropicAccount429(f.config, id, String(4 * 24 * 3600), start, rejected(["5h", "7d"], start + 4 * DAY));
+  await runAnthropicCooldownRecoveryProbes(f.config, start);
   expect(counter.reads).toBe(2);
+});
+
+test("an in-flight read cannot lift or delay a replacement refusal", async () => {
+  const routing = f.routing.anthropicRoutingFor("anthropic");
+  const id = f.ids[0];
+  const start = Date.now();
+  coolForDays("anthropic", id, 4, start);
+  const started = anthropicInstanceBarrier();
+  const respond = anthropicInstanceBarrier();
+  const counter = usage(0, 0, () => {
+    started.release();
+    return respond.wait;
+  });
+  const probe = runAnthropicCooldownRecoveryProbes(f.config, start);
+  await started.wait;
+  try {
+    coolForDays("anthropic", id, 4, start);
+  } finally {
+    respond.release();
+    await probe;
+  }
+
+  expect(counter.reads).toBe(1);
+  expect(routing.getAnthropicAccountHealthSnapshot(id)).not.toBeNull();
+  await runAnthropicCooldownRecoveryProbes(f.config, start);
+  expect(counter.reads).toBe(2);
+  expect(routing.getAnthropicAccountHealthSnapshot(id)).toBeNull();
 });
 
 test("no cooled account sends nothing", async () => {

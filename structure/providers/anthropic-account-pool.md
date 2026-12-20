@@ -109,8 +109,10 @@ expose corresponding instance-bound owners. Family leases, admission pauses and 
 account. Clear/removal fences prevent an older claim from becoming current after the same account ID is re-added.
 `src/lib/state-store-registrations.ts` sweeps and reconciles existing instance buckets without starting dormant pools. On that
 sweep `src/providers/quota/anthropic-cooldown-recovery-worker.ts` forces the usage read that lifts a claimable 429 quota cooldown
-(#6989) on enabled OAuth instances only; a windowless `Retry-After` cooldown is unclaimable and waits for its deadline. Retained
-reads back off per account (one sweep, doubling to ten minutes); a newer refusal resets it; a deadline due first is never read for.
+(#6989) on enabled OAuth instances only. A windowless `Retry-After` cooldown waits for its deadline.
+Retained reads back off per account from one sweep interval, doubling to ten minutes. The delay
+survives reopening one window while another remains spent. A replacement refusal starts a fresh
+schedule. A cooldown due to expire by the next sweep sends no read.
 
 Responses and native Messages retain the configured instance and authorized
 target through preparation, retries and continuations. Named Pool 2 OAuth routes
@@ -447,11 +449,13 @@ bridge terminal, opt-in empty-completion continuations and Chat Completions tran
 existing rate-limit identity.
 
 `captureAnthropicCooldownRecovery` claims any live 429 refusal that named a rejected window, plus a
-reset-derived aggregate refusal, regardless of deadline source. Settlement still requires the
-claimed generation, a read no older than the claim, and every named window below 100 percent; a
-claim forces a fresh usage dispatch, and a refusal recorded while a read is in flight moves the
-generation so that read settles nothing. Entitlement 403 cooldowns and windowless Retry-After
-refusals are never claimed.
+reset-derived aggregate refusal, regardless of deadline source. A claim forces a fresh usage
+dispatch. Settlement requires the same credential and cooldown generation and a read at or after
+the claim. Each named window measured below 100 percent reopens. The cooldown lifts when all
+held windows reopen, or when pruning a reset-derived hold leaves no usable future reset.
+A replacement credential retires the original hold and its pending read.
+A refusal recorded while a read is in flight also invalidates that read. Entitlement 403 cooldowns
+and windowless Retry-After refusals are never claimed.
 
 Regression coverage: `tests/adapters/anthropic/anthropic-pool-usage-limit.test.ts` and
 `tests/adapters/anthropic/anthropic-quota-cooldown-recovery.test.ts`.

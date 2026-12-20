@@ -25,8 +25,8 @@ function config(strategy: OcxAccountPoolRotationStrategy = "quota", quotaWindow:
     anthropic: { adapter: "anthropic", baseUrl: "https://api.anthropic.com", authMode: "oauth" },
   }, anthropicAccountPool: { enabled, strategy, quotaWindow, autoSwitchThreshold: 80 } };
 }
-function quota(id: string, percent: number, resetAt = Date.now() + 3600_000) {
-  setCachedProviderAccountQuotaForTests("anthropic", id, { fiveHourPercent: percent, weeklyPercent: percent,
+function quota(id: string, fiveHourPercent: number, { weeklyPercent = fiveHourPercent, resetAt = Date.now() + 3600_000 } = {}) {
+  setCachedProviderAccountQuotaForTests("anthropic", id, { fiveHourPercent, weeklyPercent,
     fiveHourResetAt: resetAt, weeklyResetAt: resetAt, updatedAt: Date.now() });
 }
 beforeEach(async () => {
@@ -73,7 +73,7 @@ for (const strategy of ["quota", "fill-first"] as const) for (const window of ["
   test(`${strategy}/${window}: unknown and reset-expired source does not force switching`, async () => {
     await setAnthropicAccountThreshold(ids[0], 1); quota(ids[1], 0); quota(ids[2], 0);
     expect(resolveAnthropicAccountForSession("unknown", config(strategy, window)).accountId).toBe(ids[0]);
-    quota(ids[0], 100, Date.now() - 1000);
+    quota(ids[0], 100, { resetAt: Date.now() - 1000 });
     expect(resolveAnthropicAccountForSession("expired", config(strategy, window)).accountId).toBe(ids[0]);
   });
 }
@@ -192,10 +192,18 @@ test("unknown successors do not displace the legacy measured fallback without a 
   expect(resolveAnthropicAccountForSession("unknown-successor", config()).accountId).toBe(ids[0]);
 });
 
-test("zero remains available even with a measured exhausted five-hour window under weekly routing", async () => {
-  quota(ids[0], 90); quota(ids[1], 100); quota(ids[2], 95);
-  await setAnthropicAccountThreshold(ids[1], 0);
-  for (const strategy of ["quota", "fill-first"] as const) expect(resolveAnthropicAccountForSession("new", config(strategy, "weekly")).accountId).toBe(ids[1]);
+test.each(["quota", "fill-first"] as const)("%s under weekly routing honors threshold zero until the five-hour window is exhausted", async strategy => {
+  const [a, b, c] = ids;
+  quota(a, 90);
+  quota(b, 99, { weeklyPercent: 90 });
+  quota(c, 95);
+  await setAnthropicAccountThreshold(b, 0);
+  await setAnthropicAccountThreshold(c, 96);
+  const cfg = config(strategy, "weekly");
+
+  expect(resolveAnthropicAccountForSession("before-five-hour-exhaustion", cfg).accountId).toBe(b);
+  quota(b, 100, { weeklyPercent: 90 });
+  expect(resolveAnthropicAccountForSession("after-five-hour-exhaustion", cfg).accountId).toBe(c);
 });
 
 test("strict routes stay closed even when drained; fallback widens only empty eligibility", async () => {

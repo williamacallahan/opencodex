@@ -182,6 +182,7 @@ export type AnthropicCooldownRecoveryClaim = Readonly<{
   instance: AnthropicInstanceId;
   accountId: string;
   cooldownGeneration: number;
+  refusalGeneration: number;
   claimedAt: number;
   /** False for a reset-derived refusal that named no window: a usage read can only retain it. */
   namesRejectedWindow: boolean;
@@ -379,7 +380,8 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     const entry = liveHealthEntry(accountId, now);
     const windows = entry ? recoverableQuotaWindows(entry) : null;
     if (!entry || windows === null) return null;
-    return { instance, accountId, cooldownGeneration: entry.cooldownGeneration, claimedAt: now, namesRejectedWindow: windows.length > 0 };
+    return { instance, accountId, cooldownGeneration: entry.cooldownGeneration, refusalGeneration: entry.refusalGeneration,
+      claimedAt: now, namesRejectedWindow: windows.length > 0 };
   }
 
   /** Clear or prune the claimed quota cooldown when a fresh usage result proves headroom in held windows. */
@@ -1500,6 +1502,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
         : resetDerived !== undefined ? "reset-derived" : "default",
       ...(resetDerived ? { rejectedQuotaWindows: resetDerived.rejectedQuotaWindows } : {}),
       cooldownGeneration,
+      refusalGeneration: cooldownGeneration,
       recordedAt: now,
       refusalStatus: status,
       refusedQuotaWindows: status === 429 ? rejectedQuotaWindowsIn(rateLimitHeaders) : [],

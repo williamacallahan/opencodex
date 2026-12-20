@@ -26,10 +26,10 @@ import { fetchAnthropicAccountQuota } from "./anthropic-account-quota";
 export const ANTHROPIC_COOLDOWN_RECOVERY_PROBE_MIN_MS = STATE_SWEEP_INTERVAL_MS;
 export const ANTHROPIC_COOLDOWN_RECOVERY_PROBE_MAX_MS = 10 * 60_000;
 
-type RecoveryAttempt = { generation: number; nextAt: number; delayMs: number };
-type DueProbe = { instance: AnthropicInstanceId; accountId: string; key: string; generation: number };
+type RecoveryAttempt = { refusalGeneration: number; nextAt: number; delayMs: number };
+type DueProbe = { instance: AnthropicInstanceId; accountId: string; key: string; refusalGeneration: number };
 
-/** Keyed per instance and account; bound to the cooldown generation the backoff was earned by. */
+/** Keyed per instance and account. Backoff survives reopening one window of the same refusal. */
 const attempts = new Map<string, RecoveryAttempt>();
 let inFlight: Promise<void> | null = null;
 
@@ -63,8 +63,8 @@ export function dueAnthropicCooldownRecoveryProbes(config: OcxConfig, now = Date
       const until = routing.getAnthropicAccountHealthSnapshot(row.id, now)?.cooldownUntil;
       if (until === undefined || until - now <= STATE_SWEEP_INTERVAL_MS) continue;
       const attempt = attempts.get(key);
-      if (attempt && attempt.generation === claim.cooldownGeneration && attempt.nextAt > now) continue;
-      due.push({ instance, accountId: row.id, key, generation: claim.cooldownGeneration });
+      if (attempt && attempt.refusalGeneration === claim.refusalGeneration && attempt.nextAt > now) continue;
+      due.push({ instance, accountId: row.id, key, refusalGeneration: claim.refusalGeneration });
     }
   }
   // A lifted, expired or removed cooldown drops its backoff with it.
@@ -75,12 +75,12 @@ export function dueAnthropicCooldownRecoveryProbes(config: OcxConfig, now = Date
 function settleAttempt(probe: DueProbe, now: number): void {
   const claim = anthropicRoutingFor(probe.instance).captureAnthropicCooldownRecovery(probe.accountId, now);
   // Lifted, or replaced by a newer refusal that earns its own first read on the next sweep.
-  if (!claim || claim.cooldownGeneration !== probe.generation) { attempts.delete(probe.key); return; }
+  if (!claim || claim.refusalGeneration !== probe.refusalGeneration) { attempts.delete(probe.key); return; }
   const previous = attempts.get(probe.key);
-  const delayMs = previous?.generation === probe.generation
+  const delayMs = previous?.refusalGeneration === probe.refusalGeneration
     ? Math.min(previous.delayMs * 2, ANTHROPIC_COOLDOWN_RECOVERY_PROBE_MAX_MS)
     : ANTHROPIC_COOLDOWN_RECOVERY_PROBE_MIN_MS;
-  attempts.set(probe.key, { generation: probe.generation, nextAt: now + delayMs, delayMs });
+  attempts.set(probe.key, { refusalGeneration: probe.refusalGeneration, nextAt: now + delayMs, delayMs });
 }
 
 /**
