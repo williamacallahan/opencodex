@@ -1,5 +1,5 @@
 import { mutatePersistedConfig } from "../config";
-import { migrateSubagentModels } from "../config/subagent-models";
+import { DEFAULT_SUBAGENT_MODELS, migrateSubagentModels } from "../config/subagent-models";
 import type { OcxConfig } from "../types";
 
 /** Rebase the upgrade on disk so another startup cannot shift the roster twice. */
@@ -24,4 +24,9 @@ export function migrateStartupSubagentModels(config: OcxConfig): OcxConfig {
     console.warn("[subagent-models-migration] Persistence failed; using the upgraded roster in memory only.");
   }
   return projection;
+}
+
+/** Only the roster is rebased for agent generation; routing still uses the bound configuration. */
+export function startupSubagentRoster(config: OcxConfig): readonly string[] {
+  return migrateStartupSubagentModels(config).subagentModels ?? DEFAULT_SUBAGENT_MODELS;
 }

@@ -8,12 +8,14 @@ import {
   syncClaudeAgentDefsAtProxyStartup,
 } from "../../src/cli/claude-agent-startup-sync";
 import { injectClaudeAgentDefs } from "../../src/claude/agents-inject";
+import { SUBAGENT_MODELS_VERSION } from "../../src/config/subagent-models";
 import { createReadinessGate } from "../../src/server/readiness";
 import type { OcxConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const config = (claudeCode: OcxConfig["claudeCode"] = {}): OcxConfig => ({
   providers: [],
+  subagentModelsVersion: SUBAGENT_MODELS_VERSION,
   claudeCode,
 } as OcxConfig);
 
@@ -158,11 +160,12 @@ describe("Claude agent roster proxy-start synchronization (#2200)", () => {
       const configured = {
         providers: [],
         subagentModels: ["gpt-5.6-sol"],
+        subagentModelsVersion: SUBAGENT_MODELS_VERSION,
         claudeCode: { model: "gpt-5.6-sol" },
       } as OcxConfig;
       const result = await syncClaudeAgentDefsAtProxyStartup(configured, 10100, {
         fetchContextWindows: async () => { throw new Error("catalog unavailable"); },
-        injectAgentDefs: (cfg, windows) => injectClaudeAgentDefs(cfg, windows, dir),
+        injectAgentDefs: (cfg, windows, _configDir, roster) => injectClaudeAgentDefs(cfg, windows, dir, roster),
       });
 
       expect(result?.sort()).toEqual(["ocx-gpt-5-6-sol.md", "ocx-self.md"]);

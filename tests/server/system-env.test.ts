@@ -3,6 +3,7 @@ import * as childProcess from "node:child_process";
 import * as fs from "node:fs";
 import { repoPath } from "../helpers/repo-root";
 import type { OcxConfig } from "../../src/types";
+import { SUBAGENT_MODELS_VERSION } from "../../src/config/subagent-models";
 import {
   cleanStaleSystemEnv,
   getShellEnvFilePath,
@@ -23,6 +24,7 @@ const baseConfig = {
   port: 4096,
   providers: {},
   defaultProvider: "test",
+  subagentModelsVersion: SUBAGENT_MODELS_VERSION,
   claudeCode: { systemEnv: true },
 } satisfies OcxConfig;
 

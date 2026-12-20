@@ -71,7 +71,7 @@ describe("ocx claude proxy liveness", () => {
       return { pid: 4242, port: 10100, source: "runtime" };
     };
 
-    expect(await ensureProxyForClaude({ findLiveProxy })).toBe(10100);
+    expect(await ensureProxyForClaude({ findLiveProxy })).toEqual({ pid: 4242, port: 10100, source: "runtime" });
     expect(seen).toEqual([3]);
   });
 });

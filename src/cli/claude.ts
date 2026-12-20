@@ -16,7 +16,9 @@ import { claudeTierDisplayName, claudeToolSearchEnv, effectiveModelEnv, isClaude
 import { claudeConfigDir, fetchGatewayModels, writeGatewayModelCache } from "../claude/gateway-cache";
 import { commandInvocation } from "../lib/win-exec";
 import { isProxyAdmissionSecret } from "../server/auth-cors";
-import { findLiveProxy } from "../server/proxy-liveness";
+import { findLiveProxy, type LiveProxy } from "../server/proxy-liveness";
+import { startupSubagentRoster } from "../server/subagent-models-startup";
+import { markLiveHomeSibling } from "./cross-home-owner";
 import type { OcxConfig } from "../types";
 import { configuredAdminToken } from "../lib/admin-secrets";
 import { localAdmissionToken, localInferenceDestination, localLoopbackInferencePorts, localManagementOrigin } from "../lib/local-destinations";
@@ -527,7 +529,7 @@ export type ClaudeProxyEnsureDeps = {
   findLiveProxy?: typeof findLiveProxy;
 };
 
-export async function ensureProxyForClaude(deps: ClaudeProxyEnsureDeps = {}): Promise<number | null> {
+export async function ensureProxyForClaude(deps: ClaudeProxyEnsureDeps = {}): Promise<LiveProxy | null> {
   // A proxy that has only just bound can miss a single probe while its event loop
   // is still settling startup work — the same just-started race the stop paths
   // already retry for (#764, SERVICE_STOP_LIVENESS). Only the attempts budget is
@@ -535,7 +537,7 @@ export async function ensureProxyForClaude(deps: ClaudeProxyEnsureDeps = {}): Pr
   // OCX_PROBE_TIMEOUT_MS raises it).
   // Without this, `ocx claude` can spawn a second proxy while the first is serving.
   const live = await (deps.findLiveProxy ?? findLiveProxy)({ attempts: 3 });
-  if (live) return live.port;
+  if (live) return live;
   const cfgPort = loadConfig().port;
   const pinPort = typeof cfgPort === "number" && cfgPort > 0 ? cfgPort : 10100;
   const child = spawn(process.execPath, selfLaunchArgv(["start", "--port", String(pinPort)]), {
@@ -549,7 +551,7 @@ export async function ensureProxyForClaude(deps: ClaudeProxyEnsureDeps = {}): Pr
   const deadline = Date.now() + 8_000;
   while (Date.now() < deadline) {
     const started = await findLiveProxy();
-    if (started) return started.port;
+    if (started) return started;
     await new Promise(resolve => setTimeout(resolve, 250));
   }
   return null;
@@ -853,6 +855,7 @@ export async function cmdClaude(args: string[]): Promise<number> {
   if (preflight.kind === "native") return launchNativeClaude(config, args, preflight.notice);
   let route: number | ClaudeRoutingTarget;
   let contextWindows: Record<string, number>;
+  let localProxy: LiveProxy | undefined;
   let forceAvailable: readonly string[] | undefined;
   /** The hub's featured roster on a connected client; undefined means "use local config". */
   let hubRoster: readonly string[] | undefined;
@@ -862,11 +865,13 @@ export async function cmdClaude(args: string[]): Promise<number> {
     contextWindows = readConnectedClaudeContextWindows();
     hubRoster = await resolveHubRosterForClaude(clientState.value, tokenState.token);
   } else {
-    const port = await ensureProxyForClaude();
-    if (!port) {
+    const proxy = await ensureProxyForClaude();
+    if (!proxy) {
       console.error("❌ Proxy did not become healthy after starting.");
       return 1;
     }
+    localProxy = proxy;
+    const { port } = proxy;
     const liveState = await fetchClaudeCodeState(config, port);
     const plan = claudeLaunchPlan(true, liveState.enabled);
     if (plan.kind === "native") return launchNativeClaude(config, args, plan.notice);
@@ -907,9 +912,13 @@ export async function cmdClaude(args: string[]): Promise<number> {
   // one this machine had before it joined. The five-row cap stays: it is a Claude Code picker
   // constraint, not the defect — sourcing the five from the wrong machine was.
   try {
-    const written = injectClaudeAgentDefs(config, contextWindows, undefined, hubRoster);
-    if (written === null) {
-      console.error("⚠ Claude agent definitions could not be synced; check ~/.claude/agents permissions.");
+    // A sibling daemon's in-process guard is not visible to this launcher.
+    if (localProxy === undefined || !await markLiveHomeSibling(localProxy)) {
+      const roster = hubRoster ?? startupSubagentRoster(config);
+      const written = injectClaudeAgentDefs(config, contextWindows, undefined, roster);
+      if (written === null) {
+        console.error("⚠ Claude agent definitions could not be synced; check ~/.claude/agents permissions.");
+      }
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
