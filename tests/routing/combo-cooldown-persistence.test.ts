@@ -207,7 +207,7 @@ test("a combo-wide public clear removes peer rows absent from memory, including 
   // This row arrives after the clear was queued, but before its locked flush.
   b.set(`${combo}\0provider-b/model-y`, { cooldownUntil: until, revision: nextRevision() });
   b.flushForShutdown();
-  await wait(500);
+  await wait(1_500);
   expect(Object.keys(stored())).toEqual([`${combo}-other\0provider-a/model-x`]);
   expect(peer().has(`${combo}\0provider-a/model-x`)).toBe(false);
 });

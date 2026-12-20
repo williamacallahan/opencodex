@@ -12,7 +12,7 @@ import type { RowTimes } from "./archive-catalog-trim";
 
 export const COPY_CHUNK_BYTES = 1024 * 1024;
 /** Unsynced bytes the copier may have outstanding: a synchronous append on the serving thread can stall behind a larger backlog. */
-export const MAX_UNSYNCED_BYTES = 8 * 1024 * 1024;
+export const MAX_UNSYNCED_BYTES = 64 * 1024 * 1024;
 export const LF = 0x0a;
 
 const yieldToLoop = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
@@ -173,7 +173,7 @@ export function syncCopyTarget(target: CopyTarget): void {
 
 /**
  * Copy `[from, to)` of `sourceFd` onto the end of `target` in chunks of at most 1 MiB. A chunk that would
- * take the unsynced backlog past 8 MiB is preceded by a sync, so the backlog never exceeds it, and the
+ * take the unsynced backlog past 64 MiB is preceded by a sync, so the backlog never exceeds it, and the
  * event loop gets a turn after each chunk. `check` runs before each chunk; `onChunk` sees the bytes before
  * they are written.
  */

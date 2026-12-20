@@ -1,4 +1,4 @@
-import { appendFileSync, chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync } from "node:fs";
 import {
   handleFor,
   ledgerErrorCode,
@@ -90,8 +90,58 @@ let configuredId: number | null = null;
 let configuredPath: string | null = null;
 
 let ensuredPlainDir: { path: string; checkedAt: number } | null = null;
-let ensuredPlainFile: { path: string; checkedAt: number } | null = null;
+let plainHandle: { path: string; fd: number; dev: bigint; ino: bigint; checkedAt: number } | null = null;
 let testHoldView: Int32Array | null = null;
+
+function closePlainHandle(): void {
+  if (!plainHandle) return;
+  const fd = plainHandle.fd;
+  plainHandle = null;
+  try { closeSync(fd); } catch { /* already closed */ }
+}
+
+function openPlainHandle(dir: string, path: string, now: number): { path: string; fd: number; dev: bigint; ino: bigint; checkedAt: number } {
+  ensurePlainDir(dir, now);
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0);
+  const fd = openSync(path, flags, 0o600);
+  try {
+    const stat = fstatSync(fd, { bigint: true });
+    if (!stat.isFile()) {
+      throw Object.assign(new Error("usage ledger path is not a regular file"), { code: "EISDIR" });
+    }
+    if ((Number(stat.mode) & 0o777) !== 0o600) {
+      try { fchmodSync(fd, 0o600); } catch { /* best-effort on platforms that ignore chmod */ }
+    }
+    return { path, fd, dev: stat.dev, ino: stat.ino, checkedAt: now };
+  } catch (error) {
+    try { closeSync(fd); } catch { /* ignore */ }
+    throw error;
+  }
+}
+
+function ensurePlainHandle(dir: string, path: string, now: number): { path: string; fd: number; dev: bigint; ino: bigint; checkedAt: number } {
+  if (plainHandle && plainHandle.path === path) {
+    if (now >= plainHandle.checkedAt && now - plainHandle.checkedAt < PLAIN_PERMISSION_RECHECK_MS) {
+      return plainHandle;
+    }
+    try {
+      const current = lstatSync(path, { bigint: true });
+      const opened = fstatSync(plainHandle.fd, { bigint: true });
+      if (current.isFile() && current.dev === plainHandle.dev && current.ino === plainHandle.ino && opened.nlink > 0n) {
+        if ((Number(opened.mode) & 0o777) !== 0o600) {
+          try { fchmodSync(plainHandle.fd, 0o600); } catch { /* best-effort */ }
+        }
+        plainHandle.checkedAt = now;
+        return plainHandle;
+      }
+    } catch {
+      // Missing or replaced path: reopen below.
+    }
+  }
+  closePlainHandle();
+  plainHandle = openPlainHandle(dir, path, now);
+  return plainHandle;
+}
 
 function maybeWaitTestHold(): void {
   if (!testHoldView) return;
@@ -125,6 +175,7 @@ function handleRequest(request: UsageAppendWorkerRequest): UsageAppendWorkerRepl
     return { id: request.id, ok: true };
   }
   if (request.op === "configure") {
+    closePlainHandle();
     const retireFailure = retireActiveHandle();
     configuredId = request.configId;
     configuredPath = request.path;
@@ -134,6 +185,7 @@ function handleRequest(request: UsageAppendWorkerRequest): UsageAppendWorkerRepl
     return retireFailure !== undefined ? { id: request.id, ok: true, retireFailure } : { id: request.id, ok: true };
   }
   if (request.op === "installSuccessor") {
+    closePlainHandle();
     const retireFailure = retireActiveHandle();
     configuredId = request.configId;
     handle = handleFor(request.opened);
@@ -150,11 +202,13 @@ function handleRequest(request: UsageAppendWorkerRequest): UsageAppendWorkerRepl
   }
   if (request.op === "close") {
     const retireFailure = retireActiveHandle();
+    closePlainHandle();
     configuredId = null;
     configuredPath = null;
     return retireFailure !== undefined ? { id: request.id, ok: true, retireFailure } : { id: request.id, ok: true };
   }
   if (request.op === "append") {
+    closePlainHandle();
     const startedAt = performance.now();
     // A respawned worker starts without mayCreate/expectedLive state; refuse loudly instead of bypassing checks.
     if (configuredId !== request.configId) {
@@ -241,15 +295,11 @@ function handleRequest(request: UsageAppendWorkerRequest): UsageAppendWorkerRepl
   }
   const startedAt = performance.now();
   const now = Date.now();
+  const bytes = Buffer.from(request.line, "utf-8");
   const doAppend = (): void => {
-    ensurePlainDir(request.dir, now);
-    const filePermissionsCurrent = plainPermissionCurrent(ensuredPlainFile, request.path, now);
+    const active = ensurePlainHandle(request.dir, request.path, now);
     maybeWaitTestHold();
-    appendFileSync(request.path, request.line, { encoding: "utf-8", mode: 0o600 });
-    if (!filePermissionsCurrent) {
-      try { chmodSync(request.path, 0o600); } catch { /* best-effort on platforms that ignore chmod */ }
-      ensuredPlainFile = { path: request.path, checkedAt: now };
-    }
+    writeAll(active.fd, bytes);
   };
   try {
     try {
@@ -257,11 +307,12 @@ function handleRequest(request: UsageAppendWorkerRequest): UsageAppendWorkerRepl
     } catch (error) {
       if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") throw error;
       ensuredPlainDir = null;
-      ensuredPlainFile = null;
+      closePlainHandle();
       doAppend();
     }
     return { id: request.id, ok: true, durationMs: performance.now() - startedAt };
   } catch (error) {
+    closePlainHandle();
     return {
       id: request.id,
       ok: false,

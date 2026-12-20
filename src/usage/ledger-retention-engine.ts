@@ -35,7 +35,7 @@ const CATCH_UP_PASSES = 2;
 
 /** The most a successor may hold: what the trim leaves the ledger after its own growth. */
 export const successorLimit = (maxBytes: number): number => Math.floor(maxBytes * USAGE_LEDGER_RETENTION_TARGET_RATIO);
-/** The most the kept suffix may hold: 90% of the ceiling, or more when `maxPrefixBytes` caps what one cut archives. */
+/** The most the kept suffix may hold: target ratio of the ceiling, or more when `maxPrefixBytes` caps what one cut archives. */
 const retainedLimit = (input: TrimInput, size: number): number => Math.max(successorLimit(input.maxBytes),
   size - (input.maxPrefixBytes ?? size) + FENCED_DELTA_LIMIT_BYTES + usageLedgerTrimPreparationHeadroom(input.maxBytes));
 

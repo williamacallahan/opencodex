@@ -138,7 +138,7 @@ async function secondProcessAcquires(): Promise<string> {
 }
 
 trimDescribe("usage ledger trim scheduler", () => {
-  test("a ledger at its limit is left whole; one row over it is replaced by a suffix of at most 90% and the archive holds the rest", async () => {
+  test("a ledger at its limit is left whole; one row over it is replaced by a suffix of at most the target ratio and the archive holds the rest", async () => {
     const original = ledgerOf(LIMIT);
     writeFileSync(fixture.ledger, original);
     startOwner(LIMIT);
@@ -153,7 +153,7 @@ trimDescribe("usage ledger trim scheduler", () => {
     await until(() => usageLedgerRetentionStatus().publicationEpoch === 1 && idle(), "the first cut");
 
     const live = readFileSync(fixture.ledger);
-    expect(live.length).toBeLessThanOrEqual(Math.floor(LIMIT * 0.9));
+    expect(live.length).toBeLessThanOrEqual(Math.floor(LIMIT * 0.5));
     const segments = await segmentBytes();
     expect(segments).toHaveLength(1);
     const whole = Buffer.concat([...segments, live]);

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureMainQuotaWriter, observeMainQuotaIdentity } from "../../src/codex/main-account-cache";
 import { quotaEvidenceReadyForAdmission, clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, getAccountQuota, restartQuotaCacheForTests, runQuotaHandoffAction, setAccountQuotaFromParsed, settleQuotaPersistenceForTests } from "../../src/codex/quota";
+import { HIGH_WATER_INTERVAL_MS } from "../../src/codex/quota-handoff";
 import { quotaStoreWorkerStatsForTests, runQuotaStoreRequest } from "../../src/codex/quota-store-client";
 import { inferenceHoldActive } from "../../src/lib/inference-hold";
 import { snapshotRuntimeTelemetryCounters } from "../../src/lib/runtime-telemetry-store";
@@ -460,7 +461,7 @@ describe("Codex quota ownership: review hardening", () => {
     // A backup is the database with its log; a store restored without the log cannot be opened read-only at all.
     const backedUp = ["", "-wal"].filter(suffix => existsSync(join(home, STORE + suffix)));
     for (const suffix of backedUp) copyFileSync(join(home, STORE + suffix), join(home, `backup.sqlite${suffix}`));
-    advance(40_000);
+    advance(HIGH_WATER_INTERVAL_MS + 10_000);
     setAccountQuotaFromParsed("pool-b", { weeklyPercent: 8 });
     await flushNow();
     restartQuotaCacheForTests();
@@ -482,13 +483,13 @@ describe("Codex quota ownership: review hardening", () => {
     reader.exec("BEGIN");
     reader.query("SELECT count(*) FROM quota").get();
     try {
-      advance(40_000);
+      advance(HIGH_WATER_INTERVAL_MS + 10_000);
       setAccountQuotaFromParsed("pool-b", { weeklyPercent: 8 });
       await flushNow();
       expect(meta("commit_seq")).toBe("2");
       expect(mark()).toBe(1);
     } finally { reader.exec("ROLLBACK"); reader.close(); }
-    advance(40_000);
+    advance(HIGH_WATER_INTERVAL_MS + 10_000);
     setAccountQuotaFromParsed("pool-c", { weeklyPercent: 9 });
     await flushNow();
     expect(meta("commit_seq")).toBe("3");

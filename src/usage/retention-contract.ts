@@ -19,7 +19,7 @@ export const SUGGESTED_USAGE_LEDGER_MAX_BYTES = 1024 * 1024 * 1024;
  * Trim to this fraction of the ceiling rather than to the ceiling itself, so the next append does
  * not immediately re-cross it and charge every subsequent append a full rewrite.
  */
-export const USAGE_LEDGER_RETENTION_TARGET_RATIO = 0.9;
+export const USAGE_LEDGER_RETENTION_TARGET_RATIO = 0.5;
 
 /** Rows a compaction trims are kept in the archive at least this long: a 30-day floor plus a day. */
 export const USAGE_ARCHIVE_RETENTION_DAYS = 31;
