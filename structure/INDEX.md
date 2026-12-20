@@ -384,6 +384,8 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/lib/model-identity.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/lib/native-harness.ts` | [`transports/agy-passthrough.md`](transports/agy-passthrough.md)<br>[`transports/vibe-passthrough.md`](transports/vibe-passthrough.md)<br>[`transports/muse-passthrough.md`](transports/muse-passthrough.md) |
 | `src/lib/response-service-tier.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
+| `src/lib/session-affinity-worker-client.ts` | [`transports/responses-spend.md`](transports/responses-spend.md) |
+| `src/lib/session-affinity-worker.ts` | [`transports/responses-spend.md`](transports/responses-spend.md) |
 | `src/lib/spend-journal-io.ts` | [`transports/responses-spend.md`](transports/responses-spend.md) |
 | `src/lib/spend-journal-worker-client.ts` | [`transports/responses-spend.md`](transports/responses-spend.md) |
 | `src/lib/spend-journal-worker.ts` | [`transports/responses-spend.md`](transports/responses-spend.md) |

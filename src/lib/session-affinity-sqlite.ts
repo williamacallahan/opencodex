@@ -17,6 +17,13 @@ import {
   preparePrivateSqliteDatabase,
 } from "./private-sqlite-path";
 import { recordStorageWrite } from "./runtime-telemetry-store";
+import {
+  SessionAffinityWorkerStorageError,
+  checkpointSessionAffinityViaWorker,
+  closeSessionAffinityViaWorker,
+  commitSessionAffinityViaWorker,
+  isSessionAffinityWorkerUnavailable,
+} from "./session-affinity-worker-client";
 import { assertNotRealHomeUnderTest } from "./test-home-guard";
 import { hardenSecretPath } from "./windows-secret-acl";
 
@@ -139,8 +146,38 @@ export class SessionAffinitySqliteHandle {
   private file: FileIdentity | undefined;
   private preparedForWrite = false;
   private legacyJsonPath: string | undefined;
+  private migrated = false;
+  private upsertStmt: ReturnType<Database["query"]> | undefined;
+  private deleteStmt: ReturnType<Database["query"]> | undefined;
+  private usedWorker = false;
+  private readonly recordTelemetry: boolean;
 
-  constructor(private readonly dbPath: string, private readonly home: string) {}
+  constructor(
+    private readonly dbPath: string,
+    private readonly home: string,
+    options?: { recordTelemetry?: boolean },
+  ) {
+    this.recordTelemetry = options?.recordTelemetry ?? true;
+  }
+
+  setLegacyJsonPath(path: string | undefined): void {
+    this.legacyJsonPath = path;
+  }
+
+  getFileIdentity(): FileIdentity | undefined {
+    return this.file;
+  }
+
+  isMigrated(): boolean {
+    return this.migrated;
+  }
+
+  markMigratedIfIdentityMatches(expected: FileIdentity): void {
+    this.migrated = false;
+    this.expectedMigratedIdentity = expected;
+  }
+
+  private expectedMigratedIdentity: FileIdentity | undefined;
 
   private assertOpenFileUnchanged(): void {
     assertPrivateSqliteSidecars(this.dbPath);
@@ -224,6 +261,9 @@ export class SessionAffinitySqliteHandle {
       this.db = db;
       this.file = after;
       this.preparedForWrite = create;
+      if (this.expectedMigratedIdentity && sameFileIdentity(after, this.expectedMigratedIdentity)) {
+        this.migrated = true;
+      }
       return db;
     } catch (error) {
       if (inTx) { try { db?.exec("ROLLBACK"); } catch { /* rollback best-effort */ } }
@@ -279,15 +319,17 @@ export class SessionAffinitySqliteHandle {
             writeDb.query(MARK_MIGRATED_SQL).run(MIGRATED_META_KEY, "1");
             writeDb.exec("COMMIT");
             inTx = false;
-            recordStorageWrite("affinity", performance.now() - startedAt, false);
+            this.migrated = true;
+            if (this.recordTelemetry) recordStorageWrite("affinity", performance.now() - startedAt, false);
             return { rows: this.readAllRows(writeDb), migratedFromJson: true, legacyInvalid: false, migrationPersistFailed: false };
           } catch {
             if (inTx) { try { this.db?.exec("ROLLBACK"); } catch { /* best-effort */ } }
-            recordStorageWrite("affinity", performance.now() - startedAt, true);
+            if (this.recordTelemetry) recordStorageWrite("affinity", performance.now() - startedAt, true);
             return { rows: this.db ? this.readAllRows(this.db) : legacy.rows, migratedFromJson: false, legacyInvalid: false, migrationPersistFailed: true };
           }
         }
       }
+      if (migrated) this.migrated = true;
       return { rows: this.readAllRows(db), migratedFromJson: false, legacyInvalid: false, migrationPersistFailed: false };
     }
 
@@ -311,12 +353,13 @@ export class SessionAffinitySqliteHandle {
       db.query(MARK_MIGRATED_SQL).run(MIGRATED_META_KEY, "1");
       db.exec("COMMIT");
       inTx = false;
+      this.migrated = true;
       try { db.exec("PRAGMA wal_checkpoint(PASSIVE)"); } catch { /* best-effort */ }
-      recordStorageWrite("affinity", performance.now() - startedAt, false);
+      if (this.recordTelemetry) recordStorageWrite("affinity", performance.now() - startedAt, false);
       return { rows: legacy.rows, migratedFromJson: true, legacyInvalid: false, migrationPersistFailed: false };
     } catch {
       if (inTx) { try { this.db?.exec("ROLLBACK"); } catch { /* best-effort */ } }
-      recordStorageWrite("affinity", performance.now() - startedAt, true);
+      if (this.recordTelemetry) recordStorageWrite("affinity", performance.now() - startedAt, true);
       this.close(false);
       return { rows: legacy.rows, migratedFromJson: false, legacyInvalid: false, migrationPersistFailed: true };
     }
@@ -332,12 +375,13 @@ export class SessionAffinitySqliteHandle {
       if (!recordOwnedConfigPath(this.home, this.dbPath) && initializeConfigOwnership(this.home)) {
         throw new Error("ownership");
       }
-      const upsert = db.query(UPSERT_ENTRY_SQL);
-      const remove = db.query(DELETE_ENTRY_SQL);
+      const upsert = this.upsertStmt ?? (this.upsertStmt = db.query(UPSERT_ENTRY_SQL));
+      const remove = this.deleteStmt ?? (this.deleteStmt = db.query(DELETE_ENTRY_SQL));
       db.exec("BEGIN IMMEDIATE");
       inTx = true;
-      if (delta.clearAll || !this.legacyJsonPath || !existsSync(this.legacyJsonPath)) {
+      if (!this.migrated && (delta.clearAll || !this.legacyJsonPath || !existsSync(this.legacyJsonPath))) {
         db.query(MARK_MIGRATED_SQL).run(MIGRATED_META_KEY, "1");
+        this.migrated = true;
       }
       if (delta.clearAll) {
         db.exec("DELETE FROM entries");
@@ -349,11 +393,38 @@ export class SessionAffinitySqliteHandle {
       }
       db.exec("COMMIT");
       inTx = false;
-      recordStorageWrite("affinity", performance.now() - startedAt, false);
+      if (this.recordTelemetry) recordStorageWrite("affinity", performance.now() - startedAt, false);
     } catch (error) {
       if (inTx) { try { this.db?.exec("ROLLBACK"); } catch { /* best-effort */ } }
-      recordStorageWrite("affinity", performance.now() - startedAt, true);
+      if (this.recordTelemetry) recordStorageWrite("affinity", performance.now() - startedAt, true);
       this.close(false);
+      throw error;
+    }
+  }
+
+  async commitDeltaAsync(delta: SessionAffinityDelta): Promise<void> {
+    if (!delta.clearAll && delta.upserts.length === 0 && delta.deletes.length === 0) return;
+    this.closeMainOnly(false);
+    try {
+      this.usedWorker = true;
+      const { durationMs } = await commitSessionAffinityViaWorker({
+        dbPath: this.dbPath,
+        home: this.home,
+        ...(this.legacyJsonPath !== undefined ? { legacyJsonPath: this.legacyJsonPath } : {}),
+        delta,
+      });
+      if (this.recordTelemetry) recordStorageWrite("affinity", durationMs, false);
+    } catch (error) {
+      if (error instanceof SessionAffinityWorkerStorageError) {
+        if (this.recordTelemetry) recordStorageWrite("affinity", error.durationMs, true);
+        throw error.causeError;
+      }
+      if (isSessionAffinityWorkerUnavailable(error)) {
+        this.usedWorker = false;
+        this.commitDelta(delta);
+        return;
+      }
+      if (this.recordTelemetry) recordStorageWrite("affinity", 0, true);
       throw error;
     }
   }
@@ -363,14 +434,39 @@ export class SessionAffinitySqliteHandle {
     try { this.db.exec("PRAGMA wal_checkpoint(PASSIVE)"); } catch { /* best-effort */ }
   }
 
-  close(checkpoint = false): void {
+  async checkpointAsync(): Promise<void> {
+    if (this.usedWorker) {
+      try {
+        await checkpointSessionAffinityViaWorker(this.dbPath);
+        return;
+      } catch {
+        /* best-effort checkpoint */
+        return;
+      }
+    }
+    this.checkpoint();
+  }
+
+  private closeMainOnly(checkpoint: boolean): void {
     const db = this.db;
     this.db = undefined;
     this.file = undefined;
     this.preparedForWrite = false;
+    this.migrated = false;
+    this.expectedMigratedIdentity = undefined;
+    this.upsertStmt = undefined;
+    this.deleteStmt = undefined;
     if (!db) return;
     if (checkpoint) { try { db.exec("PRAGMA wal_checkpoint(PASSIVE)"); } catch { /* best-effort */ } }
     try { db.close(); } catch { /* best-effort */ }
+  }
+
+  close(checkpoint = false): void {
+    this.closeMainOnly(checkpoint);
+    if (this.usedWorker) {
+      this.usedWorker = false;
+      closeSessionAffinityViaWorker(this.dbPath, checkpoint);
+    }
   }
 }
 

@@ -110,11 +110,11 @@ test("the publication timer writes the latest mutations without an explicit flus
   store.set(other, { accountId: id, lastUsedAt: Date.now() });
   store.delete(key);
   expect(writes).toBe(0);
-  await new Promise(resolve => setTimeout(resolve, 1_100));
+  await new Promise(resolve => setTimeout(resolve, 5_200));
   expect((await settleBackgroundWork({ timeoutMs: 5_000 })).settled).toBe(true);
   expect(writes).toBe(1);
   expect(readPersistedRows().map(row => row.sessionDigest)).toEqual([other]);
-}, 10_000);
+}, 12_000);
 
 test("capacity ties preserve stable ordering and evict the newest equal-timestamp binding", async () => {
   const { store, entries } = await snapshot();

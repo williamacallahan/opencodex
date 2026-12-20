@@ -15,7 +15,7 @@ export const AFFINITY_IDLE_TTL_MS = 24 * 60 * 60_000;
 export const MAX_AFFINITY_ENTRIES = 2_000;
 export type AnthropicPoolMove = Readonly<{ fromAccountId: string; cause: "pool_usage_limit" | "pool_transient_detour" }>;
 export const MAX_AFFINITY_FILE_BYTES = 1_048_576;
-const WRITE_DELAY_MS = 1_000;
+const WRITE_DELAY_MS = 5_000;
 /** Pure timestamp touches on an unchanged binding coalesce over 5m; explicit flush/shutdown still writes immediately. */
 const TOUCH_WRITE_DELAY_MS = 5 * 60_000;
 const DIGEST_RE = /^[a-f0-9]{64}$/;
@@ -168,7 +168,7 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     this.scope = scope;
     // Starts synchronously; retained ACL children are joined by the tracked writer.
     registerOptionalShutdownHook(`anthropic-affinity:${this.instance}`, () => { void this.flush(); });
-    registerOptionalAsyncFlushHook(`anthropic-affinity:${this.instance}`, () => boundedSettle(this.flush().then(() => this.checkpoint()), 2_000));
+    registerOptionalAsyncFlushHook(`anthropic-affinity:${this.instance}`, () => boundedSettle(this.flush().then(() => this.checkpointAsync()), 2_000));
     const resolveFences = () => (fences ??= this.fences());
     const legacyPath = anthropicLegacyAffinityJsonPath(home, this.instance);
     const now = Date.now();
@@ -191,6 +191,7 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
         }
       }
       if (loaded.migrationPersistFailed) { warn(); scope.deltas.markClearAll(); this.changed(scope); }
+      backend.close(false);
     } catch {
       backend.close(false);
       console.warn("[anthropic-affinity] snapshot unavailable or invalid; using runtime affinity");
@@ -263,7 +264,8 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
       const path = anthropicAffinityPath(scope.home, this.instance);
       if (this.write) await this.write(path, JSON.stringify({ version: 1, ...delta }));
       if (!scope.active || this.scope !== scope || getConfigDir() !== scope.home) return;
-      scope.backend.commitDelta(delta);
+      await scope.backend.commitDeltaAsync(delta);
+      if (!scope.active || this.scope !== scope || getConfigDir() !== scope.home) return;
       if (scope.revision === snapshotRevision) scope.dirty = false;
     } catch {
       scope.deltas.markClearAll();
@@ -272,6 +274,7 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
   }
   async flush(): Promise<void> { const scope = this.scope; if (scope) await this.flushScope(scope); }
   checkpoint(): void { this.scope?.backend.checkpoint(); }
+  async checkpointAsync(): Promise<void> { await this.scope?.backend.checkpointAsync(); }
   /** Operator acknowledgements require publication, not only completion of an attempt. */
   async flushConfirmed(): Promise<boolean> {
     const scope = this.scope;
@@ -493,5 +496,5 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
   [Symbol.iterator](): IterableIterator<[string, Entry]> { return this.entries(); }
 }
 export async function flushAnthropicSessionAffinity(): Promise<void> {
-  for (const owner of owners) { await owner.flush(); owner.checkpoint(); }
+  for (const owner of owners) { await owner.flush(); await owner.checkpointAsync(); }
 }
