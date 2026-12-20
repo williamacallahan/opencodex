@@ -1,5 +1,4 @@
 import { ConfigUninstallInProgressError } from "./config-ownership";
-import { registerOptionalAsyncFlushHook } from "./optional-shutdown-hooks";
 import { UnsafeSqlitePathError } from "./private-sqlite-path";
 import { spawnWorker } from "./worker-embed";
 import { createWorkerRestartBackoff } from "./worker-client-backoff";
@@ -27,7 +26,6 @@ interface Pending {
 
 let worker: Worker | undefined;
 let retiring: Promise<void> | undefined;
-let shutdownHookRegistered = false;
 let nextId = 1;
 let globalEpoch = 0;
 const dbEpochs = new Map<string, number>();
@@ -109,10 +107,6 @@ function workerEnded(ended: Worker, reason: Error): void {
 
 function ensureWorker(): Worker {
   if (worker) return worker;
-  if (!shutdownHookRegistered) {
-    shutdownHookRegistered = true;
-    registerOptionalAsyncFlushHook("session-affinity-worker", () => shutdownSessionAffinityWorker());
-  }
   const spawned = spawnWorker(new URL("./session-affinity-worker.ts", import.meta.url).href, "session-affinity-worker");
   spawned.onmessage = (event: MessageEvent<SessionAffinityWorkerReply>) => {
     const entry = removePending(event.data.id);

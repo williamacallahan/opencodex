@@ -73,12 +73,14 @@ interface AuthStoreCacheEntry {
 }
 
 let authStoreCache: AuthStoreCacheEntry | null = null;
+let peekAuthStoreCache: (AuthStoreSignature & { path: string; store: AuthStore }) | null = null;
 let lastReconciledGeneration = 0;
 let liveOAuthAccountKeys = new Set<string>();
 
 /** Test-only: drop the stat-validated `auth.json` cache. */
 export function clearAuthStoreCacheForTests(): void {
   authStoreCache = null;
+  peekAuthStoreCache = null;
 }
 
 function oauthAccountKey(provider: string, accountId: string): string {
@@ -469,6 +471,7 @@ const sameSignature = (a: AuthStoreSignature, b: AuthStoreSignature) =>
  */
 function captureAuthStoreCache(path: string, store: AuthStore, hadLegacy: boolean, readFrom?: AuthStoreSignature | null): void {
   const signature = authStoreSignature(path);
+  peekAuthStoreCache = null;
   authStoreCache = signature && (readFrom === undefined || (readFrom && sameSignature(readFrom, signature)))
     ? { path, ...signature, store, hadLegacy }
     : null;
@@ -491,12 +494,14 @@ function loadAuthStoreInternal(options?: { bypassCache?: boolean }): { store: Au
       }
     } catch {
       authStoreCache = null;
+      peekAuthStoreCache = null;
     }
   }
   hardenConfigDir();
   hardenExistingSecret(path);
   if (!existsSync(path)) {
     authStoreCache = null;
+    peekAuthStoreCache = null;
     clearUnreadableAuthStoreRecord();
     notifyAuthStoreLoaded({});
     return { store: {}, hadLegacy: false };
@@ -509,6 +514,7 @@ function loadAuthStoreInternal(options?: { bypassCache?: boolean }): { store: Au
     result = normalizeAuthStore(JSON.parse(raw));
   } catch {
     authStoreCache = null;
+    peekAuthStoreCache = null;
     // Removed between the existence check and the read: absent, not unreadable.
     if (raw === undefined && !existsSync(path)) clearUnreadableAuthStoreRecord();
     else reportUnreadableAuthStore(path, raw);
@@ -556,11 +562,18 @@ export function normalizeAuthStoreBuffer(buffer: Uint8Array | null): AuthStoreBu
  */
 export function peekAuthStore(): AuthStore {
   const path = getAuthStorePath();
-  if (!existsSync(path)) return {};
+  const st = authStoreSignature(path);
+  if (!st) { peekAuthStoreCache = null; return {}; }
+  const ageOk = Date.now() - statTimeMs(st.mtimeNs) >= AUTH_STORE_STAT_GUARD_MS;
+  if (ageOk && authStoreCache?.path === path && sameSignature(st, authStoreCache)) return authStoreCache.store;
+  if (ageOk && peekAuthStoreCache?.path === path && sameSignature(st, peekAuthStoreCache)) return peekAuthStoreCache.store;
   let bytes: Buffer;
-  try { bytes = readFileSync(path); } catch { return {}; }
+  try { bytes = readFileSync(path); } catch { peekAuthStoreCache = null; return {}; }
   const snapshot = normalizeAuthStoreBuffer(bytes);
-  return snapshot.kind === "ready" ? snapshot.store : {};
+  if (snapshot.kind !== "ready") { peekAuthStoreCache = null; return {}; }
+  const after = authStoreSignature(path);
+  peekAuthStoreCache = after && sameSignature(st, after) ? { path, ...after, store: snapshot.store } : null;
+  return snapshot.store;
 }
 
 /**

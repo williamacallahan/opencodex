@@ -54,6 +54,14 @@ import {
   evictOldestResponseContinuationForBudget,
   responseContinuationRetainedStoreSnapshot,
 } from "../responses/state";
+import {
+  evictOldestThoughtSignatureReplayForBudget,
+  thoughtSignatureReplayRetainedStoreSnapshot,
+} from "../responses/thought-signature-replay";
+import {
+  evictOldestSkillsSnapshotForBudget,
+  skillsSnapshotRetainedStoreSnapshot,
+} from "../server/responses/skills-snapshot";
 import { translatorObservedBufferSnapshot } from "./translator-budget";
 import { imageFulfillmentTailSnapshot } from "../images/fulfill";
 import { oauthMutationTailSnapshot } from "../oauth/store";
@@ -164,6 +172,19 @@ export const APP_OWNED_RETAINED_STORE_REGISTRATIONS = [
     category: "caches",
     snapshot: antigravityReplayRetainedStoreSnapshot,
     evictOldest: evictOldestAntigravityReplayForBudget,
+  },
+  {
+    id: "thought_signature_replay",
+    category: "caches",
+    snapshot: thoughtSignatureReplayRetainedStoreSnapshot,
+    evictOldest: evictOldestThoughtSignatureReplayForBudget,
+  },
+  {
+    id: "skills_snapshot",
+    category: "caches",
+    snapshot: skillsSnapshotRetainedStoreSnapshot,
+    evictOldest: evictOldestSkillsSnapshotForBudget,
+    passiveEvictable: true,
   },
   {
     id: "model_cache",

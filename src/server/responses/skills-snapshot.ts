@@ -12,6 +12,7 @@
  * - 8 MiB global retained byte bound across all sessions
  */
 import type { OcxConfig, SkillsCatalogRefresh } from "../../types/config";
+import type { RetainedStoreSnapshot } from "../../lib/app-owned-memory";
 import { isApiAuthRequired, resolveContextPrincipal, type DataPlaneAdmission } from "../auth-cors";
 import {
   reasoningReplayConversationIdFromResponsesRequest,
@@ -39,12 +40,7 @@ const snapshotCache = new Map<string, SnapshotEntry>();
 let totalRetainedBytes = 0;
 
 function evictOldestEntry(): boolean {
-  const oldest = snapshotCache.entries().next().value;
-  if (!oldest) return false;
-  const [key, entry] = oldest;
-  totalRetainedBytes -= entry.byteLength;
-  snapshotCache.delete(key);
-  return true;
+  return evictOldestSkillsSnapshotForBudget() > 0;
 }
 
 export function resolveSkillsCatalogRefresh(config: OcxConfig | undefined): SkillsCatalogRefresh {
@@ -270,6 +266,20 @@ export function snapshotSkillsCatalogInBody(
   }
   const incoming = found.block;
   return () => storeSnapshot(scopeKey, incoming, now);
+}
+
+export function skillsSnapshotRetainedStoreSnapshot(): RetainedStoreSnapshot {
+  const oldestAt = snapshotCache.values().next().value?.lastAccessed ?? null;
+  return { count: snapshotCache.size, bytes: totalRetainedBytes, evictableBytes: totalRetainedBytes, pinnedBytes: 0, oldestAt };
+}
+
+export function evictOldestSkillsSnapshotForBudget(): number {
+  const oldest = snapshotCache.entries().next().value;
+  if (!oldest) return 0;
+  const [key, entry] = oldest;
+  snapshotCache.delete(key);
+  totalRetainedBytes = Math.max(0, totalRetainedBytes - entry.byteLength);
+  return entry.byteLength;
 }
 
 /** Test helpers */

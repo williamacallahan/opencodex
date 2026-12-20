@@ -191,13 +191,20 @@ export class PromptCacheReuseLedger {
     return oldest ? this.#remove(oldest, true) : 0;
   }
   #prune(): void {
-    // Worker results can arrive out of readiness order. Age by insertion time,
-    // and retain historical versions while a pending send could still need them.
+    // Worker results can arrive out of readiness order. Age by insertion time relative
+    // to the oldest pending send so live anchors remain protected while expired ones still prune.
     // A first send after an idle interval must not sweep the entire retained ledger.
-    if (this.#pending.size) return;
+    let oldestPendingAt: number | undefined;
+    for (const send of this.#pending.keys()) {
+      if (oldestPendingAt === undefined || send.dispatchedAt < oldestPendingAt) {
+        oldestPendingAt = send.dispatchedAt;
+      }
+    }
+    const now = this.#clock();
+    const cutoff = (oldestPendingAt !== undefined ? Math.min(now, oldestPendingAt) : now) - 2 * horizon;
     let removed = 0;
     for (const anchor of this.#records.values()) {
-      if (removed === 64 || anchor.storedAt + 2 * horizon >= this.#clock()) break;
+      if (removed === 64 || anchor.storedAt >= cutoff) break;
       this.#remove(anchor, false);
       removed++;
     }

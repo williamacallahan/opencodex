@@ -159,11 +159,31 @@ export function captureClaudeInboundPrefix(transcript: string | undefined, messa
   });
 }
 
+const DIGEST_BATCH_CHARS = 16_384;
+
 function contentDigest(value: unknown): ClaudeRequestShapeDigest {
   if (value === undefined || value === null) return "absent";
-  // Claude Code moves `cache_control` breakpoints between turns; stream-hash without allocating full JSON strings.
+  // Claude Code moves `cache_control` breakpoints between turns; stream-hash in batched chunks without allocating full JSON strings.
   const hasher = new Bun.CryptoHasher("sha256");
-  if (!writeResolvedJson((part, quoted) => { hasher.update(quoted ? JSON.stringify(part) : part); }, resolveToJson(value, ""), true)) return "absent";
+  let batch = "";
+  const flush = () => {
+    if (batch.length > 0) {
+      hasher.update(batch);
+      batch = "";
+    }
+  };
+  const ok = writeResolvedJson((part, quoted) => {
+    const piece = quoted ? JSON.stringify(part) : part;
+    if (piece.length >= DIGEST_BATCH_CHARS) {
+      flush();
+      hasher.update(piece);
+    } else {
+      if (batch.length + piece.length >= DIGEST_BATCH_CHARS) flush();
+      batch += piece;
+    }
+  }, resolveToJson(value, ""), true);
+  if (!ok) return "absent";
+  flush();
   return hasher.digest("hex").slice(0, LOG_CONVERSATION_ID_LEN);
 }
 

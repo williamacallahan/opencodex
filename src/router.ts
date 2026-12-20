@@ -19,7 +19,7 @@ import { providerAllowsAutoRollover } from "./providers/auto-rollover";
 import { reconcileRouterWarningMemos, routedProviderConfig } from "./providers/routed-config";
 import { assertProviderDestinationAllowed } from "./lib/destination-policy";
 import {
-  PROVIDER_REGISTRY,
+  getProviderRegistryEntry,
   providerCodexAccountMode,
   effectiveGoogleMode,
 } from "./providers/registry";
@@ -116,7 +116,7 @@ export function captureRouteStaticPolicy(
   effectiveAlias?: string | null,
   inboundWire: "responses" | "chat" | "anthropic" = "responses",
 ): ResolvedModelPolicy {
-  const registryEntry = PROVIDER_REGISTRY.find(entry => entry.id === providerName);
+  const registryEntry = getProviderRegistryEntry(providerName);
   const transportMatchedRegistry = !!registryEntry
     && providerMatchesRegistryTransportWithStaticGuards(providerName, provider);
   return resolveModelPolicy({
@@ -162,7 +162,7 @@ export function knownModelIdsForProvider(
   for (const id of prov.models ?? []) ids.add(id);
   if (prov.defaultModel) ids.add(prov.defaultModel);
   const registry = providerMatchesRegistryTransportWithStaticGuards(provName, prov)
-    ? PROVIDER_REGISTRY.find(entry => entry.id === provName)
+    ? getProviderRegistryEntry(provName)
     : undefined;
   for (const id of registry?.models ?? []) ids.add(id);
   // Registry model-keyed hint maps double as known native ids (e.g. NVIDIA carries no
@@ -314,7 +314,7 @@ function crossProviderRedirectTarget(config: OcxConfig, providerName: string, va
   try {
     const effective = routedProviderConfig(targetProvider, configured);
     const registry = providerMatchesRegistryTransportWithStaticGuards(targetProvider, configured)
-      ? PROVIDER_REGISTRY.find(entry => entry.id === targetProvider)
+      ? getProviderRegistryEntry(targetProvider)
       : undefined;
     const authMode = effective.authMode ?? registry?.authKind ?? "key";
     if (authMode === "forward") return undefined; // The source caller bearer is stripped on a redirect.
@@ -580,7 +580,7 @@ function routeModelInternal(
         // and whose registry alias has not been claimed by another configured provider name or alias
         const registryMatches = Object.entries(config.providers).filter(([name, provider]) => {
           if (provider.alias !== undefined) return false;
-          const regAlias = PROVIDER_REGISTRY.find(e => e.id === name)?.alias;
+          const regAlias = getProviderRegistryEntry(name)?.alias;
           if (!regAlias || regAlias.toLowerCase() !== requestedLower) return false;
           const claimedByOther = Object.entries(config.providers).some(([otherName, p]) =>
             otherName !== name && (
@@ -669,7 +669,8 @@ function routeModelInternal(
     throw new NoEnabledOpenAiProviderError(modelId);
   }
 
-  for (const [provName, prov] of activeProviderEntries(config)) {
+  const activeEntries = activeProviderEntries(config);
+  for (const [provName, prov] of activeEntries) {
     if (prov.defaultModel === modelId
       || (typeof prov.defaultModel === "string" && encodeRoutedModelId(prov.defaultModel) === modelId)) {
       return routeResult(config, provName, prov, prov.defaultModel as string, "explicit-provider", "configured-default-model", redirectState);
@@ -679,7 +680,7 @@ function routeModelInternal(
   const patternRoute = routeByKnownModelPattern(config, modelId, redirectState);
   if (patternRoute) return patternRoute;
 
-  for (const [provName, prov] of activeProviderEntries(config)) {
+  for (const [provName, prov] of activeEntries) {
     if (prov.models && Array.isArray(prov.models)) {
       const hit = (prov.models as string[]).find(id => id === modelId || encodeRoutedModelId(id) === modelId);
       if (hit !== undefined) {
@@ -689,7 +690,7 @@ function routeModelInternal(
   }
 
   const aliasMatches: Array<{ provider: string; model: string; qualified: string }> = [];
-  for (const [provName, prov] of activeProviderEntries(config)) {
+  for (const [provName, prov] of activeEntries) {
     const known = knownModelIdsForProvider(provName, prov, config);
     const native = resolveModelAlias(config, prov, known, modelId, provName);
     if (native) aliasMatches.push({

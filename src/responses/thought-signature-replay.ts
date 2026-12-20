@@ -24,6 +24,7 @@ import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { atomicWriteFileAsync, getConfigDir } from "../config";
+import type { RetainedStoreSnapshot } from "../lib/app-owned-memory";
 import { registerOptionalAsyncFlushHook } from "../lib/optional-shutdown-hooks";
 import type { OcxProviderOpaqueToolCallMetadata, OcxReasoningReplayScopeRef } from "../types";
 import { isCarryableSignature, responsesExtraContentFromProviderMetadata } from "./provider-opaque-metadata";
@@ -181,6 +182,8 @@ function load(): void {
       if (!isCarryableSignature(sig)) continue;
       if (savedAt < lastSavedAt) savedOrderMonotonic = false;
       lastSavedAt = savedAt;
+      const replaced = entries.get(key);
+      if (replaced) totalBytes = Math.max(0, totalBytes - replaced.sig.length);
       entries.set(key, { sig, savedAt });
       totalBytes += sig.length;
     }
@@ -369,6 +372,39 @@ export function resetThoughtSignatureReplayForTests(): void {
 
 export function thoughtSignatureReplayCountForTests(): number {
   return entries.size;
+}
+
+export function thoughtSignatureReplayRetainedStoreSnapshot(): RetainedStoreSnapshot {
+  let oldestAt: number | null = null;
+  if (savedOrderMonotonic) {
+    oldestAt = entries.values().next().value?.savedAt ?? null;
+  } else {
+    for (const entry of entries.values()) {
+      if (oldestAt === null || entry.savedAt < oldestAt) oldestAt = entry.savedAt;
+    }
+  }
+  return { count: entries.size, bytes: totalBytes, evictableBytes: totalBytes, pinnedBytes: 0, oldestAt };
+}
+
+export function evictOldestThoughtSignatureReplayForBudget(): number {
+  if (entries.size === 0) return 0;
+  let targetKey: string | undefined;
+  let targetEntry: StoredEntry | undefined;
+  if (savedOrderMonotonic) {
+    const first = entries.entries().next().value;
+    if (first) [targetKey, targetEntry] = first;
+  } else {
+    for (const [key, entry] of entries) {
+      if (!targetEntry || entry.savedAt < targetEntry.savedAt) {
+        targetKey = key;
+        targetEntry = entry;
+      }
+    }
+  }
+  if (targetKey === undefined || !targetEntry) return 0;
+  entries.delete(targetKey);
+  totalBytes = entries.size === 0 ? 0 : Math.max(0, totalBytes - targetEntry.sig.length);
+  return targetEntry.sig.length;
 }
 
 /** Test seam: resolve after the queued snapshot write settles. */

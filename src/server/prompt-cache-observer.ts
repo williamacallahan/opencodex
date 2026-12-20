@@ -4,6 +4,7 @@ import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { atomicWriteFileAsync } from "../config/atomic-write";
 import { getConfigDir } from "../config/paths";
+import { registerRetainedStore } from "../lib/app-owned-memory";
 import { isTestHomeGuardArmed } from "../lib/test-home-guard";
 import { exportPoolSeatReleases, importPoolSeatReleases, setPoolSeatReleaseObserver } from "../lib/pool-seat-release";
 import { isRec } from "../claude/inbound-records";
@@ -105,6 +106,13 @@ class NativeCacheObserver {
   readonly pending = new Map<number, ObservedSend>();
   readonly detachShutdown = registerOptionalShutdownHook("prompt-cache-observations", () => stopNativePromptCacheObservations());
   readonly detachContinuityFlush = registerOptionalAsyncFlushHook("prompt-cache-continuity", async () => { await this.flushContinuityAsync(); });
+  readonly detachContinuityMemory = registerRetainedStore({
+    id: "prompt_cache_continuity",
+    category: "caches",
+    passiveEvictable: true,
+    snapshot: () => this.continuity.memorySnapshot(),
+    evictOldest: () => this.continuity.evictOldest(),
+  });
   continuityFlushTimer?: ReturnType<typeof setTimeout>;
   continuityDirty = false;
   poolSeatReleasesDirty = false;
@@ -534,6 +542,7 @@ class NativeCacheObserver {
     setPoolSeatReleaseObserver(undefined);
     this.detachShutdown();
     this.detachContinuityFlush();
+    this.detachContinuityMemory();
     this.flushContinuity();
     this.stopWorkerClean();
     for (const send of this.pending.values()) this.release(send);

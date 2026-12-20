@@ -19,6 +19,7 @@ export type PrefixWalk =
 interface ByteNode {
   start: number;
   end: number;
+  hasEscape?: boolean;
   properties?: { key: string; start: number; child: ByteNode }[];
   children?: ByteNode[];
 }
@@ -27,28 +28,56 @@ class UnsupportedPrefix extends Error {
 }
 function refuse(reason: PrefixUnsupportedReason): never { throw new UnsupportedPrefix(reason); }
 
+const WS_LUT = new Uint8Array(256);
+for (const b of [32, 9, 10, 13]) WS_LUT[b] = 1;
+const ESCAPE_LUT = new Uint8Array(256);
+for (const b of [34, 92, 47, 98, 102, 110, 114, 116]) ESCAPE_LUT[b] = 1;
+const DELIM_LUT = new Uint8Array(256);
+for (const b of [44, 93, 125, 32, 9, 10, 13]) DELIM_LUT[b] = 1;
+const HEX_LUT = new Uint8Array(256);
+for (let b = 48; b <= 57; b++) HEX_LUT[b] = 1;
+for (let b = 65; b <= 70; b++) HEX_LUT[b] = 1;
+for (let b = 97; b <= 102; b++) HEX_LUT[b] = 1;
+
+const CONTEXT_TRANSFORM_FIELDS: ReadonlySet<string> = new Set(["thread", "compaction"]);
+const SUPPORTED_REQUEST_FIELDS: ReadonlySet<string> = new Set([
+  "model", "tools", "system", "messages", "cache_control", "thinking", "output_config", "speed",
+  "tool_choice", "max_tokens", "stream", "metadata", "temperature", "top_p", "top_k",
+  "stop_sequences", "service_tier", "diagnostics", "context_management",
+]);
+const MARKER_FIELDS: ReadonlySet<string> = new Set(["type", "ttl", "scope"]);
+const MESSAGE_FIELDS: ReadonlySet<string> = new Set(["role", "content", "output_config"]);
+const VALID_ROLES: ReadonlySet<string> = new Set(["user", "assistant", "system"]);
+const MEDIA_CONTENT_TYPES: ReadonlySet<string> = new Set(["text", "image"]);
+const EMPTY_OBJ_BUF = Buffer.from("{}");
+const TEXT_BLOCK_PREFIX_BUF = Buffer.from('{"type":"text","text":');
+const TEXT_BLOCK_SUFFIX_BUF = Buffer.from("}");
+const VERSION_ONE_BUF = Buffer.from("1");
+
 // Keep spans, not parsed prompt strings or a second serialized body. The limits also bound
 // nesting and metadata allocation for a small body containing many tiny JSON containers.
 function parseBytes(bytes: Buffer): ByteNode {
   let cursor = 0;
   let nodes = 0;
   const space = () => {
-    while ([32, 9, 10, 13].includes(bytes[cursor] ?? -1)) cursor++;
+    while (cursor < bytes.length && WS_LUT[bytes[cursor]!] === 1) cursor++;
   };
-  function stringEnd(): void {
+  function stringEnd(): boolean {
     if (bytes[cursor++] !== 34) refuse("invalid_json");
+    let hasEscape = false;
     while (cursor < bytes.length) {
       const byte = bytes[cursor++]!;
-      if (byte === 34) return;
+      if (byte === 34) return hasEscape;
       if (byte < 32) refuse("invalid_json");
       if (byte !== 92) continue;
+      hasEscape = true;
       const escape = bytes[cursor++];
       if (escape === 117) {
         for (let digit = 0; digit < 4; digit++) {
           const hex = bytes[cursor++];
-          if (hex === undefined || !(hex >= 48 && hex <= 57 || hex >= 65 && hex <= 70 || hex >= 97 && hex <= 102)) refuse("invalid_json");
+          if (hex === undefined || HEX_LUT[hex] !== 1) refuse("invalid_json");
         }
-      } else if (![34, 92, 47, 98, 102, 110, 114, 116].includes(escape ?? -1)) refuse("invalid_json");
+      } else if (escape === undefined || ESCAPE_LUT[escape] !== 1) refuse("invalid_json");
     }
     refuse("invalid_json");
   }
@@ -57,16 +86,19 @@ function parseBytes(bytes: Buffer): ByteNode {
     space();
     const node: ByteNode = { start: cursor, end: 0 };
     const byte = bytes[cursor];
-    if (byte === 34) stringEnd();
-    else if (byte === 123) {
+    if (byte === 34) {
+      if (stringEnd()) node.hasEscape = true;
+    } else if (byte === 123) {
       cursor++;
       space();
       node.properties = [];
       const keys = new Set<string>();
       if (bytes[cursor] !== 125) for (;;) {
         const start = cursor;
-        stringEnd();
-        const key: unknown = JSON.parse(bytes.toString("utf8", start, cursor));
+        const escaped = stringEnd();
+        const key: unknown = escaped
+          ? JSON.parse(bytes.toString("utf8", start, cursor))
+          : bytes.toString("utf8", start + 1, cursor - 1);
         if (typeof key !== "string" || keys.has(key)) refuse("invalid_json");
         keys.add(key);
         space();
@@ -90,7 +122,7 @@ function parseBytes(bytes: Buffer): ByteNode {
       }
       if (bytes[cursor++] !== 93) refuse("invalid_json");
     } else {
-      while (cursor < bytes.length && ![44, 93, 125, 32, 9, 10, 13].includes(bytes[cursor]!)) cursor++;
+      while (cursor < bytes.length && DELIM_LUT[bytes[cursor]!] !== 1) cursor++;
       const literal = bytes.toString("utf8", node.start, cursor);
       if (!/^(?:null|true|false|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/.test(literal)) refuse("invalid_json");
     }
@@ -107,6 +139,7 @@ function field(node: ByteNode, key: string): ByteNode | undefined {
 }
 function stringScalar(bytes: Buffer, node: ByteNode | undefined): string | undefined {
   if (!node || bytes[node.start] !== 34) return undefined;
+  if (!node.hasEscape) return bytes.toString("utf8", node.start + 1, node.end - 1);
   const parsed: unknown = JSON.parse(bytes.toString("utf8", node.start, node.end));
   return typeof parsed === "string" ? parsed : undefined;
 }
@@ -114,13 +147,13 @@ function spansWithoutMarker(bytes: Buffer, node: ByteNode): Buffer[] {
   const properties = node.properties;
   const index = properties?.findIndex(property => property.key === "cache_control") ?? -1;
   if (!properties || index < 0) return [bytes.subarray(node.start, node.end)];
-  if (properties.length === 1) return [Buffer.from("{}")];
+  if (properties.length === 1) return [EMPTY_OBJ_BUF];
   const start = index === 0 ? properties[0]!.start : properties[index - 1]!.child.end;
   const end = index === 0 ? properties[1]!.start : properties[index]!.child.end;
   return [bytes.subarray(node.start, start), bytes.subarray(end, node.end)];
 }
 function markerTtl(bytes: Buffer, node: ByteNode): CacheTtl {
-  if (!node.properties || node.properties.some(property => !["type", "ttl", "scope"].includes(property.key))
+  if (!node.properties || node.properties.some(property => !MARKER_FIELDS.has(property.key))
     || stringScalar(bytes, field(node, "type")) !== "ephemeral") refuse("invalid_marker");
   const scope = field(node, "scope");
   if (scope && stringScalar(bytes, scope) !== "global") refuse("invalid_marker");
@@ -176,9 +209,8 @@ export async function walkPromptCachePrefix(input: Uint8Array, contentEncoding: 
     const contextManagement = field(root, "context_management");
     const keepsAllThinking = contextManagement !== undefined && isKeepAllThinkingEdit(bytes, contextManagement);
     for (const property of root.properties) {
-      if (property.key === "context_management" ? !keepsAllThinking : ["thread", "compaction"].includes(property.key)) refuse("context_transform");
-      if (!["model", "tools", "system", "messages", "cache_control", "thinking", "output_config", "speed",
-        "tool_choice", "max_tokens", "stream", "metadata", "temperature", "top_p", "top_k", "stop_sequences", "service_tier", "diagnostics", "context_management"].includes(property.key)) refuse("unsupported_request_field");
+      if (property.key === "context_management" ? !keepsAllThinking : CONTEXT_TRANSFORM_FIELDS.has(property.key)) refuse("context_transform");
+      if (!SUPPORTED_REQUEST_FIELDS.has(property.key)) refuse("unsupported_request_field");
     }
     const diagnostics = field(root, "diagnostics");
     if (diagnostics && (!diagnostics.properties || diagnostics.properties.some(property => property.key !== "previous_message_id"))) refuse("unsupported_request_field");
@@ -223,7 +255,7 @@ export async function walkPromptCachePrefix(input: Uint8Array, contentEncoding: 
         } else if (kind === "document" && sourceType === "content") {
           const content = field(source, "content");
           if (content?.children) for (const child of content.children) {
-            if (!["text", "image"].includes(stringScalar(bytes, field(child, "type")) ?? "")) refuse("unsupported_block");
+            if (!MEDIA_CONTENT_TYPES.has(stringScalar(bytes, field(child, "type")) ?? "")) refuse("unsupported_block");
             inspectBlock(child, true);
           }
           else if (!isString(content)) refuse("unsupported_media_source");
@@ -267,7 +299,7 @@ export async function walkPromptCachePrefix(input: Uint8Array, contentEncoding: 
         if (scope) frame("cache-scope", [bytes.subarray(scope.start, scope.end)]);
         // The API reads a string `content` or `system` as its single text block. Claude Code sends
         // the block form only while that message carries the cache marker and the string form afterwards.
-        frame(tier, isString(block) ? [Buffer.from('{"type":"text","text":'), bytes.subarray(block.start, block.end), Buffer.from("}")]
+        frame(tier, isString(block) ? [TEXT_BLOCK_PREFIX_BUF, bytes.subarray(block.start, block.end), TEXT_BLOCK_SUFFIX_BUF]
           : spansWithoutMarker(bytes, block));
       }
       const index = positions.length;
@@ -275,7 +307,7 @@ export async function walkPromptCachePrefix(input: Uint8Array, contentEncoding: 
       if (cacheable) lastCacheable = index;
       if (ttl !== undefined) breakpoints.push({ index, ttl });
     }
-    frame("version", [Buffer.from("1")]);
+    frame("version", [VERSION_ONE_BUF]);
     const automaticScope = automatic && field(automatic, "scope");
     if (automaticScope) frame("automatic-cache-scope", [bytes.subarray(automaticScope.start, automaticScope.end)]);
     // Thinking/effort placement is model-specific: conservatively invalidate every tier.
@@ -311,10 +343,10 @@ export async function walkPromptCachePrefix(input: Uint8Array, contentEncoding: 
     }
     parameter("tool_choice");
     for (const message of messages.children) {
-      if (!message.properties || message.properties.some(property => !["role", "content", "output_config"].includes(property.key))) refuse("unsupported_message_field");
+      if (!message.properties || message.properties.some(property => !MESSAGE_FIELDS.has(property.key))) refuse("unsupported_message_field");
       const role = field(message, "role");
       const content = field(message, "content");
-      if (!role || !content || !["user", "assistant", "system"].includes(stringScalar(bytes, role) ?? "")) refuse("invalid_message");
+      if (!role || !content || !VALID_ROLES.has(stringScalar(bytes, role) ?? "")) refuse("invalid_message");
       if (stringScalar(bytes, role) === "user" && hasThinking && !keepsAllThinking
         && !content.children?.every(block => stringScalar(bytes, field(block, "type")) === "tool_result")) {
         // Older models strip prior thinking once a user message carries anything besides

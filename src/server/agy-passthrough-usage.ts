@@ -133,7 +133,7 @@ export function observeAgyUsage(contentType: string | null, encoding: string | n
           abandon("backpressure"); return;
         }
         pending++;
-        decoder.write(new Uint8Array(chunk), () => { pending--; });
+        decoder.write(chunk, () => { pending--; });
       } catch { abandon("decoder_error"); }
     },
     async finish(complete: boolean) {

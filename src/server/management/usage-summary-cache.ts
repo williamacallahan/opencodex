@@ -35,6 +35,8 @@ export interface UsageSummaryCacheEntry {
   sizeBytes: number;
 }
 
+const MAX_USAGE_SUMMARY_CACHE_ENTRIES = 32;
+const MAX_USAGE_SUMMARY_CACHE_BYTES = 8 * 1024 * 1024;
 const usageSummaryCache = new Map<string, UsageSummaryCacheEntry>();
 let usageSummaryCacheBytes = 0;
 let oldestUsageSummaryKey: string | undefined;
@@ -82,6 +84,25 @@ export function setUsageSummaryCacheEntry(
   if (oldestUsageSummaryAt === null || entry.revisionReadAt < oldestUsageSummaryAt) {
     oldestUsageSummaryKey = key;
     oldestUsageSummaryAt = entry.revisionReadAt;
+  }
+  while (
+    usageSummaryCache.size > MAX_USAGE_SUMMARY_CACHE_ENTRIES
+    || (usageSummaryCacheBytes > MAX_USAGE_SUMMARY_CACHE_BYTES && usageSummaryCache.size > 1)
+  ) {
+    let victim = oldestUsageSummaryKey;
+    if (victim === undefined || victim === key) {
+      let victimAt = Number.POSITIVE_INFINITY;
+      victim = undefined;
+      for (const [k, candidate] of usageSummaryCache) {
+        if (k === key) continue;
+        if (candidate.revisionReadAt < victimAt) {
+          victimAt = candidate.revisionReadAt;
+          victim = k;
+        }
+      }
+    }
+    if (victim === undefined) break;
+    deleteUsageSummaryCacheEntry(victim);
   }
   enforceAppOwnedMemoryBudgetIfNeeded();
 }

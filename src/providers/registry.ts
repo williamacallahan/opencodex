@@ -38,9 +38,8 @@ for (const entry of PROVIDER_REGISTRY) {
   if (error) throw new TypeError(`Invalid provider registry entry ${entry.id}: ${error}`);
 }
 
-export function getProviderRegistryEntry(id: string): ProviderRegistryEntry | undefined {
-  return PROVIDER_REGISTRY.find(entry => entry.id === id);
-}
+const PROVIDER_REGISTRY_BY_ID: ReadonlyMap<string, ProviderRegistryEntry> = new Map(PROVIDER_REGISTRY.map(entry => [entry.id, entry]));
+export function getProviderRegistryEntry(id: string): ProviderRegistryEntry | undefined { return PROVIDER_REGISTRY_BY_ID.get(id); }
 
 /**
  * Merge a registry row's `staticHeaders` beneath a provider's own headers.

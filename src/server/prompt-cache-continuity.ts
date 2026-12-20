@@ -1,4 +1,5 @@
 import type { AnthropicInstanceId } from "../providers/anthropic-instance-id";
+import type { RetainedStoreSnapshot } from "../lib/app-owned-memory";
 import type { ClaudeRequestShape } from "./claude-request-shape";
 import type { ReuseClassification } from "./prompt-cache-reuse";
 
@@ -131,14 +132,78 @@ function breakCause(previous: PreviousTurn, turn: ContinuityTurn): CacheBreakCau
   return comparable ? "opening_unchanged" : "opening_unknown";
 }
 
+function estimateEntryBytes(key: string, previous: PreviousTurn): number {
+  return 512 + 2 * (
+    key.length
+    + previous.provider.length
+    + previous.account.length
+    + (previous.tools?.length ?? 0)
+    + (previous.system?.length ?? 0)
+    + (previous.firstMessage?.length ?? 0)
+  );
+}
+
 export class PromptCacheContinuity {
   readonly #previous = new Map<string, PreviousTurn>();
+  #bytes = 0;
+
+  #setEntry(key: string, previous: PreviousTurn): void {
+    const existing = this.#previous.get(key);
+    if (existing) {
+      this.#bytes -= estimateEntryBytes(key, existing);
+      this.#previous.delete(key);
+    }
+    this.#previous.set(key, previous);
+    this.#bytes += estimateEntryBytes(key, previous);
+  }
+
+  #deleteEntry(key: string): number {
+    const existing = this.#previous.get(key);
+    if (!existing) return 0;
+    const freed = estimateEntryBytes(key, existing);
+    this.#previous.delete(key);
+    this.#bytes = Math.max(0, this.#bytes - freed);
+    return freed;
+  }
+
+  /** Sweep up to `limit` expired continuity histories within a bounded front scan. */
+  pruneExpired(now = Date.now(), limit = 64): number {
+    let removed = 0;
+    let scanned = 0;
+    const maxScan = limit * 4;
+    for (const [key, previous] of this.#previous) {
+      if (removed >= limit || scanned >= maxScan) break;
+      scanned += 1;
+      if (now - previous.finishedAt > CONTINUITY_PERSIST_MAX_AGE_MS) {
+        this.#deleteEntry(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  memorySnapshot(): RetainedStoreSnapshot {
+    const oldestAt = this.#previous.values().next().value?.finishedAt ?? null;
+    return {
+      count: this.#previous.size,
+      bytes: this.#bytes,
+      evictableBytes: this.#bytes,
+      pinnedBytes: 0,
+      oldestAt,
+    };
+  }
+
+  evictOldest(): number {
+    const oldestKey = this.#previous.keys().next().value;
+    return oldestKey === undefined ? 0 : this.#deleteEntry(oldestKey);
+  }
 
   /**
    * Record this turn as its conversation's newest and estimate what it should have read from cache.
    * Undefined when the turn overlapped the remembered one, which says nothing about either's cache.
    */
   observe(turn: ContinuityTurn): ContinuityEstimate | undefined {
+    this.pruneExpired(turn.startedAt);
     // A subagent that shares its parent's conversation key has its own transcript, so its own history.
     // A lane without a Claude request shape names its subagent on the harness attribution instead.
     const key = `${turn.conversation}\0${turn.model}\0${turn.shape?.agentId ?? turn.harnessAgentId ?? ""}`;
@@ -156,8 +221,7 @@ export class PromptCacheContinuity {
     // Turns finish out of order: one that arrived before the remembered turn must not replace it.
     if (!previous || turn.startedAt >= previous.startedAt) {
       // Re-inserting keeps the map in recency order, so the first key is always the oldest.
-      this.#previous.delete(key);
-      this.#previous.set(key, {
+      this.#setEntry(key, {
         provider: turn.provider, account: turn.account, promptTokens: turn.promptTokens,
         // Both Anthropic pools cache only up to the client's breakpoints and report what they wrote,
         // so a turn leaves its reads plus its writes cached. Every other provider caches the whole prompt.
@@ -166,7 +230,10 @@ export class PromptCacheContinuity {
         startedAt: turn.startedAt, finishedAt: turn.finishedAt,
         ...(turn.shape ? { tools: turn.shape.tools, system: turn.shape.system, firstMessage: turn.shape.firstMessage } : {}),
       });
-      if (this.#previous.size > MAX_HISTORIES) this.#previous.delete(this.#previous.keys().next().value!);
+      if (this.#previous.size > MAX_HISTORIES) {
+        const oldestKey = this.#previous.keys().next().value;
+        if (oldestKey !== undefined) this.#deleteEntry(oldestKey);
+      }
     }
     if (overlapped) return undefined;
 
@@ -224,9 +291,9 @@ export class PromptCacheContinuity {
   /** Restore validated continuity records from disk without overwriting newer in-memory turns. */
   importSnapshot(entries: unknown, now = Date.now()): number {
     if (!Array.isArray(entries)) return 0;
-    let loaded = 0;
+    const valid: Array<{ key: string; prev: PreviousTurn }> = [];
     for (const raw of entries) {
-      if (this.#previous.size >= MAX_HISTORIES) break;
+      if (this.#previous.size + valid.length >= MAX_HISTORIES) break;
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
       const item = raw as { key?: unknown; previous?: unknown };
       if (typeof item.key !== "string" || item.key.length === 0 || item.key.length > CONTINUITY_KEY_MAX_BYTES) continue;
@@ -253,7 +320,14 @@ export class PromptCacheContinuity {
         ...(typeof p.system === "string" && p.system.length <= 128 ? { system: p.system } : {}),
         ...(typeof p.firstMessage === "string" && p.firstMessage.length <= 128 ? { firstMessage: p.firstMessage } : {}),
       };
-      this.#previous.set(item.key, prev);
+      valid.push({ key: item.key, prev });
+    }
+    valid.sort((a, b) => a.prev.finishedAt - b.prev.finishedAt);
+    let loaded = 0;
+    for (const { key, prev } of valid) {
+      if (this.#previous.size >= MAX_HISTORIES) break;
+      if (this.#previous.has(key)) continue;
+      this.#setEntry(key, prev);
       loaded += 1;
     }
     return loaded;

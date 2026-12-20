@@ -491,6 +491,7 @@ const TOP_KEYS = wantKeys("project", "request", "requestType");
 const TOP_MODEL_KEYS = wantKeys("project", "request", "requestType", "model");
 const TOP_ACL_KEYS = wantKeys("project", "request", "requestType", "trajectoryId");
 const REQUEST_KEYS = wantKeys("labels", "sessionId");
+const REQUEST_WITH_SHAPE_KEYS = wantKeys("labels", "sessionId", "systemInstruction", "tools", "contents");
 const LABEL_KEYS = wantKeys("trajectory_id", "cascade_id", "root_cascade_id");
 const NO_KEYS = wantKeys();
 const REQUEST_TYPE_KEY = wantKeys("requestType");
@@ -509,16 +510,33 @@ const REQUEST_TYPE_KEY = wantKeys("requestType");
 export function scanAgyBody(
   plainInput: Uint8Array,
   method: string,
-  options?: { extractModel?: boolean },
-): { project?: string; session?: string; agent?: string; monitoring?: true; model?: string; duplicateModel?: true } {
+  options?: { extractModel?: boolean; extractOpeningShape?: boolean },
+): {
+  project?: string;
+  session?: string;
+  agent?: string;
+  monitoring?: true;
+  model?: string;
+  duplicateModel?: true;
+  openingShape?: ClaudeRequestShape;
+} {
   // Normalize once at entry so inner string/value scans avoid wrapping `Uint8Array` views per token.
   const plain = Buffer.isBuffer(plainInput)
     ? plainInput
     : Buffer.from(plainInput.buffer, plainInput.byteOffset, plainInput.byteLength);
   const acl = method === "/v1internal:writeTrajectoryAcls";
   const wantModel = options?.extractModel === true && !acl;
+  const wantShape = options?.extractOpeningShape === true && !acl;
   let model: string | undefined;
   let modelMatches = 0;
+  let shapeSystem = "absent";
+  let shapeTools = "absent";
+  let shapeFirstMessage = "absent";
+  let shapeMessageCount = -1;
+  let seenSystem = false;
+  let seenTools = false;
+  let seenContents = false;
+  let requestValidForShape = false;
   let project: string | undefined;
   let projectSeen = false;
   let requestSeen = false;
@@ -580,13 +598,33 @@ export function scanAgyBody(
       const captured = captureString(plain, valueStart);
       sessionId = captured.value;
       end = captured.end;
+    } else if (wantShape && index === 2 && !seenSystem) {
+      end = skipVal(plain, valueStart);
+      if (end < 0) return -1;
+      seenSystem = true;
+      if (plain[valueStart] !== 0x6E) shapeSystem = agyDigest16(plain.subarray(valueStart, end));
+    } else if (wantShape && index === 3 && !seenTools) {
+      end = skipVal(plain, valueStart);
+      if (end < 0) return -1;
+      seenTools = true;
+      if (plain[valueStart] !== 0x6E) shapeTools = agyDigest16(plain.subarray(valueStart, end));
+    } else if (wantShape && index === 4 && !seenContents) {
+      const inspected = inspectAgyContents(plain, valueStart);
+      if (inspected.end < 0) return -1;
+      seenContents = true;
+      if (inspected.messageCount >= 0) {
+        shapeMessageCount = inspected.messageCount;
+        shapeFirstMessage = inspected.firstMessage;
+      }
+      end = inspected.end;
     } else {
       end = skipVal(plain, valueStart);
     }
     if (end < 0) return -1;
+    const shapeReady = !wantShape || (seenSystem && seenTools && seenContents);
     if (labelsSeen && (sessionIdSeen || matching(CANONICAL_UUID, labelValues[0]))) {
       requestDone = true;
-      if (!wantModel && (satisfied() || pauseForRequestType(end, true))) {
+      if (!wantModel && shapeReady && (satisfied() || pauseForRequestType(end, true))) {
         halted = true;
         return -1;
       }
@@ -603,7 +641,7 @@ export function scanAgyBody(
     } else if (index === 1 && !requestSeen) {
       requestSeen = true;
       if (plain[valueStart] === 0x7B) {
-        end = walkMembers(plain, valueStart, REQUEST_KEYS, visitRequest);
+        end = walkMembers(plain, valueStart, wantShape ? REQUEST_WITH_SHAPE_KEYS : REQUEST_KEYS, visitRequest);
         if (end < 0 && !halted) {
           // Malformed request content: skip it by bracket depth, as the project lookup always did, and read no session from it.
           const skipped = skipVal(plain, valueStart);
@@ -611,8 +649,15 @@ export function scanAgyBody(
             labelsRead = false;
             sessionId = undefined;
             labelValues.fill(undefined);
+            shapeSystem = "absent";
+            shapeTools = "absent";
+            shapeFirstMessage = "absent";
+            shapeMessageCount = -1;
+            requestValidForShape = false;
             end = skipped;
           }
+        } else {
+          requestValidForShape = true;
         }
         requestDone = true;
       } else {
@@ -653,16 +698,30 @@ export function scanAgyBody(
   const session = trajectory ?? decimal ?? (acl ? matching(CANONICAL_UUID, aclTrajectory) : undefined);
   const cascade = labelsRead ? matching(CANONICAL_UUID, labelValues[1]) : undefined;
   const root = labelsRead ? matching(CANONICAL_UUID, labelValues[2]) : undefined;
+  const agent = cascade && root && cascade.toLowerCase() !== root.toLowerCase() ? cascade : undefined;
+  const monitoring = !session && requestType === MONITORING_REQUEST_TYPE;
+  const duplicateModel = wantModel && modelMatches > 1;
+  const openingShape: ClaudeRequestShape | undefined = wantShape && !monitoring && !duplicateModel && requestValidForShape && shapeMessageCount >= 0
+    ? {
+      agentId: agent ? agyDigest16(Buffer.from(agent, "utf8")) : "absent",
+      parentAgentId: "absent",
+      system: shapeSystem,
+      tools: shapeTools,
+      messageCount: shapeMessageCount,
+      firstMessage: shapeFirstMessage,
+    }
+    : undefined;
   return {
     ...(project !== undefined ? { project } : {}),
     ...(session ? { session } : {}),
-    ...(cascade && root && cascade.toLowerCase() !== root.toLowerCase() ? { agent: cascade } : {}),
-    ...(!session && requestType === MONITORING_REQUEST_TYPE ? { monitoring: true as const } : {}),
-    ...(wantModel && modelMatches > 1
+    ...(agent ? { agent } : {}),
+    ...(monitoring ? { monitoring: true as const } : {}),
+    ...(duplicateModel
       ? { duplicateModel: true as const }
       : wantModel && topEnd >= 0 && model !== undefined
         ? { model }
         : {}),
+    ...(openingShape ? { openingShape } : {}),
   };
 }
 
@@ -672,6 +731,32 @@ const MAX_AGY_MESSAGE_COUNT = 100_000;
 
 function agyDigest16(bytes: Uint8Array): string {
   return new Bun.CryptoHasher("sha256").update(bytes).digest("hex").slice(0, 16);
+}
+
+function inspectAgyContents(plain: Buffer, start: number): { end: number; firstMessage: string; messageCount: number } {
+  if (plain[start] !== 0x5B) return { end: skipVal(plain, start), firstMessage: "absent", messageCount: -1 };
+  let pos = skipWs(plain, start + 1);
+  let count = 0;
+  let firstMessage = "absent";
+  if (plain[pos] === 0x5D) {
+    return { end: pos + 1, firstMessage, messageCount: 0 };
+  }
+  while (pos < plain.length) {
+    const elemEnd = skipVal(plain, pos);
+    if (elemEnd < 0) return { end: -1, firstMessage: "absent", messageCount: -1 };
+    if (count === 0) firstMessage = agyDigest16(plain.subarray(pos, elemEnd));
+    count += 1;
+    pos = skipWs(plain, elemEnd);
+    if (plain[pos] === 0x2C) {
+      pos = skipWs(plain, pos + 1);
+      continue;
+    }
+    if (plain[pos] === 0x5D) {
+      return { end: pos + 1, firstMessage, messageCount: Math.min(count, MAX_AGY_MESSAGE_COUNT) };
+    }
+    return { end: -1, firstMessage: "absent", messageCount: -1 };
+  }
+  return { end: -1, firstMessage: "absent", messageCount: -1 };
 }
 
 /**
@@ -687,33 +772,6 @@ export function extractAgyOpeningShape(plainInput: Uint8Array, agentId?: string)
   let firstMessage = "absent";
   let messageCount = -1;
   let requestFound = false;
-
-  const inspectContents = (start: number): number => {
-    if (plain[start] !== 0x5B) return skipVal(plain, start);
-    let pos = skipWs(plain, start + 1);
-    let count = 0;
-    if (plain[pos] === 0x5D) {
-      messageCount = 0;
-      return pos + 1;
-    }
-    while (pos < plain.length) {
-      const elemEnd = skipVal(plain, pos);
-      if (elemEnd < 0) return -1;
-      if (count === 0) firstMessage = agyDigest16(plain.subarray(pos, elemEnd));
-      count += 1;
-      pos = skipWs(plain, elemEnd);
-      if (plain[pos] === 0x2C) {
-        pos = skipWs(plain, pos + 1);
-        continue;
-      }
-      if (plain[pos] === 0x5D) {
-        messageCount = Math.min(count, MAX_AGY_MESSAGE_COUNT);
-        return pos + 1;
-      }
-      return -1;
-    }
-    return -1;
-  };
 
   const inspectRequest = (requestStart: number): boolean => {
     if (plain[requestStart] !== 0x7B) return skipVal(plain, requestStart) >= 0;
@@ -736,10 +794,14 @@ export function extractAgyOpeningShape(plainInput: Uint8Array, agentId?: string)
         return seenSystem && seenContents ? -1 : end;
       }
       if (index === 2 && !seenContents) {
-        const end = inspectContents(valueStart);
-        if (end < 0) return -1;
+        const inspected = inspectAgyContents(plain, valueStart);
+        if (inspected.end < 0) return -1;
         seenContents = true;
-        return seenSystem && seenTools ? -1 : end;
+        if (inspected.messageCount >= 0) {
+          messageCount = inspected.messageCount;
+          firstMessage = inspected.firstMessage;
+        }
+        return seenSystem && seenTools ? -1 : inspected.end;
       }
       return skipVal(plain, valueStart);
     });
@@ -798,13 +860,16 @@ async function agyBodyView(
   if (plain.byteLength === 0) return {};
   const isGenerate = GENERATE_METHOD.test(method);
   const wantModel = isGenerate || method === "/v1internal:countTokens";
-  const scanned = scanAgyBody(plain, method, wantModel ? { extractModel: true } : undefined);
+  const scanned = scanAgyBody(
+    plain,
+    method,
+    wantModel ? { extractModel: true, ...(isGenerate ? { extractOpeningShape: true } : {}) } : undefined,
+  );
   if (scanned.duplicateModel) return { ...scanned };
   // The shape diagnostic walks the body again, so it runs only for a generate call that names no session and
   // is not a monitoring call, whose shape is known.
   if (isGenerate && scanned.session === undefined && !scanned.monitoring) logUnlabelledGenerateShape(plain, AGY_JSON_SCANNERS);
-  const openingShape = isGenerate && !scanned.monitoring ? extractAgyOpeningShape(plain, scanned.agent) : undefined;
-  return openingShape ? { ...scanned, openingShape } : scanned;
+  return scanned;
 }
 
 /** The fixed workload operation of a call that names no session, or undefined to keep the hub's own label. */
