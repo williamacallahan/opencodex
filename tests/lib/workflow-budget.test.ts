@@ -55,11 +55,11 @@ beforeEach(() => {
 });
 
 /**
- * Every `runAdmittedHttpTurn(...)` call in `source`, as its top-level arguments. Comments and string bodies are
+ * Every `runAdmittedHttpTurn(...)` call in `source`, with its offset and top-level arguments. Comments and string bodies are
  * blanked first and brackets balanced, so a callback body that mentions the log context cannot stand in for the
  * argument, and a call written as `await ...` or `deps....` is found like a `return ...` one.
  */
-function admittedHttpTurnCalls(source: string): string[][] {
+function admittedHttpTurnCalls(source: string): { offset: number; args: string[] }[] {
   let code = "";
   for (let at = 0; at < source.length;) {
     const rest = source.slice(at, at + 2);
@@ -73,7 +73,7 @@ function admittedHttpTurnCalls(source: string): string[][] {
     }
     code += source[at]; at += 1;
   }
-  const calls: string[][] = [];
+  const calls: { offset: number; args: string[] }[] = [];
   for (const match of code.matchAll(/(?<!function\s)(?<![\w])runAdmittedHttpTurn\(/g)) {
     const open = match.index + match[0].length;
     const args: string[] = [];
@@ -84,7 +84,7 @@ function admittedHttpTurnCalls(source: string): string[][] {
       else if (")]}".includes(ch)) depth--;
       if (depth === 1 && ch === "," || depth === 0) { args.push(source.slice(from, at).trim()); from = at + 1; }
     }
-    calls.push(args);
+    calls.push({ offset: match.index, args });
   }
   return calls;
 }
@@ -600,10 +600,7 @@ describe("a refusal an operator can read, name and clear (#4546)", () => {
     // at all, and the fix first reached only one of nine. Exposing the header was likewise
     // pointless until the refusal was CORS-wrapped, because without an allow-origin a browser
     // cannot read an exposed header either.
-    // src/server/index.ts is a facade now. The runAdmittedHttpTurn call sites live in the
-    // serve-options leaf and the CORS-wrapped refusal in admitted-http-turn.ts, so read all
-    // three. Reading the facade alone would find no call site and the "more than one
-    // surface" assertion would pass on an empty match array.
+    // Include the HTTP route modules and the wrapper that sends each CORS-wrapped refusal.
     const source = [
       await Bun.file(repoPath("src/server/index.ts")).text(),
       await Bun.file(repoPath("src/server/index/serve-options.ts")).text(),
@@ -612,11 +609,16 @@ describe("a refusal an operator can read, name and clear (#4546)", () => {
     ].join("\n");
     const calls = admittedHttpTurnCalls(source);
     expect(calls.length).toBeGreaterThan(1);
-    // Every call, `return`, `await` or through `deps.`, hands its fourth argument (the refusal log) the request's
-    // id, start and log context, or a refusal leaves no trace. /v1/messages/count_tokens included since 13b6ab8ad
-    // (its refusals and completions feed the runtime metrics recorder). Trailing options may follow it.
-    const unthreaded = calls.filter(call => !/^\{\s*requestId,\s*start,\s*logCtx\b/.test(call[3] ?? ""));
-    expect(unthreaded.map(call => call[2]?.slice(0, 60))).toEqual([]);
+    // A refusal leaves no trace unless the fourth argument carries the request ID, start,
+    // and log context. Token counting shares that record between admission and its handler.
+    const refusalLogFields = /^\{\s*requestId,\s*start,\s*logCtx\b/;
+    const unthreaded = calls.filter(({ offset, args }) => {
+      const refusalLog = args[3] ?? "";
+      if (refusalLogFields.test(refusalLog)) return false;
+      const declaration = source.slice(0, offset).match(/\bconst\s+(\w+)\s*=\s*(\{[^{}]*\});\s*return\s+$/);
+      return !(declaration?.[1] === refusalLog && refusalLogFields.test(declaration[2] ?? ""));
+    });
+    expect(unthreaded.map(({ args }) => args[2]?.slice(0, 60))).toEqual([]);
     // The admission refusal goes through the decision-carrying wrapper, which forwards the
     // denial's own scope and ceiling. Forwarding `reason` alone would answer a token-ceiling
     // refusal with a 429 that names no ceiling. A native ingress may reshape it (map) but not drop it.

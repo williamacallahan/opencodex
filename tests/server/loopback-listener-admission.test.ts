@@ -22,6 +22,7 @@ import { buildProviderTableBlock, shouldInjectApiAuthHeader } from "../../src/co
 import { effectiveLoopbackListenerPort, loopbackCompanionAllowed } from "../../src/codex/loopback-target";
 import { validateConfigCandidate } from "../../src/config";
 import type { OcxConfig } from "../../src/types";
+import { repoPath } from "../helpers/repo-root";
 
 const wildcardConfig = {
   hostname: "0.0.0.0",
@@ -62,33 +63,22 @@ describe("loopback listener policy view", () => {
   });
 
   test("both Anthropic routes finish CORS with the listener-effective policy", () => {
-    // The route branches moved into the serve-options leaf when src/server/index.ts became a
-    // facade. Reading the facade would leave every indexOf at -1 and the slices empty, so the
-    // toContain checks below would pass on empty strings.
-    const source = readFileSync(new URL("../../src/server/index/serve-options.ts", import.meta.url), "utf8");
+    const source = readFileSync(repoPath("src/server/index/serve-options.ts"), "utf8");
     const countTokensStart = source.indexOf('messagesPath === "/v1/messages/count_tokens"');
     const messagesStart = source.indexOf('messagesPath === "/v1/messages"', countTokensStart + 1);
     const chatStart = source.indexOf('url.pathname === "/v1/chat/completions"', messagesStart);
     expect(countTokensStart).toBeGreaterThan(-1);
     expect(messagesStart).toBeGreaterThan(countTokensStart);
     expect(chatStart).toBeGreaterThan(messagesStart);
-    expect(source.slice(countTokensStart, messagesStart)).toContain(
-      // First-party bindings ride on the same call: only the intercept ingress sets the flag.
-      'await handleClaudeCountTokens(messagesReq, messagesConfig, policy, { claudeIntercept: ingress === "claude-intercept", hybridMessages: hybridMessagesPath, strictMessages: strictMessagesPath, admission, turnAdmissionLease, ...requestMetricsLogContext })',
-    );
-    expect(source.slice(messagesStart, chatStart)).toContain(
-      'await handleClaudeMessages(sessionReq, messagesConfig, logCtx, { requestId, start, turnAdmissionLease, admission, advisorAdmissionPolicy }, policy, {\n            claudeIntercept: ingress === "claude-intercept", hybridMessages: hybridMessagesPath,',
-    );
-    for (const branch of [
-      source.slice(countTokensStart, messagesStart),
-      source.slice(messagesStart, chatStart),
-    ]) {
-      // The tail stops at the closing paren of withCors on purpose. Pinning the call's own
-      // terminator pinned something this test does not care about: when runAdmittedHttpTurn
-      // gained a fourth argument (#4546) both of these went red while the invariant they
-      // exist for -- policy, never config -- was untouched.
-      expect(branch).toContain("req,\n          policy,\n        )");
-      expect(branch).not.toContain("req,\n          config,\n        )");
+    const countTokens = source.slice(countTokensStart, messagesStart);
+    const messages = source.slice(messagesStart, chatStart);
+    // Both handlers receive the listener policy and the intercept flag derived from the ingress.
+    expect(countTokens).toMatch(/const (\w+) = await handleClaudeCountTokens\(messagesReq, messagesConfig, policy, \{[^}]*\}\);\s*return withCors\(\1, req, policy\);/);
+    expect(countTokens).toMatch(/claudeIntercept: ingress === "claude-intercept",\s*hybridMessages: hybridMessagesPath,\s*strictMessages: strictMessagesPath,\s*admission,\s*turnAdmissionLease,[^}]*\.\.\.requestMetricsLogContext/);
+    expect(messages).toMatch(/withCors\(\s*await handleClaudeMessages\(sessionReq, messagesConfig, logCtx, \{ requestId, start, turnAdmissionLease, admission, advisorAdmissionPolicy \}, policy, \{\s*claudeIntercept: ingress === "claude-intercept",\s*hybridMessages: hybridMessagesPath,/);
+    expect(messages).toMatch(/\}\),\s*req,\s*policy,?\s*\)/);
+    for (const branch of [countTokens, messages]) {
+      expect(branch).not.toMatch(/,\s*req,\s*config,?\s*\)/);
     }
   });
 });
@@ -100,8 +90,8 @@ describe("local client inference wires on the loopback listener (#4236)", () => 
   // the facade left indexOf at -1 and sliced an empty branch, so the CORS assertions passed
   // without checking anything.
   const source = [
-    readFileSync(new URL("../../src/server/index.ts", import.meta.url), "utf8"),
-    readFileSync(new URL("../../src/server/index/serve-options.ts", import.meta.url), "utf8"),
+    readFileSync(repoPath("src/server/index.ts"), "utf8"),
+    readFileSync(repoPath("src/server/index/serve-options.ts"), "utf8"),
   ].join("\n");
 
   test("the allowlist admits all three wires as POST and nothing else about them", () => {
