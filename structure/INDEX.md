@@ -469,6 +469,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/server/auth-cors.ts` | [`transports/response-turn-membership.md`](transports/response-turn-membership.md)<br>[`providers/lm-studio-chat.md`](providers/lm-studio-chat.md)<br>[`providers/hosted-tool-denials.md`](providers/hosted-tool-denials.md) |
 | `src/server/background-lifecycle.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/server/capture-admission-policy.ts` | [`advisor.md`](advisor.md) |
+| `src/server/claude-messages-byte-scan.ts` | [`transports/strict-messages.md`](transports/strict-messages.md) |
 | `src/server/claude-messages.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md)<br>[`providers/codex-installation-identity.md`](providers/codex-installation-identity.md) |
 | `src/server/context-history.ts` | [`providers/codex-installation-identity.md`](providers/codex-installation-identity.md) |
 | `src/server/devin-passthrough.ts` | [`transports/devin-passthrough.md`](transports/devin-passthrough.md) |

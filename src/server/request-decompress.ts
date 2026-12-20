@@ -8,6 +8,7 @@ import type { TurnStringSizes } from "../lib/turn-string-sizes";
 import { createInboundBodyBudget, DEFAULT_CONCURRENT_INBOUND_BODY_BYTES, INBOUND_BODY_QUEUE_TIMEOUT_MS, takeAdmittedHttpBody, updateInboundBodyReservation, type InboundBodyLease } from "./inbound-body-budget";
 import { MAX_ACTIVE_TURNS } from "../lib/admission";
 import { assertNoDuplicateTopLevelKey, DuplicateJsonKeyError } from "./json-body-parse";
+import { scanStrictMessagesJsonBytes, type StrictMessagesBodyScan } from "./claude-messages-byte-scan";
 import { serializedJsonByteLength } from "./json-serialized-bytes";
 import { OFF_THREAD_PARSE_MIN_BYTES, parseJsonBodyOffThread } from "./request-json-offload";
 
@@ -507,33 +508,37 @@ export function requestPreparationBytes(): number {
   return preparation.identity_reserved_bytes + preparation.parse_reserved_bytes;
 }
 
-/**
- * Parse a bounded JSON request body, transparently decoding compressed payloads.
- *
- * `options.signal`, when provided, replaces `req.signal` rather than composing with
- * it. Callers that need both (for example request disconnect plus a deadline) must
- * merge them into one AbortSignal before calling.
- */
-export async function readBoundedJsonRequestBody(
+export interface BoundedStrictMessagesBody {
+  wire: Uint8Array;
+  decoded: Uint8Array;
+  rawBytes: number;
+  decodedBytes: number;
+  scan: StrictMessagesBodyScan;
+  /** Parse the already-decoded bytes into a full AST (used only when /hybrid selects the bridge lane). */
+  parseFullBody: (sizes?: TurnStringSizes) => Promise<unknown>;
+  /** Release temporary decoded-body budget observations once strict metadata/shape extraction finishes. */
+  releaseDecodedObservation: () => void;
+}
+
+interface PreparedRequestBodyBytes {
+  raw: Uint8Array;
+  decoded: Uint8Array;
+  rawBytes: number;
+  decodedBytes: number;
+  admissionMs: number;
+  measureBodyPhases: boolean;
+  readSignal: AbortSignal;
+  releaseRaw: (() => void) | undefined;
+  releaseDecoded: (() => void) | undefined;
+  releaseLeases: () => void;
+}
+
+async function prepareBoundedRequestBodyBytes(
   req: Request,
   maxBytes: number,
-  budget?: TranslatorBudget,
-  options?: {
-    emptyBodyFallback?: unknown; signal?: AbortSignal; retainWire?: (bytes: Uint8Array) => void;
-    /** Refuse a repeated top-level key, for callers that route on the parsed value but forward the raw bytes. */
-    rejectDuplicateTopLevelKeys?: boolean;
-    /** The Messages turn's string-size table: the parsed-body measurement records its large strings into it. */
-    sizes?: TurnStringSizes;
-    /** Called with the wire byte length once the whole body is read and parsed, for the request log. */
-    onRead?: (wireBytes: number) => void;
-    /**
-     * Parse a body of `OFF_THREAD_PARSE_MIN_BYTES` or more on the parse worker so the serving
-     * thread is not held for the decode, parse and sizing walk. Smaller bodies, and any body the
-     * worker cannot take, parse inline with identical results and errors.
-     */
-    offThread?: boolean;
-  },
-): Promise<unknown> {
+  budget: TranslatorBudget | undefined,
+  options: { signal?: AbortSignal; retainWire: boolean; offThread: boolean },
+): Promise<PreparedRequestBodyBytes> {
   const encoding = req.headers.get("content-encoding");
   const declaredLength = declaredBodyLength(req);
   // Reject an honest oversized declaration before reading. Missing, malformed,
@@ -543,11 +548,11 @@ export async function readBoundedJsonRequestBody(
     cancelStreamWithoutWaiting(req.body, error);
     throw error;
   }
-  const readSignal = options?.signal ?? req.signal;
+  const readSignal = options.signal ?? req.signal;
   const measureBodyPhases = takeAdmittedHttpBody(req);
   const coding = encoding?.trim().toLowerCase();
   const compressed = !!coding && coding !== "identity";
-  const workerEligible = options?.offThread && maxBytes >= OFF_THREAD_PARSE_MIN_BYTES;
+  const workerEligible = options.offThread && maxBytes >= OFF_THREAD_PARSE_MIN_BYTES;
   let uploadLease: InboundBodyLease | undefined;
   let parseLease: InboundBodyLease | undefined;
   let admissionMs = 0;
@@ -562,9 +567,6 @@ export async function readBoundedJsonRequestBody(
   };
   let releaseRaw: (() => void) | undefined;
   let releaseDecoded: (() => void) | undefined;
-  let releaseText: (() => void) | undefined;
-  let decoded: Uint8Array | undefined;
-  let text: string | undefined;
   try {
     let raw: Uint8Array | undefined;
     const releaseReservation = budget && declaredLength !== null && declaredLength > 0
@@ -597,7 +599,7 @@ export async function readBoundedJsonRequestBody(
       readSignal.throwIfAborted();
     }
     const decodeStarted = measureBodyPhases ? performance.now() : 0;
-    decoded = await decodeRequestBody(raw, encoding, maxBytes, readSignal, () => {
+    const decoded = await decodeRequestBody(raw, encoding, maxBytes, readSignal, () => {
       const lease = parseLease;
       parseLease = undefined;
       return lease;
@@ -609,17 +611,56 @@ export async function readBoundedJsonRequestBody(
     if (measureBodyPhases && decoded !== raw) recordBodyPhase("content_decode", performance.now() - decodeStarted);
     const decodedBytes = decoded.byteLength;
     releaseDecoded = decoded === raw ? undefined : budget?.observeAcceptedRequestCopy(decodedBytes);
-    if (decoded !== raw && !options?.retainWire) {
+    if (decoded !== raw && !options.retainWire) {
       releaseRaw?.(); releaseRaw = undefined;
-      raw = undefined;
     }
+    const releaseLeases = () => {
+      uploadLease?.release();
+      uploadLease = undefined;
+      parseLease?.release();
+      parseLease = undefined;
+    };
+    return { raw, decoded, rawBytes, decodedBytes, admissionMs, measureBodyPhases, readSignal, releaseRaw, releaseDecoded, releaseLeases };
+  } catch (error) {
+    uploadLease?.release();
+    parseLease?.release();
+    releaseDecoded?.();
+    releaseRaw?.();
+    throw error;
+  }
+}
+
+async function parsePreparedJsonBody(
+  prepared: PreparedRequestBodyBytes,
+  req: Request,
+  budget: TranslatorBudget | undefined,
+  options?: {
+    emptyBodyFallback?: unknown;
+    retainWire?: (bytes: Uint8Array) => void;
+    rejectDuplicateTopLevelKeys?: boolean;
+    sizes?: TurnStringSizes;
+    onRead?: (wireBytes: number) => void;
+    offThread?: boolean;
+    skipDuplicateKeyCheck?: boolean;
+    skipOnRead?: boolean;
+  },
+): Promise<unknown> {
+  const { rawBytes, decodedBytes, admissionMs, measureBodyPhases, readSignal } = prepared;
+  let raw: Uint8Array | undefined = prepared.raw;
+  let decoded: Uint8Array | undefined = prepared.decoded;
+  let releaseRaw = prepared.releaseRaw;
+  let releaseDecoded = prepared.releaseDecoded;
+  let releaseText: (() => void) | undefined;
+  let text: string | undefined;
+  try {
     let parsed: unknown;
     let parsedBytes: number;
     const jsonStarted = measureBodyPhases ? performance.now() - admissionMs : 0;
+    const rejectDuplicates = !options?.skipDuplicateKeyCheck && options?.rejectDuplicateTopLevelKeys === true;
     const offloaded = options?.offThread && decoded.byteLength >= OFF_THREAD_PARSE_MIN_BYTES
       ? await parseJsonBodyOffThread(decoded, {
         allowEmpty: !!options && "emptyBodyFallback" in options,
-        rejectDuplicateTopLevelKeys: options.rejectDuplicateTopLevelKeys === true,
+        rejectDuplicateTopLevelKeys: rejectDuplicates,
         collectSizes: options.sizes !== undefined,
       }, readSignal)
       : undefined;
@@ -635,7 +676,7 @@ export async function readBoundedJsonRequestBody(
       if (offloaded.empty) {
         if (measureBodyPhases) recordBodyPhase("json_prepare", performance.now() - jsonStarted);
         updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes));
-        options?.onRead?.(rawBytes);
+        if (!options?.skipOnRead) options?.onRead?.(rawBytes);
         return options?.emptyBodyFallback;
       }
       parsed = offloaded.value;
@@ -656,11 +697,11 @@ export async function readBoundedJsonRequestBody(
       if (options && "emptyBodyFallback" in options && text.trim() === "") {
         if (measureBodyPhases) recordBodyPhase("json_prepare", performance.now() - jsonStarted);
         updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes));
-        options.onRead?.(rawBytes);
+        if (!options?.skipOnRead) options.onRead?.(rawBytes);
         return options.emptyBodyFallback;
       }
       parsed = JSON.parse(text);
-      if (options?.rejectDuplicateTopLevelKeys) assertNoDuplicateTopLevelKey(text);
+      if (rejectDuplicates) assertNoDuplicateTopLevelKey(text);
       releaseText?.(); releaseText = undefined;
       text = undefined;
       // Keep the serialized-size contract: normalization can expand numeric literals. The
@@ -671,15 +712,118 @@ export async function readBoundedJsonRequestBody(
     budget?.observeAcceptedRequestCopy(parsedBytes);
     updateInboundBodyReservation(req, Math.max(rawBytes, decodedBytes, parsedBytes));
     if (options?.retainWire && raw !== undefined) options.retainWire(raw);
-    options?.onRead?.(rawBytes);
+    if (!options?.skipOnRead) options?.onRead?.(rawBytes);
     return parsed;
   } finally {
-    uploadLease?.release();
-    parseLease?.release();
+    prepared.releaseLeases();
     releaseText?.();
     releaseDecoded?.();
     releaseRaw?.();
   }
+}
+
+/**
+ * Read, bound, decompress, and single-pass validate a strict/hybrid Messages JSON body without
+ * materializing a full JS AST. Callers that select a non-strict bridge lane call `parseFullBody()`.
+ */
+export async function readBoundedStrictMessagesBody(
+  req: Request,
+  maxBytes: number,
+  budget?: TranslatorBudget,
+  options?: {
+    signal?: AbortSignal;
+    rejectDuplicateTopLevelKeys?: boolean;
+    onRead?: (wireBytes: number) => void;
+  },
+): Promise<BoundedStrictMessagesBody> {
+  const prepared = await prepareBoundedRequestBodyBytes(req, maxBytes, budget, {
+    signal: options?.signal,
+    retainWire: true,
+    offThread: true,
+  });
+  let releaseCompact: (() => void) | undefined;
+  let released = false;
+  let parsedOnce = false;
+  const releaseDecodedObservation = () => {
+    if (released) return;
+    released = true;
+    prepared.releaseLeases();
+    releaseCompact?.();
+    releaseCompact = undefined;
+    prepared.releaseDecoded?.();
+    prepared.releaseDecoded = undefined;
+    prepared.releaseRaw?.();
+    prepared.releaseRaw = undefined;
+  };
+  try {
+    const jsonStarted = prepared.measureBodyPhases ? performance.now() - prepared.admissionMs : 0;
+    const scan = scanStrictMessagesJsonBytes(prepared.decoded, {
+      rejectDuplicateTopLevelKeys: options?.rejectDuplicateTopLevelKeys === true,
+    });
+    if (prepared.measureBodyPhases) recordBodyPhase("json_prepare", performance.now() - jsonStarted);
+    releaseCompact = budget?.observeAcceptedRequestCopy(scan.compactBytes);
+    updateInboundBodyReservation(req, Math.max(prepared.rawBytes, prepared.decodedBytes, scan.compactBytes));
+    options?.onRead?.(prepared.rawBytes);
+    return {
+      wire: prepared.raw,
+      decoded: prepared.decoded,
+      rawBytes: prepared.rawBytes,
+      decodedBytes: prepared.decodedBytes,
+      scan,
+      releaseDecodedObservation,
+      parseFullBody: async (sizes?: TurnStringSizes) => {
+        if (released || parsedOnce) throw new Error("Strict Messages body already parsed or released");
+        parsedOnce = true;
+        released = true;
+        releaseCompact?.();
+        releaseCompact = undefined;
+        return parsePreparedJsonBody(prepared, req, budget, {
+          sizes,
+          offThread: true,
+          skipDuplicateKeyCheck: true,
+          skipOnRead: true,
+        });
+      },
+    };
+  } catch (error) {
+    releaseDecodedObservation();
+    throw error;
+  }
+}
+
+/**
+ * Parse a bounded JSON request body, transparently decoding compressed payloads.
+ *
+ * `options.signal`, when provided, replaces `req.signal` rather than composing with
+ * it. Callers that need both (for example request disconnect plus a deadline) must
+ * merge them into one AbortSignal before calling.
+ */
+export async function readBoundedJsonRequestBody(
+  req: Request,
+  maxBytes: number,
+  budget?: TranslatorBudget,
+  options?: {
+    emptyBodyFallback?: unknown; signal?: AbortSignal; retainWire?: (bytes: Uint8Array) => void;
+    /** Refuse a repeated top-level key, for callers that route on the parsed value but forward the raw bytes. */
+    rejectDuplicateTopLevelKeys?: boolean;
+    /** The Messages turn's string-size table: the parsed-body measurement records its large strings into it. */
+    sizes?: TurnStringSizes;
+    /** Called with the wire byte length once the whole body is read and parsed, for the request log. */
+    onRead?: (wireBytes: number) => void;
+    /**
+     * Parse a body of `OFF_THREAD_PARSE_MIN_BYTES` or more on the parse worker so the serving
+     * thread is not held for the decode, parse and sizing walk. Smaller bodies, and any body the
+     * worker cannot take, parse inline with identical results and errors.
+     */
+    offThread?: boolean;
+  },
+): Promise<unknown> {
+  const prepared = await prepareBoundedRequestBodyBytes(req, maxBytes, budget, {
+    signal: options?.signal,
+    retainWire: options?.retainWire !== undefined,
+    offThread: options?.offThread === true,
+  });
+  return parsePreparedJsonBody(prepared, req, budget, options);
 }
 
 /**

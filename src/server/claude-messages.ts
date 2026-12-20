@@ -92,7 +92,7 @@ import { captureRouteStaticPolicy, NoEligiblePolicyCandidateError, previewRouteM
 import { evidenceFromBody } from "../routing/request-evidence";
 import { resolveWireProtocolOverride } from "./adapter-resolve";
 import type { OcxConfig } from "../types";
-import { logRequestBodyUploadTimeout, readBoundedJsonRequestBody, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyUploadTimeoutError, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError, DuplicateJsonKeyError } from "./request-decompress";
+import { logRequestBodyUploadTimeout, readBoundedJsonRequestBody, readBoundedStrictMessagesBody, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyUploadTimeoutError, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError, DuplicateJsonKeyError, type BoundedStrictMessagesBody } from "./request-decompress";
 import { claudeWireSessionId } from "../adapters/openai-responses/transport";
 import { callerSessionAlias, claudeTranscriptQualifier, EXTERNAL_SESSION_HEADERS, promotedCallerSession, scopedWireHash, safeCallerSessionId, withCallerSessionIdentity } from "./caller-session-identity";
 import { addFinalRequestLog, addRequestLog, httpStatusForRequestLogTerminal, nextRequestLogId, recordFirstOutput, recordRequestBodyRead, type RequestLogContext, type RequestLogEntry } from "./request-log";
@@ -371,17 +371,16 @@ function hybridMessagesBridgeRouteAllowed(config: OcxConfig, candidate: RouteRes
     && (!candidate.combo || hybridMessagesComboAllowed(config, candidate.combo.comboId));
 }
 
-/** Shared read-only compatibility decision for hybrid ingress and model discovery. */
-export function hybridMessagesModelLane(
+function resolveHybridMessagesLane(
   config: OcxConfig, model: string, cc: OcxConfig["claudeCode"] = config.claudeCode,
-): "strict" | "bridge" | undefined {
+): { lane: "strict" | "bridge" | undefined; route?: RouteResult } {
   try {
     const routedAlias = resolveAlias(model) !== null;
     let route: RouteResult | undefined;
     let coolingComboId: string | undefined;
     try { route = previewRouteModel(config, routedAlias ? resolveInboundModel(model, cc) : model); } catch (error) {
       // Cooling is availability, not incompatibility; dispatch retains its retryable refusal.
-      if (error instanceof NoEligiblePolicyCandidateError || error instanceof UnknownRoutingPolicyError) return undefined;
+      if (error instanceof NoEligiblePolicyCandidateError || error instanceof UnknownRoutingPolicyError) return { lane: undefined };
       if (!(routedAlias && error instanceof NoAvailableComboTargetsError)) throw error;
       coolingComboId = error.comboId;
     }
@@ -389,14 +388,21 @@ export function hybridMessagesModelLane(
       .some(mapped => typeof mapped === "string" && mapped.length > 0);
     if (route && !routedAlias && !resolveDesktop3pAlias(model) && !modelMapped
       && model.startsWith("claude-") && route.modelId === model
-      && nativeMessagesDeclineReason(route, { model }, config, { strict: true }) === undefined) return "strict";
+      && nativeMessagesDeclineReason(route, { model }, config, { strict: true }) === undefined) return { lane: "strict", route };
     const bridgeAllowed = route ? hybridMessagesBridgeRouteAllowed(config, route)
       : !!coolingComboId && hybridMessagesComboAllowed(config, coolingComboId);
-    return routedAlias && bridgeAllowed ? "bridge" : undefined;
+    return { lane: routedAlias && bridgeAllowed ? "bridge" : undefined };
   } catch (error) {
-    if (error instanceof AmbiguousModelIdError) return undefined;
+    if (error instanceof AmbiguousModelIdError) return { lane: undefined };
     throw error;
   }
+}
+
+/** Shared read-only compatibility decision for hybrid ingress and model discovery. */
+export function hybridMessagesModelLane(
+  config: OcxConfig, model: string, cc: OcxConfig["claudeCode"] = config.claudeCode,
+): "strict" | "bridge" | undefined {
+  return resolveHybridMessagesLane(config, model, cc).lane;
 }
 
 /**
@@ -432,26 +438,37 @@ async function handleClaudeMessagesWithBudget(
   let hybridBody: Rec | undefined;
   let hybridRefusalMessage = "Hybrid Messages body is invalid; expected supported content encoding and a JSON object with a non-empty model";
   if (ingress.hybridMessages) {
-    let wire: Uint8Array | undefined;
+    let strictRead: BoundedStrictMessagesBody | undefined;
+    let strictRoute: RouteResult | undefined;
     let strict = false;
     try {
-      const body = await readBoundedJsonRequestBody(req, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes), translatorBudget, {
-        retainWire(bytes) { translatorBudget.chargeRetained(bytes.byteLength, { kind: "request_copies" }); wire = bytes; },
+      strictRead = await readBoundedStrictMessagesBody(req, resolveInboundBodyLimitBytes(config.maxInboundBodyBytes), translatorBudget, {
         rejectDuplicateTopLevelKeys: true,
-        offThread: true,
-        sizes,
         onRead: wireBytes => recordRequestBodyRead(logCtx, wireBytes),
       });
-      if (!isRec(body) || typeof body.model !== "string" || !body.model || !wire) throw markProxyError(new AnthropicRequestError("model is required"));
-      const model = body.model;
+      if (!strictRead.scan.isObject || typeof strictRead.scan.model !== "string" || !strictRead.scan.model) {
+        throw markProxyError(new AnthropicRequestError("model is required"));
+      }
+      const model = strictRead.scan.model;
       hybridRefusalMessage = `Hybrid Messages model ${redactSecretString(model).slice(0, 200)} is incompatible; accepted forms are native Claude ids and ocx-claude- or ocx-claude2- routed ids`;
-      const lane = hybridMessagesModelLane(config, model, cc);
-      strict = lane === "strict";
-      if (!lane) {
+      const resolved = resolveHybridMessagesLane(config, model, cc);
+      strict = resolved.lane === "strict";
+      strictRoute = resolved.route;
+      if (!resolved.lane) {
         throw markProxyError(new AnthropicRequestError("incompatible model"));
       }
-      hybridBody = body;
+      if (strict) {
+        translatorBudget.chargeRetained(strictRead.wire.byteLength, { kind: "request_copies" });
+      } else {
+        const parsed = await strictRead.parseFullBody(sizes);
+        strictRead = undefined;
+        if (!isRec(parsed) || typeof parsed.model !== "string" || !parsed.model) {
+          throw markProxyError(new AnthropicRequestError("model is required"));
+        }
+        hybridBody = parsed;
+      }
     } catch (error) {
+      strictRead?.releaseDecodedObservation();
       if (error instanceof DuplicateJsonKeyError) hybridRefusalMessage = `Hybrid Messages body is invalid: ${error.message}`;
       if (error instanceof RequestBodyUploadTimeoutError) return translationFailure(error, logCtx, logIds);
       if (req.signal.aborted) {
@@ -470,25 +487,34 @@ async function handleClaudeMessagesWithBudget(
       }
       return response;
     }
-    // The body is consumed. Downstream handlers use the parsed body and strict wire snapshot.
+    // The body is consumed. Downstream handlers use the parsed body or strict zero-AST snapshot.
     const laneUrl = new URL(req.url);
     laneUrl.pathname = laneUrl.pathname.replace(/^\/hybrid(?=\/)/, "");
     req = new Request(laneUrl, { method: req.method, headers: req.headers, signal: req.signal });
     config = { ...config, claudeCode: { ...config.claudeCode, strictPassthrough: strict } };
     if (!strict) {
-      translatorBudget.releaseRetained(wire!.byteLength, { kind: "request_copies" });
       const admission = logIds?.admission ?? ingress.admission;
       if (admission) req = withCallerSessionIdentity(req, admission);
     }
     const laneRefusal = ingress.onHybridLane?.(strict ? "strict" : "bridge", req);
     if (laneRefusal) {
+      if (strict && strictRead) {
+        translatorBudget.releaseRetained(strictRead.wire.byteLength, { kind: "request_copies" });
+        strictRead.releaseDecodedObservation();
+      }
       if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, laneRefusal.status, { closeReason: "non_stream" });
       return laneRefusal;
     }
-    if (strict) {
+    if (strict && strictRead) {
       const { handleStrictNativeMessages } = await import("./messages-native");
       return handleStrictNativeMessages({ req, config, logCtx, logIds, translatorBudget, sizes,
-        preRead: { wire: wire!, body: hybridBody },
+        preReadStrict: {
+          wire: strictRead.wire,
+          decoded: strictRead.decoded,
+          scan: strictRead.scan,
+          route: strictRoute,
+          releaseDecoded: strictRead.releaseDecodedObservation,
+        },
         modelScope: resolveAdmissionModelScope(config, logIds?.admission ?? ingress.admission) });
     }
     if (laneUrl.pathname === "/v1/messages/count_tokens") {

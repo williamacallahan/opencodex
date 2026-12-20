@@ -202,23 +202,36 @@ function systemBlockDigest(block: unknown): ClaudeRequestShapeDigest {
   return contentDigest(block);
 }
 
-export function claudeRequestShape(headers: Headers, body: Record<string, unknown>): ClaudeRequestShape {
-  const messages = Array.isArray(body.messages) ? body.messages : [];
-  const system = body.system;
+export function claudeRequestShapeFromParts(
+  headers: Headers,
+  parts: { system?: unknown; tools?: unknown; messagesPrefix?: unknown[]; messageCount: number },
+): ClaudeRequestShape {
+  const { system, tools, messageCount } = parts;
+  const messagesPrefix = parts.messagesPrefix ?? [];
   const blocks: unknown[] = Array.isArray(system) ? system : typeof system === "string" ? [system] : [];
   return {
     agentId: headerDigest(headers, "x-claude-code-agent-id"),
     parentAgentId: headerDigest(headers, "x-claude-code-parent-agent-id"),
-    system: contentDigest(body.system),
-    tools: contentDigest(body.tools),
-    messageCount: messages.length,
-    firstMessage: contentDigest(messages[0]),
+    system: contentDigest(system),
+    tools: contentDigest(tools),
+    messageCount,
+    firstMessage: contentDigest(messagesPrefix[0]),
     systemBlockCount: blocks.length,
     systemBlocks: blocks.slice(0, MAX_SYSTEM_BLOCKS).map(systemBlockDigest),
     systemLastBlock: blocks.length > MAX_SYSTEM_BLOCKS ? systemBlockDigest(blocks[blocks.length - 1]) : "absent",
-    messagesPrefix: messages.slice(0, MESSAGES_PREFIX).map(message =>
+    messagesPrefix: messagesPrefix.slice(0, MESSAGES_PREFIX).map(message =>
       contentDigest(message && typeof message === "object" ? (message as { content?: unknown }).content : undefined)),
   };
+}
+
+export function claudeRequestShape(headers: Headers, body: Record<string, unknown>): ClaudeRequestShape {
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  return claudeRequestShapeFromParts(headers, {
+    system: body.system,
+    tools: body.tools,
+    messagesPrefix: messages.slice(0, MESSAGES_PREFIX),
+    messageCount: messages.length,
+  });
 }
 
 /** Accepts only the exact stored shape, so a persisted row can never smuggle free text into the record. */
