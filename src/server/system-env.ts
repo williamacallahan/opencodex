@@ -373,8 +373,10 @@ export async function injectSystemEnv(
     // Roster agent definitions (devlog 070): same launch-time sync for plain `claude`.
     // Reuses the window map computed above (audit 071 #5 — no second acquisition).
     try {
-      const { injectClaudeAgentDefs } = await import("../claude/agents-inject");
-      injectClaudeAgentDefs(config, windows);
+      const [{ injectClaudeAgentDefs }, { startupSubagentRoster }] = await Promise.all([
+        import("../claude/agents-inject"), import("./subagent-models-startup"),
+      ]);
+      injectClaudeAgentDefs(config, windows, undefined, startupSubagentRoster(config));
     } catch { /* best-effort */ }
 
     writeTracking(port, injectedKeys, tracked);

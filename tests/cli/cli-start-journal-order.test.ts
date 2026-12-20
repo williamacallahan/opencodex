@@ -4,9 +4,9 @@ import { createLocalAttestationSecret } from "../../src/lib/local-management-att
 import { removeRuntimePort, writeRuntimePort } from "../../src/config/process-state";
 import { markSiblingStart, resetSiblingStartForTests, withSiblingMarker } from "../../src/codex/sibling-start";
 import { issueSiblingHandoff } from "../../src/codex/sibling-handoff";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { watchdogMs } from "../helpers/ci-watchdog";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { repoPath } from "../helpers/repo-root";
@@ -126,7 +126,7 @@ async function waitFor<T>(read: () => T | null | Promise<T | null>, label: strin
   throw new Error(`timed out waiting for ${label}`);
 }
 
-async function startOwner(fx: Fixture): Promise<ReturnType<typeof Bun.spawn>> {
+async function startOwner(fx: Fixture, endpoint: "healthz" | "readyz" = "healthz"): Promise<ReturnType<typeof Bun.spawn>> {
   const child = Bun.spawn([process.execPath, cliPath, "start"], {
     cwd: fx.root,
     env: fx.env,
@@ -146,13 +146,13 @@ async function startOwner(fx: Fixture): Promise<ReturnType<typeof Bun.spawn>> {
   }, "owner runtime record");
   await waitFor(async () => {
     try {
-      const response = await fetch(`http://127.0.0.1:${runtime.port}/healthz`, { signal: AbortSignal.timeout(500) });
+      const response = await fetch(`http://127.0.0.1:${runtime.port}/${endpoint}`, { signal: AbortSignal.timeout(500) });
       const body = await response.json() as { pid?: number };
       return response.ok && body.pid === child.pid ? true : null;
     } catch {
       return null;
     }
-  }, "owner health");
+  }, `owner ${endpoint}`);
   return child;
 }
 
@@ -167,6 +167,61 @@ afterEach(async () => {
   for (const output of startupOutputs.splice(0)) await output.finish();
   while (roots.length) removeTreeWithRetry(roots.pop()!);
 });
+
+function installClaudeFixture(fx: Fixture): void {
+  const bin = join(fx.root, "bin");
+  mkdirSync(bin);
+  if (process.platform === "win32") {
+    const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
+    fx.env.SystemRoot = systemRoot;
+    fx.env.ComSpec = join(systemRoot, "System32", "cmd.exe");
+    fx.env.PATH = [bin, join(systemRoot, "System32")].join(delimiter);
+    writeFileSync(join(bin, "claude.cmd"), "@echo fixture-cli\r\n@exit /b 0\r\n");
+  } else {
+    fx.env.PATH = [bin, "/usr/bin", "/bin"].join(delimiter);
+    writeFileSync(join(bin, "claude"), "#!/bin/sh\necho fixture-cli\n", { mode: 0o700 });
+  }
+}
+
+test.each(["start", "claude"] as const)("ocx %s writes the v4 roster on its first launch from v3", async command => {
+  const fx = fixture();
+  fx.env.CLAUDE_CONFIG_DIR = join(fx.root, "claude");
+  const agentsDir = join(fx.env.CLAUDE_CONFIG_DIR, "agents");
+  const configPath = join(fx.ocxHome, "config.json");
+  const legacy = {
+    ...JSON.parse(readFileSync(configPath, "utf8")),
+    claudeCode: { authMode: "proxy", systemEnv: false },
+    subagentModelsVersion: 3,
+    subagentModels: ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna"],
+  };
+
+  if (command === "claude") {
+    // Use an already-owned proxy so a second startup can't write the files for the launcher.
+    writeFileSync(configPath, JSON.stringify({ ...legacy, claudeCode: { ...legacy.claudeCode, injectAgents: false } }));
+    await startOwner(fx, "readyz");
+    const runtime = JSON.parse(readFileSync(join(fx.ocxHome, "runtime-port.json"), "utf8")) as { port: number };
+    legacy.port = runtime.port;
+    expect(existsSync(agentsDir)).toBe(false);
+  }
+  writeFileSync(configPath, JSON.stringify(legacy));
+
+  if (command === "start") {
+    await startOwner(fx, "readyz");
+  } else {
+    installClaudeFixture(fx);
+    const launched = await runCli(fx, ["claude"]);
+    expect(launched.exitCode).toBe(0);
+    expect(launched.stdout).toContain("fixture-cli");
+  }
+
+  expect(readdirSync(agentsDir).sort()).toEqual(["ocx-gpt-6-2-sol.md", "ocx-gpt-6-3-astra.md", "ocx-gpt-6-luna.md"]);
+  expect(readFileSync(join(agentsDir, "ocx-gpt-6-2-sol.md"), "utf8")).toContain("ocx-route: ocx-claude-native--gpt-6.2-sol");
+  expect(readFileSync(join(agentsDir, "ocx-gpt-6-3-astra.md"), "utf8")).toContain("ocx-route: ocx-claude-native--gpt-6.3-astra");
+  expect(JSON.parse(readFileSync(configPath, "utf8"))).toMatchObject({
+    subagentModelsVersion: 4,
+    subagentModels: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"],
+  });
+}, JOURNAL_OWNERSHIP_BUDGET_MS);
 
 describe("start and ensure journal ownership (#1230)", () => {
   for (const scenario of ["start", "ensure", "service", "supervised", "sibling", "restart-parent"] as const) {
@@ -458,9 +513,14 @@ async function startSibling(
  */
 describe("a sibling instance leaves the live owner's client routing alone", () => {
   // INV-START-02 (structure/overview.md).
-  test("start, ocx stop, SIGTERM and a hard kill of a sibling leave config.toml, the journal and the owner alone", async () => {
+  test("start, claude, and shutdown of a sibling leave the live owner's files alone", async () => {
     const fx = fixture();
-    const owner = await startOwner(fx);
+    fx.env.CLAUDE_CONFIG_DIR = join(fx.root, "claude");
+    const owner = await startOwner(fx, "readyz");
+    const agentsDir = join(fx.env.CLAUDE_CONFIG_DIR, "agents");
+    const readAgents = () => readdirSync(agentsDir).sort().map(file => [file, readFileSync(join(agentsDir, file), "utf8")]);
+    const ownerAgents = readAgents();
+    expect(ownerAgents.map(([file]) => file)).toContain("ocx-gpt-6-2-sol.md");
     const ownerRuntime = JSON.parse(readFileSync(join(fx.ocxHome, "runtime-port.json"), "utf8")) as { port: number };
     const injected = `# routed at the live owner\nmodel_provider = "opencodex"\nopenai_base_url = "http://127.0.0.1:${ownerRuntime.port}/v1"\n`;
     writeFileSync(fx.configPath, injected);
@@ -488,7 +548,8 @@ describe("a sibling instance leaves the live owner's client routing alone", () =
       codexAutoStart: false,
       syncResumeHistory: false,
       clientIntegrations: { grok: false, "claude-desktop": false },
-      claudeCode: { systemEnv: false },
+      claudeCode: { authMode: "proxy", systemEnv: false },
+      subagentModels: ["gpt-5.6-sol"],
       providers: {},
       defaultProvider: "openai",
     }));
@@ -499,6 +560,12 @@ describe("a sibling instance leaves the live owner's client routing alone", () =
       const sibling = await startSibling(siblingEnv, siblingHome, siblingPort, fx.root);
       expect(sibling.runtime.siblingOfPort).toBe(ownerRuntime.port);
       expect(snapshot()).toEqual(before);
+      const launcher = { ...fx, env: { ...siblingEnv } };
+      installClaudeFixture(launcher);
+      const launched = await runCli(launcher, ["claude"]);
+      expect(launched.exitCode, launched.stderr).toBe(0);
+      expect(launched.stdout).toContain("fixture-cli");
+      expect(readAgents()).toEqual(ownerAgents);
 
       // The live owner's service, recorded as installed from the default home, for the first stop
       // and hard-kill legs

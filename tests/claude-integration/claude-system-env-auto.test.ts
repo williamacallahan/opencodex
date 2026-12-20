@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { injectSystemEnv } from "../../src/server/system-env";
+import { SUBAGENT_MODELS_VERSION } from "../../src/config/subagent-models";
 import { PROXY_MARKER } from "../../src/claude/auth-detect";
 import { claudeKeychainReader } from "../../src/oauth/claude-keychain-read";
 import type { OcxConfig } from "../../src/types";
@@ -39,6 +40,7 @@ const baseConfig = {
   port: 4096,
   providers: {},
   defaultProvider: "test",
+  subagentModelsVersion: SUBAGENT_MODELS_VERSION,
   claudeCode: { systemEnv: true },
 } as unknown as OcxConfig;
 

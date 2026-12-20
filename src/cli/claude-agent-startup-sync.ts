@@ -4,6 +4,7 @@ import { injectClaudeAgentDefs } from "../claude/agents-inject";
 import { readCachedHubState } from "../client/hub-state";
 import { fetchClaudeContextWindows } from "./claude";
 import type { ReadinessGate } from "../server/readiness";
+import { startupSubagentRoster } from "../server/subagent-models-startup";
 
 export interface ClaudeAgentStartupSyncDeps {
   fetchContextWindows?: typeof fetchClaudeContextWindows;
@@ -114,7 +115,8 @@ export async function syncClaudeAgentDefsAtProxyStartup(
       // Startup remains best-effort. The next management mutation or `ocx claude` launch can
       // restore context markers after a transient catalog/Management API failure.
     }
-    return inject(config, windows, undefined, (deps.readHubRoster ?? cachedHubRoster)(config));
+    const roster = (deps.readHubRoster ?? cachedHubRoster)(config) ?? startupSubagentRoster(config);
+    return inject(config, windows, undefined, roster);
   } catch (error) {
     warn(`⚠ Claude agent definitions could not be synced at proxy startup: ${error instanceof Error ? error.message : String(error)}`);
     return null;
