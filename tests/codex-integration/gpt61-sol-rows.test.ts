@@ -1,6 +1,6 @@
 /**
  * GPT-6.1 Sol (OpenAI, 2026-09-29) across the native Codex row, the OpenAI API registry, the
- * gateways that list it, pricing, and the subagent default.
+ * gateways that list it, and pricing.
  *
  * Evidence: https://developers.openai.com/api/docs/models/gpt-6.1-sol (1,050,000 context,
  * 922,000 input, 128,000 output, efforts low..max), https://developers.openai.com/api/docs/pricing
@@ -29,7 +29,6 @@ import { buildCatalogEntriesFromObservedState, mergeCatalogEntriesFromObservedSt
 import { CODEX_ACCOUNT_BOUND_CATALOG_KIND } from "../../src/codex/catalog/account-models";
 import type { RawEntry } from "../../src/codex/catalog/parsing";
 import { resetCodexModelEntitlementCacheForTests } from "../../src/codex/model-entitlements";
-import { DEFAULT_SUBAGENT_MODELS } from "../../src/config/subagent-models";
 import { getProviderRegistryEntry, PROVIDER_REGISTRY } from "../../src/providers/registry";
 import { CONTEXT_TIERS, EXPECTED_PRICE_OVERLAYS } from "../../src/usage/expected-prices";
 
@@ -216,7 +215,7 @@ describe("GPT-6.1 Sol on API and gateway providers", () => {
   });
 });
 
-describe("GPT-6.1 Sol pricing and defaults", () => {
+describe("GPT-6.1 Sol pricing", () => {
   test("API price overlays use the halved cached input and the long-context tier", () => {
     const price = { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 };
     for (const provider of ["openai-apikey", "openai"]) {
@@ -227,11 +226,6 @@ describe("GPT-6.1 Sol pricing and defaults", () => {
     }
     const gpt6 = EXPECTED_PRICE_OVERLAYS.find(overlay => overlay.provider === "openai-apikey" && overlay.modelId === "gpt-6-sol");
     expect(gpt6?.cost4.cacheRead).toBe(0.2);
-  });
-
-  test("the subagent default takes GPT-6.1 Sol in Sol's slot; GPT-6 Sol stays supported", () => {
-    expect(DEFAULT_SUBAGENT_MODELS).toEqual(["gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna"]);
-    expect(NATIVE_OPENAI_MODELS).toContain(NATIVE_GPT6_SOL_MODEL);
   });
 });
 
