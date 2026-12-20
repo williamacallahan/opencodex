@@ -119,7 +119,7 @@ describe.each([
       expect(afterFirstCut).not.toContain("boot-0");
     }
 
-    filler(1350, 600);
+    filler(1350, 1000);
     logEvent("dup");
     logEvent("ev-late");
     await heldLedgerAppendsDrained();
@@ -168,9 +168,9 @@ trimDescribe("a restart that rolls back an interrupted trim", () => {
     activateFencedLedgerAppends();
     hydrateLocatedRequestLogs(readRecentUsageEntriesWithOffsets(2_000));
     logEvent("dup");
-    filler(2000, 700);
+    filler(2000, 1150);
     logEvent("ev-after");
-    filler(2700, 600);
+    filler(3150, 120);
     await heldLedgerAppendsDrained();
     await trimWhileLogging("two");
 

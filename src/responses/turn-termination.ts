@@ -11,10 +11,32 @@ interface DeliveredFinalAnswerRecord {
 
 const scopesByRequest = new WeakMap<OcxParsedRequest, string>();
 const deliveredFinalAnswers = new Map<string, DeliveredFinalAnswerRecord>();
+let deliveredFinalAnswersOrdered = true;
+let lastDeliveredFinalAnswerAt = -Infinity;
 
 function pruneDeliveredFinalAnswers(at = Date.now()): void {
-  for (const [scope, record] of deliveredFinalAnswers) {
-    if (at - record.createdAt > DELIVERED_FINAL_ANSWER_TTL_MS) deliveredFinalAnswers.delete(scope);
+  if (deliveredFinalAnswersOrdered) {
+    for (const [scope, record] of deliveredFinalAnswers) {
+      if (at - record.createdAt <= DELIVERED_FINAL_ANSWER_TTL_MS) break;
+      deliveredFinalAnswers.delete(scope);
+    }
+  } else {
+    let prev = -Infinity;
+    let ordered = true;
+    for (const [scope, record] of deliveredFinalAnswers) {
+      if (at - record.createdAt > DELIVERED_FINAL_ANSWER_TTL_MS) {
+        deliveredFinalAnswers.delete(scope);
+        continue;
+      }
+      if (record.createdAt < prev) ordered = false;
+      prev = record.createdAt;
+    }
+    deliveredFinalAnswersOrdered = ordered;
+    lastDeliveredFinalAnswerAt = prev;
+  }
+  if (deliveredFinalAnswers.size === 0) {
+    deliveredFinalAnswersOrdered = true;
+    lastDeliveredFinalAnswerAt = -Infinity;
   }
   while (deliveredFinalAnswers.size > DELIVERED_FINAL_ANSWER_MAX_ENTRIES) {
     const oldest = deliveredFinalAnswers.keys().next().value;
@@ -74,6 +96,8 @@ export function rememberDeliveredFinalAnswer(parsed: OcxParsedRequest, response:
   const at = Date.now();
   pruneDeliveredFinalAnswers(at);
   // Refresh insertion order so cap eviction removes the least recently delivered conversation.
+  if (at < lastDeliveredFinalAnswerAt) deliveredFinalAnswersOrdered = false;
+  lastDeliveredFinalAnswerAt = at;
   deliveredFinalAnswers.delete(scope);
   deliveredFinalAnswers.set(scope, { fingerprint: textFingerprint(text), createdAt: at });
   pruneDeliveredFinalAnswers(at);

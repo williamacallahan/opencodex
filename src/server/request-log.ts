@@ -481,7 +481,9 @@ export interface RequestLogEntry extends UpstreamErrorDiagnostics, RequestAttrib
   protocolTrace?: ProtocolTraceV1;
 }
 
-const requestLog: RequestLogEntry[] = [];
+import { RequestLogRing } from "./request-log-ring";
+
+const requestLogRing = new RequestLogRing<RequestLogEntry, InsertionPosition>();
 const requestLogObserversForTests = new Set<(entry: RequestLogEntry) => void>();
 const requestLogEntryBytes = new WeakMap<RequestLogEntry, number>();
 let requestLogBytes = 0;
@@ -492,8 +494,6 @@ interface InsertionPosition {
   /** Where the row ends in the ledger as if it had never been trimmed: the cumulative cut plus its offset in the live file. Unset until it lands; an unset one is not judged by a cutover. */
   end?: number;
 }
-/** Index for index with `requestLog`. */
-const requestLogPositions: InsertionPosition[] = [];
 /** The published ledger the ring was last reconciled with; a different one means a cutover happened since. */
 let reconciledPublication: LedgerPublication | undefined;
 const cumulativeCutBytes = (publication: LedgerPublication | undefined): number => publication?.trimmedPrefixBytes ?? 0;
@@ -511,46 +511,39 @@ function forgetRequestLogEntry(entry: RequestLogEntry): number {
 }
 
 function removeOldestRequestLogEntry(): number {
-  const entry = requestLog.shift();
-  requestLogPositions.shift();
+  const entry = requestLogRing.shift();
   return entry ? forgetRequestLogEntry(entry) : 0;
 }
 
 /** Drop the entries whose rows the ledger moved to the archive: landed ones ending at or before the cumulative cut. */
 function dropArchivedRequestLogEntries(cutBytes: number): void {
-  let kept = 0;
-  requestLog.forEach((entry, index) => {
-    const { end } = requestLogPositions[index]!;
-    if (end !== undefined && end <= cutBytes) {
+  requestLogRing.filterInPlace((entry, position) => {
+    if (position.end !== undefined && position.end <= cutBytes) {
       forgetRequestLogEntry(entry);
-      return;
+      return false;
     }
-    requestLog[kept] = entry;
-    requestLogPositions[kept++] = requestLogPositions[index]!;
+    return true;
   });
-  requestLog.length = kept;
-  requestLogPositions.length = kept;
 }
 
 function retainRequestLogEntry(entry: RequestLogEntry): InsertionPosition {
   const bytes = retainedRequestLogBytes(entry);
   const position: InsertionPosition = {};
-  requestLog.push(entry);
-  requestLogPositions.push(position);
+  requestLogRing.push(entry, position);
   requestLogEntryBytes.set(entry, bytes);
   requestLogBytes += bytes;
-  while (requestLog.length > MAX_LOG_SIZE) removeOldestRequestLogEntry();
+  while (requestLogRing.length > MAX_LOG_SIZE) removeOldestRequestLogEntry();
   enforceAppOwnedMemoryBudgetIfNeeded();
   return position;
 }
 
 export function requestLogRetainedStoreSnapshot(): RetainedStoreSnapshot {
   return {
-    count: requestLog.length,
+    count: requestLogRing.length,
     bytes: requestLogBytes,
     evictableBytes: requestLogBytes,
     pinnedBytes: 0,
-    oldestAt: requestLog[0]?.timestamp ?? null,
+    oldestAt: requestLogRing.oldest()?.timestamp ?? null,
   };
 }
 
@@ -714,8 +707,7 @@ export function hydrateRequestLogsFromDisk(
 /** Seed the ring from rows read with their ledger offsets, so a later cutover can tell which of them it archived. */
 export function hydrateLocatedRequestLogs(rows: readonly LocatedUsageEntry[]): number {
   // A bound writer's ring holds only entries with byte positions; an earlier seeding without them (a plain start on this home in this process) is replaced.
-  requestLog.length = 0;
-  requestLogPositions.length = 0;
+  requestLogRing.clear();
   requestLogBytes = 0;
   requestLogsHydratedFromDisk = false;
   return seedRequestLogs(() => rows);
@@ -723,7 +715,7 @@ export function hydrateLocatedRequestLogs(rows: readonly LocatedUsageEntry[]): n
 
 function seedRequestLogs(read: () => readonly { readonly entry: PersistedUsageEntry; readonly endOffset?: number }[]): number {
   if (requestLogsHydratedFromDisk) return 0;
-  if (requestLog.length > 0) {
+  if (requestLogRing.length > 0) {
     requestLogsHydratedFromDisk = true;
     return 0;
   }
@@ -1985,13 +1977,12 @@ export function getRequestLogEntries(): RequestLogEntry[] {
     reconciledPublication = publication;
     dropArchivedRequestLogEntries(cumulativeCutBytes(publication));
   }
-  return requestLog;
+  return requestLogRing.toArray();
 }
 
 /** Test-only process-state reset for isolated integration harnesses. */
 export function clearRequestLogsForTests(): void {
-  requestLog.length = 0;
-  requestLogPositions.length = 0;
+  requestLogRing.clear();
   requestLogBytes = 0;
   requestLogsHydratedFromDisk = false;
   requestLogObserversForTests.clear();

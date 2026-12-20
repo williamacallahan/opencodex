@@ -331,7 +331,7 @@ describe("Wave 3B fused single-gunzip strict SSE", () => {
   });
 
   test("credential-bearing frame in gzip strict SSE withholds stream and fires zero callbacks", async () => {
-    const secret = "sk-ant-leaked-token-123";
+    const secret = "fixture-credential-marker-123";
     const poisoned = Bun.gzipSync(
       enc.encode(`event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"${secret}"}}\n\n`),
     );

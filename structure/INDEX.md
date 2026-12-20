@@ -516,6 +516,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/server/passthrough-dispatch.ts` | [`transports/muse-passthrough.md`](transports/muse-passthrough.md) |
 | `src/server/request-log-attempt-usage.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |
 | `src/server/request-log-failure-detail.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
+| `src/server/request-log-ring.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |
 | `src/server/request-log.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |
 | `src/server/responses/` | [`data-planes/claude-tool-loading.md`](data-planes/claude-tool-loading.md) |
 | `src/server/responses/account-auto-pause-recovery.ts` | [`account-auto-pause.md`](account-auto-pause.md) |

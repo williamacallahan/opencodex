@@ -1143,6 +1143,7 @@
         "src/usage/filter-index-reader.ts",
         "src/usage/summary.ts",
         "src/server/request-log.ts",
+        "src/server/request-log-ring.ts",
         "src/server/request-log-attempt-usage.ts",
         "src/server/index/",
         "src/server/management/logs-usage-routes.ts",

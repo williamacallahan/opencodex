@@ -119,11 +119,14 @@ function normalizeAffinityComponent(value: string | null | undefined): string {
   return normalized && retainedUtf8Bytes(normalized) <= MAX_AFFINITY_COMPONENT_BYTES ? normalized : "";
 }
 
+const ANTHROPIC_IN_FLIGHT_USAGE_BAND = 5;
+
 interface ScoredAccount {
   accountId: string;
   hasKnownUsage: boolean;
   score: number;
   fiveHourTieBreak: number;
+  inFlight: number;
   /** True only under the opt-in weekly window; see compareScoredAccounts. */
   knownFirst: boolean;
 }
@@ -282,7 +285,9 @@ type RoutingFacadeSymbol =
   | "flushAnthropicAccountPause"
   | "getAnthropicPoolAccessToken"
   | "getAnthropicPoolAccessSnapshot"
-  | "canRefreshAnthropicPoolAccount";
+  | "canRefreshAnthropicPoolAccount"
+  | "trackAnthropicInFlight"
+  | "getAnthropicInFlightCount";
 export type AnthropicRouting = Readonly<{ instance: AnthropicInstanceId; affinityResetGeneration(): number; resolveAnthropicDispatchSelection(config: OcxConfig, sessionKey?: string | null, decision?: AnthropicRouteDecision | null, model?: string, options?: AnthropicResolveOptions): Promise<AnthropicAccountSelection & { accountId: string }>; moveAnthropicSessionAffinity(sessionKey: string | null | undefined, fromAccountId: string, toAccountId: string, resetGeneration: number, now?: number): boolean; confirmAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string, now?: number, model?: string, agentId?: string): void; recordAnthropicDetourOrigin(sessionKey: string | null | undefined, homeAccountId: string, detourAccountId: string, cause: AnthropicPoolMove["cause"], model?: string, now?: number, agentId?: string): void; releaseUnconfirmedAnthropicSessionAffinity(sessionKey: string | null | undefined, accountId: string): boolean; isAnthropicAccountAdmitted(accountId: string, query: AnthropicAdmissionQuery): boolean; anthropicAdmissionFor(accountId: string, now: number, model?: string): AnthropicAdmission } & Pick<typeof import("./anthropic-routing"), RoutingFacadeSymbol>>;
 type RoutingHandlers = {
   onPause(): void;
@@ -305,6 +310,23 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   const upstreamHealth = new RoutingMap<string, AnthropicAccountHealthEntry>();
   /** The credential each account held when upstream last refused it; a replaced credential starts clean. */
   const refusedCredential = new Map<string, string>();
+  const inFlightByAccountId = new Map<string, number>();
+  let inFlightGeneration = 0;
+  function trackAnthropicInFlight(accountId: string): () => void {
+    const gen = inFlightGeneration;
+    inFlightByAccountId.set(accountId, (inFlightByAccountId.get(accountId) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released || gen !== inFlightGeneration) return;
+      released = true;
+      const next = (inFlightByAccountId.get(accountId) ?? 0) - 1;
+      if (next <= 0) inFlightByAccountId.delete(accountId);
+      else inFlightByAccountId.set(accountId, next);
+    };
+  }
+  function getAnthropicInFlightCount(accountId: string): number {
+    return inFlightByAccountId.get(accountId) ?? 0;
+  }
   const sessionAffinity = new AnthropicSessionAffinityStore(instance);
   const MAX_UNCONFIRMED_BINDS = 2_000, UNCONFIRMED_BIND_TTL_MS = 10 * 60_000;
   const unconfirmedNewBinds = new Map<string, { accountId: string; at: number; hadKnownBase: boolean; previousBinding?: { accountId: string; lastUsedAt: number; loginFence?: string } }>();
@@ -474,6 +496,8 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     for (const [id] of upstreamHealth) noteAnthropicCooldownMutation(id);
     upstreamHealth.clear();
     refusedCredential.clear();
+    inFlightGeneration += 1;
+    inFlightByAccountId.clear();
     clearAnthropicRatePauses();
     clearAnthropicFamilyQuota();
     clearAnthropicCooldownGenerations();
@@ -858,16 +882,29 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
         hasKnownUsage: known || unusedSetupToken,
         score: unusedSetupToken ? 0 : usageScore(config, accountId, model, true),
         fiveHourTieBreak: window === "five-hour" || unusedSetupToken || fiveHourExempt(accountId) ? 0 : fiveHourScore(accountId),
+        inFlight: inFlightByAccountId.get(accountId) ?? 0,
         // Every window EXCEPT the legacy five-hour default is an explicit opt-in, so
         // known-before-unknown applies to all of them and to none of the default path.
         knownFirst: window !== "five-hour",
       };
     });
-    let best = scored[0]!;
+    let anchor = scored[0]!;
     for (let i = 1; i < scored.length; i++) {
       const candidate = scored[i]!;
       // Strict `< 0` keeps the earliest eligible account on an exact tie.
-      if (compareScoredAccounts(candidate, best) < 0) best = candidate;
+      if (compareScoredAccounts(candidate, anchor) < 0) anchor = candidate;
+    }
+    let best = anchor;
+    for (let i = 0; i < scored.length; i++) {
+      const candidate = scored[i]!;
+      if (candidate === anchor) continue;
+      if (anchor.knownFirst && candidate.hasKnownUsage !== anchor.hasKnownUsage) continue;
+      if (candidate.score - anchor.score > ANTHROPIC_IN_FLIGHT_USAGE_BAND) continue;
+      if (Math.abs(candidate.fiveHourTieBreak - anchor.fiveHourTieBreak) > ANTHROPIC_IN_FLIGHT_USAGE_BAND) continue;
+      if (candidate.inFlight < best.inFlight
+        || (candidate.inFlight === best.inFlight && compareScoredAccounts(candidate, best) < 0)) {
+        best = candidate;
+      }
     }
     return best.accountId;
   }
@@ -1764,6 +1801,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     recordAnthropicAccount429, recordAnthropicAccountRefusal, promoteAnthropicActiveAccount,
     commitAnthropicSelectionRouting, resetAnthropicRoutingForManualSelection, flushAnthropicManualSelectionReset, resetAnthropicSessionAffinityConfirmed, flushAnthropicAccountPause, getAnthropicPoolAccessToken,
     getAnthropicPoolAccessSnapshot, canRefreshAnthropicPoolAccount,
+    trackAnthropicInFlight, getAnthropicInFlightCount,
   });
 }
 export function anthropicRoutingFor(instance: AnthropicInstanceId): AnthropicRouting {
@@ -1831,6 +1869,8 @@ export const flushAnthropicAccountPause = (): Promise<boolean> => anthropicRouti
 export const getAnthropicPoolAccessToken = (accountId: string): Promise<string> => anthropicRoutingFor("anthropic").getAnthropicPoolAccessToken(accountId);
 export const getAnthropicPoolAccessSnapshot = (accountId: string): Promise<OAuthAccessSnapshot> => anthropicRoutingFor("anthropic").getAnthropicPoolAccessSnapshot(accountId);
 export const canRefreshAnthropicPoolAccount = (accountId: string): boolean => anthropicRoutingFor("anthropic").canRefreshAnthropicPoolAccount(accountId);
+export const trackAnthropicInFlight = (accountId: string): (() => void) => anthropicRoutingFor("anthropic").trackAnthropicInFlight(accountId);
+export const getAnthropicInFlightCount = (accountId: string): number => anthropicRoutingFor("anthropic").getAnthropicInFlightCount(accountId);
 
 export async function getAnthropicSidecarAccessTokenForInstance(instance: AnthropicInstanceId, model: string, config: OcxConfig): Promise<string> {
   if (configuredAnthropicInstance(config, instance) !== instance) {

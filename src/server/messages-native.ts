@@ -1012,8 +1012,12 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
               physicalSendsUsed++;
               sent = true;
             };
+            let releaseInFlight: (() => void) | undefined;
             try {
               if (!isStrictIntegrity) commitSend();
+              if (snapshot && sendingBinding) {
+                releaseInFlight = anthropicRoutingFor(sendingBinding.instance).trackAnthropicInFlight(snapshot.accountId);
+              }
               const physicalFetch = ((input, physicalInit) => sendWithConnectionPolicy(
                 distributedKeyPhysicalFetch(
                   anthropicBillingPhysicalFetch((activeProvider as OcxProviderTransport).fetch ?? execute, route.providerName, activeProvider),
@@ -1040,10 +1044,13 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
                 requestedStream && !isStrictIntegrity, physicalFetch,
               );
             } finally {
-              try { if (sent && physicalBudget.spendEnforced) spendReport(1); }
+              try { releaseInFlight?.(); }
               finally {
-                try { spendReport.close?.(); }
-                finally { releaseFamily?.(); }
+                try { if (sent && physicalBudget.spendEnforced) spendReport(1); }
+                finally {
+                  try { spendReport.close?.(); }
+                  finally { releaseFamily?.(); }
+                }
               }
             }
             if (ownsBearer && snapshot && sendOwner && sendingBinding) {

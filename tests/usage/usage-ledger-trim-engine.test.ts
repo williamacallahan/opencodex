@@ -120,11 +120,11 @@ trimDescribe("trim planning", () => {
   });
 
   test("a cut with no LF inside the search window defers and touches nothing", async () => {
-    const maxBytes = 2 * 1024 * 1024;
+    const maxBytes = 4 * 1024 * 1024;
     const { binding, input } = stage({ maxBytes });
-    // A 1.6 MiB row with no LF in it spans the byte where the kept suffix would start and ends past the search window.
-    const giant = `{"requestId":"giant","model":"${"g".repeat(1_600_000)}"}\n`;
-    writeFileSync(fixture.ledger, rowsFrom(0, 500) + giant + rowsFrom(500, 400));
+    // A 2.0 MiB row with no LF in it spans the byte where the kept suffix would start and ends past the 1 MiB search window.
+    const giant = `{"requestId":"giant","model":"${"g".repeat(2_000_000)}"}\n`;
+    writeFileSync(fixture.ledger, rowsFrom(0, 2500) + giant + rowsFrom(2500, 100));
     const before = readFileSync(fixture.ledger);
     expect(before.length).toBeGreaterThan(maxBytes);
     expect(await prepareTrim(input)).toEqual({ kind: "deferred", reason: "no-boundary", cleanup: "none" });

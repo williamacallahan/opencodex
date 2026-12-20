@@ -144,9 +144,19 @@ export type OAuthActiveTokenObservation =
   | { readonly kind: "unsupported" };
 
 const MAX_OAUTH_TOKEN_REFRESH_FLIGHTS = 32;
+export const MAX_OAUTH_TOKEN_REFRESH_FLIGHTS_PER_PROVIDER = 16;
 const OAUTH_TOKEN_REFRESH_FLIGHT_STALE_MS = 120_000;
 interface OAuthTokenRefreshFlight extends OAuthRefreshFlightEvidence { promise: Promise<OAuthAccessSnapshot>; startedAt: number; abort: AbortController; settled?: boolean; retirementDeferredLogged?: boolean; requireUsable?: boolean }
 const tokenRefreshes = new Map<string, OAuthTokenRefreshFlight>();
+
+function providerRefreshFlightCount(provider: string): number {
+  const prefix = `${provider}\u0000`;
+  let count = 0;
+  for (const existingKey of tokenRefreshes.keys()) {
+    if (existingKey.startsWith(prefix)) count += 1;
+  }
+  return count;
+}
 export class OAuthTokenRefreshBusyError extends Error {
   readonly code = "OAUTH_TOKEN_REFRESH_BUSY";
   readonly retryable = true;
@@ -647,11 +657,13 @@ async function resolveAccessSnapshotForAccount(
       if (requireUsableAccount && getAccountCredentialWithStatus(provider, accountId)?.needsReauth) throw new OAuthAccountUnusableError(provider);
       return joined;
     }
-    if (tokenRefreshes.size >= MAX_OAUTH_TOKEN_REFRESH_FLIGHTS) {
+    if (tokenRefreshes.size >= MAX_OAUTH_TOKEN_REFRESH_FLIGHTS
+      || providerRefreshFlightCount(provider) >= MAX_OAUTH_TOKEN_REFRESH_FLIGHTS_PER_PROVIDER) {
       for (const [staleKey, stale] of tokenRefreshes) {
         if (stale.abort.signal.reason instanceof OAuthTokenRefreshStaleError) retireSettledOAuthRefreshFlight(tokenRefreshes, staleKey, stale);
       }
-      if (tokenRefreshes.size >= MAX_OAUTH_TOKEN_REFRESH_FLIGHTS) {
+      if (tokenRefreshes.size >= MAX_OAUTH_TOKEN_REFRESH_FLIGHTS
+        || providerRefreshFlightCount(provider) >= MAX_OAUTH_TOKEN_REFRESH_FLIGHTS_PER_PROVIDER) {
         if (canServeStaleWhileRevalidating) return current;
         throw new OAuthTokenRefreshBusyError();
       }

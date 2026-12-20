@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Database } from "bun:sqlite";
-import { chmodSync } from "node:fs";
+import { chmodSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { recordOwnedConfigPath } from "../lib/config-ownership";
 import { assertNotRealHomeUnderTest } from "../lib/test-home-guard";
@@ -18,7 +18,27 @@ export const CREDENTIAL_FENCE_FILENAME = "local-credential-publication.sqlite";
 export const CREDENTIAL_FENCE_WRITER_WAIT_MS = 10_000;
 
 const held = new Map<string, { db: Database; holders: number }>();
+const initializedFencePaths = new Map<string, { dev: number; ino: number }>();
+const MAX_INITIALIZED_FENCE_PATHS = 64;
 const activeHomes = new AsyncLocalStorage<Set<string>>();
+
+function rememberInitializedFencePath(path: string): void {
+  let dev = 0;
+  let ino = 0;
+  try {
+    const st = statSync(path);
+    dev = st.dev;
+    ino = st.ino;
+  } catch {
+    return;
+  }
+  initializedFencePaths.delete(path);
+  if (initializedFencePaths.size >= MAX_INITIALIZED_FENCE_PATHS) {
+    const oldest = initializedFencePaths.keys().next().value;
+    if (oldest !== undefined) initializedFencePaths.delete(oldest);
+  }
+  initializedFencePaths.set(path, { dev, ino });
+}
 
 function runWithFenceHome<T>(home: string, fn: () => T): T {
   const next = new Set(activeHomes.getStore());
@@ -41,11 +61,40 @@ function acquire(home: string, waitMs: number, allowUnownedSync: boolean): () =>
     assertNotRealHomeUnderTest(home);
     const path = join(home, CREDENTIAL_FENCE_FILENAME);
     recordOwnedConfigPath(home, path);
+    const cached = initializedFencePaths.get(path);
+    let needsInit = cached === undefined;
+    if (!needsInit) {
+      try {
+        const before = statSync(path);
+        if (before.size === 0 || before.dev !== cached!.dev || before.ino !== cached!.ino) {
+          needsInit = true;
+        } else if (process.platform !== "win32" && (before.mode & 0o777) !== 0o600) {
+          chmodSync(path, 0o600);
+        }
+      } catch {
+        needsInit = true;
+      }
+    }
     const db = new Database(path, { create: true });
+    const busyTimeout = Math.max(0, Math.floor(waitMs));
     try {
-      if (process.platform !== "win32") chmodSync(path, 0o600);
-      db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.floor(waitMs))}; PRAGMA journal_mode=DELETE; CREATE TABLE IF NOT EXISTS fence (id INTEGER PRIMARY KEY)`);
-      db.exec("BEGIN EXCLUSIVE");
+      if (needsInit) {
+        if (process.platform !== "win32") chmodSync(path, 0o600);
+        db.exec(`PRAGMA busy_timeout=${busyTimeout}; PRAGMA journal_mode=DELETE; CREATE TABLE IF NOT EXISTS fence (id INTEGER PRIMARY KEY)`);
+        db.exec("BEGIN EXCLUSIVE");
+        rememberInitializedFencePath(path);
+      } else {
+        try {
+          db.exec(`PRAGMA busy_timeout=${busyTimeout}; BEGIN EXCLUSIVE`);
+        } catch (fastError) {
+          if (String((fastError as { code?: unknown })?.code ?? "").startsWith("SQLITE_BUSY")) throw fastError;
+          initializedFencePaths.delete(path);
+          if (process.platform !== "win32") chmodSync(path, 0o600);
+          db.exec(`PRAGMA busy_timeout=${busyTimeout}; PRAGMA journal_mode=DELETE; CREATE TABLE IF NOT EXISTS fence (id INTEGER PRIMARY KEY)`);
+          db.exec("BEGIN EXCLUSIVE");
+          rememberInitializedFencePath(path);
+        }
+      }
     } catch (error) { db.close(); throw error; }
     held.set(home, { db, holders: 1 });
   }
