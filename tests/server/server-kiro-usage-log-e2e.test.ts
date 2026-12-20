@@ -11,7 +11,7 @@ import * as resolver from "../../src/server/adapter-resolve";
 import { handleChatCompletions } from "../../src/server/chat-completions";
 import { createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
 import { clearRequestLogsForTests, getRequestLogEntries, type RequestLogEntry } from "../../src/server/request-log";
-import { readUsageEntries, resetUsageReadCacheForTests, usageLogPath } from "../../src/usage/log";
+import { flushUsageLedgerAppends, readUsageEntries, usageLogPath } from "../../src/usage/log";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -179,7 +179,7 @@ async function finalRow(): Promise<{ memory: RequestLogEntry; persisted: ReturnT
   }
   const memory = getRequestLogEntries().at(-1);
   if (!memory) throw new Error("no request log row was written");
-  resetUsageReadCacheForTests();
+  await flushUsageLedgerAppends();
   const persisted = readUsageEntries().find(row => row.requestId === memory.requestId);
   if (!persisted) throw new Error("the row never reached usage.jsonl");
   return { memory, persisted };

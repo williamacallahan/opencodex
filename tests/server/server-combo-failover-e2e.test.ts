@@ -26,7 +26,7 @@ import type { AdapterEvent, OcxConfig, OcxProviderConfig, OcxProviderContinuatio
 import type { IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { clearRequestLogsForTests, hydrateRequestLogsFromDisk, httpStatusForRequestLogTerminal, inspectResponseLogSsePayload, type RequestLogContext } from "../../src/server/request-log";
 import { responseWithDeferredRequestLog } from "../../src/server/relay";
-import { readUsageEntries } from "../../src/usage/log";
+import { flushUsageLedgerAppends, readUsageEntries } from "../../src/usage/log";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import {
   clearCodexUpstreamHealth,
@@ -352,8 +352,8 @@ async function postModelLogged(
 async function latestAttemptReceipts(config: OcxConfig) {
   const response = await management(config, "GET", "/api/logs?tail=1");
   const logs = logsFromApiBody(await response!.json());
-  const usage = readUsageEntries();
-  return { log: logs[0]!, usage: usage.at(-1)! };
+  await flushUsageLedgerAppends();
+  return { log: logs[0]!, usage: readUsageEntries().at(-1)! };
 }
 
 async function expectCancelledAttemptReceipt(

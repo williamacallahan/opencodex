@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { apiKeyAccountLogLabel } from "../../src/codex/account-label";
-import { readUsageEntries, resetUsageReadCacheForTests } from "../../src/usage/log";
+import { flushUsageLedgerAppends, readUsageEntries } from "../../src/usage/log";
 import { loadConfig, saveConfig } from "../../src/config";
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
 import { flushNativeMainStartupReleases } from "../../src/codex/native-profile-startup";
@@ -185,7 +185,6 @@ describe("server 429 key failover (end-to-end)", () => {
   });
 
   test.each(["responses", "chat/completions"])("%s logs only the key selected after pacing", async surface => {
-    resetUsageReadCacheForTests();
     let now = 0;
     let resumePacing: (() => void) | undefined;
     const queued = Promise.withResolvers<void>();
@@ -236,6 +235,7 @@ describe("server 429 key failover (end-to-end)", () => {
       expect(await response.text()).toContain("current selection");
       expect(seen.map(headers => headers.get("authorization"))).toEqual(["Bearer synthetic-second"]);
       expect(seen[0]!.get("x-static-test")).toBe("retained");
+      await flushUsageLedgerAppends();
       const rows = readUsageEntries();
       expect(rows).toHaveLength(1);
       expect(rows[0].attempts).toHaveLength(1);
@@ -447,7 +447,6 @@ describe("server 429 key failover (end-to-end)", () => {
   for (const surface of ["combo", "responses", "chat", "image"] as const) for (const meteredFailure of [false, true]) for (const streaming of [false, true]) {
   if (surface === "image" && !streaming) continue;
   test(`${surface} key rotation attributes each send (failed usage reported: ${meteredFailure}, streaming: ${streaming})`, async () => {
-    resetUsageReadCacheForTests();
     const seenAuth: string[] = [];
     upstream = Bun.serve({
       hostname: "127.0.0.1", port: 0,
@@ -508,6 +507,7 @@ describe("server 429 key failover (end-to-end)", () => {
       expect(seenAuth[0]).toBe("Bearer key-alpha-000111222333");
       expect(seenAuth[1]).toBe("Bearer key-beta-444555666777");
       expect(seenAuth).toHaveLength(2);
+      await flushUsageLedgerAppends();
       const rows = readUsageEntries();
       expect(rows).toHaveLength(1);
       const attempts = rows[0].attempts!;
@@ -531,7 +531,6 @@ describe("server 429 key failover (end-to-end)", () => {
 
 
   test("Responses continuation keeps hidden successful A usage when a later 429 rotates to B", async () => {
-    resetUsageReadCacheForTests();
     const seen: string[] = [];
     upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
       seen.push(req.headers.get("authorization") ?? "");
@@ -555,6 +554,7 @@ describe("server 429 key failover (end-to-end)", () => {
       expect(response.status).toBe(200);
       expect(await response.text()).toContain("recovered");
       expect(seen).toEqual(["Bearer synthetic-first", "Bearer synthetic-first", "Bearer synthetic-second"]);
+      await flushUsageLedgerAppends();
       const rows = readUsageEntries();
       expect(rows).toHaveLength(1);
       expect(rows[0].attempts).toHaveLength(2);
@@ -568,7 +568,6 @@ describe("server 429 key failover (end-to-end)", () => {
 
   for (const adapter of ["command-code", "openai-chat"] as const) for (const error of [false, true]) {
   test(`${adapter} records one usage observation for a nested parser or HTTP-200 error (${error})`, async () => {
-    resetUsageReadCacheForTests();
     upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() {
       if (adapter === "command-code") return new Response([
         { type: "text-delta", text: "synthetic answer" },
@@ -589,6 +588,7 @@ describe("server 429 key failover (end-to-end)", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ model: "metered/test", input: "hello", stream: false }) });
       await response.text();
+      await flushUsageLedgerAppends();
       const rows = readUsageEntries();
       expect(rows).toHaveLength(1);
       expect(rows[0].attempts).toHaveLength(1);
@@ -1251,7 +1251,6 @@ test("chat-native preserves same-key retry, key rotation, usage, and request log
 });
 
 test.each([false, true])("key refetch retains transient recovery metadata (stream=%s)", async stream => {
-  resetUsageReadCacheForTests();
   const seen: Array<string | null> = [];
   upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
     seen.push(req.headers.get("authorization"));
@@ -1284,6 +1283,7 @@ test.each([false, true])("key refetch retains transient recovery metadata (strea
     // The zero-attempt 429 policy is invalid on purpose; loading the config says so, and the 503 retry is announced.
     expect(logs.lines("warn")).toContain('⚠️  config.json providers."refetch".retryOn429.attempts (number) is invalid — ignoring the field');
     expect(logs.lines("warn").filter(line => line.startsWith("[upstream-retry] transient 503 "))).toHaveLength(1);
+    await flushUsageLedgerAppends();
     const attempts = readUsageEntries()[0]?.attempts;
     expect(attempts).toHaveLength(2);
     expect(attempts?.[0]).toMatchObject({ sendCount: 1, usage: { inputTokens: 1, outputTokens: 0 } });

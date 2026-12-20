@@ -7,7 +7,7 @@ import { saveConfig } from "../../src/config";
 import { encodeMessage } from "../../src/lib/eventstream-decoder";
 import { startServer } from "../../src/server";
 import { clearRequestLogsForTests, getRequestLogEntries } from "../../src/server/request-log";
-import { readUsageEntries, resetUsageReadCacheForTests } from "../../src/usage/log";
+import { flushUsageLedgerAppends, readUsageEntries } from "../../src/usage/log";
 import type { OcxConfig } from "../../src/types";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -167,7 +167,7 @@ describe("Kiro completion through public server endpoints", () => {
       const expectedCredits = 0.04582331509121062 + 0.01;
       const log = getRequestLogEntries().find(entry => entry.provider === "kiro-test");
       expect(log?.usage).toMatchObject({ providerCredits: expectedCredits, estimated: true });
-      resetUsageReadCacheForTests();
+      await flushUsageLedgerAppends();
       const persisted = readUsageEntries().find(entry => entry.requestId === log?.requestId);
       expect(persisted?.usage).toMatchObject({ providerCredits: expectedCredits, estimated: true });
 
