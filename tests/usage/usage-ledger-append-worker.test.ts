@@ -13,8 +13,12 @@ import {
 } from "../../src/usage/ledger-append";
 import { openLedgerSuccessor } from "../../src/usage/ledger-append-io";
 import {
+  setUsageAppendWorkerBackoffForTests,
   setUsageAppendWorkerHoldForTests,
+  terminateUsageAppendWorkerForTests,
 } from "../../src/usage/ledger-append-worker-client";
+import { usageLedgerUnderPressure } from "../../src/usage/ledger-admission";
+import { PRESSURE_ROWS } from "../../src/usage/ledger-append-journal-file";
 import {
   appendUsageEntry,
   flushUsageLedgerAppends,
@@ -224,5 +228,48 @@ describe("usage-ledger append worker", () => {
 
     expect(hooks).toBe(2);
     expect(idsOf()).toEqual(["plain-1", "plain-2"]);
+  });
+
+  test("respawned fenced worker replays active configuration instead of failing with ELEDGER_WORKER_RESET", async () => {
+    const landedOffsets: number[] = [];
+    setUsageLedgerAppendHook(offset => {
+      if (offset !== undefined) landedOffsets.push(offset);
+    });
+    setUsageAppendWorkerBackoffForTests(false);
+    try {
+      activateFencedLedgerAppends(undefined, { asyncWorker: true });
+      appendUsageEntry(row("before-crash"));
+      await heldLedgerAppendsDrained();
+      expect(idsOf()).toEqual(["before-crash"]);
+
+      // Simulate an unexpected worker exit while active.
+      terminateUsageAppendWorkerForTests();
+      await Bun.sleep(20);
+
+      appendUsageEntry(row("after-crash"));
+      await heldLedgerAppendsDrained();
+      expect(usageLedgerAppendFailureStats().count).toBe(0);
+      expect(idsOf()).toEqual(["before-crash", "after-crash"]);
+      expect(landedOffsets).toHaveLength(2);
+    } finally {
+      setUsageAppendWorkerBackoffForTests(true);
+    }
+  });
+
+  test("in-flight worker backlog triggers usageLedgerUnderPressure before ENOBUFS", async () => {
+    activateFencedLedgerAppends(undefined, { asyncWorker: true });
+    holdBuffer = new SharedArrayBuffer(4);
+    Atomics.store(new Int32Array(holdBuffer), 0, 1);
+    await setUsageAppendWorkerHoldForTests(holdBuffer);
+
+    for (let i = 0; i < PRESSURE_ROWS; i += 1) {
+      appendUsageEntry(row(`pressure-${i}`));
+    }
+    expect(usageLedgerUnderPressure()).toBe(true);
+
+    releaseHold(holdBuffer);
+    holdBuffer = null;
+    await heldLedgerAppendsDrained();
+    expect(usageLedgerUnderPressure()).toBe(false);
   });
 });

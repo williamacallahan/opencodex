@@ -33,8 +33,12 @@ export const UPSTREAM_FAILURE_STATUS_CLASSES = Object.freeze([
   "transport",
 ] as const);
 
-export const EVENT_LOOP_DELAY_BUCKETS_SECONDS = Object.freeze([
+export const BODY_PHASE_BUCKETS_SECONDS = Object.freeze([
   0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,
+] as const);
+
+export const EVENT_LOOP_DELAY_BUCKETS_SECONDS = Object.freeze([
+  0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,
 ] as const);
 
 export const STORAGE_WRITE_STORES = Object.freeze([
@@ -162,7 +166,7 @@ function createStorageFailureMap(): Record<StorageWriteStore, number> {
 
 function createBodyPhaseHistograms(): Record<BodyPhase, MutableHistogram> {
   const phases = {} as Record<BodyPhase, MutableHistogram>;
-  for (const phase of BODY_PHASES) phases[phase] = createHistogram(EVENT_LOOP_DELAY_BUCKETS_SECONDS.length);
+  for (const phase of BODY_PHASES) phases[phase] = createHistogram(BODY_PHASE_BUCKETS_SECONDS.length);
   return phases;
 }
 let bodyPhaseDuration = createBodyPhaseHistograms();
@@ -216,7 +220,7 @@ export function classifyUpstreamFailureStatus(status: number | undefined): Upstr
 }
 
 export function recordBodyPhase(phase: BodyPhase, durationMs: number): void {
-  observeMutableHistogram(bodyPhaseDuration[phase], EVENT_LOOP_DELAY_BUCKETS_SECONDS, durationMs / 1000);
+  observeMutableHistogram(bodyPhaseDuration[phase], BODY_PHASE_BUCKETS_SECONDS, durationMs / 1000);
 }
 
 export function recordEventLoopTick(delayMs: number, stalled: boolean): void {

@@ -1,4 +1,4 @@
-import { permitsPoolWireModel, POOL_RESERVE_UNAVAILABLE_MESSAGE } from "../../codex/pool-reserve";
+import { MAX_RESERVE_WALK_DEADLINE_MS, permitsPoolWireModel, POOL_RESERVE_UNAVAILABLE_MESSAGE } from "../../codex/pool-reserve";
 import { CodexReserveUnavailableError } from "../../codex/auth-context";
 import { isRequestExecutionBudget } from "../../lib/request-execution-budget";
 import { DEFAULT_CONNECT_TIMEOUT_MS } from "../../stall-timeout";
@@ -21,7 +21,7 @@ export function reserveCompactionPlacement({ options, req, config, logCtx }: Res
   const ctx = admission.authCtx, { route, parsed } = state, walk = options.reserveWalk;
   if (options.poolCapacityIntent !== "reserve-only" || !parsed._compactionRequest || !walk || !usesCodexForwardPoolAuth(ctx, route.provider)) return;
   const hold = poolPreOutputRefusalHold(ctx, route.provider, connectMs, options.comboAttempt, parsed, req.headers, "reserve-only");
-  const deadline = Date.now() + (connectMs || DEFAULT_CONNECT_TIMEOUT_MS);
+  const deadline = Date.now() + Math.min(connectMs || DEFAULT_CONNECT_TIMEOUT_MS, MAX_RESERVE_WALK_DEADLINE_MS);
   return {
     hold,
     assertWire(request: AdapterRequest) {

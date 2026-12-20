@@ -393,6 +393,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/lib/upstream-retry.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/lib/upstream-validation-detail.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/lib/windows-owner-acl.ts` | [`codex-cli-update.md`](codex-cli-update.md)<br>[`remote-link.md`](remote-link.md) |
+| `src/lib/worker-client-backoff.ts` | [`transports/responses-spend.md`](transports/responses-spend.md) |
 | `src/link/` | [`remote-messaging.md`](remote-messaging.md)<br>[`remote-link.md`](remote-link.md) |
 | `src/local-credentials/` | [`remote-link.md`](remote-link.md) |
 | `src/messaging/` | [`remote-messaging.md`](remote-messaging.md)<br>[`local-messaging.md`](local-messaging.md) |
@@ -627,6 +628,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/usage/ledger-append-io.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
 | `src/usage/ledger-append-journal-file.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
 | `src/usage/ledger-append-journal.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
+| `src/usage/ledger-append-plain.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
 | `src/usage/ledger-append-replay.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
 | `src/usage/ledger-append-worker-client.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |
 | `src/usage/ledger-append-worker.ts` | [`dashboard-and-usage.md`](dashboard-and-usage.md) |

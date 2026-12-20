@@ -237,7 +237,11 @@ const outstanding = (active: Coordinator): { rows: number; bytes: number } => {
   const base = active.journal ? active.journal.outstanding : { rows: active.held.length, bytes: active.heldBytes };
   return { rows: base.rows + active.inFlight.length, bytes: base.bytes + active.inFlightBytes };
 };
-setUsageLedgerPressureProbe(() => coordinator !== null && appendPressure(coordinator.epoch, coordinator.state === "frozen" || (coordinator.journal?.pending ?? coordinator.held.length > 0), outstanding(coordinator)));
+setUsageLedgerPressureProbe(() => coordinator !== null && appendPressure(
+  coordinator.epoch,
+  coordinator.state === "frozen" || coordinator.inFlight.length > 0 || (coordinator.journal?.pending ?? coordinator.held.length > 0),
+  outstanding(coordinator),
+));
 
 /** Beyond the bound the newest row is counted failed and thrown. */
 function checkRoom(active: Coordinator, row: HeldRow): void {

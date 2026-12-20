@@ -10,6 +10,7 @@ import { abortRestoreTrashJobAsync } from "../storage/restore-job";
 import { stopStorageCleanupScheduler } from "../storage/policy-scheduler";
 import { inferenceHoldActive } from "../lib/inference-hold";
 import { runDrainStartHooks, runOptionalAsyncFlushHooks, runOptionalShutdownHooks } from "../lib/optional-shutdown-hooks";
+import { inboundBodyBudget } from "./inbound-body-budget";
 import { stopStateStoreSweeper } from "../lib/state-store-sweeper";
 import {
   cancelQueuedStorageWorkerSpawns,
@@ -618,6 +619,8 @@ export function trackStreamLifetime(
  */
 const GATE_STATUS_POLL_MS = 100;
 const GATE_HOLD_DEADLINE_MS = 3_000;
+/** Reserved tail for post-abort flushes and teardown so total shutdown stays inside `timeoutMs`. */
+const SHUTDOWN_TEARDOWN_RESERVE_MS = 15_000;
 async function awaitGateStopAdmitting(): Promise<void> {
   const url = process.env.OPENCODEX_GATE_STATUS_URL;
   if (!url) return;
@@ -652,9 +655,13 @@ export async function drainAndShutdown(
   beginShutdownAnnouncement();
   await awaitGateStopAdmitting();
   // One absolute budget covers both a pre-existing scoped profile drain and
-  // ordinary in-flight turns. A stuck scoped owner must not pin shutdown forever.
-  const deadline = Date.now() + Math.max(0, timeoutMs);
+  // ordinary in-flight turns, reserving a bounded tail for flushes and teardown.
+  const turnBudgetMs = timeoutMs > SHUTDOWN_TEARDOWN_RESERVE_MS * 2
+    ? timeoutMs - SHUTDOWN_TEARDOWN_RESERVE_MS
+    : Math.max(0, timeoutMs);
+  const deadline = Date.now() + turnBudgetMs;
   beginShutdownDrain();
+  inboundBodyBudget.abortQueuedWaiters();
   runDrainStartHooks();
   const temporaryDrainsSettled = await waitForTemporaryDrainsUntil(deadline);
   if (!temporaryDrainsSettled) {
@@ -666,7 +673,7 @@ export async function drainAndShutdown(
       await Bun.sleep(Math.min(100, Math.max(0, deadline - Date.now())));
     }
     if (admittedTurns.size > 0) {
-      console.warn(`⚠️  Aborting ${admittedTurns.size} in-flight turn(s) after ${timeoutMs}ms deadline`);
+      console.warn(`⚠️  Aborting ${admittedTurns.size} in-flight turn(s) after ${turnBudgetMs}ms deadline`);
       abortAndReleaseAllTurns();
     }
 

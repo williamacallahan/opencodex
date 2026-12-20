@@ -24,7 +24,7 @@ export function createInboundBodyBudget(capacity: number, maxQueued = MAX_QUEUED
   let queuedBytes = 0;
   let waitingWireBytes = 0;
   // Set iteration preserves arrival order; cancellation removes the exact waiter without scanning.
-  const pending = new Set<{ bytes: number; admit(): void }>();
+  const pending = new Set<{ bytes: number; admit(): void; cancel(): void }>();
   const drain = (): void => {
     for (const entry of pending) {
       if (entry.bytes > capacity - reservedBytes) break;
@@ -68,6 +68,15 @@ export function createInboundBodyBudget(capacity: number, maxQueued = MAX_QUEUED
     },
     /** Observe counters without exposing request bodies or identities. */
     snapshot: () => ({ reservedBytes, activeLeases, queuedRequests: pending.size }),
+    /** Immediately reject queued waiters (without touching active leases) so shutdown drain never waits behind them. */
+    abortQueuedWaiters(): number {
+      const waiters = [...pending];
+      for (const entry of waiters) {
+        if (!pending.has(entry)) continue;
+        entry.cancel();
+      }
+      return waiters.length;
+    },
     queueBytes: () => ({ queuedBytes, waitingWireBytes }),
     /** Cumulative count of admissions rejected for capacity or queue timeout. */
     rejectedCount: () => rejectedRequests,
@@ -107,6 +116,13 @@ export function createInboundBodyBudget(capacity: number, maxQueued = MAX_QUEUED
             if (settled) return;
             cleanup();
             resolve(grant(bytes));
+          },
+          /** Immediately release a queued waiter during shutdown drain without granting a lease. */
+          cancel() {
+            if (settled) return;
+            cleanup();
+            rejectedRequests += 1;
+            resolve(null);
           },
         };
         pending.add(entry);

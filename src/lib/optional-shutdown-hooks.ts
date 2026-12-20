@@ -120,9 +120,24 @@ export function registerOptionalAsyncFlushHook(key: string, hook: AsyncFlushHook
   };
 }
 
-/** Run every registered async flush hook in parallel without throwing. */
-export function runOptionalAsyncFlushHooks(): Promise<PromiseSettledResult<void>[]> {
-  return Promise.allSettled([...asyncFlushHooks.values()].map(hook => hook()));
+const DEFAULT_ASYNC_FLUSH_HOOK_TIMEOUT_MS = 5_000;
+
+/** Run every registered async flush hook in parallel without throwing, bounding each hook's wait. */
+export function runOptionalAsyncFlushHooks(perHookTimeoutMs = DEFAULT_ASYNC_FLUSH_HOOK_TIMEOUT_MS): Promise<PromiseSettledResult<void>[]> {
+  return Promise.allSettled([...asyncFlushHooks.values()].map(async hook => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        hook(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`async flush hook timed out after ${perHookTimeoutMs}ms`)), Math.max(1, perHookTimeoutMs));
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }));
 }
 
 /** Wait for `work` but never longer than `boundMs`; a flush hook uses it so shutdown cannot hang. */
