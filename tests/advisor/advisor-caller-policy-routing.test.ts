@@ -9,11 +9,16 @@ import { clearComboSelectionState, clearComboTargetCooldowns } from "../../src/c
 import { noteSubagentModelFailure, resetSubagentModelFallbackStateForTests } from "../../src/codex/subagent-model-fallback";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { ADVISOR_INTERNAL_CAPABILITY_HEADER, internalCallCapability } from "../../src/lib/local-internal-call-capability";
+import { captureConsoleEachTest } from "../helpers/captured-console";
+import { COMBO_SELECTION_UNAVAILABLE_LINE } from "../helpers/operator-log-guard";
 
 const originalFetch = globalThis.fetch;
 const caller = { kind: "configured", keyId: "laptop", source: "bearer" } as const;
+const comboRefusals = captureConsoleEachTest(["warn"], COMBO_SELECTION_UNAVAILABLE_LINE);
 let release: (() => void) | undefined;
+let expectedComboRefusals = 0;
 beforeEach(() => {
+  expectedComboRefusals = 0;
   release = acquireOwnedSpendHome();
   clearComboSelectionState();
   clearComboTargetCooldowns();
@@ -25,6 +30,7 @@ afterEach(() => {
   clearComboSelectionState();
   clearComboTargetCooldowns();
   resetSubagentModelFallbackStateForTests();
+  expect(comboRefusals.lines("warn")).toHaveLength(expectedComboRefusals);
 });
 
 function answer(init?: RequestInit, text = "fixture advice"): Response {
@@ -112,6 +118,7 @@ async function run(f: ReturnType<typeof fixture>, direct = false, collapsed = fa
 
 for (const variant of ["combo", "nested", "collapsed", "native"] as const) {
   test(`laptop paid-combo refusal survives Advisor ${variant}`, async () => {
+    expectedComboRefusals = variant === "combo" || variant === "native" ? 1 : 0;
     const f = fixture("metered", variant);
     expect(await run(f)).toBe(200);
     expect(f.consults()).toBe(1);
@@ -133,6 +140,7 @@ for (const variant of ["combo", "nested", "native"] as const) {
 
 for (const kind of ["metered", "fallback"] as const) {
   test(`caller ${kind} policy is captured before asynchronous body parsing`, async () => {
+    expectedComboRefusals = kind === "metered" ? 1 : 0;
     const f = fixture(kind, "combo");
     const pending = run(f);
     f.config.apiKeys![1]!.allowMeteredComboTargets = true;

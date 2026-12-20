@@ -15,13 +15,19 @@ export interface CapturedConsole {
  * Take over the named console levels so a test can assert what the product logged instead of
  * letting it reach the worker's output. The product writes operator logs straight to `console`,
  * so this is the seam a test uses for a warning or error it provokes on purpose.
+ * A pattern limits capture to matching lines. Other lines still reach the suite log guard.
  */
-export function captureConsole(levels: readonly ConsoleLevel[]): CapturedConsole {
+export function captureConsole(levels: readonly ConsoleLevel[], matching?: RegExp): CapturedConsole {
   const written = new Map<ConsoleLevel, string[]>();
   const spies = levels.map(level => {
+    const original = console[level].bind(console);
     const lines: string[] = [];
     written.set(level, lines);
-    return spyOn(console, level).mockImplementation((...args: unknown[]) => { lines.push(format(...args)); });
+    return spyOn(console, level).mockImplementation((...args: unknown[]) => {
+      const line = format(...args);
+      if (matching && !matching.test(line)) original(...args);
+      else lines.push(line);
+    });
   });
   return {
     lines: level => written.get(level) ?? [],
@@ -34,9 +40,12 @@ export function captureConsole(levels: readonly ConsoleLevel[]): CapturedConsole
  * the lines back through one handle that always reads the current test's capture. Register it at
  * describe scope, before the hooks that start the server under test.
  */
-export function captureConsoleEachTest(levels: readonly ConsoleLevel[]): Pick<CapturedConsole, "lines"> {
+export function captureConsoleEachTest(
+  levels: readonly ConsoleLevel[],
+  matching?: RegExp,
+): Pick<CapturedConsole, "lines"> {
   let current: CapturedConsole | undefined;
-  beforeEach(() => { current = captureConsole(levels); });
+  beforeEach(() => { current = captureConsole(levels, matching); });
   // The lines stay readable after restore so a test's own afterEach can still assert on them.
   afterEach(() => { current?.restore(); });
   return { lines: level => current?.lines(level) ?? [] };

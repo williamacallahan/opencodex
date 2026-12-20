@@ -9,6 +9,10 @@ import { setAdvisorPlanFactory } from "../../src/server/responses/advisor-plan-s
 import { createAdvisorRuntimePlan } from "../../src/advisor/runtime";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { clearComboSelectionState, clearComboTargetCooldowns } from "../../src/combos";
+import { captureConsoleEachTest } from "../helpers/captured-console";
+import { COMBO_SELECTION_UNAVAILABLE_LINE } from "../helpers/operator-log-guard";
+
+const comboRefusals = captureConsoleEachTest(["warn"], COMBO_SELECTION_UNAVAILABLE_LINE);
 
 for (const refusing of ["caller", "host"] as const) for (const kind of ["metered", "fallback"] as const) test(`routed vision Advisor must retain ${refusing} ${kind} refusal`, async () => {
   const release = acquireOwnedSpendHome();
@@ -88,6 +92,7 @@ for (const refusing of ["caller", "host"] as const) for (const kind of ["metered
     expect(response.status).toBe(200);
     expect(helperSends).toBe(2);
     expect(calls).not.toContain(kind === "metered" ? "paid/m" : "backup/m");
+    expect(comboRefusals.lines("warn")).toHaveLength(kind === "metered" ? 1 : 0);
     expect(policies[0]?.paid).toBe(false);
     expect(policies[0]?.devices?.flat()).toEqual(expect.arrayContaining(["host", "laptop"]));
   } finally { globalThis.fetch = oldFetch; resetVisionDescriptionCache(); release(); clearComboSelectionState(); clearComboTargetCooldowns(); }

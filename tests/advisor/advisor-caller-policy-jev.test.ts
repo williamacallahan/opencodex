@@ -9,6 +9,10 @@ import { clearComboSelectionState, clearComboTargetCooldowns } from "../../src/c
 import { setAdvisorPlanFactory } from "../../src/server/responses/advisor-plan-slot";
 import { createAdvisorRuntimePlan } from "../../src/advisor/runtime";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
+import { captureConsoleEachTest } from "../helpers/captured-console";
+import { COMBO_SELECTION_UNAVAILABLE_LINE } from "../helpers/operator-log-guard";
+
+const comboRefusals = captureConsoleEachTest(["warn"], COMBO_SELECTION_UNAVAILABLE_LINE);
 
 // #7859: a JEV decision turn runs detached from its parent. Its synthetic Advisor consultation must keep
 // the caller policy admitted at ingress even when the live config widens while the parent is suspended.
@@ -77,5 +81,6 @@ for (const kind of ["metered", "fallback"] as const) for (const widen of [false,
     expect(response.status).toBe(200);
     expect(decisionSends).toBe(2);
     expect(calls).not.toContain(kind === "metered" ? "paid/m" : "backup/m");
+    expect(comboRefusals.lines("warn")).toHaveLength(kind === "metered" ? 1 : 0);
   } finally { globalThis.fetch = oldFetch; release(); clearComboSelectionState(); clearComboTargetCooldowns(); }
 });

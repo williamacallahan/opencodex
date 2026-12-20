@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { handleResponses } from "../../src/server/responses/policy-fallback";
 import { handleChatCompletions } from "../../src/server/chat-completions";
 import { activateAdvisor } from "../../src/lib/advisor-activation";
@@ -14,6 +14,11 @@ import type { ServerWebSocket } from "bun";
 import { closeRequestHistoryIndex } from "../../src/routing/history/indexer";
 import { runOptionalShutdownHooks } from "../../src/lib/optional-shutdown-hooks";
 import { clearComboSelectionState, clearComboTargetCooldowns } from "../../src/combos";
+import { captureConsoleEachTest } from "../helpers/captured-console";
+import { COMBO_SELECTION_UNAVAILABLE_LINE } from "../helpers/operator-log-guard";
+
+const comboRefusals = captureConsoleEachTest(["warn"], COMBO_SELECTION_UNAVAILABLE_LINE);
+afterEach(() => { expect(comboRefusals.lines("warn")).toHaveLength(1); });
 
 for (const ingress of ["wrapper", "websocket"] as const) test(`policy replay keeps ingress paid refusal (${ingress})`, async () => {
   const release = acquireOwnedSpendHome();

@@ -27,6 +27,8 @@ import { captureAdmissionPolicy } from "../../src/server/capture-admission-polic
 import { clearComboSelectionState, clearComboTargetCooldowns } from "../../src/combos";
 import { collectSse } from "../helpers/responses-conformance";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
+import { captureConsole } from "../helpers/captured-console";
+import { COMBO_SELECTION_UNAVAILABLE_LINE } from "../helpers/operator-log-guard";
 import type { OcxApiKeyEntry, OcxConfig } from "../../src/types";
 
 const originalFetch = globalThis.fetch;
@@ -185,9 +187,15 @@ describe("a validated self-fetch key's paid-combo consent on a public bind's loo
       const h = meteredHarness(consent);
       const serve = listener(h.config);
       const seen = routeSelfFetch(h.config, serve, true);
-      await workerTurn(serve, CALLER_KEY);
+      const comboRefusals = captureConsole(["warn"], COMBO_SELECTION_UNAVAILABLE_LINE);
+      try {
+        await workerTurn(serve, CALLER_KEY);
+      } finally {
+        comboRefusals.restore();
+      }
+      expect(comboRefusals.lines("warn")).toHaveLength(1);
       expect(seen.length).toBe(1);
-      expect(seen[0]!.status).not.toBe(200);
+      expect(seen[0]!.status).toBe(503);
       expect(h.expertCalls).toBe(0);
       expect(h.workerBodies[1]!).toContain("opencodex_advisor_unavailable");
     });

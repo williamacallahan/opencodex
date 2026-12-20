@@ -163,7 +163,8 @@ const ingressProducerRows: [string, number, string[]][] = [
   ["src/claude/inbound-content-options.ts", 2, ["tool_choice.tool requires a name", "Restricted web search cannot be forced on a translated route without an available search declaration"]],
   ["src/claude/inbound-model-options.ts", 1, ["Unknown Claude Desktop alias; reapply the Desktop profile from the connected hub"]],
   ["src/server/messages-shared.ts", 1, ["tool_use block has an empty id", "tool_result block has an empty tool_use_id"]],
-  ["src/server/claude-messages.ts", 3, ["Invalid JSON body", "model is required", "incompatible model"]],
+  // Both the hybrid wire scan and the full translated body require a model.
+  ["src/server/claude-messages.ts", 4, ["Invalid JSON body", "model is required", "incompatible model"]],
 ];
 test("C1/C2 ingress constructors have explicit producer rows and local identity", async () => {
   const actual: Record<string, number> = {};
@@ -184,7 +185,7 @@ test("C1/C2 ingress constructors have explicit producer rows and local identity"
 const envelopeWriterRows = [
   ["src/claude/outbound.ts", 6, "shared baseline helpers, original verdict and incomplete/unfinished presentation construction"],
   ["src/protocols/encoders/messages.ts", 4, "original verdict construction and fixed local collection failures"],
-  ["src/server/messages-native.ts", 9, "local/evidence legacy formatters, original combo and fold envelopes, owned workflow refusal projection, strict gateway local refusals (non-object body, client cancel, oversized body, 408 timeout_error upload deadline)"],
+  ["src/server/messages-native.ts", 10, "local/evidence legacy formatters, original combo and fold envelopes, owned workflow refusal projection, strict gateway local refusals (model validation for pre-read bodies and wire scans, client cancel, oversized body, 408 timeout_error upload deadline)"],
   ["src/server/claude-messages.ts", 36, "mapped local ingress/bypass constructors, original combo and defensive JSON presentation envelopes, hybrid lane client-cancel and incompatible-model refusals, vibe native-harness refusal, client-cancelled translation failure and count_tokens body read (6612bb1f4), shared 408 timeout_error upload-deadline refusal via translationFailure (9763371b9, a5d08077c, 75ff2cde2)"],
   ["src/server/anthropic-native-passthrough.ts", 1, "raw passthrough local failure envelope (moved unchanged from claude-messages.ts)"],
   ["src/server/index/serve-options.ts", 4, "fixed endpoint auth/origin bypasses"],

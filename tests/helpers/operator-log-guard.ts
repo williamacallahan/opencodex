@@ -26,6 +26,8 @@ export const ANTHROPIC_REFRESH_INTENT_CLEANUP_LINE = /^\[opencodex\] Anthropic r
 export const XAI_STALE_CREDENTIAL_LINE = /^\[oauth:xai\] Grok CLI credential was stale; /;
 /** A combo target's failure notice from `core-combo-failure.ts`. */
 export const COMBO_TARGET_FAILURE_LINE = /^\[combo\] combo \S+: .+ failed with \d+ after \d+ms/;
+/** The local refusal when combo selection has no eligible provider to send to. */
+export const COMBO_SELECTION_UNAVAILABLE_LINE = /^\[opencodex\] level=warn local refusal request=\S+ caller=\S+ route=\S+ status=503 reason=combo-selection-provider-unavailable$/;
 /** The info notice that the OpenAI tier migration kept a rollback snapshot of the config; keeping a backup needs no operator action. */
 export const OPENAI_MIGRATION_ROLLBACK_LINE = /^\[openai-provider-migration\] Preserved rollback snapshot at /;
 /** The catalog builder's notices about discovery fallbacks, reviewer selectors, and replaced live metadata. */
