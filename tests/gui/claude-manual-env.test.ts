@@ -77,7 +77,7 @@ test("a 200k draft without slot evidence still strips automatic marks", () => {
     servedContextAccounting: "1m",
     effectiveModelEnv: {
       ANTHROPIC_MODEL: "mock/test-model[1m]",
-      ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5-5[1m]",
+      ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5-6[1m]",
     },
   }));
   expect(env).toContain("export ANTHROPIC_MODEL=mock/test-model\n");

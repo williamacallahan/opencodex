@@ -520,7 +520,7 @@ describe("ocx claude env assembly", () => {
   test("an exported tier model wins over the native [1m] default (#5755)", () => {
     const env = buildClaudeEnv(cfg(), 10100, { ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5" }, buildClaudeContextWindows([], [], undefined, {}), AUTH_PRESENT);
     expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe("claude-sonnet-5");
-    expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe("claude-opus-5-5[1m]");
+    expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe("claude-opus-5-6[1m]");
     // Claude Code names its own first-party ids; only an alias slot gets a label.
     expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME).toBeUndefined();
     expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME).toBeUndefined();
