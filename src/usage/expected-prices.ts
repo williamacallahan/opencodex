@@ -352,6 +352,11 @@ export const EXPECTED_PRICE_OVERLAYS: readonly ExpectedPriceOverlay[] = [
   { provider: "cursor", modelId: "claude-opus-5", cost4: CLAUDE_OPUS_5, source: `${CLAUDE_OPUS_5_SOURCE}; vendor list price applied to the Cursor surface`, verifiedAt: "2026-09-23", status: "verified-derived" },
   { provider: "cursor", modelId: "claude-opus-4-8", cost4: CURSOR_OPUS_48, source: "https://cursor.com/docs/models/claude-opus-4-8", verifiedAt: "2026-09-24", status: "verified" },
   { provider: "kiro", modelId: "claude-opus-5", cost4: CLAUDE_OPUS_5, source: `${CLAUDE_OPUS_5_SOURCE}; vendor list price applied to the Kiro credit surface`, verifiedAt: "2026-09-23", status: "verified-derived" },
+  // Claude 5.6 retains the respective 5.5 prices on first-party Anthropic routes.
+  ...["anthropic", "anthropic-apikey"].flatMap((provider): ExpectedPriceOverlay[] => [
+    { provider, modelId: "claude-opus-5-6", cost4: CLAUDE_OPUS_55, source: `Claude Opus 5.6 ${ANTHROPIC_PRICING}`, verifiedAt: "2026-12-21", status: "verified" },
+    { provider, modelId: "claude-sonnet-5-6", cost4: CLAUDE_SONNET_55, source: `Claude Sonnet 5.6 ${ANTHROPIC_PRICING}`, verifiedAt: "2026-12-21", status: "verified" },
+  ]),
   // Claude Opus 5.5. The anthropic bundle row wins for the bare provider id; these overlays
   // cover account-label namespaces. Cursor publishes the same list rate on its own model page.
   { provider: "anthropic", modelId: "claude-opus-5-5", cost4: CLAUDE_OPUS_55, source: CLAUDE_OPUS_55_SOURCE, verifiedAt: "2026-09-23", status: "verified" },

@@ -184,6 +184,13 @@ describe("resolveMatchedPrice", () => {
     }
   });
 
+  test("Claude 5.6 prices resolve on both Anthropic routes", () => {
+    for (const provider of ["anthropic", "anthropic-apikey"]) {
+      expect(resolveMatchedPrice(provider, "claude-opus-5-6")?.cost4, provider).toEqual({ input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 });
+      expect(resolveMatchedPrice(provider, "claude-sonnet-5-6")?.cost4, provider).toEqual({ input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 });
+    }
+  });
+
   // Claude Sonnet 5.5 (2026-09-28): the Sonnet 5 tuple, 2 / 10 / 2.50 cache write / 0.10 cache hit (2026-10-08 cut).
   // Live Anthropic discovery listed it before any row existed; published aggregator rows, Bedrock's
   // 1.1x regional endpoints and the preemptive rows for providers that have not listed it yet.

@@ -33,6 +33,7 @@ import {
   ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
   ANTHROPIC_MODEL_MAX_OUTPUT_TOKENS,
   ANTHROPIC_MODEL_REASONING_EFFORTS,
+  ANTHROPIC_MODEL_DEFAULT_REASONING_EFFORTS,
   ZAI_GLM_52_REASONING_EFFORTS,
   ZAI_GLM_53_REASONING_EFFORTS,
   OPENAI_GPT56_MODELS,
@@ -142,6 +143,7 @@ function anthropicOAuthEntry(id: AnthropicInstanceId, label: string): ProviderRe
     modelContextWindows: { ...ANTHROPIC_MODEL_CONTEXT_WINDOWS },
     modelInputModalities: { ...ANTHROPIC_MODEL_INPUT_MODALITIES },
     modelReasoningEfforts: { ...ANTHROPIC_MODEL_REASONING_EFFORTS },
+    modelDefaultReasoningEfforts: { ...ANTHROPIC_MODEL_DEFAULT_REASONING_EFFORTS },
     // Codex omits max_output_tokens; the fallback 8192 truncates long answers.
     defaultMaxOutputTokens: ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
     modelMaxOutputTokens: { ...ANTHROPIC_MODEL_MAX_OUTPUT_TOKENS },
@@ -587,6 +589,7 @@ export const PROVIDER_REGISTRY_CORE: readonly ProviderRegistryEntry[] = [
     modelContextWindows: { ...ANTHROPIC_MODEL_CONTEXT_WINDOWS },
     modelInputModalities: { ...ANTHROPIC_MODEL_INPUT_MODALITIES },
     modelReasoningEfforts: { ...ANTHROPIC_MODEL_REASONING_EFFORTS },
+    modelDefaultReasoningEfforts: { ...ANTHROPIC_MODEL_DEFAULT_REASONING_EFFORTS },
     defaultMaxOutputTokens: ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
     modelMaxOutputTokens: { ...ANTHROPIC_MODEL_MAX_OUTPUT_TOKENS },
     defaultModel: "claude-sonnet-5",

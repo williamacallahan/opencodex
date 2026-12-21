@@ -35,6 +35,18 @@ describe("Claude Sonnet 5.5 wire contract", () => {
     }
   });
 
+  test("Sonnet and Opus 5.6 minimize thinking without an off switch", async () => {
+    for (const modelId of ["claude-sonnet-5-6", "anthropic/claude-sonnet-5.6", "claude-opus-5-6"]) {
+      const body = await wireBody(modelId, { reasoning: "none", temperature: 0.2, topP: 0.9, toolChoice: "required" }, [TOOL]);
+      expect(body.thinking, modelId).toBeUndefined();
+      expect(body.output_config, modelId).toEqual({ effort: "low" });
+      expect(body.temperature, modelId).toBeUndefined();
+      expect(body.top_p, modelId).toBeUndefined();
+      expect(body.tool_choice, modelId).toEqual({ type: "auto" });
+      expect(sidecarThinkingOff(modelId), modelId).toEqual({ output_config: { effort: "low" } });
+    }
+  });
+
   test("Sonnet 5 keeps the explicit disable", async () => {
     const body = await wireBody("claude-sonnet-5", { reasoning: "none" });
     expect(body.thinking).toEqual({ type: "disabled" });
