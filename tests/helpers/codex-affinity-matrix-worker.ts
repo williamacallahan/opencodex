@@ -6,7 +6,7 @@ import { readCodexAccountRecord, removeCodexAccountCredential, saveCodexAccountC
 import { codexPoolAffinityKey } from "../../src/codex/auth-context";
 import { recordCodexThreadLineage } from "../../src/codex/lineage";
 import { runPassiveRead } from "../../src/lib/passive-read";
-import { adoptStoredThreadRows, flushCodexAffinityStoreForTests } from "../../src/codex/routing/thread-affinity-store";
+import { adoptStoredThreadRows, awaitCodexAffinityWorkerFlushesForTests, flushCodexAffinityStoreForTests } from "../../src/codex/routing/thread-affinity-store";
 import { recordCodexUpstreamOutcome, resolveCodexAccountForThread, resolveCodexAccountForThreadDetailed } from "../../src/codex/routing";
 import { bindThreadAffinity, clearConversationStateIssuerMap, clearThreadAccountMap, clearThreadAccountMapForAccount, deleteThreadAffinity, deleteThreadAffinitiesForAccount, getThreadAffinity, handOffThreadAffinityGeneration, peekConversationStateIssuer, rememberConversationStateIssuer } from "../../src/codex/routing/thread-affinity";
 import type { OcxConfig } from "../../src/types";
@@ -45,6 +45,7 @@ if (action === "open-count" || action === "hourly") {
     const realNow = Date.now;
     Date.now = () => realNow() + 25 * 60 * 60_000;
     hourly?.();
+    await awaitCodexAffinityWorkerFlushesForTests();
   }
   const threads = db.query("SELECT count(*) AS n FROM threads").get();
   const issuers = db.query("SELECT count(*) AS n FROM issuers").get();

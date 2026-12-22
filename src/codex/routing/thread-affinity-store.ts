@@ -463,7 +463,7 @@ function open(s: Scope): void {
     s.snapshotGeneration = snapshotGeneration;
     s.pruneTimer = setInterval(() => {
       if (current === s) {
-        if (s.poisoned || isPassiveRead()) dispatchAsyncPrune(s);
+        if (s.poisoned || isPassiveRead() || (s.log.length === 0 && s.threads.size === 0 && s.issuers.size === 0)) dispatchAsyncPrune(s);
         else dispatchAsyncFlush(s);
       }
     }, 60 * 60_000);
