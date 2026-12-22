@@ -20,7 +20,7 @@ import {
 } from "../../src/server/request-decompress";
 import { markAdmittedHttpBody } from "../../src/server/inbound-body-budget";
 import { MANAGEMENT_JSON_BODY_MAX_BYTES } from "../../src/server/management/body";
-import { occupyEveryDecodeSlot } from "../helpers/decode-slots";
+import { OCCUPIED_DECODE_SLOT_BYTES, occupyEveryDecodeSlot } from "../helpers/decode-slots";
 import { handleManagementAPI } from "../../src/server/management-api";
 import { decodeRequestErrorResponse } from "../../src/server/responses/core";
 import { serializedJsonByteLength } from "../../src/server/json-serialized-bytes";
@@ -621,7 +621,7 @@ describe("readJsonRequestBody", () => {
   }
 
   test("zstd decoding yields to a 5 ms interval", async () => {
-    const plain = new Uint8Array(32 * 1024 * 1024);
+    const plain = new Uint8Array(128 * 1024 * 1024);
     const compressed = Bun.zstdCompressSync(plain);
     let ticks = 0;
     const timer = setInterval(() => { ticks++; }, 5);
@@ -856,7 +856,7 @@ describe("a decode whose caller cancelled is not waited for", () => {
     expect(await queued).toBe(reason);
     expect(headsDone).toBe(0);
     expect(new TextDecoder().decode(await following)).toBe("ok");
-    for (const head of heads) expect((await head).byteLength).toBe(64 * 1024 * 1024);
+    for (const head of heads) expect((await head).byteLength).toBe(OCCUPIED_DECODE_SLOT_BYTES);
   });
 
   test("a request aborted before it is queued rejects with its reason", async () => {
