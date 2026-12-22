@@ -831,7 +831,8 @@ async function bodyPreventsTransientResend(res: Response, deadlineMs: number, si
       if (!chunk) break;
       if (chunk.done) { complete = true; break; }
       if (chunk.value.byteLength === 0) {
-        if (++emptyChunks % 64 === 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
+        // A positive delay preserves a real cancellation window even when zero-delay timers run immediately.
+        if (++emptyChunks % 64 === 0) await new Promise<void>(resolve => setTimeout(resolve, 1));
         continue;
       }
       emptyChunks = 0;

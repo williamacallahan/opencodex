@@ -599,7 +599,7 @@ jobs:
           printf 'Scheduled run: workflow from %s, testing %s at %s\n' "$GITHUB_SHA" "$DEFAULT_BRANCH" "$sha" >> "$GITHUB_STEP_SUMMARY"
           printf 'scheduled run tests %s at %s (workflow %s)\n' "$DEFAULT_BRANCH" "$sha" "$GITHUB_SHA"
 
-  # Bun runtime and test-runner roles both read their 1.4.4 defaults from package.json.
+  # Bun runtime and test-runner roles both read their 1.5.0 defaults from package.json.
   # Keep role validation after the historical isolate preload and spawnSync failures
   # (#6713, #4956). Promotion requires a green full cross-platform lane=all run on
   # the exact candidate head; focused local results do not replace that proof.
