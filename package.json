@@ -95,7 +95,7 @@
   },
   "devDependencies": {
     "@types/bun": "1.5.0",
-    "typescript": "7.1.2"
+    "typescript": "7.0.2"
   },
   "optionalDependencies": {
     "wreq-js": "3.3.0"

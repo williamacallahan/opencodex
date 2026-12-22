@@ -99,7 +99,7 @@ describe("install scripts", () => {
     expect(pkg.dependencies?.bun).toBe("1.5.0");
     expect(pkg.testRunnerBun).toBe("1.5.0");
     expect(pkg.dependencies?.zod).toBe("4.6.7");
-    expect(pkg.devDependencies?.typescript).toBe("7.1.2");
+    expect(pkg.devDependencies?.typescript).toBe("7.0.2");
     // Bun's type definitions track the runtime pin rather than a literal of their own.
     expect(pkg.devDependencies?.["@types/bun"]).toBe(pkg.dependencies?.bun);
     expect(pkg.scripts?.dev).toBe("bun run src/cli/index.ts start");
