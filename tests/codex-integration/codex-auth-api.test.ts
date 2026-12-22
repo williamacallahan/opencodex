@@ -882,7 +882,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: MAIN_CODEX_ACCOUNT_ID }),
       });
-      return handleCodexAuthAPI(req, new URL(req.url), makeConfig());
+      return handleCodexAuthAPI(req, new URL(req.url), makeConfig(), undefined, "gui-session");
     };
 
     const pending = request();
@@ -1027,7 +1027,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: "quota-reset-busy" }),
       });
-      const response = await handleCodexAuthAPI(req, new URL(req.url), config);
+      const response = await handleCodexAuthAPI(req, new URL(req.url), config, undefined, "gui-session");
       expect(response?.status).toBe(200);
       expect(response?.headers.get("Retry-After")).toBeNull();
       expect(await response?.json()).toEqual({ code: "reset" });
@@ -2917,7 +2917,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: "pool-reset" }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), config);
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), config, undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "reset", remaining: 2 });
       expect(usageCalls).toBe(1);
@@ -2952,7 +2952,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: "pool-idempotent" }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), config);
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), config, undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "already_redeemed", remaining: 3 });
       expect(getAccountQuota("pool-idempotent")?.resetCredits).toBe(3);
@@ -2986,7 +2986,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: "pool-nocount" }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), config);
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), config, undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "reset" });
       // Cache may still preserve the prior credit count for other callers.
@@ -3018,7 +3018,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: "pool-wham-fail" }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), config);
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), config, undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "reset" });
       expect(getAccountQuota("pool-wham-fail")?.resetCredits).toBe(5);
@@ -3161,7 +3161,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: MAIN_CODEX_ACCOUNT_ID }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig());
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig(), undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "already_redeemed" });
       expect(getAccountQuota(MAIN_CODEX_ACCOUNT_ID)?.resetCredits).toBe(4);
@@ -3198,7 +3198,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: MAIN_CODEX_ACCOUNT_ID }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig());
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig(), undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "reset" });
       expect(getAccountQuota(MAIN_CODEX_ACCOUNT_ID)?.resetCredits).toBe(6);
@@ -3234,7 +3234,7 @@ describe("codex-auth API", () => {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ accountId: MAIN_CODEX_ACCOUNT_ID }),
       });
-      const response = await handleCodexAuthAPI(req, new URL(req.url), makeConfig());
+      const response = await handleCodexAuthAPI(req, new URL(req.url), makeConfig(), undefined, "gui-session");
       expect(response?.status).toBe(200);
       expect(await response?.json()).toEqual({ code, remaining: 1 });
       expect(consumeCalls).toBe(1); expect(usageCalls).toBe(1);
@@ -3272,7 +3272,7 @@ describe("codex-auth API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ accountId: MAIN_CODEX_ACCOUNT_ID }),
       });
-      const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig());
+      const resp = await handleCodexAuthAPI(req, new URL(req.url), makeConfig(), undefined, "gui-session");
       expect(resp!.status).toBe(200);
       expect(await resp!.json()).toEqual({ code: "reset", remaining: 1 });
       expect(getAccountQuota(MAIN_CODEX_ACCOUNT_ID)?.resetCredits).toBe(1);
@@ -3330,7 +3330,7 @@ describe("codex-auth API", () => {
         const first = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-idem", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(first!.status).toBe(200);
         expect(await first!.json()).toEqual({ code: "reset", remaining: 2 });
@@ -3338,7 +3338,7 @@ describe("codex-auth API", () => {
         const second = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-idem", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(second!.status).toBe(200);
         // Replayed from the durable ledger: no fresh available_count, so no remaining.
@@ -3361,7 +3361,7 @@ describe("codex-auth API", () => {
           const resp = await handleCodexAuthAPI(
             consumeRequest({ accountId: "pool-legacy" }),
             new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-            config,
+            config, undefined, "gui-session",
           );
           expect(resp!.status).toBe(200);
           expect(await resp!.json()).toEqual({ code: "reset", remaining: 2 });
@@ -3384,7 +3384,7 @@ describe("codex-auth API", () => {
           const resp = await handleCodexAuthAPI(
             consumeRequest({ accountId: "pool-badid", operationId }),
             new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-            config,
+            config, undefined, "gui-session",
           );
           expect(resp!.status).toBe(400);
           expect(await resp!.json()).toMatchObject({ error: "Invalid operationId format" });
@@ -3404,14 +3404,14 @@ describe("codex-auth API", () => {
         const first = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-owner", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(first!.status).toBe(200);
 
         const stolen = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-other", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(stolen!.status).toBe(409);
         expect(await stolen!.json()).toEqual({
@@ -3434,14 +3434,14 @@ describe("codex-auth API", () => {
         const failed = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-retry", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(failed!.status).toBe(500);
 
         const retried = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-retry", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(retried!.status).toBe(200);
 
@@ -3468,18 +3468,18 @@ describe("codex-auth API", () => {
         await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-alias", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         const retried = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-alias", operationId: OTHER_OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(retried!.status).toBe(200);
         const replayed = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-alias", operationId: OTHER_OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(replayed!.status).toBe(200);
         expect(await replayed!.json()).toEqual({ code: "reset", replayed: true });
@@ -3519,7 +3519,7 @@ describe("codex-auth API", () => {
           const response = await handleCodexAuthAPI(
             consumeRequest({ accountId, operationId: OTHER_OP_ID }),
             new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-            config,
+            config, undefined, "gui-session",
           );
           expect(response!.status).toBe(failure === "throw" ? 500 : failure === "non-2xx" ? 503 : 200);
           expect(readOperation()).toEqual({ ...pending!, state: "ambiguous" });
@@ -3539,7 +3539,7 @@ describe("codex-auth API", () => {
         const first = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-weird", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(first!.status).toBe(200);
         expect(await first!.json()).toEqual({ code: "weird" });
@@ -3548,7 +3548,7 @@ describe("codex-auth API", () => {
         const second = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-weird", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
         expect(second!.status).toBe(200);
         expect(upstream.redeemRequestIds).toEqual([OP_ID, OP_ID]);
@@ -3570,7 +3570,7 @@ describe("codex-auth API", () => {
         const resp = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-nodb", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
 
         expect(resp!.status).toBe(503);
@@ -3602,7 +3602,7 @@ describe("codex-auth API", () => {
         const resp = await handleCodexAuthAPI(
           consumeRequest({ accountId: "pool-settlefail", operationId: OP_ID }),
           new URL("http://localhost/api/codex-auth/reset-credits/consume"),
-          config,
+          config, undefined, "gui-session",
         );
 
         expect(resp!.status).toBe(200);
@@ -6039,7 +6039,7 @@ describe("manual reset cooldown recovery (#3973)", () => {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ accountId: id, operationId }),
     });
-    return handleCodexAuthAPI(req, new URL(req.url), config);
+    return handleCodexAuthAPI(req, new URL(req.url), config, undefined, "gui-session");
   }
   function mock(consumeResponse: () => Response | Promise<Response>, usageResponse: () => Response | Promise<Response>) {
     const urls: string[] = [];

@@ -39,8 +39,8 @@ import { applyReplayRefusalClientHeaders, markResponseNonReplayable, markShutdow
 
 const PASSTHROUGH_STRIP_HEADERS = new Set([
   "connection", "keep-alive", "transfer-encoding", "upgrade", "te", "trailer",
-  "proxy-authenticate", "proxy-authorization", "host", "content-length",
-  "accept-encoding", "x-opencodex-api-key", "origin", "cookie", "referer",
+  "proxy-authenticate", "proxy-authorization", "proxy-connection", "host", "content-length",
+  "content-encoding", "accept-encoding", "x-opencodex-api-key", "origin", "cookie", "referer",
   "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded",
   "x-real-ip", "cf-connecting-ip", "true-client-ip",
   "tailscale-user-login", "tailscale-user-name", "tailscale-user-profile-pic",

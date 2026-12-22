@@ -56,6 +56,77 @@ export function maskDiagnosticJson(parsed: unknown, mask: (text: string) => stri
   });
 }
 
+const EARLY_REFUSAL_EVENTS = new Set([
+  "response.refusal.delta", "response.refusal.done", "response.content_part.added",
+  "response.content_part.done", "response.output_item.added", "response.output_item.done",
+]);
+
+/** Refusal diagnostics can share a frame with ordinary output and tool arguments. */
+function maskResponseDiagnostics(
+  event: Record<string, unknown>,
+  maskCredential: (text: string) => string,
+): { present: boolean; changed: boolean } {
+  let present = false;
+  let changed = false;
+  const maskPart = (part: unknown): unknown => {
+    if (!part || typeof part !== "object" || !("type" in part) || part.type !== "refusal") return part;
+    present = true;
+    const before = JSON.stringify(part);
+    const safe = JSON.parse(maskDiagnosticJson(part, maskCredential)) as unknown;
+    if (before !== JSON.stringify(safe)) changed = true;
+    return safe;
+  };
+  const maskItem = (item: unknown) => {
+    if (!item || typeof item !== "object" || !("type" in item) || item.type !== "message"
+      || !("content" in item) || !Array.isArray(item.content)) return;
+    for (const [index, part] of item.content.entries()) item.content[index] = maskPart(part);
+  };
+  switch (event.type) {
+    case "response.refusal.delta":
+    case "response.refusal.done": {
+      const key = event.type === "response.refusal.delta" ? "delta" : "refusal";
+      if (typeof event[key] !== "string") return { present: false, changed: false };
+      const safe = maskCredential(redactSecretString(event[key]));
+      changed = safe !== event[key];
+      event[key] = safe;
+      return { present: true, changed };
+    }
+    case "response.content_part.added":
+    case "response.content_part.done":
+      event.part = maskPart(event.part);
+      return { present, changed };
+    case "response.output_item.added":
+    case "response.output_item.done":
+      maskItem(event.item);
+      return { present, changed };
+    case "response.completed": break;
+    default: return { present: false, changed: false };
+  }
+  const maskField = (entry: Record<string, unknown>, key: string) => {
+    if (entry[key] == null) return;
+    present = true;
+    const before = JSON.stringify(entry[key]);
+    const envelope = JSON.parse(maskDiagnosticJson({ error: entry[key] }, maskCredential)) as { error: unknown };
+    if (before !== JSON.stringify(envelope.error)) {
+      entry[key] = envelope.error;
+      changed = true;
+    }
+  };
+  for (const carrier of [event, event.response]) {
+    if (!carrier || typeof carrier !== "object" || Array.isArray(carrier)) continue;
+    const entry = carrier as Record<string, unknown>;
+    maskField(entry, "error");
+    maskField(entry, "last_error");
+    const details = entry.incomplete_details;
+    if (carrier === event.response && details && typeof details === "object" && !Array.isArray(details)) {
+      const diagnostic = details as Record<string, unknown>;
+      if (typeof diagnostic.message === "string") maskField(diagnostic, "message");
+    }
+    if (Array.isArray(entry.output)) for (const item of entry.output) maskItem(item);
+  }
+  return { present, changed };
+}
+
 /** Mask upstream diagnostics before either SSE delivery or buffered JSON reconstruction. */
 export function createTerminalErrorRedactionBlockRewrite(
   outboundHeaders: Record<string, string>,
@@ -71,6 +142,13 @@ export function createTerminalErrorRedactionBlockRewrite(
     try { event = JSON.parse(payload); }
     catch {
       return [namedTerminal ? maskFields(replaceSseDataPayload(block, maskCredential(redactSecretString(payload)))) : block];
+    }
+    if (!namedTerminal && event && typeof event === "object" && "type" in event && (
+      event.type === "response.completed"
+      || (typeof event.type === "string" && EARLY_REFUSAL_EVENTS.has(event.type))
+    )) {
+      const { present, changed } = maskResponseDiagnostics(event as Record<string, unknown>, maskCredential);
+      if (present) return [maskFields(changed ? replaceSseDataPayload(block, JSON.stringify(event)) : block)];
     }
     if (!namedTerminal && !(event && typeof event === "object" && "type" in event && terminalType(event.type))) return [block];
     const safe = maskDiagnosticJson(event, maskCredential);

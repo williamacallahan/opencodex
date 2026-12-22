@@ -1647,19 +1647,26 @@ export function cachedAvailableAccountGatedNativeModels(
   // request-scoped: resolving a version here would silently discard every entry fetched under
   // a different one, which is a suppression this function has no evidence to justify.
   const version = isUsableCodexClientVersion(clientVersion) ? clientVersion.trim() : null;
+  // One resolver for the whole projection so a replaced pool record or native-main login
+  // stops advertising the previous credential's gated models before the TTL expires.
+  // An unreadable credential stays inconclusive and leaves the entry in place.
+  const identityOf = credentialIdentityResolver();
   return new Set([...ACCOUNT_GATED_NATIVE_OPENAI_MODELS].filter(modelId => (
-    [...accountModelsCache].some(([accountId, entry]) => (
-      (!eligibleAccountIds || eligibleAccountIds.has(accountIdOfCacheKey(accountId)))
-      && !accountIdOfCacheKey(accountId).startsWith(DIRECT_CALLER_ACCOUNT_PREFIX)
-      && (version === null || entry.clientVersion === version)
-      && entry.expiresAt > now
-      && codexModelEntitlementStateForRoster(
+    [...accountModelsCache].some(([cacheKey, entry]) => {
+      const accountId = accountIdOfCacheKey(cacheKey);
+      if ((eligibleAccountIds && !eligibleAccountIds.has(accountId))
+        || accountId.startsWith(DIRECT_CALLER_ACCOUNT_PREFIX)
+        || (version !== null && entry.clientVersion !== version)
+        || entry.expiresAt <= now) return false;
+      if (codexModelEntitlementStateForRoster(
         entry.models,
         entry.confirmed,
         entry.clientVersion,
         modelId,
-      ) === "granted"
-    ))
+      ) !== "granted") return false;
+      const identity = identityOf(accountId);
+      return identity === undefined || identity === entry.credentialIdentity;
+    })
   )));
 }
 

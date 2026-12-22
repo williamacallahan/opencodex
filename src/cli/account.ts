@@ -75,9 +75,12 @@ const ACCOUNT_USAGE = `Usage:
   ocx account quota-activation openai ID --window fiveHour|weekly <on|off> [--json]
   ocx account code <provider> [--flow <flow-id>] [--json]   (reads the code from stdin)
   ocx account cancel <provider> [--flow <flow-id>] [--json] (--flow required for codex)
-  ocx account reset-credits <account-id|main> [--consume --yes] [--json]
-  ocx account grok-reset-coupons [<account-id>] [--consume --yes] [--token-id <token-id>] [--json]
+  ocx account reset-credits <account-id|main> [--json]
+  ocx account grok-reset-coupons [<account-id>] [--json]
   ocx account main <doctor|list|register|add|reauth|switch|recover> ...
+
+Reset credits and coupons: inspect here; redeem in the OCX dashboard.
+The legacy --consume --yes flags cannot authorize redemption.
 
 List and switch provider accounts and API-key pools (masked output only).
 'main' selects the Codex App login for the openai account pool; 'auto' clears the

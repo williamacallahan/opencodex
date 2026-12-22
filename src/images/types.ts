@@ -1,5 +1,6 @@
 import type { ProviderEgressBinding } from "../lib/provider-egress";
 import type { OcxProviderConfig } from "../types";
+import type { VideoProviderAuth } from "./xai-video-client";
 
 export interface ImageBridgePlan {
   provider: OcxProviderConfig;
@@ -29,7 +30,7 @@ export interface ImageCallResult {
 /** Plan for the video bridge. Same auth/provider shape as image, without image-specific defaults. */
 export interface VideoBridgePlan {
   provider: OcxProviderConfig;
-  auth: { baseUrl: string; token: string; egress?: ProviderEgressBinding };
+  auth: VideoProviderAuth;
   model: string;
   toolNames: Set<string>;
   /** Per-call xAI deadline (ms) for submit + poll. */

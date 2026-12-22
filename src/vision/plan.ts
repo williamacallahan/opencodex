@@ -3,10 +3,11 @@ import { modelRecordValue, type VisionReasoningEffort } from "../reasoning-effor
 import type { VisionSettings } from "./describe";
 import type { ResolvedOpenAiForwardSidecar } from "../providers/openai-sidecar";
 import { listOpenAiForwardSidecarCandidates } from "../providers/openai-sidecar";
-import { resolveAdmissionModelScope, routeAllowedByScope, scopeAllowsProvider, type AdmissionModelScope } from "../server/admission-model-scope";
+import { intersectAdmissionModelScopes, resolveAdmissionModelScope, routeAllowedByScope, scopeAllowsProvider, type AdmissionModelScope, type ScopedRoute } from "../server/admission-model-scope";
+import { localInferenceDestination, selfFetchAdmissionToken } from "../lib/local-destinations";
 import type { CodexAuthPolicyConfig } from "../codex/auth-context";
 import { isCodexReserveRequestEligible } from "../codex/loopback-target";
-import type { DataPlaneAdmission } from "../server/auth-cors";
+import { resolveDataPlaneAdmissionSecret, type DataPlaneAdmission } from "../server/auth-cors";
 import type { CapturedAdmissionPolicy } from "../types/admission-policy";
 import {
   customRowInputModalities,
@@ -172,8 +173,23 @@ export function requiresVisionPreprocessing(
   return modelAcceptsImageInput(config, { provider: providerName, id: modelId }) === false;
 }
 
-/** Shared by auth admission and planning so a routed describer never borrows OpenAI auth. */
-function usableRoutedVisionModel(config: OcxConfig, admissionScope?: AdmissionModelScope): string | undefined {
+type RoutedVisionTarget = { kind: "usable"; model: string } | { kind: "denied" };
+
+function routedVisionAuthorized(config: OcxConfig, route: ScopedRoute, admissionScope?: AdmissionModelScope): boolean {
+  try {
+    if (!routeAllowedByScope(admissionScope, route)) return false;
+    const destination = localInferenceDestination(config, config.port);
+    const token = selfFetchAdmissionToken(config, destination);
+    if (!token) return !destination.requiresAdmissionToken;
+    const host = resolveDataPlaneAdmissionSecret(token, config);
+    return host !== null && routeAllowedByScope(resolveAdmissionModelScope(config, host), route);
+  } catch {
+    return false;
+  }
+}
+
+/** An unavailable target can fall back. An admission refusal ends helper selection. */
+function resolveRoutedVisionTarget(config: OcxConfig, admissionScope?: AdmissionModelScope): RoutedVisionTarget | undefined {
   const cfg = config.visionSidecar;
   if (cfg?.backend !== "routed") return undefined;
   const routedModel = cfg.model;
@@ -181,13 +197,11 @@ function usableRoutedVisionModel(config: OcxConfig, admissionScope?: AdmissionMo
   if (!routedModel || sep <= 0) return undefined;
   const targetProvider = routedModel.slice(0, sep);
   const targetId = routedModel.slice(sep + 1);
-  if (!routeAllowedByScope(admissionScope, { providerName: targetProvider, modelId: targetId })) return undefined;
-  // `modelAcceptsImageInput` is the one predicate here: it resolves the whole capability chain,
-  // custom row included. The provider-only `isModelTextOnly` that used to be ANDed in could only
-  // subtract — it never saw a custom row, so a describer the operator had declared image-capable
-  // was refused for a provider hint that same row overrides.
+  if (!routedVisionAuthorized(config, { providerName: targetProvider, modelId: targetId }, admissionScope)) {
+    return { kind: "denied" };
+  }
   return modelAcceptsImageInput(config, { provider: targetProvider, id: targetId }) !== false
-    ? routedModel : undefined;
+    ? { kind: "usable", model: routedModel } : undefined;
 }
 
 function effectiveVisionScope(
@@ -217,7 +231,7 @@ export function shouldResolveOpenAiVisionSidecar(
   if (cfg.enabled === false) return false;
   const scope = effectiveVisionScope(config, options);
   if (scope?.denyAll) return false;
-  if (usableRoutedVisionModel(config, scope)) return false;
+  if (resolveRoutedVisionTarget(config, scope)) return false;
   if (preferredVisionBackend(config, providerName, scope) !== "openai") return false;
   if (!scope) return true;
   const openAiModel = resolveOpenAiVisionModel(config);
@@ -264,7 +278,10 @@ export function planVisionSidecar(
   if (!messagesHaveImage(parsed)) return undefined;
   const cfg = config.visionSidecar ?? {};
   if (cfg.enabled === false) return undefined;
-  const admissionScope = effectiveVisionScope(config, options);
+  const admissionScope = intersectAdmissionModelScopes(
+    effectiveVisionScope(config, options),
+    options.advisorAdmissionPolicy?.modelScope,
+  );
   if (admissionScope?.denyAll) return undefined;
 
   // Routed arm (roadmap 180 revised): explicit backend + NAMESPACED explicit
@@ -272,12 +289,16 @@ export function planVisionSidecar(
   // fence: the target must not be provably blind, and must not itself be a
   // model this planner would re-enter for (belt; the terminal marker on the
   // loopback request is the braces).
-  const routedModel = usableRoutedVisionModel(config, admissionScope);
-  if (routedModel) {
+  const routed = resolveRoutedVisionTarget(config, admissionScope);
+  if (routed?.kind === "denied") return undefined;
+  if (routed) {
+    const routedModel = routed.model;
     return {
       backend: "routed",
       routedModel,
-      advisorAdmissionPolicy: options.advisorAdmissionPolicy,
+      advisorAdmissionPolicy: options.advisorAdmissionPolicy && admissionScope
+        ? { ...options.advisorAdmissionPolicy, modelScope: admissionScope }
+        : options.advisorAdmissionPolicy,
       routedConfig: {
         port: config.port,
         ...(config.apiKeys ? { apiKeys: config.apiKeys } : {}),

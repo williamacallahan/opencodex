@@ -1,3 +1,5 @@
+import { hasHumanDashboardSession } from "../../server/management/consent-session";
+import type { ManagementContext } from "../../server/management/context";
 import { handleCodexAccountPreservation } from "./account-preservation";
 import { persistCodexAccountSelection } from "./account-selection";
 import { CODEX_ACCOUNT_LOG_LABEL_RE, codexAccountLogLabel } from "../account-label";
@@ -53,7 +55,8 @@ export async function handleCodexAuthAPI(
   url: URL,
   config: OcxConfig,
   convergeCodexCatalog?: CodexAuthCatalogConvergence,
-  principal?: import("../../server/management-auth").ManagementPrincipal,
+  principal?: ManagementContext["principal"],
+  guiSessionIssuance: ManagementContext["guiSessionIssuance"] = null,
 ): Promise<Response | null> {
   if (url.pathname === "/api/codex-auth/preserve-signed-in" && (req.method === "GET" || req.method === "PUT")) {
     return handleCodexAccountPreservation(req, config);
@@ -79,12 +82,13 @@ export async function handleCodexAuthAPI(
     const body: unknown = await req.json().catch(() => null);
     const bodyForce = typeof body === "object" && body !== null && (body as { force?: unknown }).force === true;
     const forceParam = url.searchParams.get("force");
-    const forceHeld = principal === "gui-session" || forceParam === "1" || forceParam === "true" || bodyForce;
+    const refreshPrincipal = guiSessionIssuance === "remembered-admin" ? "admin-token" : principal;
+    const forceHeld = refreshPrincipal === "gui-session" || forceParam === "1" || forceParam === "true" || bodyForce;
     return jsonResponse({
       accounts: await listCodexAuthAccounts(config, true, {
-        validatePending: principal === "gui-session"
-          || (principal === "admin-token" && getRuntimeConfig(config).codexPendingValidationByAdminRefresh === true),
-        paceValidationRetries: principal !== "gui-session",
+        validatePending: refreshPrincipal === "gui-session"
+          || (refreshPrincipal === "admin-token" && getRuntimeConfig(config).codexPendingValidationByAdminRefresh === true),
+        paceValidationRetries: refreshPrincipal !== "gui-session",
         explicitRefresh: true,
         holdExhausted: !forceHeld,
       }),
@@ -509,6 +513,9 @@ export async function handleCodexAuthAPI(
   }
 
   if (url.pathname === "/api/codex-auth/reset-credits/consume" && req.method === "POST") {
+    if (!hasHumanDashboardSession({ principal, guiSessionIssuance })) {
+      return jsonResponse({ error: { code: "session_required", message: "Spending a reset requires a dashboard session." } }, 403);
+    }
     const body = (await req.json().catch(() => ({}))) as {
       accountId?: string;
       operationId?: unknown;

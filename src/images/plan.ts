@@ -163,7 +163,13 @@ export async function planVideoBridge(
     typeof keepRaw === "number" && Number.isFinite(keepRaw) ? Math.floor(keepRaw) : undefined;
   return {
     provider: found.provider,
-    auth: { baseUrl: pinnedBaseUrl, token, egress: { providerName: found.name, provider: found.provider } },
+    // Pin xAI video traffic to the registry destination with no private-network opt-in.
+    auth: {
+      baseUrl: pinnedBaseUrl,
+      token,
+      providerName: "xai",
+      egress: { providerName: "xai", provider: found.provider },
+    },
     model,
     toolNames,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),

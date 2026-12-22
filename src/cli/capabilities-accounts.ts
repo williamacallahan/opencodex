@@ -116,11 +116,11 @@ export const ACCOUNT_CAPABILITIES: readonly Capability[] = [
     details: ["Codex cancellation sends flowId. Other providers send provider; Kiro additionally forwards a supplied flowId."],
   },
   {
-    command: ["account", "reset-credits"], summary: "Read Codex reset-credit state, or explicitly consume one with operator authorization.",
-    usage: "ocx account reset-credits <account-id|main> [--consume --yes [--operation-id <uuid>]] [--json]",
+    command: ["account", "reset-credits"], summary: "Inspect Codex reset credits. Redeem credits in the OCX dashboard.",
+    usage: "ocx account reset-credits <account-id|main> [--json]",
     routes: [{ method: "GET", path: "/api/codex-auth/reset-credits" }, { method: "POST", path: "/api/codex-auth/reset-credits/consume" }],
-    flags: [{ name: "--consume", value: "boolean", summary: "Spend a reset credit; requires operator intent and --yes." }, { name: "--yes", value: "boolean", summary: "Confirm consumption." }, { name: "--operation-id", value: "string", summary: "UUIDv4 retry identity; only valid with --consume." }, { name: "--json", value: "boolean", summary: "Emit reset-credit state or receipt." }], mutates: true, json: "payload",
-    details: ["A bare invocation reads only. main maps to __main__; reads never consume a credit. This does not control credits-after-limit settings."],
+    flags: [{ name: "--consume", value: "boolean", summary: "Legacy spend request; the CLI cannot authorize redemption." }, { name: "--yes", value: "boolean", summary: "Legacy confirmation for --consume; not a dashboard session." }, { name: "--operation-id", value: "string", summary: "UUIDv4 retry identity; only valid with --consume." }, { name: "--json", value: "boolean", summary: "Emit reset-credit state or receipt." }], mutates: true, json: "payload",
+    details: ["Inspection works with an admin token. To redeem, open Reset Credits for the account in the dashboard. Consume requires a human dashboard session; --consume --yes is accepted for compatibility only."],
   },
   {
     command: ["account", "main", "doctor"], summary: "Diagnose native Codex login profile storage and recovery state.",
