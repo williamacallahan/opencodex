@@ -17,6 +17,7 @@ const openaiCodes = [
   "unsupported_credential_domain", "unsupported_synthetic_selector", "unsupported_shadow_rewrite",
   "workflow_sends_exhausted", "workflow_children_exhausted", "workflow_concurrency_exhausted", "workflow_spend_exhausted",
   "workflow_tracking_exhausted", "workflow_send_replayed", "workflow_pool_history_unresolved", "workflow_spend_undurable",
+  "combo_unavailable",
 ] as const;
 function literalMap<const T extends readonly string[]>(values: T): ReadonlyMap<string, T[number]> {
   return new Map(values.map(value => [value, value]));

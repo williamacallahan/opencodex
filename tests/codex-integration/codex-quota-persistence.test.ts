@@ -8,7 +8,7 @@ import { snapshotRuntimeTelemetryCounters } from "../../src/lib/runtime-telemetr
 import { inferenceHoldActive } from "../../src/lib/inference-hold";
 import { inferenceGateStatus, inferenceRefused } from "../../src/server/lifecycle";
 import { getMainAccountHardLockStatus } from "../../src/codex/main-account-hard-lock";
-import { killQuotaStoreWorkerForTests, quotaStoreWorkerStatsForTests, runQuotaStoreRequest, setQuotaStoreRequestTimeoutForTests } from "../../src/codex/quota-store-client";
+import { killQuotaStoreWorkerForTests, quotaStoreWorkerStatsForTests, runQuotaStoreRequest, setQuotaStoreRequestTimeoutForTests, setQuotaStoreWorkerBackoffForTests } from "../../src/codex/quota-store-client";
 import { capturePoolQuotaWriter, saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountQuota, flushQuotaObservationsForTests, flushQuotaPersistence, getAccountQuota, getAccountQuotaHistory, getMainPolicyQuota, latestCodexQuotaObservationSource, quotaEvidenceReadyForAdmission, restartQuotaCacheForTests, setAccountQuotaFromParsed, settleQuotaPersistenceForTests, updateAccountQuota } from "../../src/codex/quota";
 import { CONFIG_UNINSTALL_MANIFEST, recordOwnedConfigPath } from "../../src/lib/config-ownership";
@@ -46,6 +46,7 @@ beforeEach(async () => {
   home = mkdtempSync(join(tmpdir(), "ocx-codex-quota-persist-"));
   homes = [home];
   process.env.OPENCODEX_HOME = home;
+  setQuotaStoreWorkerBackoffForTests(false);
   clearAccountQuota();
   await settleQuotaPersistenceForTests();
   await flushQuotaObservationsForTests();
@@ -59,6 +60,7 @@ afterEach(async () => {
   clearAccountQuota();
   await settleQuotaPersistenceForTests();
   await flushQuotaObservationsForTests();
+  setQuotaStoreWorkerBackoffForTests(true);
   restoreClock();
   jest.clearAllTimers();
   jest.useRealTimers();

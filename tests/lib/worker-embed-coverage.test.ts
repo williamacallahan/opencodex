@@ -48,7 +48,7 @@ test("every spawnWorker key is embedded for the same worker file", () => {
   const entries = workerEntries();
   const spawned = new Map<string, string>();
   for (const { rel, text } of files) {
-    for (const match of text.matchAll(/spawnWorker\(\s*new URL\("\.\/([^"]+)",\s*import\.meta\.url\)\.href,\s*"([^"]+)"\s*\)/g)) {
+    for (const match of text.matchAll(/spawnWorker\(\s*new URL\("\.\/([^"]+)",\s*import\.meta\.url\)\.href,\s*"([^"]+)",?\s*\)/g)) {
       spawned.set(match[2]!, `${rel.slice(0, rel.lastIndexOf("/"))}/${match[1]}`);
     }
   }
