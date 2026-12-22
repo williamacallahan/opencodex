@@ -92,7 +92,7 @@ import { captureRouteStaticPolicy, NoEligiblePolicyCandidateError, previewRouteM
 import { evidenceFromBody } from "../routing/request-evidence";
 import { resolveWireProtocolOverride } from "./adapter-resolve";
 import type { OcxConfig } from "../types";
-import { logRequestBodyUploadTimeout, readBoundedJsonRequestBody, readBoundedStrictMessagesBody, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyReadFaultError, RequestBodyUploadTimeoutError, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError, DuplicateJsonKeyError, type BoundedStrictMessagesBody } from "./request-decompress";
+import { logRequestBodyUploadTimeout, readBoundedJsonRequestBody, readBoundedStrictMessagesBody, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyReadFaultError, RequestBodyUploadTimeoutError, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError, DuplicateJsonKeyError, UnsupportedContentEncodingError, type BoundedStrictMessagesBody } from "./request-decompress";
 import { claudeWireSessionId } from "../adapters/openai-responses/transport";
 import { callerSessionAlias, claudeTranscriptQualifier, EXTERNAL_SESSION_HEADERS, promotedCallerSession, scopedWireHash, safeCallerSessionId, withCallerSessionIdentity } from "./caller-session-identity";
 import { addFinalRequestLog, addRequestLog, httpStatusForRequestLogTerminal, nextRequestLogId, recordFirstOutput, recordRequestBodyRead, type RequestLogContext, type RequestLogEntry } from "./request-log";
@@ -451,7 +451,9 @@ async function handleClaudeMessagesWithBudget(
         throw markProxyError(new AnthropicRequestError("model is required"));
       }
       const model = strictRead.scan.model;
-      hybridRefusalMessage = `Hybrid Messages model ${redactSecretString(model).slice(0, 200)} is incompatible; accepted forms are native Claude ids and ocx-claude- or ocx-claude2- routed ids`;
+      const safeModel = redactSecretString(model).slice(0, 200);
+      logCtx.model = safeModel;
+      hybridRefusalMessage = `Hybrid Messages model ${safeModel} is incompatible; accepted forms are native Claude ids and ocx-claude- or ocx-claude2- routed ids`;
       const resolved = resolveHybridMessagesLane(config, model, cc);
       strict = resolved.lane === "strict";
       strictRoute = resolved.route;
@@ -472,7 +474,10 @@ async function handleClaudeMessagesWithBudget(
       strictRead?.releaseDecodedObservation();
       if (error instanceof DuplicateJsonKeyError) hybridRefusalMessage = `Hybrid Messages body is invalid: ${error.message}`;
       if (error instanceof RequestBodyUploadTimeoutError) return translationFailure(error, logCtx, logIds);
-      if (error instanceof RequestBodyReadFaultError) return translationFailure(markProxyError(error), logCtx, logIds);
+      if (error instanceof RequestBodyReadFaultError) {
+        logCtx.localTerminalReason = "hybrid_read_fault";
+        return translationFailure(markProxyError(error), logCtx, logIds);
+      }
       if (req.signal.aborted) {
         if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 499, { closeReason: "client_cancel" });
         const response = anthropicErrorResponse(499, "Client cancelled request", "api_error");
@@ -480,6 +485,21 @@ async function handleClaudeMessagesWithBudget(
         return response;
       }
       const oversized = error instanceof DecompressedBodyTooLargeError || isTranslatorBudgetExceededError(error);
+      if (oversized) logCtx.localTerminalReason = "hybrid_body_too_large";
+      else if (error instanceof DuplicateJsonKeyError) logCtx.localTerminalReason = "hybrid_duplicate_key";
+      else if (error instanceof UnsupportedContentEncodingError) logCtx.localTerminalReason = "hybrid_unsupported_encoding";
+      else if (error instanceof SyntaxError) logCtx.localTerminalReason = "hybrid_invalid_json";
+      else if (error instanceof AnthropicRequestError) {
+        logCtx.localTerminalReason = error.message === "incompatible model" ? "hybrid_incompatible_model" : "hybrid_missing_model";
+      } else {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        const errno = (error as NodeJS.ErrnoException | null)?.errno;
+        const clientDecode = error instanceof Error && error.name !== "TypeError" && (
+          (typeof code === "string" && (code.startsWith("Z_") || code.startsWith("ZSTD_") || code.startsWith("ERR_ZLIB_") || code.startsWith("ERR_BROTLI_") || code.startsWith("ERR_ZSTD")))
+          || (typeof errno === "number" && code !== "ERR_INVALID_ARG_VALUE")
+        );
+        logCtx.localTerminalReason = clientDecode ? "hybrid_decode_error" : "hybrid_read_error";
+      }
       const response = anthropicErrorResponse(oversized ? 413 : 400, oversized
         ? "Hybrid Messages request exceeds the body limit"
         : hybridRefusalMessage, "invalid_request_error");

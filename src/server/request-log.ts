@@ -1581,7 +1581,8 @@ function writeFinalRequestLog(
     outputObserved: logCtx.firstOutputMs !== undefined,
     ...(causeHint ? { causeHint } : {}),
     ...(errorCode === "server_shutdown" ? { serverRestart: true } : {}),
-    locallyAnswered: logCtx.localTerminalReason !== undefined && !(unsent && causeHint === "transport-unsent"),
+    locallyAnswered: logCtx.localTerminalReason !== undefined && !(unsent && causeHint === "transport-unsent")
+      && !(logCtx.localTerminalReason.startsWith("hybrid_") && logCtx.localTerminalReason !== "hybrid_read_fault"),
     // A coordinated write derives the request pair from a copy and re-derives the attempt's own.
     ...(logCtx.activeAttempt ? { attempt: attemptStatus === undefined ? logCtx.activeAttempt : { ...logCtx.activeAttempt } } : {}),
   });
@@ -1638,6 +1639,7 @@ function writeFinalRequestLog(
     attemptErrorType: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptProviderErrorTypeOf(attempt); },
     attemptUpstreamRequestId: index => { const attempt = logCtx.attempts?.[index]; return attempt && attemptUpstreamRequestIdOf(attempt); },
     ...(attribution.failureCause ? { failureCause: attribution.failureCause } : {}),
+    localTerminalReason: logCtx.localTerminalReason,
     errorCode,
   });
   const isCombo = logCtx.comboId !== undefined && (attempts?.length ?? 0) > 0;

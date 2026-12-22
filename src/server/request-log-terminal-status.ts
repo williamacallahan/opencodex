@@ -341,6 +341,8 @@ export function warnUpstreamFailures(input: {
   failureCause?: RequestFailureCause | undefined;
   /** The row's final error code: a held quota refusal captures no upstream diagnostics, so only this names it. */
   errorCode?: string | undefined;
+  /** Closed local refusal/fault reason for synthetic attempt=0 failures. */
+  localTerminalReason?: string | undefined;
 }): void {
   const snapshot: DiagnosticSources = { registry: outboundCredentials(), configured: configuredCredentials() };
   const caller = attributionLabel(input.caller, snapshot);
@@ -388,7 +390,9 @@ export function warnUpstreamFailures(input: {
     if (failed && attempt !== input.preservedSuccessfulAttempt) {
       recordUpstreamFailure(refusal?.provider ?? attempt.provider, attempt.status >= 100 ? attempt.status : undefined, validCause);
     }
-    console.warn(`[opencodex] level=warn upstream failure request=${attributionLabel(input.requestId, snapshot)} caller=${caller} route=${route} attempt=${attempt.ordinal} provider=${attributionLabel(refusal?.provider ?? attempt.provider, snapshot)} model=${attributionLabel(attempt.model, snapshot)} status=${attempt.status >= 100 ? attempt.status : "unknown"} type=${type ?? "unknown"} code=${code ?? "unknown"} cause=${validCause ?? "unknown"}${refusal ? ` local=${refusal.code}` : ""} final=${input.finalStatus}${upstreamRequestId ? ` upstream_request_id=${upstreamRequestId}` : ""}${comboAttemptWarningSuffix(attempt)}${index === lastIndex ? oauthLoginField(input.diagnostics.oauthLoginProvider) : ""}${wsCommit}${relayFailure ? ` relay_failure=${relayFailure}` : ""}`);
+    const syntheticLocal = !hasAttempts && !refusal && input.localTerminalReason && isSafeDiagnosticToken(input.localTerminalReason)
+      ? input.localTerminalReason : undefined;
+    console.warn(`[opencodex] level=warn upstream failure request=${attributionLabel(input.requestId, snapshot)} caller=${caller} route=${route} attempt=${attempt.ordinal} provider=${attributionLabel(refusal?.provider ?? attempt.provider, snapshot)} model=${attributionLabel(attempt.model, snapshot)} status=${attempt.status >= 100 ? attempt.status : "unknown"} type=${type ?? "unknown"} code=${code ?? "unknown"} cause=${validCause ?? "unknown"}${refusal ? ` local=${refusal.code}` : syntheticLocal ? ` local=${syntheticLocal}` : ""} final=${input.finalStatus}${upstreamRequestId ? ` upstream_request_id=${upstreamRequestId}` : ""}${comboAttemptWarningSuffix(attempt)}${index === lastIndex ? oauthLoginField(input.diagnostics.oauthLoginProvider) : ""}${wsCommit}${relayFailure ? ` relay_failure=${relayFailure}` : ""}`);
   });
 }
 

@@ -403,7 +403,33 @@ describe("hybrid Messages public HTTP transport", () => {
     expect(refusal.error.message).not.toContain(model.slice(0, 201));
     expect(nativeCalls).toHaveLength(0);
     expect(bridgeCalls).toHaveLength(0);
-    expect(logs.lines("warn").filter(line => line.includes("route=/hybrid/v1/messages ") && line.includes("status=400") && line.includes("cause=payload-rejected"))).toHaveLength(1);
+    expect(logs.lines("warn").filter(line => line.includes("route=/hybrid/v1/messages ") && line.includes("status=400") && line.includes("cause=payload-rejected") && line.includes("local=hybrid_incompatible_model"))).toHaveLength(1);
+    expect(getRequestLogEntries().at(-1)).toMatchObject({
+      status: 400,
+      model: model.slice(0, 200),
+      localTerminalReason: "hybrid_incompatible_model",
+    });
+  });
+
+  test("pre-route refusals record specific localTerminalReason values", async () => {
+    await launch();
+    const cases: Array<{ body: Uint8Array; headers?: Record<string, string>; reason: string }> = [
+      { body: encode(raw.replace('"model":"claude-sonnet-4-5",', `"model":"${routedModel}", "model":"${nativeModel}",`)), reason: "hybrid_duplicate_key" },
+      { body: encode("{invalid json"), reason: "hybrid_invalid_json" },
+      { body: encode(raw), headers: { "content-encoding": "unsupported-fixture" }, reason: "hybrid_unsupported_encoding" },
+      { body: new Uint8Array([1, 2, 3, 4, 5, 6]), headers: { "content-encoding": "gzip" }, reason: "hybrid_decode_error" },
+      { body: new Uint8Array([1, 2, 3, 4, 5, 6]), headers: { "content-encoding": "zstd" }, reason: "hybrid_decode_error" },
+    ];
+    for (const item of cases) {
+      const response = await post("/hybrid/v1/messages", item.body, item.headers);
+      expect(response.status).toBe(400);
+      await response.arrayBuffer();
+      const requestId = response.headers.get("x-opencodex-request-id");
+      expect(getRequestLogEntries().find(entry => entry.requestId === requestId)?.localTerminalReason).toBe(item.reason);
+      expect(logs.lines("warn").some(line => line.includes(`request=${requestId} `) && line.includes(`local=${item.reason}`))).toBe(true);
+    }
+    expect(nativeCalls).toHaveLength(0);
+    expect(bridgeCalls).toHaveLength(0);
   });
 
   test("a routed selector stays authoritative over an embedded Anthropic route directive", async () => {
