@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
 import { resetRuntimeTelemetryForTests, snapshotRuntimeTelemetryCounters } from "../../src/lib/runtime-telemetry-store";
@@ -14,6 +15,7 @@ import {
   MAX_CONFIGURABLE_INBOUND_BODY_BYTES,
   MIN_CONFIGURABLE_INBOUND_BODY_BYTES,
   readBoundedJsonRequestBody,
+  readBoundedStrictMessagesBody,
   readJsonRequestBody,
   resolveInboundBodyLimitBytes,
   UnsupportedContentEncodingError,
@@ -743,6 +745,51 @@ describe("large JSON wire buffers", () => {
     }
     await expect(readBoundedJsonRequestBody(request(threshold), threshold))
       .rejects.toBeInstanceOf(DecompressedBodyTooLargeError);
+  });
+
+  test("finalizes resizable wire buffers as fixed-length before zlib decompression", async () => {
+    const data = randomBytes(2_200_000).toString("base64");
+    const jsonBytes = new TextEncoder().encode(JSON.stringify({ model: "claude-opus-5-5", data }));
+    const compressedRequest = (encoding: "zstd" | "gzip", wire: Uint8Array, declaredLength: number) => {
+      let offset = 0;
+      return new Request("http://localhost/hybrid/v1/messages", {
+        method: "POST",
+        headers: { "content-encoding": encoding, "content-length": String(declaredLength) },
+        body: new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (offset >= wire.byteLength) return controller.close();
+            controller.enqueue(wire.subarray(offset, offset + 65536));
+            offset += 65536;
+          },
+        }),
+      });
+    };
+
+    for (const [encoding, wire] of [
+      ["zstd", Bun.zstdCompressSync(jsonBytes)],
+      ["gzip", Uint8Array.from(gzipSync(jsonBytes))],
+    ] as const) {
+      expect(wire.byteLength).toBeGreaterThanOrEqual(threshold);
+      for (const declaredLength of [wire.byteLength, wire.byteLength + 4096]) {
+        const strict = await readBoundedStrictMessagesBody(
+          compressedRequest(encoding, wire, declaredLength),
+          16 * 1024 * 1024,
+        );
+        try {
+          expect(strict.scan.model).toBe("claude-opus-5-5");
+          expect(strict.wire.buffer.resizable).toBe(false);
+          expect(strict.decoded.buffer.resizable).toBe(false);
+        } finally {
+          strict.releaseDecodedObservation();
+        }
+        const parsed = await readBoundedJsonRequestBody(
+          compressedRequest(encoding, wire, declaredLength),
+          16 * 1024 * 1024,
+        ) as { model: string; data: string };
+        expect(parsed.model).toBe("claude-opus-5-5");
+        expect(parsed.data.length).toBe(data.length);
+      }
+    }
   });
 });
 

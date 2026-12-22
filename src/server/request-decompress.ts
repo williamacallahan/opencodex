@@ -323,6 +323,14 @@ async function readRequestBodyBytesCapped(
       if (uploadTimeoutError !== undefined) throw uploadTimeoutError;
       if (aborted) throw abortReason;
       if (done) {
+        if (retained.buffer.resizable) {
+          // node:zlib rejects TypedArrays backed by a resizable ArrayBuffer
+          // (ERR_INVALID_ARG_VALUE); convert to a fixed-length buffer once
+          // streaming finishes while preserving resizable growth during read.
+          return typeof retained.buffer.transferToFixedLength === "function"
+            ? new Uint8Array(retained.buffer.transferToFixedLength(retainedBytes))
+            : retained.slice(0, retainedBytes);
+        }
         return retainedBytes === retained.byteLength
           ? retained
           : retained.slice(0, retainedBytes);
