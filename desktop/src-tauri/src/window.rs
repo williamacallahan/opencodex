@@ -364,7 +364,7 @@ mod tests {
 
         // Tauri matches the origin with URLPattern; the dashboard is the loopback endpoint on
         // whatever port it resolved to, and nothing beside it.
-        let pattern: tauri_utils::acl::RemoteUrlPattern =
+        let pattern: tauri_utils::url::UrlPattern =
             "http://127.0.0.1:*".parse().expect("a URL pattern");
         let dashboard = crate::endpoint::ProxyEndpoint {
             host: "127.0.0.1",

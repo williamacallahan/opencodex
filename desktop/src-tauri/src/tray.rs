@@ -148,8 +148,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
     crate::tray_login::refresh(app);
 
     let builder = TrayIconBuilder::with_id("main")
-        .icon(icon())
-        .icon_as_template(true)
+        .icon_templated(icon())
         .menu(&menu);
     // Attaching a menu makes the left click open that menu by default, which swallows the click
     // before `on_tray_icon_event` can do anything visible. On macOS and Windows that left the
