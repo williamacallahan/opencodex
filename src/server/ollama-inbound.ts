@@ -20,7 +20,7 @@ import { handleChatCompletions } from "./chat-completions";
 import { VERSION } from "./management-api";
 import { createNativeFinalLog, type NativeFinalLog } from "./native-final-log";
 import { findOllamaRoute, linkRequestSessionLane, listOllamaRoutes, preflightOllamaRoute } from "./ollama-route-policy";
-import { DecompressedBodyTooLargeError, logRequestBodyUploadTimeout, readJsonRequestBody, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyUploadTimeoutError, resolveInboundBodyLimitBytes } from "./request-decompress";
+import { DecompressedBodyTooLargeError, logRequestBodyUploadTimeout, readJsonRequestBody, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyReadFaultError, RequestBodyUploadTimeoutError, resolveInboundBodyLimitBytes } from "./request-decompress";
 import { addFinalRequestLog, recordRequestBodyRead, type RequestLogContext } from "./request-log";
 
 const SHOW_BODY_LIMIT_BYTES = 64 * 1024;
@@ -108,6 +108,7 @@ export async function handleOllamaShow(config: OcxConfig, req: Request, admissio
       logRequestBodyUploadTimeout("ollama", error);
       return ollamaError(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE);
     }
+    if (error instanceof RequestBodyReadFaultError) return ollamaError(500, error.message);
     return ollamaError(error instanceof DecompressedBodyTooLargeError ? 413 : 400, "invalid request body");
   }
   const record = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : undefined;
@@ -198,6 +199,7 @@ export async function handleOllamaGeneration(
       return failBeforeInner(ids, logCtx, 408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE);
     }
     if (req.signal.aborted) return failBeforeInner(ids, logCtx, 499, "request cancelled");
+    if (error instanceof RequestBodyReadFaultError) return failBeforeInner(ids, logCtx, 500, error.message);
     if (error instanceof DecompressedBodyTooLargeError) return failBeforeInner(ids, logCtx, 413, "request body too large");
     if (isTranslatorBudgetExceededError(error)) return failBeforeInner(ids, logCtx, 502, "request translation buffer exceeded the safe limit");
     return failBeforeInner(ids, logCtx, 400, error instanceof OllamaCodecError ? error.message : "invalid JSON body");

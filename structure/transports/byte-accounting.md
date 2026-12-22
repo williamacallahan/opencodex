@@ -143,6 +143,11 @@ A routed or hybrid Messages turn sizes its large strings once. `handleClaudeMess
 function of its key, and beyond the caps, after release, or without a table the exact counters run and return the
 same numbers. Every refusal threshold still applies to the recorded size.
 
+Body read faults: a `TypeError` or `ReferenceError` raised while `src/server/request-decompress.ts` reads, decodes
+or scans a body is this proxy's own failure. The reader logs `[request-body] internal read fault` once and throws
+`RequestBodyReadFaultError`; the Messages, Chat Completions, Responses and Ollama surfaces answer it 500. Corrupt
+compressed bytes and invalid JSON stay 4xx refusals.
+
 Ingress records: while `src/server/request-decompress.ts` measures the parsed body, each string value of 512 to
 65,536 UTF-16 units, at any position (`system`, message and `tool_result` text, `tool_use.input`, tool
 definitions, thinking text and signatures), stores its quoted UTF-8 size, quoted UTF-16 length and CJK count, up to

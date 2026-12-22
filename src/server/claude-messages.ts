@@ -92,7 +92,7 @@ import { captureRouteStaticPolicy, NoEligiblePolicyCandidateError, previewRouteM
 import { evidenceFromBody } from "../routing/request-evidence";
 import { resolveWireProtocolOverride } from "./adapter-resolve";
 import type { OcxConfig } from "../types";
-import { logRequestBodyUploadTimeout, readBoundedJsonRequestBody, readBoundedStrictMessagesBody, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyUploadTimeoutError, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError, DuplicateJsonKeyError, type BoundedStrictMessagesBody } from "./request-decompress";
+import { logRequestBodyUploadTimeout, readBoundedJsonRequestBody, readBoundedStrictMessagesBody, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyReadFaultError, RequestBodyUploadTimeoutError, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError, DuplicateJsonKeyError, type BoundedStrictMessagesBody } from "./request-decompress";
 import { claudeWireSessionId } from "../adapters/openai-responses/transport";
 import { callerSessionAlias, claudeTranscriptQualifier, EXTERNAL_SESSION_HEADERS, promotedCallerSession, scopedWireHash, safeCallerSessionId, withCallerSessionIdentity } from "./caller-session-identity";
 import { addFinalRequestLog, addRequestLog, httpStatusForRequestLogTerminal, nextRequestLogId, recordFirstOutput, recordRequestBodyRead, type RequestLogContext, type RequestLogEntry } from "./request-log";
@@ -238,6 +238,7 @@ async function readAnthropicBody(req: Request, budget: TranslatorBudget, maxByte
     return await readBoundedJsonRequestBody(req, maxBytes, budget, { sizes, onRead, offThread: true });
   } catch (err) {
     if (isTranslatorBudgetExceededError(err) || err instanceof RequestBodyUploadTimeoutError) throw err;
+    if (err instanceof RequestBodyReadFaultError) throw markProxyError(err);
     throw markProxyError(new AnthropicRequestError(err instanceof Error && messagesOverflowPresentation(err.message) ? CLAUDE_CONTEXT_OVERFLOW_MESSAGE : "Invalid JSON body"));
   }
 }
@@ -471,6 +472,7 @@ async function handleClaudeMessagesWithBudget(
       strictRead?.releaseDecodedObservation();
       if (error instanceof DuplicateJsonKeyError) hybridRefusalMessage = `Hybrid Messages body is invalid: ${error.message}`;
       if (error instanceof RequestBodyUploadTimeoutError) return translationFailure(error, logCtx, logIds);
+      if (error instanceof RequestBodyReadFaultError) return translationFailure(markProxyError(error), logCtx, logIds);
       if (req.signal.aborted) {
         if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 499, { closeReason: "client_cancel" });
         const response = anthropicErrorResponse(499, "Client cancelled request", "api_error");

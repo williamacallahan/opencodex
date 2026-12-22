@@ -131,6 +131,27 @@ export class RequestBodyUploadTimeoutError extends Error {
   }
 }
 
+/**
+ * This proxy failed while reading a request body; the caller's bytes were not the cause.
+ *
+ * Bad input reaches the readers as a plain `Error` with a zlib code or as a `SyntaxError`, and a
+ * cancelled upload as an `AbortError`. A `TypeError` or `ReferenceError` comes only from this
+ * proxy's own calls, so it is answered as a server error and never as an invalid request.
+ */
+export class RequestBodyReadFaultError extends Error {
+  constructor(cause: TypeError | ReferenceError) {
+    super("OpenCodex could not read this request because of an internal error. It was not sent to a provider.", { cause });
+    this.name = "RequestBodyReadFaultError";
+  }
+}
+
+function classifyBodyReadError(error: unknown): unknown {
+  if (!(error instanceof TypeError || error instanceof ReferenceError)) return error;
+  const code = (error as NodeJS.ErrnoException).code;
+  console.error(`[request-body] internal read fault: ${error.name}${code ? ` ${code}` : ""}: ${error.message.slice(0, 200)}`);
+  return new RequestBodyReadFaultError(error);
+}
+
 /** Emit one single-line redacted warning for a data-plane JSON upload deadline refusal. */
 export function logRequestBodyUploadTimeout(
   label: string, error: RequestBodyUploadTimeoutError, logCtx?: RequestLogContext, requestId?: string,
@@ -657,7 +678,7 @@ async function prepareBoundedRequestBodyBytes(
     parseLease?.release();
     releaseDecoded?.();
     releaseRaw?.();
-    throw error;
+    throw classifyBodyReadError(error);
   }
 }
 
@@ -745,6 +766,8 @@ async function parsePreparedJsonBody(
     if (options?.retainWire && raw !== undefined) options.retainWire(raw);
     if (!options?.skipOnRead) options?.onRead?.(rawBytes);
     return parsed;
+  } catch (error) {
+    throw classifyBodyReadError(error);
   } finally {
     prepared.releaseLeases();
     releaseText?.();
@@ -818,7 +841,7 @@ export async function readBoundedStrictMessagesBody(
     };
   } catch (error) {
     releaseDecodedObservation();
-    throw error;
+    throw classifyBodyReadError(error);
   }
 }
 

@@ -15,6 +15,7 @@ import { markResponseNonReplayable, replayRefusalResponse, REPLAY_REFUSAL_NO_RET
 import type { TurnDispatchReceipt } from "../../lib/provider-admission-wait";
 import { markLocalRequestLogRefusal, type RequestLogContext } from "../request-log";
 import {
+  RequestBodyReadFaultError,
   UnsupportedContentEncodingError,
   DecompressedBodyTooLargeError,
   describeInboundBodyRefusal,
@@ -127,6 +128,9 @@ export function decodeRequestErrorResponse(
   if (err instanceof RequestBodyUploadTimeoutError) {
     logRequestBodyUploadTimeout(label, err, logCtx);
     return markProxyError(formatErrorResponse(408, "request_timeout", REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE));
+  }
+  if (err instanceof RequestBodyReadFaultError) {
+    return markProxyError(formatErrorResponse(500, "server_error", err.message));
   }
   if (err instanceof UnsupportedContentEncodingError) {
     return markProxyError(formatErrorResponse(415, "invalid_request_error", err.message));

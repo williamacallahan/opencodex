@@ -49,7 +49,7 @@ import {
 import { requestAttributionLogFields } from "./request-attribution";
 import { createStrictSseFrameBridge, isEventStream, MessagesIntegrityError, NativeMessagesIntegrity, publicStrictMessagesResponse, type NativeMessagesRequest } from "./messages-native-integrity";
 import { buildStrictMessagesShape, buildStrictMessagesToolScopeBody, buildStrictMetadataBody, estimateStrictScanInputTokens, type StrictMessagesBodyScan } from "./claude-messages-byte-scan";
-import { decodeRequestBody, logRequestBodyUploadTimeout, readBoundedStrictMessagesBody, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyUploadTimeoutError, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError } from "./request-decompress";
+import { decodeRequestBody, logRequestBodyUploadTimeout, readBoundedStrictMessagesBody, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, RequestBodyReadFaultError, RequestBodyUploadTimeoutError, resolveInboundBodyLimitBytes, DecompressedBodyTooLargeError } from "./request-decompress";
 import { claudeCodeAgentId, effortFromOutputConfig, nativeAnthropicProjection, resolveInboundModel } from "../claude/inbound";
 import { oauthSessionKeyFromParts } from "../oauth/session-affinity-key";
 import { claudeRequestShape } from "./claude-request-shape";
@@ -341,6 +341,7 @@ export async function handleStrictNativeMessages(
       return refuse(anthropicErrorResponse(408, REQUEST_BODY_UPLOAD_TIMEOUT_MESSAGE, "timeout_error"));
     }
     if (req.signal.aborted) return refuse(anthropicErrorResponse(499, "Client cancelled request", "api_error"));
+    if (error instanceof RequestBodyReadFaultError) return refuse(anthropicErrorResponse(500, error.message));
     const oversized = error instanceof DecompressedBodyTooLargeError || isTranslatorBudgetExceededError(error);
     return refuse(anthropicErrorResponse(oversized ? 413 : 400,
       oversized ? "Strict Messages request exceeds the body limit" : "Strict Messages request or route is incompatible; no transformation was sent",

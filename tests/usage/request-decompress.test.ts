@@ -24,6 +24,8 @@ import { markAdmittedHttpBody } from "../../src/server/inbound-body-budget";
 import { MANAGEMENT_JSON_BODY_MAX_BYTES } from "../../src/server/management/body";
 import { OCCUPIED_DECODE_SLOT_BYTES, occupyEveryDecodeSlot } from "../helpers/decode-slots";
 import { handleManagementAPI } from "../../src/server/management-api";
+import { handleChatCompletions } from "../../src/server/chat-completions";
+import { handleClaudeMessages } from "../../src/server/claude-messages";
 import { decodeRequestErrorResponse } from "../../src/server/responses/core";
 import { serializedJsonByteLength } from "../../src/server/json-serialized-bytes";
 import type { OcxConfig } from "../../src/types";
@@ -937,4 +939,53 @@ describe("a Messages body read with a per-turn string-size table", () => {
       budget.dispose();
     }
   });
+});
+
+describe("a request body this proxy fails to read", () => {
+  const config = { port: 10100, defaultProvider: "none", providers: {}, claudeCode: { enabled: true } } as OcxConfig;
+  const context = () => ({ model: "unknown", provider: "unknown" });
+  // The caller's bytes are valid; the read fails the way a rejected node:zlib argument did for 2-16 MiB uploads.
+  const faulting = (path: string) => new Request(`http://localhost${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: new ReadableStream({ pull(controller) { controller.error(new TypeError("The \"in\" argument is not usable")); } }),
+  });
+  const corrupt = (path: string) => new Request(`http://localhost${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "content-encoding": "gzip" },
+    body: "these bytes are not gzip",
+  });
+  const surfaces: Array<[string, (request: (path: string) => Request) => Promise<Response>]> = [
+    ["hybrid Messages", request => handleClaudeMessages(request("/hybrid/v1/messages"), config, context(), undefined, config, { hybridMessages: true })],
+    ["strict Messages", request => {
+      const strict = { ...config, claudeCode: { enabled: true, strictPassthrough: true } } as OcxConfig;
+      return handleClaudeMessages(request("/strict/v1/messages"), strict, context());
+    }],
+    ["translated Messages", request => handleClaudeMessages(request("/v1/messages"), config, context())],
+    ["Chat Completions", request => handleChatCompletions(request("/v1/chat/completions"), config, context())],
+    ["Responses", async request => {
+      const error = await readJsonRequestBody(request("/v1/responses")).then(() => undefined, (reason: unknown) => reason);
+      return decodeRequestErrorResponse(error, "responses");
+    }],
+  ];
+  for (const [surface, answer] of surfaces) {
+    test(`${surface} answers a server error and logs the cause, while corrupt input stays the caller's error`, async () => {
+      const log = spyOn(console, "error").mockImplementation(() => {});
+      const warn = spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const fault = await answer(faulting);
+        expect(fault.status).toBe(500);
+        const message = (await fault.json() as { error: { message: string } }).error.message;
+        expect(message).toContain("OpenCodex could not read this request because of an internal error");
+        expect(message).not.toContain("argument");
+        expect(log.mock.calls.flat().join("\n")).toContain("internal read fault: TypeError: The \"in\" argument is not usable");
+        log.mockClear();
+        expect((await answer(corrupt)).status).toBe(400);
+        expect(log).not.toHaveBeenCalled();
+      } finally {
+        log.mockRestore();
+        warn.mockRestore();
+      }
+    });
+  }
 });
