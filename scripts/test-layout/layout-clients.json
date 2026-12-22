@@ -70,6 +70,7 @@
   "command-code-client-contract.test.ts": "clients",
   "command-code-client.test.ts": "clients",
   "link-boundary.test.ts": "clients",
+  "link-served-runtime-trust.test.ts": "clients",
   "link-ssh-argv.test.ts": "clients",
   "link-ssh-runner.test.ts": "clients",
   "link-ssh-argv-discovery.test.ts": "clients",

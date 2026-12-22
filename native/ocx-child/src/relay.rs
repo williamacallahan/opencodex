@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use crate::OCX_PROTOCOL_COMPAT_VERSION;
 use crate::http_wire::{
-    BodyFraming, FramingError, HUB_RELAY_RESPONSE_BODY_MAX_BYTES, HttpRequestHead,
-    HttpResponseHead, LINK_RELAY_BODY_MAX_BYTES, is_sse_headers, read_bounded_body,
-    read_request_head, read_response_head, response_framing, sanitize_response_headers,
-    stream_upstream_to_chunked_client, validate_and_sanitize_request_headers, write_json_response,
+    BodyFraming, FramingError, HttpRequestHead, HttpResponseHead, LINK_RELAY_BODY_MAX_BYTES,
+    is_sse_headers, read_bounded_body, read_request_head, read_response_head, response_framing,
+    sanitize_response_headers, stream_upstream_to_chunked_client,
+    validate_and_sanitize_request_headers, write_json_response,
 };
 use crate::journal::validate_existing_journal_paths;
 use crate::parity::LinkChildParityReport;
@@ -919,17 +919,16 @@ fn handle_client_connection(
         RouteDecision::Reject404 => {
             write_json_response(&mut writer, 404, "Not Found", &[], br#"{"error":"not_found"}"#)
         }
-        RouteDecision::RelayData { auth } => {
-            relay_request(&mut reader, &mut writer, &req, shared, auth, LINK_RELAY_BODY_MAX_BYTES)
-        }
-        RouteDecision::RelayManagement => relay_request(
-            &mut reader,
+        RouteDecision::RelayManagement => write_json_response(
             &mut writer,
-            &req,
-            shared,
-            RelayAuthKind::Bearer,
-            HUB_RELAY_RESPONSE_BODY_MAX_BYTES,
+            404,
+            "Not Found",
+            &[("Cache-Control", "no-store")],
+            b"",
         ),
+        RouteDecision::RelayData { auth } => {
+            relay_data_request(&mut reader, &mut writer, &req, shared, auth)
+        }
     }
 }
 
@@ -1035,13 +1034,12 @@ fn handle_local_readyz<W: Write>(
     }
 }
 
-fn relay_request(
+fn relay_data_request(
     client_reader: &mut BufReader<DeadlineStream>,
     client_writer: &mut TcpStream,
     req: &HttpRequestHead,
     shared: &SharedServerState,
     auth_kind: RelayAuthKind,
-    response_cap_bytes: u64,
 ) -> std::io::Result<()> {
     let validated = match validate_and_sanitize_request_headers(&req.headers) {
         Ok(v) => v,
@@ -1237,7 +1235,7 @@ fn relay_request(
     let is_sse = is_sse_headers(&resp_head.headers);
     if !is_sse
         && let BodyFraming::ContentLength(len) = up_framing
-        && len > response_cap_bytes
+        && len > LINK_RELAY_BODY_MAX_BYTES
     {
         return write_json_response(
             client_writer,
@@ -1278,11 +1276,10 @@ fn relay_request(
     )?;
     client_writer.flush()?;
 
-    let cap = if is_sse {
-        None
-    } else {
-        Some(response_cap_bytes)
-    };
+    let cap = (!is_sse).then_some(LINK_RELAY_BODY_MAX_BYTES);
     let _ = stream_upstream_to_chunked_client(&mut upstream.reader, client_writer, up_framing, cap);
     Ok(())
 }
+
+#[cfg(test)]
+mod listener_tests;

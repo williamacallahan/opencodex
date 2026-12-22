@@ -19,6 +19,7 @@
  */
 
 import { isAbsolute } from "node:path";
+import { REMOTE_SERVED_PATH_TRUST } from "./remote-runtime-trust";
 import { POWERSHELL_ENCODED_MAX, PowerShellCommandTooLongError, windowsGatedOcxArgv, windowsOcxArgv } from "./remote-windows";
 
 export type TunnelDirection = "R" | "L";
@@ -156,7 +157,7 @@ export const REMOTE_PLATFORM_UNSUPPORTED = 125;
  * unreadable file or a missing awk fails without writing to stderr.
  * Shared by the ocx discovery, pinned sync and runtime inspection scripts.
  */
-export const REMOTE_SERVED_RUNTIME = `served_runtime() {
+export const REMOTE_SERVED_RUNTIME = `${REMOTE_SERVED_PATH_TRUST}served_runtime() {
   # The count below reports wc's status, never dd's: a missing dd or an unreadable file ends here,
   # and a dd that fails anyway counts zero bytes, which is refused like an oversized census.
   [ -f "$1" ] && [ -r "$1" ] && command -v dd >/dev/null 2>&1 || return 1
@@ -196,9 +197,12 @@ if served=$(served_runtime "\${OPENCODEX_HOME:-$HOME/.opencodex}/serving-runtime
   { IFS= read -r served_bin; IFS= read -r served_entry; } <<OCX_SERVED
 $served
 OCX_SERVED
-  if [ -z "$served_entry" ]; then
+  served_bin=$(trusted_served_path "$served_bin") || served_bin=
+  if [ -z "$served_bin" ]; then
+    :
+  elif [ -z "$served_entry" ]; then
     ${attempt}
-  elif [ -f "$served_entry" ]; then
+  elif served_entry=$(trusted_served_path "$served_entry"); then
     ocx_entry=$served_entry
     ${attempt}
     ocx_entry=
