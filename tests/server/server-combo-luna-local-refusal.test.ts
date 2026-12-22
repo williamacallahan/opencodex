@@ -6,7 +6,7 @@ import type { OcxConfig } from "../../src/types";
 import { handleResponses } from "../../src/server/responses";
 import { startServer } from "../../src/server";
 import { saveConfig } from "../../src/config";
-import { readUsageEntries } from "../../src/usage/log";
+import { flushUsageLedgerAppends, readUsageEntries } from "../../src/usage/log";
 import { CODEX_RESPONSES_HTTP_URL } from "../../src/server/responses/codex-ws-request";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { warnUpstreamFailures } from "../../src/server/request-log-terminal-status";
@@ -173,6 +173,7 @@ describe("a Luna combo turn the hub refuses before sending", () => {
       expect(request).toContain(" provider=openai ");
       for (const line of [hop, request]) expect(line).not.toMatch(SEAT_PATTERN);
       const requestId = response.headers.get("x-opencodex-request-id");
+      await flushUsageLedgerAppends();
       expect(readUsageEntries().filter(entry => entry.requestId === requestId)).toMatchObject([{ localTerminalReason: "needs-reauthentication" }]);
     } finally { await server.stop(true); }
   });

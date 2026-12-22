@@ -14,7 +14,7 @@ import {
   type RequestLogEntry,
 } from "../../../src/server/request-log";
 import type { OcxConfig, OcxProviderConfig } from "../../../src/types";
-import { readUsageEntries } from "../../../src/usage/log";
+import { flushUsageLedgerAppends, readUsageEntries } from "../../../src/usage/log";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
 import { captureConsoleEachTest, unexpectedLines } from "../../helpers/captured-console";
@@ -190,7 +190,8 @@ function assertFastSend(send: CapturedSend): void {
   expect(Object.hasOwn(send.body, "service_tier")).toBe(false);
 }
 
-function assertFastReceipts(receiptModel = LOGICAL_MODEL): void {
+async function assertFastReceipts(receiptModel = LOGICAL_MODEL): Promise<void> {
+  await flushUsageLedgerAppends();
   const log = getRequestLogEntries().at(-1);
   const usage = readUsageEntries().at(-1);
   for (const receipt of [log, usage]) {
@@ -217,7 +218,7 @@ describe("Grok 4.7 Fast serialized upstream model", () => {
     expect(fixture.sends[0]!.url).toBe(`${XAI_GROK_CLI_BASE_URL}/responses`);
     assertFastSend(fixture.sends[0]!);
     expect(json.model).toBe(FAST_MODEL);
-    assertFastReceipts();
+    await assertFastReceipts();
   });
 
   test("plain OAuth Responses keeps grok-4.7 without a tier", async () => {
@@ -366,7 +367,7 @@ describe("Grok 4.7 Fast serialized upstream model", () => {
     // the serving-lane id stays internal.
     expect(json.model).toBe((body as Body).model);
     expect(JSON.stringify(json)).not.toContain(FAST_MODEL);
-    assertFastReceipts();
+    await assertFastReceipts();
   });
 
   test("OAuth reactive 401 replay sends build-fast without a tier on both sends", async () => {
@@ -378,7 +379,7 @@ describe("Grok 4.7 Fast serialized upstream model", () => {
       "Bearer fake-xai-old-access", "Bearer fake-xai-new-access",
     ]);
     expect(fixture.counts.refresh).toBe(1);
-    assertFastReceipts();
+    await assertFastReceipts();
     expect(readUsageEntries().at(-1)?.attempts?.[0]?.sendCount).toBe(2);
   });
 
@@ -423,7 +424,7 @@ describe("Grok 4.7 Fast serialized upstream model", () => {
       expect(fixture.sends).toHaveLength(1);
       expect(fixture.sends[0]!.url).toBe(`${XAI_GROK_CLI_BASE_URL}/responses`);
       assertFastSend(fixture.sends[0]!);
-      assertFastReceipts();
+      await assertFastReceipts();
       expect(getRequestLogEntries().at(-1)).toMatchObject({ status: 200, terminalStatus: "completed" });
     } finally {
       clearTimeout(timer);
@@ -446,7 +447,7 @@ describe("Grok 4.7 Fast serialized upstream model", () => {
     expect(fixture.sends).toHaveLength(1);
     expect(fixture.sends[0]!.url).toBe(`${XAI_GROK_CLI_BASE_URL}/responses`);
     assertFastSend(fixture.sends[0]!);
-    assertFastReceipts(`combo/${comboId}`);
+    await assertFastReceipts(`combo/${comboId}`);
   });
 
   test("combo OAuth 500 fallback keeps the backup model and its priority tier without a build-fast leak", async () => {
@@ -479,6 +480,7 @@ describe("Grok 4.7 Fast serialized upstream model", () => {
     expect(json.model).toBe(backupModel);
     // The failed first target is logged once as an upstream failure that the backup then answered.
     expect(logs.lines("warn").filter(line => line.includes("provider=xai model=grok-4.7 status=500") && line.includes("final=200"))).toHaveLength(1);
+    await flushUsageLedgerAppends();
     for (const receipt of [getRequestLogEntries().at(-1), readUsageEntries().at(-1)]) {
       expect(receipt).toMatchObject({
         model: "combo/fast-failover", resolvedModel: backupModel,
@@ -520,6 +522,6 @@ describe("Grok 4.7 Fast serialized upstream model", () => {
     expect(JSON.stringify(fixture.sends[0]!.body)).not.toContain("compaction_trigger");
     expect(JSON.stringify(fixture.sends[0]!.body)).toContain("CONTEXT CHECKPOINT COMPACTION");
     expect(json.output).toEqual(expect.arrayContaining([expect.objectContaining({ type: "compaction" })]));
-    assertFastReceipts();
+    await assertFastReceipts();
   });
 });
