@@ -30,6 +30,7 @@ const PREV_HOME = process.env.OPENCODEX_HOME;
 // and restore only the ones captured: a setup that failed partway must not install an empty module.
 let realProgressStream: Record<string, unknown> | undefined;
 let realFulfill: Record<string, unknown> | undefined;
+let realXaiVideoClient: Record<string, unknown> | undefined;
 let realBridge: Record<string, unknown> | undefined;
 let runWithImageBridgeProduction: typeof import("../../src/images/loop")["runWithImageBridge"];
 let clampImageMaxRounds: typeof import("../../src/images/loop")["clampImageMaxRounds"];
@@ -46,6 +47,7 @@ beforeAll(async () => {
   mock.restore();
   realProgressStream = { ...(await import("../../src/web-search/progress-stream")) };
   realFulfill = { ...(await import("../../src/images/fulfill")) };
+  realXaiVideoClient = { ...(await import("../../src/images/xai-video-client")) };
   realBridge = { ...(await import("../../src/bridge")) };
   mock.module("../../src/bridge", () => ({
     ...realBridge,
@@ -65,6 +67,13 @@ beforeAll(async () => {
   }));
   mock.module("../../src/images/fulfill", () => ({
     fulfillImageCall: async (): Promise<ImageCallResult> => { fulfillCallCount++; onFulfill?.(); return fulfillResult; },
+  }));
+  mock.module("../../src/images/xai-video-client", () => ({
+    ...realXaiVideoClient,
+    submitVideoJob: async (): Promise<{ requestId: string }> => {
+      if (onVideoSubmit) return onVideoSubmit();
+      return { requestId: "vid_test" };
+    },
   }));
   ({
     runWithImageBridge: runWithImageBridgeProduction,
@@ -90,12 +99,14 @@ afterAll(() => {
   mock.restore();
   if (realProgressStream) { const real = realProgressStream; mock.module("../../src/web-search/progress-stream", () => real); }
   if (realFulfill) { const real = realFulfill; mock.module("../../src/images/fulfill", () => real); }
+  if (realXaiVideoClient) { const real = realXaiVideoClient; mock.module("../../src/images/xai-video-client", () => real); }
   if (realBridge) { const real = realBridge; mock.module("../../src/bridge", () => real); }
 });
 
 // --- Mock adapter: yields canned events per iteration from a queue ---
 let streamQueue: AdapterEvent[][] = [];
 let onFulfill: (() => void) | undefined;
+let onVideoSubmit: (() => { requestId: string } | Promise<{ requestId: string }>) | undefined;
 let buildRequestCalls = 0;
 
 const defaultFulfillResult: ImageCallResult = {
@@ -533,13 +544,12 @@ describe("runWithImageBridge", () => {
 
   test("the turn receipt commits before a paid video job is submitted, so a cut after it is not resendable", async () => {
     const lease = tryAdmitTurn()!;
-    const realFetch = globalThis.fetch;
     let committedAtSubmit: boolean | undefined;
-    globalThis.fetch = (async () => {
+    onVideoSubmit = () => {
       committedAtSubmit = lease.dispatchReceipt.mayHaveSent;
       lease.cancel(new ServerShutdownError());
-      return new Response("{}", { status: 500 });
-    }) as unknown as typeof fetch;
+      throw new Error("video submit rejected");
+    };
     streamQueue = [
       [
         { type: "tool_call_start", id: "call_v", name: "video_gen" },
@@ -561,7 +571,7 @@ describe("runWithImageBridge", () => {
       expect(refusal.status).toBe(429);
       expect(refusal.headers.get("x-should-retry")).toBe("false");
       expect(refusal.headers.has("retry-after")).toBe(false);
-    } finally { globalThis.fetch = realFetch; lease.release(); }
+    } finally { onVideoSubmit = undefined; lease.release(); }
   });
 
   test("image_gen tool call is intercepted — not visible in client SSE", async () => {
