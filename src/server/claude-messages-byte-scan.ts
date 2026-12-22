@@ -6,6 +6,11 @@ import { DuplicateJsonKeyError } from "./json-body-parse";
 
 const MAX_DEPTH = 1024;
 const SUPPLEMENTARY_HAN = /\p{Script=Han}/uy;
+// 1 iff byte is an unescaped, printable ASCII JSON string character (0x20..0x7f, excluding '"' and '\\').
+const ASCII_SAFE_JSON_STRING = new Uint8Array(256);
+for (let b = 0x20; b < 0x80; b += 1) {
+  if (b !== 0x22 && b !== 0x5c) ASCII_SAFE_JSON_STRING[b] = 1;
+}
 
 export interface StrictMessagesInputEstimateStats {
   partCount: number;
@@ -258,8 +263,14 @@ function scanJsonString(bytes: Uint8Array, start: number, len: number, measure: 
       continue;
     }
     if (b < 0x80) {
+      const runStart = i;
       i += 1;
-      if (measure) { jsonChars += 1; decodedChars += 1; }
+      while (i < len && ASCII_SAFE_JSON_STRING[bytes[i]!] === 1) i += 1;
+      if (measure) {
+        const count = i - runStart;
+        jsonChars += count;
+        decodedChars += count;
+      }
       continue;
     }
     // Multi-byte UTF-8 sequence.

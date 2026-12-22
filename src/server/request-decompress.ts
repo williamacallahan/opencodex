@@ -263,6 +263,20 @@ function cancelReaderWithoutWaiting(reader: ReadableStreamDefaultReader<Uint8Arr
   }
 }
 
+function finalizeUploadBuffer(retained: Uint8Array<ArrayBuffer>, retainedBytes: number): Uint8Array<ArrayBuffer> {
+  if (retained.buffer.resizable) {
+    // node:zlib rejects TypedArrays backed by a resizable ArrayBuffer
+    // (ERR_INVALID_ARG_VALUE); convert to a fixed-length buffer once
+    // streaming finishes while preserving resizable growth during read.
+    return typeof retained.buffer.transferToFixedLength === "function"
+      ? new Uint8Array(retained.buffer.transferToFixedLength(retainedBytes))
+      : retained.slice(0, retainedBytes);
+  }
+  return retainedBytes === retained.byteLength
+    ? retained
+    : retained.slice(0, retainedBytes);
+}
+
 async function readRequestBodyBytesCapped(
   body: ReadableStream<Uint8Array> | null,
   maxBytes: number,
@@ -343,19 +357,7 @@ async function readRequestBodyBytesCapped(
       // original abort reason or upload timeout instead of misclassifying that as a clean body.
       if (uploadTimeoutError !== undefined) throw uploadTimeoutError;
       if (aborted) throw abortReason;
-      if (done) {
-        if (retained.buffer.resizable) {
-          // node:zlib rejects TypedArrays backed by a resizable ArrayBuffer
-          // (ERR_INVALID_ARG_VALUE); convert to a fixed-length buffer once
-          // streaming finishes while preserving resizable growth during read.
-          return typeof retained.buffer.transferToFixedLength === "function"
-            ? new Uint8Array(retained.buffer.transferToFixedLength(retainedBytes))
-            : retained.slice(0, retainedBytes);
-        }
-        return retainedBytes === retained.byteLength
-          ? retained
-          : retained.slice(0, retainedBytes);
-      }
+      if (done) return finalizeUploadBuffer(retained, retainedBytes);
       if (!value || value.byteLength === 0) continue;
 
       if (value.byteLength > maxBytes - retainedBytes) {

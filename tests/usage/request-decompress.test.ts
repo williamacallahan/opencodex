@@ -752,11 +752,14 @@ describe("large JSON wire buffers", () => {
   test("finalizes resizable wire buffers as fixed-length before zlib decompression", async () => {
     const data = randomBytes(2_200_000).toString("base64");
     const jsonBytes = new TextEncoder().encode(JSON.stringify({ model: "claude-opus-5-5", data }));
-    const compressedRequest = (encoding: "zstd" | "gzip", wire: Uint8Array, declaredLength: number) => {
+    const encodedRequest = (encoding: "identity" | "zstd" | "gzip" | "deflate" | "br", wire: Uint8Array, declaredLength: number) => {
       let offset = 0;
       return new Request("http://localhost/hybrid/v1/messages", {
         method: "POST",
-        headers: { "content-encoding": encoding, "content-length": String(declaredLength) },
+        headers: {
+          ...(encoding === "identity" ? {} : { "content-encoding": encoding }),
+          "content-length": String(declaredLength),
+        },
         body: new ReadableStream<Uint8Array>({
           pull(controller) {
             if (offset >= wire.byteLength) return controller.close();
@@ -768,13 +771,16 @@ describe("large JSON wire buffers", () => {
     };
 
     for (const [encoding, wire] of [
+      ["identity", jsonBytes],
       ["zstd", Bun.zstdCompressSync(jsonBytes)],
       ["gzip", Uint8Array.from(gzipSync(jsonBytes))],
+      ["deflate", Uint8Array.from(deflateSync(jsonBytes))],
+      ["br", Uint8Array.from(brotliCompressSync(jsonBytes))],
     ] as const) {
       expect(wire.byteLength).toBeGreaterThanOrEqual(threshold);
       for (const declaredLength of [wire.byteLength, wire.byteLength + 4096]) {
         const strict = await readBoundedStrictMessagesBody(
-          compressedRequest(encoding, wire, declaredLength),
+          encodedRequest(encoding, wire, declaredLength),
           16 * 1024 * 1024,
         );
         try {
@@ -785,7 +791,7 @@ describe("large JSON wire buffers", () => {
           strict.releaseDecodedObservation();
         }
         const parsed = await readBoundedJsonRequestBody(
-          compressedRequest(encoding, wire, declaredLength),
+          encodedRequest(encoding, wire, declaredLength),
           16 * 1024 * 1024,
         ) as { model: string; data: string };
         expect(parsed.model).toBe("claude-opus-5-5");
