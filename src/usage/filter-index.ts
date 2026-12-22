@@ -51,6 +51,7 @@ import { HISTORY_DIR_NAME } from "../routing/history/schema";
 import { recordOwnedConfigPath } from "../lib/config-ownership";
 import { didRunOptionalShutdownHooks } from "../lib/optional-shutdown-hooks";
 import { isPassiveRead } from "../lib/passive-read";
+import { holderPidMayBeAlive } from "../lib/process-holder.mjs";
 import { assertPrivateSqliteEntryOrMissing, assertPrivateSqliteSidecars, preparePrivateSqliteDatabase, SQLITE_SIDECAR_SUFFIXES, UnsafeSqlitePathError } from "../lib/private-sqlite-path";
 import { hardenSecretPath } from "../lib/windows-secret-acl";
 import { baseProviderLabel } from "../providers/label";
@@ -698,16 +699,11 @@ function later(left: number | null, right: number | null): number | null {
   return Math.max(left, right);
 }
 
-/** Whether the process that staged a generation is still running. EPERM means it exists. */
+/** Whether the process that staged a generation may still run: false only on ESRCH. */
 function processAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   if (pid === process.pid) return true;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return errorCode(error) === "EPERM";
-  }
+  return holderPidMayBeAlive(pid);
 }
 
 /**

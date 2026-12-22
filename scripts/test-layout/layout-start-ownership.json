@@ -6,5 +6,10 @@
   "proxy-liveness-bind-scope.test.ts": "server",
   "proxy-liveness-self-pid-record.test.ts": "server",
   "proxy-liveness-nonloopback-bind-proof.test.ts": "server",
-  "system-restart-ownership.test.ts": "server"
+  "system-restart-ownership.test.ts": "server",
+  "owner-lock-holder.test.ts": "service",
+  "update-marker-holder.test.ts": "update",
+  "prompt-lock-owner-holder.test.ts": "codex-integration",
+  "client-link-tunnel-owner-holder.test.ts": "clients",
+  "holder-probe-sites.test.ts": "lib"
 }

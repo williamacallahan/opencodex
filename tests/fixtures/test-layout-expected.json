@@ -1780,5 +1780,10 @@
   "security-hardening.test.ts": "server",
   "luna-subagent-and-abort-replay.test.ts": "responses",
   "server-upload-timeout.test.ts": "server",
-  "server-passthrough-dns-retry.test.ts": "server"
+  "server-passthrough-dns-retry.test.ts": "server",
+  "owner-lock-holder.test.ts": "service",
+  "update-marker-holder.test.ts": "update",
+  "prompt-lock-owner-holder.test.ts": "codex-integration",
+  "client-link-tunnel-owner-holder.test.ts": "clients",
+  "holder-probe-sites.test.ts": "lib"
 }

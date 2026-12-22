@@ -1,5 +1,7 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { escapeDbusAddressValue, ghEnvironment } from "../../src/github/gh-environment";
 import {
+  spawnGh,
   getStarStatus,
   invalidateStarStatusCache,
   probeStarState,
@@ -318,4 +320,62 @@ describe("starRepository", () => {
     expect(failedWrite.ok).toBe(false);
     expect(failedWrite.status.state).toBe("unauthenticated");
   });
+});
+
+test("gh environment disables autolaunch only for headless Linux", () => {
+  const missing = () => false, present = () => true;
+  expect(ghEnvironment({}, "linux", missing).DBUS_SESSION_BUS_ADDRESS).toBe("disabled:");
+  expect(ghEnvironment({ DBUS_SESSION_BUS_ADDRESS: "autolaunch:" }, "linux", missing).DBUS_SESSION_BUS_ADDRESS).toBe("disabled:");
+  expect(ghEnvironment({ XDG_RUNTIME_DIR: "/run/user/1" }, "linux", present, 1).DBUS_SESSION_BUS_ADDRESS).toBe("unix:path=/run/user/1/bus");
+  const customBus = (path: string) => path === "/tmp/rt/bus";
+  expect(ghEnvironment({ XDG_RUNTIME_DIR: "/tmp/rt" }, "linux", customBus, 1000).DBUS_SESSION_BUS_ADDRESS).toBe("unix:path=/tmp/rt/bus");
+  const oddBus = (path: string) => path === "/tmp/rt,private;x=1/bus";
+  expect(ghEnvironment({ XDG_RUNTIME_DIR: "/tmp/rt,private;x=1" }, "linux", oddBus, 1000).DBUS_SESSION_BUS_ADDRESS)
+    .toBe("unix:path=/tmp/rt%2Cprivate%3Bx%3D1/bus");
+  expect(escapeDbusAddressValue("/run/user/1000/bus")).toBe("/run/user/1000/bus");
+  expect(escapeDbusAddressValue("/tmp/ä b")).toBe("/tmp/%C3%A4%20b");
+  expect(ghEnvironment({ DBUS_SESSION_BUS_ADDRESS: "unix:path=/bus" }, "linux", missing).DBUS_SESSION_BUS_ADDRESS).toBe("unix:path=/bus");
+  expect(ghEnvironment({}, "darwin", missing).DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
+  const defaultBus = (path: string) => path === "/run/user/1000/bus";
+  expect(ghEnvironment({}, "linux", defaultBus, 1000).DBUS_SESSION_BUS_ADDRESS).toBe("unix:path=/run/user/1000/bus");
+  expect(ghEnvironment({ XDG_RUNTIME_DIR: "/tmp/empty" }, "linux", defaultBus, 1000).DBUS_SESSION_BUS_ADDRESS).toBe("unix:path=/run/user/1000/bus");
+  expect(ghEnvironment({}, "linux", defaultBus, 1001).DBUS_SESSION_BUS_ADDRESS).toBe("disabled:");
+  expect(ghEnvironment({}, "linux", missing, undefined).DBUS_SESSION_BUS_ADDRESS).toBe("disabled:");
+  const bothBuses = (path: string) => path === "/run/user/1000/bus" || path === "/tmp/rt/bus";
+  expect(ghEnvironment({ XDG_RUNTIME_DIR: "/tmp/rt" }, "linux", bothBuses, 1000).DBUS_SESSION_BUS_ADDRESS)
+    .toBe("unix:path=/run/user/1000/bus");
+  const session = (text: string) => (path: string) => {
+    if (path !== "/run/user/1000/dbus-session") throw new Error("ENOENT");
+    return text;
+  };
+  const recorded = (text: string, exists = missing) =>
+    ghEnvironment({ XDG_RUNTIME_DIR: "/tmp/rt" }, "linux", exists, 1000, session(text)).DBUS_SESSION_BUS_ADDRESS;
+  const abstractBus = "unix:abstract=/tmp/dbus-E1c73yNqrG,guid=0a1b";
+  expect(recorded(`DBUS_SESSION_BUS_ADDRESS=${abstractBus}\n`)).toBe(abstractBus);
+  expect(recorded(`DBUS_SESSION_BUS_ADDRESS=${abstractBus}\n`, bothBuses)).toBe("unix:path=/run/user/1000/bus");
+  expect(recorded(`DBUS_SESSION_BUS_ADDRESS=${abstractBus}\n`, customBus)).toBe(abstractBus);
+  for (const invalid of ["", "DBUS_SESSION_BUS_ADDRESS=\n", "DBUS_SESSION_BUS_ADDRESS=autolaunch:x\n", `OTHER=${abstractBus}\n`]) {
+    expect(recorded(invalid)).toBe("disabled:");
+  }
+});
+
+test("dashboard gh spawn receives its scoped environment", async () => {
+  const saved = process.env.DBUS_SESSION_BUS_ADDRESS;
+  const savedRuntime = process.env.XDG_RUNTIME_DIR;
+  delete process.env.DBUS_SESSION_BUS_ADDRESS;
+  delete process.env.XDG_RUNTIME_DIR;
+  let received: NodeJS.ProcessEnv | undefined;
+  const spy = spyOn(Bun, "spawn").mockImplementation(((_args: unknown, options: { env: NodeJS.ProcessEnv }) => {
+    received = options.env;
+    return { exited: Promise.resolve(1), kill() {} };
+  }) as typeof Bun.spawn);
+  try {
+    expect(await spawnGh(["auth", "status"], 1000, () => "/usr/bin/gh")).toEqual({ status: 1, stdout: "" });
+    expect(received?.DBUS_SESSION_BUS_ADDRESS).toBe(ghEnvironment().DBUS_SESSION_BUS_ADDRESS);
+    expect(process.env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
+  } finally {
+    spy.mockRestore();
+    if (saved === undefined) delete process.env.DBUS_SESSION_BUS_ADDRESS; else process.env.DBUS_SESSION_BUS_ADDRESS = saved;
+    if (savedRuntime === undefined) delete process.env.XDG_RUNTIME_DIR; else process.env.XDG_RUNTIME_DIR = savedRuntime;
+  }
 });

@@ -76,6 +76,7 @@ export interface RuntimeOwnerScope {
   boot?: string;
   network?: string;
   container?: string;
+  pidNamespace?: string;
 }
 
 let cachedRuntimeOwnerScope: RuntimeOwnerScope | undefined;

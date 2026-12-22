@@ -1,4 +1,5 @@
 import { createHash, randomUUID, X509Certificate } from "node:crypto";
+import { holderPidMayBeAlive } from "../../lib/process-holder.mjs";
 import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalPickerConfigDir, ensurePersistentPickerCa } from "./picker-ca-persistence";
@@ -243,13 +244,8 @@ function processStartEpochMs(pid: number): number | null {
 function processAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   if (pid === process.pid) return true;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // EPERM means the process exists but is not signallable by us; ESRCH means it is gone.
-    return error !== null && typeof error === "object" && (error as { code?: unknown }).code === "EPERM";
-  }
+  // Only ESRCH means gone: EPERM is a process this user cannot signal, any other failure is unknown.
+  return holderPidMayBeAlive(pid);
 }
 
 /**

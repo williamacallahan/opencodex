@@ -16,6 +16,7 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
+import { ghEnvironment } from "./gh-environment";
 import { commandInvocation } from "../lib/win-exec";
 
 export const STAR_REPO = "lidge-jun/opencodex";
@@ -100,13 +101,13 @@ async function readBoundedText(
  * not just this sidebar poll. `stderr` is discarded and `stdout` is parsed solely for
  * HTTP status/ETag/rate-limit headers before being dropped so account data never leaks.
  */
-async function spawnGh(args: string[], timeoutMs: number): Promise<GhResult | null> {
+export async function spawnGh(args: string[], timeoutMs: number, resolveExecutable = resolveTrustedGhExecutable): Promise<GhResult | null> {
   try {
-    const executable = resolveTrustedGhExecutable();
+    const executable = resolveExecutable();
     if (!executable) return null;
     const trustedPath = (process.platform === "win32" ? win32 : posix).dirname(executable);
     const env = Object.fromEntries(
-      Object.entries(process.env).filter(([key]) => key.toLowerCase() !== "path"),
+      Object.entries(ghEnvironment()).filter(([key]) => key.toLowerCase() !== "path"),
     );
     env.PATH = trustedPath;
     const invocation = commandInvocation(executable, args);
