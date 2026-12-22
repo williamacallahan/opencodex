@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { atomicWriteFile } from "../../config/atomic-write";
+import { readBoundedRegularFileSync } from "../../lib/bounded-file-read";
 import { assertNotRealClaudeConfigUnderTest } from "../../lib/test-home-guard";
 import { claudeConfigDir } from "../auth-detect";
 import { invalidateClaudeCodeServedCatalog } from "./cli-catalog";
@@ -70,15 +71,22 @@ export type ClaudeInterceptSettingsState =
   | { kind: "unreadable"; path: string };
 
 type SettingsDoc = Record<string, unknown> & { env?: Record<string, unknown> };
+interface SettingsReadOptions { maxBytes?: number }
+
+export const MAX_STATUS_SETTINGS_BYTES = 1024 * 1024;
 
 function settingsPath(configDir: string): string {
   return join(configDir, "settings.json");
 }
 
-function readSettings(path: string): { doc: SettingsDoc } | { error: "missing" | "unreadable" } {
+function readSettings(
+  path: string,
+  options: SettingsReadOptions = {},
+): { doc: SettingsDoc } | { error: "missing" | "unreadable" } {
   let raw: string;
   try {
-    raw = readFileSync(path, "utf8");
+    raw = options.maxBytes === undefined ? readFileSync(path, "utf8")
+      : readBoundedRegularFileSync(path, options.maxBytes, { followFinalSymlink: true }).toString("utf8");
   } catch (error) { // no-excuse-ok: catch -- an absent settings file is the fresh-install state.
     return { error: (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable" };
   }
@@ -113,9 +121,10 @@ function setOrDelete(env: Record<string, unknown>, key: string, value: unknown):
 export function inspectClaudeInterceptSettings(
   expected: ClaudeInterceptEnv,
   configDir = claudeConfigDir(),
+  options: SettingsReadOptions = {},
 ): ClaudeInterceptSettingsState {
   const path = settingsPath(configDir);
-  const read = readSettings(path);
+  const read = readSettings(path, options);
   if ("error" in read) return read.error === "missing" ? { kind: "absent" } : { kind: "unreadable", path };
   const env = envRecord(read.doc);
   const proxy = env.HTTPS_PROXY;

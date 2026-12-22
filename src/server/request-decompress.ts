@@ -187,7 +187,7 @@ export class DecompressedBodyTooLargeError extends Error {
  * wording deliberately avoids "context window"/"context length", which `classifyError` treats
  * as evidence of an upstream context verdict.
  */
-export function describeInboundBodyRefusal(error: DecompressedBodyTooLargeError): string {
+export function describeInboundBodyRefusal(error: DecompressedBodyTooLargeError, limitSource?: "xai-edit"): string {
   // A lower-bound measurement stopped counting at the cap; reporting it as exact would be a lie.
   const approximate = error.measurement === "declared_wire" || error.measurement === "decoded_exact"
     ? "" : "at least ";
@@ -198,6 +198,9 @@ export function describeInboundBodyRefusal(error: DecompressedBodyTooLargeError)
     : observed === null
       ? `the body is above the ${limit} MB inbound admission limit`
       : `the body is ${approximate}${observed} MB, above the ${limit} MB inbound admission limit`;
+  if (limitSource === "xai-edit") {
+    return `OpenCodex refused this xAI image edit: ${sizes}. Reduce the edit payload to fit the fixed per-request limit.`;
+  }
   return `OpenCodex refused this request before reading it: ${sizes}. `
     + "This is a local proxy limit, not a provider refusal. Raise \"maxInboundBodyBytes\" in "
     + `config.json (ceiling ${INBOUND_CEILING_MB} MB) and restart the proxy, or compact the `
@@ -258,6 +261,11 @@ async function readRequestBodyBytesCapped(
   // A declaration may reduce an allocation but must never enlarge one or truncate a read.
   const hint = declaredLength !== null && Number.isSafeInteger(declaredLength) && declaredLength > 0 ? declaredLength : maxBytes;
   let retained = new Uint8Array(Math.min(hint, 64 * 1024));
+  // Limit virtual reservations even if the client lies. Larger bodies still
+  // use the ordinary geometric reader and the same configured byte limit.
+  let reserve = declaredLength !== null && Number.isSafeInteger(declaredLength)
+    && declaredLength >= 2 * 1024 * 1024 && declaredLength <= 16 * 1024 * 1024
+    && typeof ArrayBuffer.prototype.resize === "function" ? declaredLength : 0;
   let retainedBytes = 0;
   let aborted = false;
   let abortReason: unknown;
@@ -337,10 +345,25 @@ async function readRequestBodyBytesCapped(
         if (aborted) throw abortReason;
       }
       if (required > retained.byteLength) {
+        // Commit pages as data arrives for large uploads; never trust declaredLength as an admission limit.
         const ceiling = required <= hint ? hint : maxBytes;
-        const grown = new Uint8Array(Math.min(ceiling, Math.max(retained.byteLength * 2, required)));
-        grown.set(retained.subarray(0, retainedBytes));
-        retained = grown;
+        const capacity = Math.min(ceiling, Math.max(retained.byteLength * 2, required));
+        if (retained.buffer.resizable && required <= retained.buffer.maxByteLength) {
+          retained.buffer.resize(Math.min(capacity, retained.buffer.maxByteLength));
+        } else {
+          let grown: Uint8Array<ArrayBuffer> | undefined;
+          if (reserve > capacity) {
+            try {
+              grown = new Uint8Array(new ArrayBuffer(capacity, { maxByteLength: reserve }));
+            } catch (error) {
+              if (!(error instanceof RangeError)) throw error;
+            }
+          }
+          reserve = 0;
+          grown ??= new Uint8Array(capacity);
+          grown.set(retained.subarray(0, retainedBytes));
+          retained = grown;
+        }
       }
       retained.set(value, retainedBytes);
       retainedBytes = required;

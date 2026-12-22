@@ -634,8 +634,9 @@ export async function preflightComboStreamResponse(
       quotaStatus = undefined;
     },
     onParsedPayload: (payload, eventName) => {
-      observeUpstreamEvent?.(payload, eventName);
-      if (terminalStatus !== undefined || outputCommitted) return;
+      try {
+        observeUpstreamEvent?.(payload, eventName);
+        if (terminalStatus !== undefined || outputCommitted) return;
       if (retryableTerminalPayload && retryableTerminalPayload.type !== "error") return;
       if (!reserveQuota && retryableTerminalPayload?.type === "error") {
         // Only a genuine terminal supersedes a provisional bare `error`; trailing deltas or
@@ -725,6 +726,14 @@ export async function preflightComboStreamResponse(
         retryableTerminalPayload = payload as Record<string, unknown>;
       } else if (payloadType === "response.failed" || payloadType === "response.incomplete" || payloadType === "response.completed") {
         // A genuine terminal that does not permit retry supersedes an earlier bare error diagnostic.
+        retryableTerminalPayload = undefined;
+        quotaStatus = undefined;
+      }
+      } catch {
+        // The generic inspector swallows observer errors. Replay requires a successful proof
+        // of no effects, so a failed classification keeps this attempt and its original bytes.
+        outputCommitted = true;
+        semanticCommit = undefined;
         retryableTerminalPayload = undefined;
         quotaStatus = undefined;
       }

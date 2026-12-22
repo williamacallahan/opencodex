@@ -8,6 +8,7 @@
   "fix-search-orphan-source.test.ts": "web-search",
   "fix-search-unicode-clamp.test.ts": "web-search",
   "fix-retry-release-timer.test.ts": "lib",
+  "json-byte-size.test.ts": "lib",
   "fix-tool-number-preservation.test.ts": "adapters",
   "sampling-deny-wire-ids.test.ts": "adapters",
   "fix-eventstream-cancel-wait.test.ts": "responses",

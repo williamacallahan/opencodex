@@ -101,71 +101,62 @@ export function jsonStringPartsUtf8Bytes(parts: readonly string[], limit = TRANS
  */
 export function jsonUtf8Bytes(value: unknown, limit = TRANSLATOR_MAX_TURN_BYTES, sizes?: TurnStringSizes): number {
   let bytes = 0;
+  const add = (n: number): void => {
+    if (n > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
+    bytes += n;
+  };
   const countString = (text: string): void => {
     // Every UTF-16 code unit needs at least one JSON UTF-8 byte; reject large inputs
     // before walking them. Escapes and unpaired surrogates are counted below.
     if (text.length + 2 > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
     const measured = sizes?.lookup(text)?.bytes ?? measureQuotedString(text, limit - bytes);
-    if (measured > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
-    bytes += measured;
+    add(measured);
   };
+  // Iterative walk: caller-controlled data (tool schemas, request bodies) can nest deeper than
+  // the call stack allows. One frame per open container keeps the recursive visit order, so
+  // the walk stops at the first element that exceeds the budget however wide the container is.
+  type Frame =
+    | { readonly array: readonly unknown[]; index: number }
+    | { readonly object: Record<string, unknown>; readonly keys: readonly string[]; index: number; first: boolean };
+  const stack: Frame[] = [];
   const visit = (item: unknown): void => {
-    if (item === null) {
-      if (4 > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
-      bytes += 4;
-      return;
-    }
+    if (item === null) { add(4); return; }
     if (typeof item === "string") { countString(item); return; }
-    if (typeof item === "boolean") {
-      const n = item ? 4 : 5;
-      if (n > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
-      bytes += n;
-      return;
-    }
-    if (typeof item === "number") {
-      const n = Number.isFinite(item) ? String(item).length : 4;
-      if (n > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
-      bytes += n;
-      return;
-    }
-    if (Array.isArray(item)) {
-      if (2 > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
-      bytes += 2;
-      for (let i = 0; i < item.length; i++) {
-        if (i > 0) {
-          if (1 > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
-          bytes += 1;
-        }
-        if (item[i] === undefined) {
-          if (4 > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
-          bytes += 4;
-        } else {
-          visit(item[i]);
-        }
-      }
-      return;
-    }
-    if (typeof item === "object" && item !== null) {
-      if (2 > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
-      bytes += 2;
-      let first = true;
-      for (const key of Object.keys(item)) {
-        const field = (item as Record<string, unknown>)[key];
-        if (field === undefined) continue;
-        if (!first) {
-          if (1 > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
-          bytes += 1;
-        }
-        first = false;
-        countString(key);
-        if (1 > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
-        bytes += 1;
-        visit(field);
-      }
+    if (typeof item === "boolean") { add(item ? 4 : 5); return; }
+    if (typeof item === "number") { add(Number.isFinite(item) ? String(item).length : 4); return; }
+    if (Array.isArray(item)) { add(2); stack.push({ array: item, index: 0 }); return; }
+    if (typeof item === "object") {
+      add(2);
+      stack.push({ object: item as Record<string, unknown>, keys: Object.keys(item), index: 0, first: true });
       return;
     }
     throw new TypeError("Expected plain JSON data for translation sizing");
   };
   visit(value);
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1]!;
+    if ("array" in frame) {
+      if (frame.index >= frame.array.length) { stack.pop(); continue; }
+      const index = frame.index++;
+      if (index > 0) add(1);
+      const element = frame.array[index];
+      if (element === undefined) add(4);
+      else visit(element);
+      continue;
+    }
+    let field: unknown;
+    let key: string | undefined;
+    while (frame.index < frame.keys.length) {
+      const candidate = frame.keys[frame.index++]!;
+      field = frame.object[candidate];
+      if (field !== undefined) { key = candidate; break; }
+    }
+    if (key === undefined) { stack.pop(); continue; }
+    if (!frame.first) add(1);
+    frame.first = false;
+    countString(key);
+    add(1);
+    visit(field);
+  }
   return bytes;
 }

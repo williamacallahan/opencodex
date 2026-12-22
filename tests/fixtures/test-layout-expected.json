@@ -167,7 +167,7 @@
   "messaging-remote-gaps.test.ts": "codex-integration",
   "messaging-remote-enrollment-gaps.test.ts": "codex-integration",
     "messages-request-id-headers.test.ts": "claude-integration",
-  "bounded-file-read.test.ts": "lib",
+  "bounded-file-read.test.ts": "lib", "json-byte-size.test.ts": "lib",
   "file-identity.test.ts": "lib",
   "file-identity-callers.test.ts": "lib",
   "responses-undeclared-tool-guard-inbound.test.ts": "responses",

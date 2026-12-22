@@ -21,7 +21,11 @@ export function serializedJsonByteLength(value: unknown, sizes?: TurnStringSizes
   let bytes = 0;
   const stack: Frame[] = [];
   const visit = (item: unknown): void => {
-    if (item === null || typeof item !== "object") {
+    // Large base64 payloads usually need just the surrounding quotes. Keep the
+    // native serializer for escapes, including lone UTF-16 surrogates.
+    if (typeof item === "string" && item.length >= 2 * 1024 * 1024 && !/["\\\x00-\x1f\ud800-\udfff]/u.test(item)) {
+      bytes += Buffer.byteLength(item, "utf8") + 2;
+    } else if (item === null || typeof item !== "object") {
       bytes += typeof item === "string" ? jsonStringUtf8ByteLength(item, sizes) : primitiveJsonByteLength(item);
     } else if (Array.isArray(item)) {
       bytes += 2 + Math.max(0, item.length - 1);

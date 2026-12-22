@@ -677,6 +677,8 @@ async function accumulateCandidates(
       first = false;
       const rows = await readUsageLedgerRowsAtOffsets({
         offsets,
+        // Fold inside the reader's time slice instead of retaining a page of parsed rows.
+        onEntry: entry => accumulator.add(entry),
         expectedIdentityKey: read.snapshot.identityKey,
         // The offsets belong to this index snapshot. If the ledger moved since the snapshot,
         // the reader re-validates the boundary before trusting any of them, and a rewrite of
@@ -691,7 +693,6 @@ async function accumulateCandidates(
         // Serving only the rows that happened to parse would silently under-report the filter.
         throw new UsageFilterIndexCorruptError();
       }
-      for (const entry of rows.entries) accumulator.add(entry);
       if (offsets.length === 0) break;
     }
   } finally {
