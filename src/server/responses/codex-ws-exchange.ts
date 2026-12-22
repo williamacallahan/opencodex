@@ -43,6 +43,8 @@ interface ExchangeOptions {
   /** The turn's receipt: committed immediately before a create frame is written, and refused once the turn is cut. */
   dispatchReceipt?: TurnDispatchReceipt;
   onAcceptedFrame?: (text: string, successor: boolean) => PrefixObservation | undefined;
+  /** The socket closed or errored under a sent turn that had not finished. */
+  onSocketDeath?: () => void;
   onContinuationDispatch?: (frame: { body: Record<string, unknown>; text: string }) => void;
   /** Bun version string the caller gated on; stamped onto the stage record. */
   bunVersion?: string;
@@ -158,6 +160,8 @@ interface ResolvedExchangeParams {
   /** The turn's receipt: committed immediately before a create frame is written, and refused once the turn is cut. */
   dispatchReceipt?: TurnDispatchReceipt;
   onAcceptedFrame?: (text: string, successor: boolean) => PrefixObservation | undefined;
+  /** The socket closed or errored under a sent turn that had not finished. */
+  onSocketDeath?: () => void;
   onContinuationDispatch?: (frame: { body: Record<string, unknown>; text: string }) => void;
   metadataContext: ResponseMetadataContext;
 }
@@ -189,6 +193,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
     onPhysicalDispatch: options.onPhysicalDispatch,
     dispatchReceipt: options.dispatchReceipt,
     onAcceptedFrame: options.onAcceptedFrame,
+    onSocketDeath: options.onSocketDeath,
     onContinuationDispatch: options.onContinuationDispatch,
     metadataContext: options.metadataContext ?? {},
   });
@@ -211,6 +216,7 @@ function runCodexWsExchange({
   onPhysicalDispatch,
   dispatchReceipt,
   onAcceptedFrame,
+  onSocketDeath,
   onContinuationDispatch,
   metadataContext,
 }: ResolvedExchangeParams): Promise<Response> {
@@ -966,6 +972,7 @@ function runCodexWsExchange({
         return;
       }
       if (sent && !terminal) {
+        onSocketDeath?.();
         failStream(closedBeforeTerminalMessage(event, failureStage()), 502, { socketDied: true });
       }
     };
@@ -979,6 +986,7 @@ function runCodexWsExchange({
         session.dispose();
         resolve(sseFallback(url, takeFallbackInit()));
       } else {
+        if (sent) onSocketDeath?.();
         const message = `codex websocket transport error${codexWsFailureDetail(failureStage())}`;
         failStream(message, 502, { socketDied: true });
       }

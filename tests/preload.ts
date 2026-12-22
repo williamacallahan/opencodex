@@ -156,6 +156,7 @@ const { flushWindowsSecretAclReapsBeforeRemoval, windowsSecretAclReapPendingAtOr
 const { flushConfigDirHardeningForTests } = await import("../src/config/paths");
 const { flushNativeMainStartupReleases } = await import("../src/codex/native-profile-startup");
 const { settleBackgroundWork } = await import("../src/lib/background-work");
+const { codexWsCooldown } = await import("../src/server/responses/codex-ws-cooldown");
 const cleanup = createTestSandboxCleanup({
   drainProducers: async () => {
     // Bounded: a task that never settles must not hang the worker. Throwing skips removal,
@@ -186,6 +187,8 @@ process.on("exit", () => {
 afterEach(async () => {
   const { settled, pending } = await settleBackgroundWork({ timeoutMs: 2_000 });
   if (!settled) console.warn(`[test] background work outlived its case: ${pending.join(", ")}`);
+  // Cases share one fake account, so sockets one case kills would move the next case to HTTP.
+  codexWsCooldown.clear();
 });
 
 // Every case prints its operator logs through a per-file allow-list instead of into the run output.

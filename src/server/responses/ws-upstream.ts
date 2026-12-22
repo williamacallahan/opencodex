@@ -28,6 +28,7 @@ import {
   prepareCodexHttpInit,
   prepareCodexWsRequest,
 } from "./codex-ws-request";
+import { CODEX_WS_COOLDOWN_MS, codexWsCooldown } from "./codex-ws-cooldown";
 import { codexWsExchange } from "./codex-ws-exchange";
 import { CodexTurnStateOwnerUnavailableError, TURN_STATE_OWNER, TURN_STATE_BINDING_INIT, TURN_STATE_OBSERVER_INIT, type TurnStateConstrained } from "../turn-state-handles";
 import { CodexWsSession } from "./codex-ws-session";
@@ -223,6 +224,10 @@ export async function codexWsUpstreamFetch(
     return sseFallback(url, init);
   }
 
+  // Steering and injection need the socket itself, so they keep it even during a cooldown.
+  let cooldownKey = prepared.canonical ? codexWsCooldown.key(headers) : null;
+  if (!control && codexWsCooldown.active(cooldownKey)) return sseFallback(url, init);
+
   const wsUrl = wsUpstreamUrlFor(url);
   const proxyRoute = resolveProxyRoute(new URL(wsUrl));
   if (proxyRoute.kind === "fallback") return sseFallback(url, init);
@@ -250,6 +255,8 @@ export async function codexWsUpstreamFetch(
     // reused for a different destination or with stale plugin headers.
     const dial = planCodexWsDial(wsUrl, headers, proxy);
     if (!dial) return sseFallback(url, init);
+    // A plugin may dial another host or credential; that socket's death says nothing about this account.
+    if (dial.url !== wsUrl || codexWsCooldown.key(dial.headers) !== cooldownKey) cooldownKey = null;
     dialHeaders = new Headers(dial.headers);
     init[TURN_STATE_OWNER]?.assertHeaders(dialHeaders);
     // The final dial headers, after plugin rewrites, are what the WebSocket upstream receives; the
@@ -296,6 +303,12 @@ export async function codexWsUpstreamFetch(
     },
     onContinuationDispatch,
     onAcceptedFrame,
+    onSocketDeath: () => {
+      if (codexWsCooldown.recordDeath(cooldownKey)) {
+        console.warn("[codex-ws] an account's ChatGPT websockets keep dropping mid-turn; "
+          + `sending its new turns over HTTP for ${CODEX_WS_COOLDOWN_MS / 60_000} minutes`);
+      }
+    },
     preOutputRefusalHold,
     bunVersion: typeof runtime === "string" ? runtime : runtime.version,
     metadataContext: {

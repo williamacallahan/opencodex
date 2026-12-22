@@ -120,6 +120,7 @@ answers. The replacement uses the shared credential-selection guard and physical
 there is no transport-local retry budget or credential snapshot with independent authority.
 
 > Decision record: [ADR-4191](../decisions/ADR-4191-established-websocket-fallback.md)
+> Decision record: [ADR-9902](../decisions/ADR-9902-codex-ws-http-cooldown.md), which moves an account whose sockets keep dying to HTTP for a while
 
 ## Console upload rejection recovery
 
