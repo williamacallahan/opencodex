@@ -14,6 +14,7 @@ import { parseOutboundRequestBody } from "./outbound-request-body";
 import { carryResponseToolOwnership } from "./response-tool-ownership";
 import { carryCredentialMask } from "../../lib/outbound-credential-registry";
 import { carryTranslatedMessagesHttpObservation } from "../translated-messages-timing";
+import { httpCodexTurnStates } from "../turn-state-handles";
 
 export { parseOutboundRequestBody } from "./outbound-request-body";
 
@@ -85,6 +86,8 @@ export function selectPassthroughResetResponse(
   const protect = (source: Response): Response => {
     const guarded = guardResponseBodyInactivity(source, options.signal, stallMs).response;
     carryTranslatedMessagesHttpObservation(source, guarded);
+    const codexTurnState = httpCodexTurnStates.get(source);
+    if (codexTurnState) httpCodexTurnStates.set(guarded, codexTurnState);
     return carryCredentialMask(source, carryResponseToolOwnership(source, guarded));
   };
   const quotaOwner = (): MainQuotaDispatch | undefined =>

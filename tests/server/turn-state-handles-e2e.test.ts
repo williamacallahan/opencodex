@@ -10,6 +10,7 @@ import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearCodexQuotaPrimeState } from "../../src/codex/auth-api/pool-mode-gate";
 import { resetPoolQuotaAttemptsForTests } from "../../src/codex/auth-api/pool-quota-probe";
 import { clearAccountQuota } from "../../src/codex/quota";
+import { clearCodexAccountCooldown } from "../../src/codex/routing/health-store";
 import { clearThreadAccountMap } from "../../src/codex/routing/thread-affinity";
 import { settleBackgroundWork } from "../../src/lib/background-work";
 import { tmpdir } from "node:os";
@@ -25,6 +26,7 @@ import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+import { registerUpstreamRewriter } from "../../src/plugins/upstream-hooks";
 
 const { startServer, stopLeftoverServers } = createServerTracker();
 const inspectNativeCodexOwnership = ownedServiceHomeInspection("turn-state handle e2e fixture");
@@ -117,6 +119,7 @@ let home = "";
 const KEYS = { a: "ocx_data_turn_state_caller_a", b: "ocx_data_turn_state_caller_b" } as const;
 const logs = captureConsoleEachTest(["log", "info", "warn", "error"]);
 // Operator log lines these tests provoke on purpose; any other line fails the test that printed it.
+const DISCARDED_CHILD_WARNING = /^\[combo\] combo 1: target 1 \(openai\) failed with 502 after \d+ms: upstream_failed$/;
 const EXPECTED_LOGS = [
   /^\[opencodex\] level=info event=prompt_cache\.outcome /,
   /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ /,
@@ -132,14 +135,16 @@ const TRACKED_TURN_INFO = [...EXPECTED_LOGS,
   /^\[opencodex\] level=info event=prompt_cache\.prefix request_id=ocx-[0-9a-f]{32} (?:outbound_items=\d+ )?outbound_prefix=(?:first|match|shorter|truncated|uncomparable|changed(?: inbound_prefix=(?:match|changed|shorter|uncomparable))?)$/,
 ];
 let expectedInfo = EXPECTED_LOGS;
+let expectedWarnings = EXPECTED_LOGS;
 afterEach(() => {
   expect(unexpectedLines(logs.lines("info"), expectedInfo)).toEqual([]);
-  expect(unexpectedLines([...logs.lines("log"), ...logs.lines("warn"), ...logs.lines("error")], EXPECTED_LOGS)).toEqual([]);
+  expect(unexpectedLines([...logs.lines("log"), ...logs.lines("warn"), ...logs.lines("error")], expectedWarnings)).toEqual([]);
 });
 const bearer = `Bearer ${fakeChatGptJwt({ chatgpt_account_id: "turn-state-fixture", exp: Math.floor(Date.now() / 1000) + 3600 })}`;
 
 beforeEach(() => {
   expectedInfo = EXPECTED_LOGS;
+  expectedWarnings = EXPECTED_LOGS;
   for (const key of [...PROXY_ENV_KEYS, "OPENCODEX_HOME"]) savedEnv[key] = process.env[key];
   for (const key of PROXY_ENV_KEYS) delete process.env[key];
   originalFetch = globalThis.fetch;
@@ -271,6 +276,34 @@ function installPoolUpstream(respondToHttpTurn?: (request: Request) => Response)
   }, { preconnect() {} });
 }
 
+type HttpTurnEnd = "response.failed" | "usage_limit_reached" | "upstream_stall_timeout" | "max_output_tokens" | "named-failure" | "named-delta";
+function codexHttpTurn(turn: number, end?: HttpTurnEnd): Response {
+  const id = `resp_http_${turn}`;
+  const response = { id, object: "response", model: "gpt-5.5", output: [] };
+  const terminal = end === "response.failed"
+    ? { type: "response.failed", response: { ...response, status: "failed", error: { type: "server_error", message: "fixture upstream failed" } } }
+    : !end || end === "named-failure" || end === "named-delta"
+      ? { type: "response.completed", response: { ...response, status: "completed" } }
+      : { type: "response.incomplete", response: { ...response, status: "incomplete", incomplete_details: { reason: end } } };
+  const events = [
+    { type: "response.created", response: { ...response, status: "in_progress" } },
+    ...(end === "max_output_tokens" ? [] : [{ type: "response.output_text.delta", item_id: "msg_http", output_index: 0, content_index: 0, delta: "hello" }]),
+    terminal,
+  ];
+  const terminalName = end === "named-failure" ? "response.failed" : end === "named-delta" ? "response.output_text.delta" : terminal.type;
+  return new Response(events.map(event => `event: ${event === terminal ? terminalName : event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+    headers: { "content-type": "text/event-stream", "x-codex-turn-state": `fixture-http-turn-${turn}` },
+  });
+}
+
+async function postHttpMessages(server: { url: URL }, content: string, model = "claude-sonnet-4-6", stream = true) {
+  return originalFetch(new URL("/v1/messages", server.url), {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": KEYS.a, "x-opencodex-api-key": KEYS.a, "session-id": "claude-http-failed" },
+    body: JSON.stringify({ model, max_tokens: 64, stream, messages: [{ role: "user", content }] }),
+  });
+}
+
 test("teardown stops the remaining servers and does not carry a stop failure into the next case", async () => {
   const tracker = createServerTracker();
   const failure = new Error("fixture listener failed to stop");
@@ -296,6 +329,109 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
       await httpTurn(server, "a", "second", handle!);
       expect(sentTurns).toHaveLength(2);
       expect(forwardedTurnState(1)).toBe("upstream-turn-first");
+    } finally { await server.stop(true); }
+  });
+
+  test("native Responses with an HTTP upstream returns a handle that redeems on the next turn", async () => {
+    expectedInfo = TRACKED_TURN_INFO;
+    configureAdvisoryPool("http");
+    const seen: Array<string | null> = [];
+    installPoolUpstream(request => {
+      seen.push(request.headers.get("x-codex-turn-state"));
+      return codexHttpTurn(seen.length);
+    });
+    const server = startServer(0, { inspectNativeCodexOwnership });
+    try {
+      const handle = await httpTurn(server, "a", "first");
+      expect(handle !== null && /^ocx-ts-[0-9a-f]{32}$/.test(handle), "the HTTP response must carry a proxy handle").toBe(true);
+      await httpTurn(server, "a", "second", handle!);
+      expect(seen.length === 2 && seen[0] === null && seen[1] === "fixture-http-turn-1",
+        "the next HTTP send must carry the first upstream turn-state token").toBe(true);
+    } finally { await server.stop(true); }
+  });
+
+  test("native HTTP does not redeem a handle for credentials changed by a rewrite", async () => {
+    const config = configureAdvisoryPool("http");
+    config.providers.openai!.codexAccountMode = "direct";
+    saveConfig(config);
+    const seen: Array<{ account: string | null; state: string | null }> = [];
+    installPoolUpstream(request => {
+      seen.push({ account: request.headers.get("chatgpt-account-id"), state: request.headers.get("x-codex-turn-state") });
+      return codexHttpTurn(seen.length);
+    });
+    const server = startServer(0, { inspectNativeCodexOwnership });
+    try {
+      const handle = await httpTurn(server, "a", "first");
+      expect(handle?.startsWith("ocx-ts-")).toBe(true);
+      const unregister = registerUpstreamRewriter("fixture-credential-rewrite", target => {
+        if (target.transport === "http" && target.url === "https://chatgpt.com/backend-api/codex/responses") {
+          target.headers.set("chatgpt-account-id", "rewritten-account");
+          target.headers.set("authorization", "Bearer fixture-b");
+        }
+      });
+      try { await httpTurn(server, "a", "second", handle!); } finally { unregister(); }
+      expect(seen[1]?.account).toBe("rewritten-account");
+      expect(seen[1]?.state === null, "the rewritten HTTP send must not carry state from the original account").toBe(true);
+    } finally { await server.stop(true); }
+  });
+
+  test.each([
+    ["response.failed", true], ["usage_limit_reached", true], ["upstream_stall_timeout", true],
+    ["usage_limit_reached", false], ["named-failure", true], ["named-delta", true], ["max_output_tokens", true],
+  ] as const)("translated HTTP advisory state after %s (stream: %s)", async (end, stream) => {
+    expectedInfo = TRACKED_TURN_INFO;
+    configureAdvisoryPool("http");
+    const seen: Array<string | null> = [];
+    installPoolUpstream(request => {
+      seen.push(request.headers.get("x-codex-turn-state"));
+      return codexHttpTurn(seen.length, seen.length === 2 ? end : undefined);
+    });
+    const server = startServer(0, { inspectNativeCodexOwnership });
+    try {
+      const first = await postHttpMessages(server, "first");
+      expect(first.status).toBe(200);
+      expect(await first.text()).toContain("event: message_stop");
+      const failed = await postHttpMessages(server, "failed", undefined, stream);
+      const failureText = await failed.text();
+      if (end === "response.failed") expect(failureText).toContain("event: error");
+      if (end === "usage_limit_reached") {
+        // Retention must survive the same account becoming usable again after a quota refusal.
+        clearCodexAccountCooldown("seat-a");
+        clearAccountQuota();
+      }
+      const third = await postHttpMessages(server, "third");
+      expect(third.status).toBe(200);
+      expect(await third.text()).toContain("event: message_stop");
+      expect(seen.length).toBe(3);
+      expect(seen[0]).toBeNull();
+      expect(seen[1] === "fixture-http-turn-1", "the second send must carry the first token").toBe(true);
+      const expectedTurn = end === "max_output_tokens" ? 2 : 1;
+      expect(seen[2] === `fixture-http-turn-${expectedTurn}`, "only an intentional output limit may replace the first token").toBe(true);
+    } finally { await server.stop(true); }
+  });
+
+  test("translated Messages does not retain state from a discarded combo child", async () => {
+    expectedInfo = TRACKED_TURN_INFO;
+    expectedWarnings = [...EXPECTED_LOGS, DISCARDED_CHILD_WARNING];
+    const config = configureAdvisoryPool("http");
+    config.claudeCode!.modelMap!["claude-haiku-4-5"] = "combo/turn-state-failover";
+    config.combos = { "turn-state-failover": { targets: [{ provider: "openai", model: "gpt-5.5" }, { provider: "openai", model: "gpt-5.5-mini" }] } };
+    config.providers.openai!.models = ["gpt-5.5", "gpt-5.5-mini"];
+    saveConfig(config);
+    const seen: Array<string | null> = [];
+    installPoolUpstream(request => {
+      seen.push(request.headers.get("x-codex-turn-state"));
+      return codexHttpTurn(seen.length, seen.length === 2 ? "max_output_tokens" : undefined);
+    });
+    const server = startServer(0, { inspectNativeCodexOwnership });
+    try {
+      expect(await (await postHttpMessages(server, "first")).text()).toContain("event: message_stop");
+      expect(await (await postHttpMessages(server, "combo", "claude-haiku-4-5")).text()).toContain("event: message_stop");
+      expect(await (await postHttpMessages(server, "third")).text()).toContain("event: message_stop");
+      expect(seen.length).toBe(4);
+      expect(seen[2] === "fixture-http-turn-1", "the winning child must not inherit a discarded child's state").toBe(true);
+      expect(seen[3] === "fixture-http-turn-3", "the next turn must carry the winning child's token").toBe(true);
+      expect(logs.lines("warn").filter(line => DISCARDED_CHILD_WARNING.test(line))).toHaveLength(1);
     } finally { await server.stop(true); }
   });
 
@@ -464,16 +600,26 @@ describe("a turn-state handle obtained from an upstream response is redeemed on 
     } finally { globalThis.fetch = originalFetch; }
   });
 
-  test("WebSocket: the handle in the relayed metadata frame maps back to the upstream token", async () => {
+  test.each(["no rewriter", "header-only rewriter"] as const)("WebSocket handle maps back to the upstream token with %s", async setup => {
     const server = startServer(0, { inspectNativeCodexOwnership });
+    let rewroteDial = false;
+    const unregister = setup === "header-only rewriter" ? registerUpstreamRewriter("fixture-header-only", target => {
+      if (target.transport !== "websocket") return;
+      target.headers.set("x-fixture-added", "present");
+      rewroteDial = true;
+    }) : undefined;
     try {
       const [first] = await wsTurns(server, "a", [{ input: "first" }]);
       expect(sentTurns).toHaveLength(1);
       expect(first).toMatch(/^ocx-ts-[0-9a-f]{32}$/);
       await wsTurns(server, "a", [{ input: "second", turnState: first }]);
       expect(sentTurns).toHaveLength(2);
-      expect(forwardedTurnState(1)).toBe("upstream-turn-first");
-    } finally { await server.stop(true); }
+      expect(rewroteDial).toBe(setup === "header-only rewriter");
+      expect(forwardedTurnState(1) === "upstream-turn-first", "the next WebSocket frame must carry the first token").toBe(true);
+    } finally {
+      unregister?.();
+      await server.stop(true);
+    }
   });
 
   test.each(["separate keys", "same key id", "same key id in direct mode"])("two principals redeem only their own handles: %s", async setup => {

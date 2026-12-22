@@ -101,7 +101,7 @@ describe("passthrough relayWithAbort (RC2, passthrough path)", () => {
     // Its option list is open: the WebSocket synthetic-status callback rides it, and
     // ws-replay-refusal-attribution.test.ts proves that callback by the logged status.
     expect(sseBranch).toMatch(
-      /relaySseWithFailedTail\(\s*rewrittenBody,\s*upstream,\s*reason\s*=>\s*\{\s*responseEffects\.responseCompletionCancelled\s*=\s*true;\s*clientGone\.abort\(reason\);\s*\},\s*\{\s*upstreamError:\s*logCtx\.upstreamError,\s*terminalBoundary:\s*codexSafetyBufferingOptions,\s*maskCredential\b/,
+      /relaySseWithFailedTail\(\s*rewrittenBody,\s*upstream,\s*\(reason,\s*terminalForwarded\)\s*=>\s*\{\s*if \(!terminalForwarded\) advisoryEnded = true;\s*responseEffects\.responseCompletionCancelled\s*=\s*true;\s*clientGone\.abort\(reason\);\s*\},\s*\{\s*upstreamError:\s*logCtx\.upstreamError,\s*terminalBoundary:\s*codexSafetyBufferingOptions,\s*maskCredential\b/,
     );
     expect(sseBranch).toContain("new Response(clientBody");
     expect(sseBranch).toContain("markNativePassthroughSseResponse");

@@ -525,7 +525,7 @@ export function createSseTerminalOutputBoundary(
 export function relaySseWithFailedTail(
   body: ReadableStream<Uint8Array>,
   upstream: AbortController,
-  onClientGone?: (reason?: unknown) => void,
+  onClientGone?: (reason: unknown, terminalForwarded?: true) => void,
   opts?: { upstreamError?: string; terminalBoundary?: CodexSafetyBufferingFilterOptions; maskCredential?: (text: string) => string; onSyntheticServerStatus?: (status: number) => void; onDeliveredTerminal?: (status: ResponsesTerminalStatus) => void; clientRead?: PrefixBodyReader; proxyErrorContext?: object; restartReceipt?: TurnDispatchReceipt },
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
@@ -558,7 +558,7 @@ export function relaySseWithFailedTail(
     // Notify the tee inspection branch as well. It has already received the
     // same terminal-bearing upstream chunk, so its bounded drain records the
     // real terminal and then releases the turn/upstream keep-alive connection.
-    onClientGone?.(reason);
+    onClientGone?.(reason, true);
     reader.cancel(reason).catch(() => {});
     terminalBoundary.dispose();
     return "terminal";
@@ -1155,8 +1155,8 @@ export function relaySseWithHeartbeat(
 export type SseInspector = {
   /** Feed one upstream chunk through the SSE scanning state machine. */
   feed(chunk: Uint8Array): void;
-  /** Flush the decoder + trailing unterminated buffer (upstream cleanly done). */
-  finish(): void;
+  /** Flush the trailing frame; after a read failure it is evidence for reporting only. */
+  finish(afterReadFailure?: true): void;
   /** Drop every retained frame/item reference without parsing. Idempotent. */
   dispose(): void;
   /** True once a protocol terminal was detected and reported. */
@@ -1192,7 +1192,7 @@ export type SseInspectorHandlers = {
    * needs to see the incremental events, because a stream can announce an item and then close
    * with an empty `output`.
    */
-  onParsedPayload?: (payload: unknown, eventName?: string) => void;
+  onParsedPayload?: (payload: unknown, eventName?: string, afterReadFailure?: true) => void;
   /** Opt-in access to the original bounded frame before payload classification. */
   onFrame?: (frame: string) => void;
   /**
@@ -1380,7 +1380,7 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
     );
   };
 
-  const scanFrame = (frame: string, sourceBytes: number): void => {
+  const scanFrame = (frame: string, sourceBytes: number, afterReadFailure?: true): void => {
     const named: { event?: string } | undefined = handlers.chatCompletion || handlers.onParsedPayload ? {} : undefined;
     const payload = sseDataPayload(frame, named);
     if (!payload) return;
@@ -1398,7 +1398,7 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
     // Before any terminal handling: a consumer deciding on the whole turn must observe this
     // payload even when the terminal snapshot that follows no longer mentions it.
     if (handlers.onParsedPayload && parsed !== undefined) {
-      try { handlers.onParsedPayload(parsed, named?.event); } catch { /* inspection must never throw into the pump */ }
+      try { handlers.onParsedPayload(parsed, named?.event, afterReadFailure); } catch { /* inspection must never throw into the pump */ }
     }
     // The other half of the same observation. A payload that did not parse still reached the
     // caller, so a consumer deciding whether anything has been emitted has to hear about it.
@@ -1587,7 +1587,7 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
     feed(chunk) {
       if (!disposed) scanChunk(chunk);
     },
-    finish() {
+    finish(afterReadFailure) {
       if (disposed) return;
       try {
         retainCandidateSlice(delimiterTail);
@@ -1596,7 +1596,7 @@ export function createSseInspector(handlers: SseInspectorHandlers): SseInspector
           const sourceBytes = candidateBytes;
           const decoded = decoder!.decode(takeCandidate());
           try { handlers.onFrame?.(decoded); } catch { /* inspection must never throw into the pump */ }
-          scanFrame(decoded, sourceBytes);
+          scanFrame(decoded, sourceBytes, afterReadFailure);
         }
       } finally {
         clearFrameState();
@@ -1622,7 +1622,7 @@ export type InspectionConsumerOptions = {
   /** Forward provider-scoped response-id pinning to the owned inspector. */
   pinCompletedResponseIdToFirstSeen?: boolean;
   /** Observe every parsed SSE payload on the inspection side; see SseInspectorHandlers. */
-  onParsedPayload?: (payload: unknown, eventName?: string) => void;
+  onParsedPayload?: (payload: unknown, eventName?: string, afterReadFailure?: true) => void;
   /** Test seam for proving both public consumers dispose their owned inspector. */
   inspectorFactory?: (handlers: SseInspectorHandlers) => SseInspector;
 };
@@ -1759,7 +1759,7 @@ function startBoundedInspectionPump(options: InspectionPumpOptions): void {
       // synthetic reset; otherwise a real completed/failed/policy terminal is
       // downgraded to 502 on the inspection branch.
       if (!cancelled) {
-        try { inspector.finish(); } catch { /* preserve the original read error */ }
+        try { inspector.finish(true); } catch { /* preserve the original read error */ }
       }
       if (clientGone) clientGoneWithoutTerminal = !inspector.terminalSeen();
       else if (!cancelled) options.onReadError?.(reading ? "body-read-rejected" : "local-processing");
@@ -1806,10 +1806,10 @@ export function consumeForInspection(
     chatCompletion: options?.chatCompletion === true,
     logCtx,
     onCompletedResponse,
-    onParsedPayload: (payload, eventName) => {
+    onParsedPayload: (payload, eventName, afterReadFailure) => {
       const message = boundedBareUpstreamErrorMessage(payload);
       if (message !== undefined) bareUpstreamError = message;
-      options?.onParsedPayload?.(payload, eventName);
+      options?.onParsedPayload?.(payload, eventName, afterReadFailure);
     },
     onFirstOutput,
     pinCompletedResponseIdToFirstSeen: options?.pinCompletedResponseIdToFirstSeen,

@@ -284,6 +284,14 @@ export function createChildPassthroughCallbackGate(options: HandleResponsesOptio
   let pendingReasoning: Array<readonly [string, readonly IssuedReasoningProof[]]> = [];
   let completionAccepted = false;
   let completionRejected = false;
+  let advisoryAccepted = false;
+  let pendingAdvisory: (() => void) | undefined;
+  const publishAdvisory = (): void => {
+    if (state !== "committed") return;
+    const advisory = pendingAdvisory;
+    pendingAdvisory = undefined;
+    if (!options.abortSignal?.aborted) advisory?.();
+  };
   const publish = (value: Pending): void => {
     if (value.kind === "terminal") options.onNativePassthroughTerminal?.(value.status, value.syntheticServerStatus);
     else options.onNativePassthroughCancel?.();
@@ -306,7 +314,17 @@ export function createChildPassthroughCallbackGate(options: HandleResponsesOptio
   };
   return {
     onTerminal: (status: ResponsesTerminalStatus, syntheticServerStatus?: number) => receive({ kind: "terminal", status, syntheticServerStatus }),
-    onCancel: () => receive({ kind: "cancel" }),
+    onCancel: () => {
+      advisoryAccepted = true;
+      pendingAdvisory = undefined;
+      receive({ kind: "cancel" });
+    },
+    onAdvisoryTurnState: (remember: () => void) => {
+      if (state === "discarded" || advisoryAccepted || options.abortSignal?.aborted) return;
+      advisoryAccepted = true;
+      pendingAdvisory = remember;
+      publishAdvisory();
+    },
     onReasoningIssued: (store: string, proofs: readonly IssuedReasoningProof[]) => {
       if (state === "discarded" || !store || !proofs.length) return;
       if (state === "committed") options.onReasoningIssued?.(store, proofs);
@@ -325,10 +343,12 @@ export function createChildPassthroughCallbackGate(options: HandleResponsesOptio
       pending = undefined;
       for (const [store, proofs] of pendingReasoning.splice(0)) options.onReasoningIssued?.(store, proofs);
       publishCompletion();
+      publishAdvisory();
     },
     discard: () => {
       state = "discarded";
       pending = undefined;
+      pendingAdvisory = undefined;
       pendingCompletion = undefined;
       pendingReasoning = [];
     },

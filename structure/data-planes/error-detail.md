@@ -166,11 +166,14 @@ frame handler), which `admissionFields` in `src/server/auth-cors.ts` fills. A ha
 at the physical send in `src/server/responses/fetch-helpers.ts`, after admission and routing: the
 outbound header and `client_metadata["x-codex-turn-state"]` map back to the token when the send's binding
 matches, and are removed otherwise, with the fixed service-log flag `turn_state_binding_mismatch` for a
-mismatch. The WS upstream receives the same binding on its init, and the exchange issues handles with it;
-without a binding a token is dropped. Handles, tokens and bindings are never logged; a value that is not
-a handle passes unchanged.
+mismatch. The WS upstream receives the same binding on its init, and the exchange issues handles with it.
+For canonical Codex HTTP, the physical send redeems and issues handles for the provider and account
+that actually sent, after any credential rebuild or rewrite. A WebSocket fallback returns to the caller's
+original turn-state fields before the HTTP send resolves them. Without an owner the response token is dropped;
+a reset preflight that publishes a head before selecting the final body also omits the header. Handles,
+tokens and bindings are never logged; an inbound value that is not a handle passes unchanged.
 
-Non-Responses routes (`/v1/messages`, `/v1/chat/completions`, etc., when `(options.inboundWire ?? "responses") !== "responses"` and `!options.internalDecisionCall`) cannot rely on client-side echo of `x-codex-turn-state`. `handleResponses` binds the translated transcript key in `withAdvisoryTurnStateKey` (`byAdvisoryKey` in `src/server/turn-state-handles.ts`, also included in the encrypted clean-restart snapshot), `fetch-helpers.ts` / `codex-ws-exchange.ts` record the token only after a committed `200` exchange completes cleanly, and `withAdvisoryTurnState` injects it onto canonical Codex upstream requests only when `(caller, provider, account)` still matches and misses silently otherwise. Native `/v1/responses` keeps `advisoryTurnStateKey` unset.
+Non-Responses routes (`/v1/messages`, `/v1/chat/completions`, etc., when `(options.inboundWire ?? "responses") !== "responses"` and `!options.internalDecisionCall`) cannot rely on client-side echo of `x-codex-turn-state`. `handleResponses` binds the translated transcript key in `withAdvisoryTurnStateKey` (`byAdvisoryKey` in `src/server/turn-state-handles.ts`, also included in the encrypted clean-restart snapshot). Both upstream transports record the token only after a committed `200` exchange reaches a clean upstream terminal. The HTTP relay uses the first authoritative terminal, including its SSE event name, and accepts incomplete outcomes only for output limits or filters. Failures, cancellation, and synthesized terminals do not replace a healthy token. A combo child can publish only after it wins selection, even when its terminal arrives during preflight. The next canonical Codex send injects it only when `(caller, provider, account)` still matches and misses silently otherwise. Native `/v1/responses` keeps `advisoryTurnStateKey` unset.
 
 `codex-ws-metadata.ts` checks the raw byte budget first, then keeps only normalized values. It rebuilds
 the native `codex.rate_limits` frame field by field: known limit ids (`codex`, `codex_bengalfox`), a
@@ -181,8 +184,8 @@ discarded, including the credit balance, which clients receive only as the proxy
 The connection-level `x-reasoning-included` seed stays present, since Codex reads it by presence, but
 carries only an exact `true`/`false` or an empty value.
 `tests/server/safe-response-headers.test.ts` covers the allowlist, each contract and both WebSocket
-consumers; `tests/server/turn-state-handles.test.ts` covers the handle map and drives a real server over
-HTTP and WebSocket.
+consumers; `tests/server/turn-state-handles.test.ts` covers the handle map, and
+`tests/server/turn-state-handles-e2e.test.ts` exercises the real server with HTTP and WebSocket upstreams.
 
 ## Client retry advice
 

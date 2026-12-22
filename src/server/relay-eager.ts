@@ -70,13 +70,15 @@ export type EagerRelayHooks = {
   onDeliveryAbandoned?: () => void;
   clientRead?: PrefixBodyReader;
   /** Flush inspection at upstream end (createSseInspector.finish). */
-  finishInspection: () => void;
+  finishInspection: (afterReadFailure?: true) => void;
   /** Drop inspector-owned frame/item state during producer teardown. */
   disposeInspection?: () => void;
   /** True once inspection has reported a protocol terminal (inspector.reported). */
   sawTerminal: () => boolean;
   /** Record a synthetic terminal (caller decides incomplete vs failed-502). */
   onSynthetic: (kind: "incomplete" | "failed", reason?: "upstream_error", point?: RelayFailurePoint) => void;
+  /** Client left; later bytes may still be inspected for accounting. */
+  onClientGone?: () => void;
   /** Client cancelled and NO terminal arrived within the drain bounds. */
   onClientCancel: () => void;
   /** Exactly once, after the producer fully stops (unregisterTurn parity). */
@@ -344,6 +346,7 @@ export function relaySseEagerBounded(
   const markClientGone = () => {
     if (cancelled || doneFired) return;
     cancelled = true;
+    hooks.onClientGone?.();
     drainDeadline = now() + drainMs;
     armDrainTimer();
     wakeUp();
@@ -516,7 +519,7 @@ export function relaySseEagerBounded(
       let boundedTail: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
       let tailTerminal = false;
       let tailDone = false;
-      try { hooks.finishInspection(); } catch { /* preserve the original read failure */ }
+      try { hooks.finishInspection(true); } catch { /* preserve the original read failure */ }
       try {
         boundedTail = terminalBoundary.finish();
         tailTerminal = terminalBoundary.terminalSeen();

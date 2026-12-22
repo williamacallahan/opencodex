@@ -16,6 +16,8 @@ import { createHash, randomUUID } from "node:crypto";
  */
 
 export const TURN_STATE_HEADER = "x-codex-turn-state";
+/** Provenance of a canonical HTTP response. Reset selection may publish its head before choosing its body. */
+export const httpCodexTurnStates = new WeakMap<Response, { advisory: boolean; advisoryToken?: string; remember?: () => void }>();
 /** Where the provider fetch attaches a send's binding on the RequestInit it hands the WebSocket upstream. */
 export const TURN_STATE_BINDING_INIT: unique symbol = Symbol("opencodex.turn-state-binding");
 /** Where the provider fetch attaches an advisory turn-state observer for translated routes on WebSocket sends. */
@@ -93,7 +95,8 @@ registerTurnStateSnapshot({
 });
 
 // The admitted caller of the request being served. Admission records it; the provider fetch reads it.
-type CallerScope = { caller?: string; owner?: ComboTurnStateOwner; advisoryTurnStateKey?: string };
+type AdvisoryTurnStateGate = (publish: () => void) => void;
+type CallerScope = { caller?: string; owner?: ComboTurnStateOwner; advisoryTurnStateKey?: string; advisoryGate?: AdvisoryTurnStateGate };
 const callerScope = new AsyncLocalStorage<CallerScope>();
 
 /** Bind (or explicitly clear with `undefined`) the advisory translated-session turn-state key for this call tree. */
@@ -119,6 +122,16 @@ export function rememberAdvisoryTurnState(
 ): void {
   if (!advisoryKey || !binding || value.startsWith(HANDLE_PREFIX) || !TURN_STATE_VALUE.test(value)) return;
   setAdvisoryEntry(advisoryCompoundKey(advisoryKey, binding), { value, binding, expiresAt: now + HANDLE_TTL_MS });
+}
+
+/** Capture the child gate before dispatch: the stream can be read outside this request scope. */
+export function advisoryTurnStatePublisher(key: string, signal?: AbortSignal | null): (binding: string, token: string) => void {
+  const gate = callerScope.getStore()?.advisoryGate;
+  return (binding, token) => {
+    if (signal?.aborted) return;
+    const publish = () => rememberAdvisoryTurnState(key, binding, token);
+    if (gate) gate(publish); else publish();
+  };
 }
 
 /** Look up a remembered advisory turn-state token; mismatches and expirations miss silently. */
@@ -217,8 +230,12 @@ export function comboTurnStateOwner(headers: Headers, body: unknown): ComboTurnS
 export function requiredComboSendOwner(provider: string): TurnStateOwner | undefined {
   return callerScope.getStore()?.owner?.forProvider(provider);
 }
-export function withComboTurnStateOwner<T>(owner: ComboTurnStateOwner | undefined, run: () => T): T {
-  return owner ? callerScope.run({ ...callerScope.getStore(), owner }, run) : run();
+export function withComboTurnState<T>(owner: ComboTurnStateOwner | undefined, gate: AdvisoryTurnStateGate, run: () => T): T {
+  const scope = callerScope.getStore();
+  if (!owner && !scope?.advisoryTurnStateKey) return run();
+  const parentGate = scope?.advisoryGate;
+  const advisoryGate: AdvisoryTurnStateGate = parentGate ? publish => gate(() => parentGate(publish)) : gate;
+  return callerScope.run({ ...scope, ...(owner ? { owner } : {}), advisoryGate }, run);
 }
 
 /** A native Pool turn must satisfy every handle it carries, even without conversation affinity. */
@@ -320,19 +337,19 @@ function record(value: unknown): value is Record<string, unknown> {
  * and `client_metadata["x-codex-turn-state"]` in a JSON body. The init is returned unchanged when it
  * carries no handle, so ordinary sends keep their exact headers and body bytes.
  */
-export function redeemOutboundTurnState(init: RequestInit | undefined, binding: string | (() => string)): RequestInit | undefined {
-  if (!init) return init;
+export function redeemOutboundTurnState(init: RequestInit | undefined, binding: string | (() => string), ownedHeaders?: Headers): RequestInit | undefined {
+  if (!init && !ownedHeaders) return init;
   let resolved: string | undefined;
   const sendBinding = () => resolved ??= typeof binding === "string" ? binding : binding();
-  let next: RequestInit = init;
-  const headers = new Headers(init.headers);
+  let next = init;
+  const headers = ownedHeaders ?? new Headers(init?.headers);
   const header = headers.get(TURN_STATE_HEADER);
   if (header !== null && header.startsWith(HANDLE_PREFIX)) {
     const value = redeem(header, sendBinding());
     if (value === undefined) headers.delete(TURN_STATE_HEADER); else headers.set(TURN_STATE_HEADER, value);
     next = { ...next, headers };
   }
-  if (typeof init.body === "string" && init.body.includes(HANDLE_PREFIX)) {
+  if (typeof init?.body === "string" && init.body.includes(HANDLE_PREFIX)) {
     let body: unknown;
     try { body = JSON.parse(init.body); } catch { return next; }
     const metadata = record(body) ? body.client_metadata : undefined;

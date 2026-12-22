@@ -79,7 +79,7 @@ describe("turn-state handles", () => {
     expect(resolveTurnStateHandle(handle, next)).toEqual(scenario === "same member" ? { value: UPSTREAM_TOKEN } : { dropped: "mismatch" });
   });
 
-  test("a rebuild that changes credentials after handle redemption cannot enter the HTTP executor", async () => {
+  test("an HTTP rebuild sees only the handle and cannot send on credentials it does not own", async () => {
     const { providerFetch } = await import("../../src/server/responses/fetch-helpers");
     const selected = new Headers({ "chatgpt-account-id": "team", authorization: "Bearer fixture-a" });
     selected.set(TURN_STATE_HEADER, issueTurnStateHandle(UPSTREAM_TOKEN, turnStateBinding("openai", selected)));
@@ -87,7 +87,7 @@ describe("turn-state handles", () => {
     const run = providerFetch({ adapter: "openai-responses", authMode: "forward", baseUrl: "https://example.test", [TURN_STATE_OWNER]: owner }, undefined, {
       providerName: "openai", httpOnly: true, dispatchOverride: (input, init, execute) => {
         const rebuilt = new Headers(init.headers);
-        expect(rebuilt.get(TURN_STATE_HEADER)).toBe(UPSTREAM_TOKEN);
+        expect(rebuilt.get(TURN_STATE_HEADER)).toBe(selected.get(TURN_STATE_HEADER));
         rebuilt.set("authorization", "Bearer fixture-b");
         return execute(input, { ...init, headers: rebuilt });
       },

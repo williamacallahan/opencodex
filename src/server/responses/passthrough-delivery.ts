@@ -1,11 +1,12 @@
 import { confirmedResponsesEvent } from "../../responses/completion";
 import { translatedMessagesHttpEventObserver } from "../translated-messages-timing";
+import { httpCodexTurnStates } from "../turn-state-handles";
 import { OutboundPrefixDelivery, outboundPrefixResponses, type PrefixObservation, upstreamPrefixTerminal } from "../../usage/outbound-prefix";
 import { clientFacingModelText } from "../../lib/error-destination";
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { resolveAdmissionModelScope } from "../admission-model-scope";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";
-import { noteAttemptRelayFailure } from "../request-log-terminal-status";
+import { captureUpstreamTerminalDiagnostics, noteAttemptRelayFailure } from "../request-log-terminal-status";
 import { carryPolicyCandidateRefusal } from "./policy-request-scope";
 import { markProxyError, rememberProxyErrorMessage, rememberRestartRefusalDelivered, rememberProviderTerminalObserved, carryProxyError, OPENAI_ERROR_TYPES, OPENAI_ERROR_CODES } from "../../lib/client-error-body";
 import { releaseRequestOwnedMainOnOutcome, isKeyedRequestOwnedMain } from "../../codex/request-owned-affinity";
@@ -39,6 +40,7 @@ import {
   consumeForResponseLogMetadata,
   relaySseWithFailedTail,
   relayWithAbort,
+  terminalStatusFromParsed,
 } from "../relay";
 import { isUsageDebugEnabled } from "../../usage/debug";
 import { inspectedPolicyRefusal, isNonReplayableResponse, isReplayRefusalResponse, markResponseNonReplayable } from "../../lib/upstream-retry";
@@ -176,6 +178,7 @@ import { idleDeadline, ServerShutdownError } from "../../lib/abort";
 import { resolveStallTimeoutMs } from "../../stall-timeout";
 import { formatErrorResponse } from "../../bridge";
 import {
+  httpStatusForRequestLogTerminal,
   httpStatusFromTerminalError,
   inspectResponseLogJson,
   inspectResponseLogSsePayloadParsed,
@@ -799,6 +802,35 @@ export async function deliverPassthroughResponse(
       });
       // Capture the binding that actually served the first leg, after its permitted reselection.
       const webSearchBridgeBinding = requestBindings.get(nativeExchange.request);
+      const rememberAdvisory = httpCodexTurnStates.get(upstreamResponse)?.remember;
+      const advisorySignal = options.abortSignal ?? req.signal;
+      let advisoryEnded = false;
+      let bufferedAdvisory = false;
+      const observeAdvisory = rememberAdvisory && ((payload: unknown, eventName?: string) => {
+        if (advisoryEnded || advisorySignal.aborted || upstream.signal.aborted || !isPlainObject(payload)) return;
+        const type = eventName || payload.type;
+        const status = terminalStatusFromParsed(payload, type);
+        if (!status && type !== "error") {
+          // A terminal payload under a nonterminal name cannot authorize this or a later write.
+          if (eventName && eventName !== payload.type && (payload.type === "error" || terminalStatusFromParsed(payload))) advisoryEnded = true;
+          return;
+        }
+        advisoryEnded = true;
+        // Conflicting terminal labels are not proof of success, even if one says completed.
+        if (eventName && payload.type !== undefined && payload.type !== eventName) return;
+        if (status === "incomplete") {
+          const facts: Pick<RequestLogContext, "terminalHttpStatus" | "terminalIncompleteReason"> = {};
+          captureUpstreamTerminalDiagnostics(facts, { ...payload, type });
+          if (httpStatusForRequestLogTerminal(status, facts) !== 200) return;
+        } else if (type !== "response.completed" || !confirmedResponsesEvent(payload, type)) return;
+        if (streamOnlyBufferedJson) bufferedAdvisory = true;
+        else rememberAdvisory();
+      });
+      const observeUpstreamEvent = translatedMessagesHttpEventObserver(upstreamResponse);
+      const observeOriginEvent = observeAdvisory ? (payload: unknown, eventName?: string) => {
+        observeUpstreamEvent?.(payload, eventName);
+        observeAdvisory(payload, eventName);
+      } : observeUpstreamEvent;
       // Repair must observe the raw first leg before the bridge suppresses an intercepted search
       // lifecycle. Otherwise a provider that leaves that complete call open never arms repair's
       // grace timer, so the bridge cannot execute the search or begin its continuation.
@@ -809,7 +841,7 @@ export async function deliverPassthroughResponse(
           terminalRepairPolicy,
           translatorBudget,
           options.responsesTerminalRepairScheduler, logCtx, originCompleted,
-          translatedMessagesHttpEventObserver(upstreamResponse),
+          observeOriginEvent,
         )
         : upstreamResponse.body;
       passthroughSseBody = webSearchBridgePlan
@@ -884,9 +916,9 @@ export async function deliverPassthroughResponse(
         : passthroughSseBody;
       // Repair and search own their raw inputs. Their rendered events aren't provider timing evidence.
       const inspectsRaw = !terminalRepairPolicy && !webSearchBridgePlan;
-      const observeUpstreamEvent = inspectsRaw && !streamOnlyBufferedJson ? translatedMessagesHttpEventObserver(upstreamResponse) : undefined;
-      const inspected = inspectsRaw && (originCompleted || observeUpstreamEvent) ? (payload: unknown, eventName?: string) => {
-        observeUpstreamEvent?.(payload, eventName);
+      const inspected = inspectsRaw && (originCompleted || observeOriginEvent) ? (payload: unknown, eventName?: string, afterReadFailure?: true) => {
+        if (!streamOnlyBufferedJson) observeUpstreamEvent?.(payload, eventName);
+        if (!afterReadFailure) observeAdvisory?.(payload, eventName);
         if (originCompleted && confirmedResponsesEvent(payload)) originCompleted();
         noteInspectedPayload(payload);
       } : noteInspectedPayload;
@@ -1299,6 +1331,7 @@ export async function deliverPassthroughResponse(
         if (signal.aborted) return cancelAfterValidation();
         commitReasoningReplayServingRoute(nativeExchange.request.headers);
         rawBytes = undefined;
+        if (bufferedAdvisory) rememberAdvisory?.();
         if (client.terminal.status === "completed") {
           rememberPassthroughResponseChecked(client.terminal.response);
         }
@@ -1381,7 +1414,7 @@ export async function deliverPassthroughResponse(
           clientRead, onDeliveredTerminal,
           onDeliveryAbandoned: clientRead ? () => clientRead.finish(false) : undefined,
           inspectChunk: chunk => { if (chunk.byteLength) onBodyProgress?.(); inspector.feed(chunk); },
-          finishInspection: () => inspector.finish(),
+          finishInspection: afterReadFailure => inspector.finish(afterReadFailure),
           disposeInspection: () => inspector.dispose(),
           // Stream lifetime follows the protocol terminal even when this request
           // has no outcome callback configured (reported() would stay false).
@@ -1400,6 +1433,7 @@ export async function deliverPassthroughResponse(
             const status = reason === "upstream_error" ? logCtx.terminalHttpStatus ?? 502 : 502;
             reportNativeTerminal(kind, kind === "failed" ? status : undefined);
           },
+          onClientGone: rememberAdvisory ? () => { advisoryEnded = true; } : undefined,
           onClientCancel: () => {
             responseEffects.responseCompletionCancelled = true;
             options.onNativePassthroughCancel?.();
@@ -1516,7 +1550,8 @@ export async function deliverPassthroughResponse(
       const clientBody = relaySseWithFailedTail(
         rewrittenBody,
         upstream,
-        reason => {
+        (reason, terminalForwarded) => {
+          if (!terminalForwarded) advisoryEnded = true;
           responseEffects.responseCompletionCancelled = true;
           clientGone.abort(reason);
         },

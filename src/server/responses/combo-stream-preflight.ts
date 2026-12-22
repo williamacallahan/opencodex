@@ -18,6 +18,7 @@ import { hasResponseMediaType } from "../../lib/http-response-semantics";
 import type { RequestFailureStage } from "../../lib/request-failure-model";
 import type { RequestLogContext } from "../request-log";
 import { carryProviderResponseProvenance } from "../../providers/request-pacing";
+import { httpCodexTurnStates, TURN_STATE_HEADER } from "../turn-state-handles";
 import { carryResponseToolOwnership } from "./response-tool-ownership";
 import { attachCredentialMask, carryCredentialMask, combineCredentialMasks, physicalCredentialMasks, type CredentialMask } from "../../lib/outbound-credential-registry";
 import { createSseInspector, isNativePassthroughSseResponse } from "../relay";
@@ -902,7 +903,8 @@ export type ProtocolSafeResetRecovery = (
  * `transfer-encoding`, `connection` and `keep-alive`, plus any provider header the client
  * never interprets.
  */
-const DEFERRED_IDENTITY_HEADERS: readonly string[] = ["openai-model", "x-codex-turn-state"];
+const responseTurnState = (response: Response): string =>
+  httpCodexTurnStates.get(response)?.advisoryToken ?? response.headers.get(TURN_STATE_HEADER) ?? "";
 
 const headerMediaType = (headers: Headers): string =>
   headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
@@ -915,7 +917,8 @@ const headerMediaType = (headers: Headers): string =>
 export function sameDeferredResponseIdentity(original: Response, replacement: Response): boolean {
   if (original.status !== replacement.status || original.statusText !== replacement.statusText) return false;
   if (headerMediaType(original.headers) !== headerMediaType(replacement.headers)) return false;
-  return DEFERRED_IDENTITY_HEADERS.every(name => (original.headers.get(name) ?? "") === (replacement.headers.get(name) ?? ""));
+  return (original.headers.get("openai-model") ?? "") === (replacement.headers.get("openai-model") ?? "")
+    && responseTurnState(original) === responseTurnState(replacement);
 }
 
 export interface DeferredResetRecoveryOptions {
@@ -1146,11 +1149,19 @@ function createResetSelection(
       release(reason);
     },
   }, { highWaterMark: 0 });
+  const codexHttp = httpCodexTurnStates.get(response);
+  const headers = codexHttp && response.headers.has(TURN_STATE_HEADER) ? new Headers(response.headers) : response.headers;
+  if (headers !== response.headers) headers.delete(TURN_STATE_HEADER);
   const held = carryResponseToolOwnership(response, new Response(body, {
     status: response.status,
     statusText: response.statusText,
-    headers: response.headers,
+    headers,
   }));
+  // A head published before selection cannot identify the final send. A later terminal can,
+  // because no bytes from the selected body are available before the selection is final.
+  if (codexHttp?.advisory) httpCodexTurnStates.set(held, { advisory: true, remember: () => {
+    if (selection) httpCodexTurnStates.get(selection.response)?.remember?.();
+  } });
   // The head published here may later relay a replacement body; its mask must follow the body.
   if (physicalCredentialMasks.has(response)) {
     attachCredentialMask(held, combineCredentialMasks(() => [response, selection?.owner === "replacement" ? selection.response : undefined]

@@ -15,6 +15,7 @@ import type { OcxProviderConfig } from "../../types";
 import type { TurnDispatchReceipt } from "../../lib/provider-admission-wait";
 import type { WsData } from "../ws-bridge";
 import {
+  carryProviderResponseProvenance,
   registerProviderResponseProvenance,
   requestPacingMaxConcurrentRequests,
   sendTrackingRequestSlot,
@@ -40,15 +41,18 @@ import { clearApiKeyProbeLease, observeProviderResponseQuotaHeaders } from "../.
 import { attachCredentialMask, outboundCredentials, physicalCredentialMasks } from "../../lib/outbound-credential-registry";
 import { compressUpstreamRequestBody, isCanonicalCodexResponsesUrl } from "./request-compression";
 import {
+  advisoryTurnStatePublisher,
   currentAdvisoryTurnStateKey,
+  httpCodexTurnStates,
+  issueTurnStateHandle,
   lookupAdvisoryTurnState,
-  rememberAdvisoryTurnState,
   requiredComboSendOwner,
   redeemOutboundTurnState,
   TURN_STATE_BINDING_INIT,
   TURN_STATE_HEADER,
   TURN_STATE_OBSERVER_INIT,
   TURN_STATE_OWNER,
+  TURN_STATE_VALUE,
   type TurnStateConstrained,
   turnStateBinding,
 } from "../turn-state-handles";
@@ -56,6 +60,16 @@ import {
 export { withUpstreamHttpVersion };
 registerProviderResponseProvenance(physicalCredentialMasks);
 registerProviderResponseProvenance(outboundPrefixResponses);
+registerProviderResponseProvenance(httpCodexTurnStates);
+
+function addAdvisoryTurnState(headers: Headers, body: BodyInit | null | undefined, key: string, getBinding: () => string): void {
+  if (headers.has(TURN_STATE_HEADER)) return;
+  const binding = getBinding();
+  if (!binding) return;
+  const remembered = lookupAdvisoryTurnState(key, binding);
+  if (remembered === undefined || (typeof body === "string" && body.includes(`"${TURN_STATE_HEADER}"`))) return;
+  headers.set(TURN_STATE_HEADER, remembered);
+}
 
 const egressWebsocketDowngradeWarned = new Set<string>();
 /** A provider name is configuration-controlled, so the notice set is bounded like any cache. */
@@ -241,9 +255,9 @@ export function sendWithConnectionPolicy(
   // A rewrite onto this machine's loopback dials directly: a proxy chosen for the provider
   // (per-provider or HTTP_PROXY) cannot reach a local sidecar. The WebSocket dial does the same.
   const rewriteDone = (init as Record<symbol, unknown> | undefined)?.[UPSTREAM_REWRITTEN] === true;
+  const original = input instanceof Request ? input.url : String(input);
   let redirectedToLoopback = false;
   if (!rewriteDone) {
-    const original = input instanceof Request ? input.url : String(input);
     const target = rewriteUpstream(original, headers, "http",
       (init as Record<symbol, unknown> | undefined)?.[PHYSICAL_SEND_INTEGRITY] !== undefined);
     headers = target.headers as Headers;
@@ -276,14 +290,29 @@ export function sendWithConnectionPolicy(
   // retry and HTTP fallback re-enters here with the caller's original string, so each send derives
   // its own coded bytes; `headers` is already this send's private copy.
   const target = input instanceof Request ? input.url : String(input);
+  const canonicalCodex = isCanonicalCodexResponsesUrl(target);
+  const ownsCodexHttp = canonicalCodex && !rewriteDone;
+  physicalAdmission.getStore()?.();
+  init?.[TURN_STATE_OWNER]?.assertHeaders(headers);
+  // Only the outer physical-send boundary knows the provider selected by an override and the
+  // credential left by its rewrite. Redeem before coding the body and never redeem twice.
+  let resolvedBinding: string | undefined;
+  const codexBinding = () => resolvedBinding ??= ownsCodexHttp && egress?.providerName
+    && egress.providerName !== "<unnamed provider>" && headers.get("authorization")
+    ? turnStateBinding(egress.providerName, headers) : "";
+  const advisoryKey = ownsCodexHttp ? currentAdvisoryTurnStateKey() : undefined;
+  if (advisoryKey) addAdvisoryTurnState(headers, init?.body, advisoryKey, codexBinding);
+  if (!rewriteDone) {
+    init = redeemOutboundTurnState(init, () => canonicalCodex || isCanonicalCodexResponsesUrl(original)
+      ? codexBinding() : turnStateBinding(egress?.providerName ?? "<unnamed provider>", headers), headers);
+  }
   const body = init?.body;
   const compressed = compressUpstreamRequestBody(target, body, headers);
   if (compressed) {
     headers.set("Content-Encoding", compressed.encoding);
     headers.delete("Content-Length");
   }
-  const largeCodexBody = !compressed && typeof body === "string"
-    && isCanonicalCodexResponsesUrl(target)
+  const largeCodexBody = !compressed && typeof body === "string" && canonicalCodex
     && Buffer.byteLength(body, "utf8") >= 1024 * 1024;
   const prefix = (init as PrefixRequestInit | undefined)?.[PREFIX_CONTEXT];
   const exchange = !rewriteDone && prefix ? new OutboundPrefixExchange(prefix) : undefined;
@@ -299,8 +328,6 @@ export function sendWithConnectionPolicy(
     ...{ [UPSTREAM_REWRITTEN]: true },
   };
   if (prefix) delete physicalInit[PREFIX_CONTEXT];
-  physicalAdmission.getStore()?.();
-  init?.[TURN_STATE_OWNER]?.assertHeaders(headers);
   (init as Record<symbol, ((destination: string, headers: Headers) => void) | undefined> | undefined)?.[PHYSICAL_SEND_GUARD]?.(target, headers);
   (init as Record<symbol, ((url: string, init: RequestInit) => void) | undefined> | undefined)?.[PHYSICAL_SEND_INTEGRITY]?.(target, physicalInit);
   const activeEgress = alreadyDecided ? undefined : egress;
@@ -328,7 +355,25 @@ export function sendWithConnectionPolicy(
     const timedSend = !queued && prefix?.activeAttempt?.adapter === "openai-responses" && wireInit.method === "POST"
       ? messagesTiming?.send("http") : undefined;
     if (timedSend) messagesTiming?.attemptStarted(prefix?.activeAttemptStartedAt);
+    const publishAdvisory = advisoryKey && advisoryTurnStatePublisher(advisoryKey, wireInit.signal);
     return physicalFetch(input, wireInit).then(response => {
+      const returned = ownsCodexHttp ? response.headers.get(TURN_STATE_HEADER) : null;
+      const binding = returned !== null ? codexBinding() : "";
+      if (returned !== null) {
+        const responseHeaders = new Headers(response.headers);
+        responseHeaders.delete(TURN_STATE_HEADER);
+        if (binding && !advisoryKey && TURN_STATE_VALUE.test(returned)) {
+          responseHeaders.set(TURN_STATE_HEADER, issueTurnStateHandle(returned, binding));
+        }
+        response = carryProviderResponseProvenance(response, new Response(response.body, {
+          status: response.status, statusText: response.statusText, headers: responseHeaders,
+        }));
+      }
+      if (ownsCodexHttp && (returned !== null || advisoryKey)) {
+        const remember = response.status === 200 && response.body && publishAdvisory && binding && returned !== null
+          ? () => publishAdvisory(binding, returned) : undefined;
+        httpCodexTurnStates.set(response, { advisory: advisoryKey !== undefined, advisoryToken: advisoryKey ? returned ?? undefined : undefined, remember });
+      }
       if (timedSend) messagesTiming?.httpHeaders(response, timedSend);
       const quotaCooldownAt = activeEgress
         ? observeProviderResponseQuotaHeaders(
@@ -493,46 +538,16 @@ export function providerFetch(
   const unobserved = async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit & TurnStateConstrained,
     reacquirePacing?: (provider: OcxProviderConfig, modelId?: string) => Promise<void>) => {
     if (options.prefixContext) init = Object.assign({ ...init }, { [PREFIX_CONTEXT]: options.prefixContext });
-    // Turn-state handles are redeemed here, at the send, where the admitted caller, the provider and
-    // the outbound account are all settled; a handle bound to anything else is not forwarded.
-    const sendHeaders = (sent?: RequestInit) => new Headers(sent?.headers ?? (input instanceof Request ? input.headers : undefined));
     const owner = requiredComboSendOwner(providerName) ?? provider[TURN_STATE_OWNER];
     if (owner) {
-      owner.assertHeaders(sendHeaders(init));
+      owner.assertHeaders(new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)));
       init = { ...init, [TURN_STATE_OWNER]: owner };
     }
-    init = redeemOutboundTurnState(init, () => turnStateBinding(providerName, sendHeaders(init)));
-    const targetUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    const advisoryKey = currentAdvisoryTurnStateKey();
-    const advisoryTarget = advisoryKey !== undefined && isCanonicalCodexResponsesUrl(targetUrl);
-    const withAdvisoryTurnState = <T extends RequestInit | undefined>(targetInit: T): { init: T; binding: string | undefined } => {
-      if (!advisoryTarget || !targetInit) return { init: targetInit, binding: undefined };
-      const outboundHeaders = sendHeaders(targetInit);
-      const binding = turnStateBinding(providerName, outboundHeaders);
-      if (outboundHeaders.has(TURN_STATE_HEADER)) return { init: targetInit, binding };
-      const remembered = lookupAdvisoryTurnState(advisoryKey, binding);
-      if (remembered === undefined) return { init: targetInit, binding };
-      if (typeof targetInit.body === "string" && targetInit.body.includes(`"${TURN_STATE_HEADER}"`)) {
-        return { init: targetInit, binding };
-      }
-      outboundHeaders.set(TURN_STATE_HEADER, remembered);
-      return { init: { ...targetInit, headers: outboundHeaders } as T, binding };
-    };
-    const sendHttp = async (
+    const sendHttp = (
       url: Parameters<typeof globalThis.fetch>[0],
       httpInit?: RequestInit,
       override: ProviderFetchOptions["dispatchOverride"] | null = options.dispatchOverride,
-    ): Promise<Response> => {
-      const { init: sentInit, binding } = withAdvisoryTurnState(httpInit);
-      const response = await httpFetch(url, sentInit, reacquirePacing, override);
-      if (advisoryTarget && response.ok) {
-        const returned = response.headers.get(TURN_STATE_HEADER);
-        if (returned !== null) {
-          rememberAdvisoryTurnState(advisoryKey, binding ?? turnStateBinding(providerName, sendHeaders(sentInit)), returned);
-        }
-      }
-      return response;
-    };
+    ): Promise<Response> => httpFetch(url, httpInit, reacquirePacing, override);
     const upstreamWebsocket = provider.upstreamWebsocket;
     if (!options.httpOnly && typeof input === "string" && init
       && shouldUseCodexWsUpstream(input, init, runtime, upstreamWebsocket)) {
@@ -579,14 +594,28 @@ export function providerFetch(
       const wsSend = codexWsExecutor((url: Parameters<typeof globalThis.fetch>[0], wsInit?: RequestInit) => {
         const exchange = options.prefixContext && new OutboundPrefixExchange(options.prefixContext);
         const messagesTiming = exchange ? translatedMessagesTiming.getStore() : undefined;
+        const originalInit = wsInit ?? init;
+        const headers = new Headers(originalInit.headers);
+        const callerState = headers.get(TURN_STATE_HEADER);
+        const advisoryKey = isCanonicalCodexResponsesUrl(String(url)) ? currentAdvisoryTurnStateKey() : undefined;
+        let preparedBinding: string | undefined;
+        const wsBinding = () => preparedBinding ??= turnStateBinding(providerName, headers);
+        if (advisoryKey) addAdvisoryTurnState(headers, originalInit.body, advisoryKey, wsBinding);
+        const preparedInit = redeemOutboundTurnState(originalInit, wsBinding, headers) ?? originalInit;
+        const wsFallback = ((target: Parameters<typeof globalThis.fetch>[0], fallbackInit?: RequestInit) => {
+          // Preserve other HTTP preparation, but start state redemption from the caller's carriers,
+          // not from the WS-only header or an already redeemed frame body.
+          const httpHeaders = new Headers(fallbackInit?.headers ?? originalInit.headers);
+          if (callerState === null) httpHeaders.delete(TURN_STATE_HEADER);
+          else httpHeaders.set(TURN_STATE_HEADER, callerState);
+          return fallback(target, { ...fallbackInit, headers: httpHeaders, body: originalInit.body });
+        }) as typeof globalThis.fetch;
         const send = () => codexWsUpstreamFetch(String(url), {
-          ...withAdvisoryTurnState(wsInit ?? init).init,
+          ...preparedInit, headers,
           ...(options.dispatchReceipt ? { [DISPATCH_RECEIPT]: options.dispatchReceipt } : {}),
           [TURN_STATE_BINDING_INIT]: dialHeaders => turnStateBinding(providerName, dialHeaders),
-          ...(advisoryTarget
-            ? { [TURN_STATE_OBSERVER_INIT]: (binding: string, value: string) => rememberAdvisoryTurnState(advisoryKey, binding, value) }
-            : {}),
-        }, fallback, runtime, options.onCodexWsQuota, wsBeforeDispatch, options.nativeControl,
+          ...(advisoryKey ? { [TURN_STATE_OBSERVER_INIT]: advisoryTurnStatePublisher(advisoryKey, originalInit.signal) } : {}),
+        }, wsFallback, runtime, options.onCodexWsQuota, wsBeforeDispatch, options.nativeControl,
         async () => { (await waitForPacing(init?.signal ?? undefined))?.release(); }, notifyOnce,
         options.preOutputRefusalHold, options.onContinuationDispatch, provider.headers, (text, successor) => {
           const ctx = options.prefixContext;

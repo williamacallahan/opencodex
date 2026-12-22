@@ -1,6 +1,6 @@
 import { isLegacyResponseExpansion } from "../../responses/state/body-policy";
 import { debugProviderDiagnosticLazy } from "../../lib/debug";
-import { comboTurnStateOwner, withComboTurnStateOwner, TURN_STATE_HEADER } from "../turn-state-handles";
+import { comboTurnStateOwner, withComboTurnState, TURN_STATE_HEADER } from "../turn-state-handles";
 import { meteredConsentRequiredResponse, unavailableCodexTurnOwnerResponse } from "./codex-auth-error";
 import { comboLogLabel, comboTargetLogLabel, describeComboExclusions } from "../../combos/resolve";
 import type { ComboSelectionRefusalReason } from "../request-log-terminal-status";
@@ -1449,7 +1449,7 @@ export async function executeComboResponses(
           onCancel: callbackGate.onCancel,
           onResponseComplete: callbackGate.onResponseComplete,
         },
-      }) : withComboTurnStateOwner(handleOwner, () => requestDispatchers.handleResponses(childRequest, config, childLog, {
+      }) : withComboTurnState(handleOwner, callbackGate.onAdvisoryTurnState, () => requestDispatchers.handleResponses(childRequest, config, childLog, {
         ...options,
         preParsedBody: childBody, preParsedBodyBytes: comboBodySize.measureChild(childBody), preParsedStringSizes: comboBodySize.stringSizes, preParsedBodyCharged: false,
         replayPrincipal,
