@@ -1938,4 +1938,52 @@ describe("agy passthrough resilience and zero-AST parsing", () => {
       await fx.upstream.stop(true);
     }
   });
+
+  test("handleAgyPassthrough retries idempotent control RPCs once on pre-header reset and logs write telemetry on non-idempotent failure", async () => {
+    let attempts = 0;
+    const rawUpstream = createNetServer(socket => {
+      attempts += 1;
+      socket.once("data", () => {
+        if (attempts === 1) { socket.destroy(); return; }
+        socket.end("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}");
+      });
+    });
+    await new Promise<void>(resolve => rawUpstream.listen(0, "127.0.0.1", resolve));
+    const port = (rawUpstream.address() as { port: number }).port;
+    const config = fixtureConfig(`http://127.0.0.1:${port}`);
+    saveConfig(config);
+    bindNativeHarnessConfig(config);
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const rpcRes = await handleAgyPassthrough(new Request("http://localhost/agy/v1internal:loadCodeAssist", {
+        method: "POST",
+        headers: { "x-opencodex-api-key": hubKey, "user-agent": agyAgent, authorization: "Bearer client-rpc-reset", "content-type": "application/json" },
+        body: "{}",
+      }), { config, draining: false });
+      expect(rpcRes.status).toBe(200);
+      expect(await rpcRes.text()).toBe('{"ok":true}');
+      expect(attempts).toBe(2);
+
+      attempts = 0;
+      const genRes = await handleAgyPassthrough(new Request("http://localhost/agy/v1internal:streamGenerateContent", {
+        method: "POST",
+        headers: { "x-opencodex-api-key": hubKey, "user-agent": agyAgent, authorization: "Bearer client-gen-reset", "content-type": "application/json" },
+        body: '{"project":"proj-shared"}',
+      }), { config, draining: false });
+      expect(genRes.status).toBe(503);
+      expect(attempts).toBe(1);
+      const failureCall = warnSpy.mock.calls.find(call => String(call[0]).includes("[agy-passthrough] upstream failure "));
+      expect(failureCall).toBeDefined();
+      const detail = parseUpstreamFailureWarn(failureCall!) as Record<string, unknown>;
+      expect(detail.phase).toBe("headers");
+      expect(detail.code).toBe("ECONNRESET");
+      expect(typeof detail.connectMs).toBe("number");
+      expect(typeof detail.writeFinishMs).toBe("number");
+      expect(typeof detail.bytesWritten).toBe("number");
+      expect(detail.bytesWritten as number).toBeGreaterThan(0);
+    } finally {
+      warnSpy.mockRestore();
+      await new Promise<void>(resolve => rawUpstream.close(() => resolve()));
+    }
+  });
 });

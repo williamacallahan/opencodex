@@ -6,13 +6,21 @@
  * connection framing, no redirect following and no decompression, so Google receives agy's headers
  * and bytes as agy wrote them.
  */
-import { Agent as HttpAgent, request as httpRequest, type IncomingMessage } from "node:http";
+import { Agent as HttpAgent, request as httpRequest, type ClientRequest, type IncomingMessage } from "node:http";
 import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import { isIP, type Socket } from "node:net";
 import { DestinationDnsResolutionError, invalidatePositiveDnsCache, resolvePublicAddresses } from "../lib/destination-policy";
-import { pinnedDialOptions, type PinnedAddress } from "../lib/pinned-dial";
+import {
+  clearPinnedIdleSocketTimeout,
+  configurePinnedAgent,
+  pinnedDialOptions,
+  releaseOnTlsHandshakeDone,
+  sharedColdTlsDialGate,
+  type PinnedAddress,
+} from "../lib/pinned-dial";
 import { redactSecretString, sanitizeLogMetadataString } from "../lib/redact";
 import { sseFieldValue } from "../lib/sse-decoder";
+import { retryBackoffDelayMs, sleepWithAbort } from "../lib/upstream-retry";
 
 export const MAX_PASSTHROUGH_SSE_LINE_BYTES = 64 * 1024;
 
@@ -110,28 +118,13 @@ const DEFAULT_AGY_IDLE_SOCKET_TIMEOUT_MS = 10_000;
 const DEFAULT_AGY_REUSED_WRITE_TIMEOUT_MS = 15_000;
 let idleSocketTimeoutMs = DEFAULT_AGY_IDLE_SOCKET_TIMEOUT_MS;
 
-function destroyIdleSocket(this: Socket): void {
-  this.destroy();
-}
-
-function attachIdleSocketEviction(agent: HttpAgent | HttpsAgent): void {
-  const baseGetName = agent.getName.bind(agent);
-  agent.getName = (options?: Parameters<typeof baseGetName>[0]): string => {
-    const pinnedPoolKey = (options as { _pinnedPoolKey?: string } | undefined)?._pinnedPoolKey ?? "";
-    return `${baseGetName(options)}:${pinnedPoolKey}`;
-  };
-  agent.on("free", (socket: Socket) => {
-    socket.removeListener("timeout", destroyIdleSocket);
-    if (socket.destroyed) return;
-    socket.once("timeout", destroyIdleSocket);
-    socket.setTimeout(idleSocketTimeoutMs);
-  });
-}
-
-const httpsAgent = new HttpsAgent(AGENT_OPTIONS);
-const httpAgent = new HttpAgent(AGENT_OPTIONS);
-attachIdleSocketEviction(httpsAgent);
-attachIdleSocketEviction(httpAgent);
+const httpsAgent = configurePinnedAgent(new HttpsAgent(AGENT_OPTIONS), {
+  getIdleSocketTimeoutMs: () => idleSocketTimeoutMs,
+  coldTlsDialGate: sharedColdTlsDialGate,
+});
+const httpAgent = configurePinnedAgent(new HttpAgent(AGENT_OPTIONS), {
+  getIdleSocketTimeoutMs: () => idleSocketTimeoutMs,
+});
 const HOP_BY_HOP = new Set(["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "trailer", "te"]);
 
 /** Test-only: shorten or restore the idle keep-alive socket eviction window. */
@@ -146,6 +139,9 @@ export class AgyUpstreamSendError extends Error {
   readonly elapsedMs: number;
   readonly host: string;
   readonly reusedSocket?: boolean;
+  readonly connectMs?: number;
+  readonly writeFinishMs?: number;
+  readonly bytesWritten?: number;
 
   constructor(
     message: string,
@@ -156,6 +152,9 @@ export class AgyUpstreamSendError extends Error {
       elapsedMs: number;
       host: string;
       reusedSocket?: boolean;
+      connectMs?: number;
+      writeFinishMs?: number;
+      bytesWritten?: number;
       cause?: unknown;
     },
   ) {
@@ -167,6 +166,9 @@ export class AgyUpstreamSendError extends Error {
     this.elapsedMs = detail.elapsedMs;
     this.host = detail.host;
     this.reusedSocket = detail.reusedSocket;
+    this.connectMs = detail.connectMs;
+    this.writeFinishMs = detail.writeFinishMs;
+    this.bytesWritten = detail.bytesWritten;
   }
 }
 
@@ -297,6 +299,9 @@ export function logPassthroughUpstreamFailure(ctx: UpstreamFailureLogContext, er
     syscall: upstreamErr?.syscall ?? detail.syscall,
     message: detail.message,
     elapsedMs: upstreamErr?.elapsedMs ?? Math.max(0, Date.now() - ctx.startedAt),
+    connectMs: upstreamErr?.connectMs ?? null,
+    writeFinishMs: upstreamErr?.writeFinishMs ?? null,
+    bytesWritten: upstreamErr?.bytesWritten ?? null,
     reusedSocket: upstreamErr?.reusedSocket ?? ctx.reusedSocket ?? null,
     cancelled: ctx.cancelled,
     draining: ctx.draining,
@@ -392,7 +397,42 @@ function webBody(message: IncomingMessage): ReadableStream<Uint8Array> {
   });
 }
 
-const STALE_REUSED_SOCKET_CODES = new Set(["ECONNRESET", "EPIPE", "ERR_SOCKET_CLOSED", "ECONNABORTED"]);
+const RETRYABLE_TRANSPORT_RESET_CODES = new Set(["ECONNRESET", "EPIPE", "ERR_SOCKET_CLOSED", "ECONNABORTED"]);
+const COLD_RESET_RETRY_BASE_DELAY_MS = 100;
+const COLD_RESET_RETRY_MAX_DELAY_MS = 150;
+
+export interface SendExactlyOptions {
+  /**
+   * Opt in only for strictly read-only / idempotent operations safe to retry once on a fresh
+   * socket if a pre-header transport reset occurs even after request bytes flushed.
+   */
+  readonly idempotent?: boolean;
+  /** Internal guard so `resolveAndSendExactly` DNS-refresh retries do not nest another reset retry. */
+  readonly disableFreshSocketRetry?: boolean;
+}
+
+function createAbortedSendError(
+  url: URL,
+  startedAt: number,
+  reason: unknown,
+  detail?: {
+    reusedSocket?: boolean;
+    connectMs?: number;
+    writeFinishMs?: number;
+    bytesWritten?: number;
+  },
+): AgyUpstreamSendError {
+  const cause = reason ?? new DOMException("The operation was aborted", "AbortError");
+  return new AgyUpstreamSendError(readErrorMessage(cause), {
+    phase: "aborted",
+    code: pickTransportErrorField(cause, "code") ?? undefined,
+    elapsedMs: Math.max(0, Date.now() - startedAt),
+    host: url.host,
+    bytesWritten: 0,
+    ...detail,
+    cause,
+  });
+}
 
 function sendExactlyOnce(
   url: URL,
@@ -408,10 +448,22 @@ function sendExactlyOnce(
 ): Promise<ExactResponse> {
   return new Promise((resolve, reject) => {
     const startedAt = Date.now();
+    if (signal.aborted) {
+      reject(createAbortedSendError(url, startedAt, signal.reason));
+      return;
+    }
+
     let phase: "connect" | "headers" | "aborted" = "connect";
     let settled = false;
     let sendNoted = false;
     let wroteBody = false;
+    let attachedSocket: Socket | undefined;
+    let socketBaselineBytesWritten = 0;
+    let connectMs: number | undefined;
+    let writeFinishMs: number | undefined;
+    let req: ClientRequest | undefined;
+    let releaseDial: (() => void) | undefined;
+    let cancelQueuedDial: ((error?: Error) => void) | undefined;
     let detachSocketListener: (() => void) | undefined;
     let connectTimer: ReturnType<typeof setTimeout> | undefined;
     let headerTimer: ReturnType<typeof setTimeout> | undefined;
@@ -434,6 +486,22 @@ function sendExactlyOnce(
         writeTimer = undefined;
       }
     };
+    const releaseDialPermit = () => {
+      const release = releaseDial;
+      releaseDial = undefined;
+      release?.();
+    };
+    const flushedBytesWritten = (): number => {
+      if (!attachedSocket) return 0;
+      if (connectMs === undefined && !wroteBody) return 0;
+      const delta = Math.max(0, attachedSocket.bytesWritten - socketBaselineBytesWritten);
+      return Math.max(0, delta - attachedSocket.writableLength);
+    };
+    const telemetry = () => ({
+      ...(connectMs !== undefined ? { connectMs } : {}),
+      ...(writeFinishMs !== undefined ? { writeFinishMs } : {}),
+      bytesWritten: flushedBytesWritten(),
+    });
 
     const finish = () => {
       clearConnectTimer();
@@ -444,6 +512,7 @@ function sendExactlyOnce(
       }
       detachSocketListener?.();
       detachSocketListener = undefined;
+      releaseDialPermit();
     };
 
     const outgoing: Record<string, string> = Object.fromEntries(headers);
@@ -454,145 +523,203 @@ function sendExactlyOnce(
     }
     const secure = url.protocol === "https:";
     const send = secure ? httpsRequest : httpRequest;
-    const req = send(url, {
-      method,
-      headers: outgoing,
-      agent: forceFreshSocket ? false : (secure ? httpsAgent : httpAgent),
-      signal,
-      ...(pinnedAddresses && pinnedAddresses.length > 0 ? pinnedDialOptions(pinnedAddresses) : {}),
-    } as Parameters<typeof send>[1], message => {
-      if (settled) {
-        message.destroy();
-        return;
-      }
+
+    const failTimeout = (message: string, timeoutPhase: "connect" | "headers") => {
+      if (settled) return;
       settled = true;
-      finish();
-      noteSendOnce();
-      resolve({
-        status: message.statusCode ?? 502,
-        statusText: message.statusMessage ?? "",
-        headers: responseHeaders(message),
-        body: webBody(message),
-        reusedSocket: (req as { reusedSocket?: boolean }).reusedSocket,
+      const cancel = cancelQueuedDial;
+      cancelQueuedDial = undefined;
+      const err = new AgyUpstreamSendError(message, {
+        phase: signal.aborted ? "aborted" : timeoutPhase,
+        code: "ETIMEDOUT",
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+        host: url.host,
+        reusedSocket: (req as { reusedSocket?: boolean } | undefined)?.reusedSocket,
+        ...telemetry(),
       });
-    });
-
-    req.once("finish", () => {
-      wroteBody = true;
-      clearWriteTimer();
-    });
-
-    const onSocket = (socket: Socket) => {
-      // Clear any idle keep-alive timer before headers wait so slow LLM streams never abort on idle timeout.
-      socket.removeListener("timeout", destroyIdleSocket);
-      socket.setTimeout(0);
-      try { socket.setNoDelay(true); } catch { /* ignore */ }
-      if (!socket.connecting && !socket.pending) {
-        if (socket.destroyed || socket.readableEnded || !socket.writable || socket.readableLength > 0) {
-          const staleErr = new AgyUpstreamSendError("Stale keep-alive socket evicted before write", {
-            phase: "connect",
-            code: "ERR_SOCKET_CLOSED",
-            elapsedMs: Math.max(0, Date.now() - startedAt),
-            host: url.host,
-            reusedSocket: true,
-          });
-          socket.destroy(staleErr);
-          req.destroy(staleErr);
-          return;
-        }
-        noteSendOnce();
-        phase = "headers";
-        clearConnectTimer();
-        const effectiveWriteTimeoutMs = headerTimeoutMs > 0
-          ? Math.min(DEFAULT_AGY_REUSED_WRITE_TIMEOUT_MS, headerTimeoutMs)
-          : DEFAULT_AGY_REUSED_WRITE_TIMEOUT_MS;
-        if (!wroteBody && effectiveWriteTimeoutMs > 0 && !settled) {
-          writeTimer = setTimeout(() => {
-            if (settled || wroteBody) return;
-            settled = true;
-            finish();
-            const err = new AgyUpstreamSendError(`Reused socket write stalled after ${effectiveWriteTimeoutMs}ms`, {
-              phase: signal.aborted ? "aborted" : "headers",
-              code: "ETIMEDOUT",
-              elapsedMs: Math.max(0, Date.now() - startedAt),
-              host: url.host,
-              reusedSocket: true,
-            });
-            req.destroy(err);
-            reject(err);
-          }, effectiveWriteTimeoutMs);
-        }
-        return;
-      }
-      const connectEvent = secure ? "secureConnect" : "connect";
-      const onConnect = () => {
-        noteSendOnce();
-        phase = "headers";
-        clearConnectTimer();
-        detachSocketListener = undefined;
-      };
-      socket.once(connectEvent, onConnect);
-      detachSocketListener = () => socket.removeListener(connectEvent, onConnect);
-      const effectiveConnectTimeoutMs = headerTimeoutMs > 0
-        ? Math.min(connectTimeoutMs, headerTimeoutMs)
-        : connectTimeoutMs;
-      if (connectTimeoutMs > 0 && effectiveConnectTimeoutMs > 0 && !settled) {
-        clearConnectTimer();
-        connectTimer = setTimeout(() => {
-          if (settled || phase !== "connect") return;
-          settled = true;
-          finish();
-          const err = new AgyUpstreamSendError(`Upstream connect timeout after ${effectiveConnectTimeoutMs}ms`, {
-            phase: signal.aborted ? "aborted" : "connect",
-            code: "ETIMEDOUT",
-            elapsedMs: Math.max(0, Date.now() - startedAt),
-            host: url.host,
-            reusedSocket: (req as { reusedSocket?: boolean }).reusedSocket,
-          });
-          req.destroy(err);
-          reject(err);
-        }, effectiveConnectTimeoutMs);
-      }
+      cancel?.(err);
+      finish();
+      req?.destroy(err);
+      reject(err);
     };
-    req.on("socket", onSocket);
+
+    const effectiveConnectTimeoutMs = headerTimeoutMs > 0
+      ? Math.min(connectTimeoutMs, headerTimeoutMs)
+      : connectTimeoutMs;
+    if (connectTimeoutMs > 0 && effectiveConnectTimeoutMs > 0) {
+      connectTimer = setTimeout(() => {
+        if (phase === "connect") failTimeout(`Upstream connect timeout after ${effectiveConnectTimeoutMs}ms`, "connect");
+      }, effectiveConnectTimeoutMs);
+    }
 
     if (headerTimeoutMs > 0) {
       headerTimer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        finish();
-        const err = new AgyUpstreamSendError(`Upstream response header timeout after ${headerTimeoutMs}ms`, {
-          phase: signal.aborted ? "aborted" : phase,
-          code: "ETIMEDOUT",
-          elapsedMs: Math.max(0, Date.now() - startedAt),
-          host: url.host,
-          reusedSocket: (req as { reusedSocket?: boolean }).reusedSocket,
-        });
-        req.destroy(err);
-        reject(err);
+        failTimeout(`Upstream response header timeout after ${headerTimeoutMs}ms`, phase === "aborted" ? "headers" : phase);
       }, headerTimeoutMs);
     }
 
-    req.on("error", error => {
-      if (settled) return;
-      settled = true;
-      finish();
-      if (error instanceof AgyUpstreamSendError) {
-        reject(error);
+    const dispatchRequest = (dialRelease?: () => void) => {
+      if (settled || signal.aborted) {
+        dialRelease?.();
         return;
       }
-      reject(new AgyUpstreamSendError(readErrorMessage(error), {
-        phase: signal.aborted ? "aborted" : phase,
-        code: pickTransportErrorField(error, "code") ?? undefined,
-        syscall: pickTransportErrorField(error, "syscall") ?? undefined,
-        elapsedMs: Math.max(0, Date.now() - startedAt),
-        host: url.host,
-        reusedSocket: (req as { reusedSocket?: boolean }).reusedSocket,
-        cause: error,
-      }));
-    });
-    if (body.byteLength > 0) req.end(body);
-    else req.end();
+      releaseDial = dialRelease;
+      let activeReq: ClientRequest;
+      try {
+        activeReq = send(url, {
+          method,
+          headers: outgoing,
+          agent: forceFreshSocket ? false : (secure ? httpsAgent : httpAgent),
+          signal,
+          _dialSignal: signal,
+          ...(pinnedAddresses && pinnedAddresses.length > 0 ? pinnedDialOptions(pinnedAddresses) : {}),
+        } as Parameters<typeof send>[1], message => {
+          if (settled) {
+            message.destroy();
+            return;
+          }
+          settled = true;
+          finish();
+          noteSendOnce();
+          resolve({
+            status: message.statusCode ?? 502,
+            statusText: message.statusMessage ?? "",
+            headers: responseHeaders(message),
+            body: webBody(message),
+            reusedSocket: (activeReq as { reusedSocket?: boolean }).reusedSocket,
+          });
+        });
+      } catch (error) {
+        if (!settled) {
+          settled = true;
+          finish();
+          reject(new AgyUpstreamSendError(readErrorMessage(error), {
+            phase: signal.aborted ? "aborted" : "connect",
+            code: pickTransportErrorField(error, "code") ?? undefined,
+            syscall: pickTransportErrorField(error, "syscall") ?? undefined,
+            elapsedMs: Math.max(0, Date.now() - startedAt),
+            host: url.host,
+            bytesWritten: 0,
+            cause: error,
+          }));
+        } else {
+          finish();
+        }
+        return;
+      }
+      req = activeReq;
+
+      activeReq.once("finish", () => {
+        wroteBody = true;
+        writeFinishMs = Math.max(0, Date.now() - startedAt);
+        clearWriteTimer();
+      });
+
+      const onSocket = (socket: Socket) => {
+        attachedSocket = socket;
+        socketBaselineBytesWritten = socket.bytesWritten;
+        // Clear any idle keep-alive timer before headers wait so slow LLM streams never abort on idle timeout.
+        clearPinnedIdleSocketTimeout(socket);
+        try { socket.setNoDelay(true); } catch { /* ignore */ }
+        if (releaseDial) {
+          const release = releaseDial;
+          releaseDial = releaseOnTlsHandshakeDone(socket, release);
+        }
+        if (!socket.connecting && !socket.pending) {
+          if (socket.destroyed || socket.readableEnded || !socket.writable || socket.readableLength > 0) {
+            const staleErr = new AgyUpstreamSendError("Stale keep-alive socket evicted before write", {
+              phase: "connect",
+              code: "ERR_SOCKET_CLOSED",
+              elapsedMs: Math.max(0, Date.now() - startedAt),
+              host: url.host,
+              reusedSocket: true,
+              bytesWritten: 0,
+            });
+            socket.destroy(staleErr);
+            activeReq.destroy(staleErr);
+            return;
+          }
+          connectMs = 0;
+          noteSendOnce();
+          phase = "headers";
+          clearConnectTimer();
+          const effectiveWriteTimeoutMs = headerTimeoutMs > 0
+            ? Math.min(DEFAULT_AGY_REUSED_WRITE_TIMEOUT_MS, headerTimeoutMs)
+            : DEFAULT_AGY_REUSED_WRITE_TIMEOUT_MS;
+          if (!wroteBody && effectiveWriteTimeoutMs > 0 && !settled) {
+            writeTimer = setTimeout(() => {
+              if (settled || wroteBody) return;
+              settled = true;
+              finish();
+              const err = new AgyUpstreamSendError(`Reused socket write stalled after ${effectiveWriteTimeoutMs}ms`, {
+                phase: signal.aborted ? "aborted" : "headers",
+                code: "ETIMEDOUT",
+                elapsedMs: Math.max(0, Date.now() - startedAt),
+                host: url.host,
+                reusedSocket: true,
+                ...telemetry(),
+              });
+              activeReq.destroy(err);
+              reject(err);
+            }, effectiveWriteTimeoutMs);
+          }
+          return;
+        }
+        const connectEvent = secure ? "secureConnect" : "connect";
+        const onConnect = () => {
+          connectMs = Math.max(0, Date.now() - startedAt);
+          noteSendOnce();
+          phase = "headers";
+          clearConnectTimer();
+          detachSocketListener = undefined;
+        };
+        socket.once(connectEvent, onConnect);
+        detachSocketListener = () => socket.removeListener(connectEvent, onConnect);
+      };
+      activeReq.on("socket", onSocket);
+
+      activeReq.on("error", error => {
+        if (settled) return;
+        settled = true;
+        finish();
+        if (error instanceof AgyUpstreamSendError) {
+          reject(error);
+          return;
+        }
+        reject(new AgyUpstreamSendError(readErrorMessage(error), {
+          phase: signal.aborted ? "aborted" : phase,
+          code: pickTransportErrorField(error, "code") ?? undefined,
+          syscall: pickTransportErrorField(error, "syscall") ?? undefined,
+          elapsedMs: Math.max(0, Date.now() - startedAt),
+          host: url.host,
+          reusedSocket: (activeReq as { reusedSocket?: boolean }).reusedSocket,
+          ...telemetry(),
+          cause: error,
+        }));
+      });
+      if (body.byteLength > 0) activeReq.end(body);
+      else activeReq.end();
+    };
+
+    if (secure && forceFreshSocket) {
+      const handle = sharedColdTlsDialGate.acquireSyncOrQueue(
+        release => {
+          cancelQueuedDial = undefined;
+          dispatchRequest(release);
+        },
+        error => {
+          cancelQueuedDial = undefined;
+          if (settled) return;
+          settled = true;
+          finish();
+          reject(createAbortedSendError(url, startedAt, error ?? signal.reason));
+        },
+        signal,
+      );
+      if (!settled && req === undefined) cancelQueuedDial = handle.cancel;
+    } else {
+      dispatchRequest();
+    }
   });
 }
 
@@ -607,7 +734,9 @@ export async function sendExactly(
   method: "POST" | "GET" = "POST",
   onSend?: () => void,
   pinnedAddresses?: readonly PinnedAddress[],
+  options?: SendExactlyOptions,
 ): Promise<ExactResponse> {
+  const startedAt = Date.now();
   let sendNoted = false;
   const onceSend = onSend ? () => {
     if (sendNoted) return;
@@ -618,16 +747,53 @@ export async function sendExactly(
     return await sendExactlyOnce(url, headers, body, signal, headerTimeoutMs, connectTimeoutMs, method, onceSend, pinnedAddresses, false);
   } catch (error) {
     if (
-      !signal.aborted
-      && error instanceof AgyUpstreamSendError
-      && error.reusedSocket === true
-      && error.code !== undefined
-      && STALE_REUSED_SOCKET_CODES.has(error.code)
-      && error.elapsedMs < 2_000
+      signal.aborted
+      || options?.disableFreshSocketRetry === true
+      || !(error instanceof AgyUpstreamSendError)
+      || error.phase === "aborted"
+      || error.code === undefined
+      || !RETRYABLE_TRANSPORT_RESET_CODES.has(error.code)
     ) {
-      return await sendExactlyOnce(url, headers, body, signal, headerTimeoutMs, connectTimeoutMs, method, onceSend, pinnedAddresses, true);
+      throw error;
     }
-    throw error;
+    const staleReusedSocket = error.reusedSocket === true && error.elapsedMs < 2_000;
+    const preWriteTransportReset = error.bytesWritten === 0 && error.writeFinishMs === undefined;
+    const idempotentPreHeaderReset = options?.idempotent === true;
+    if (!staleReusedSocket && !preWriteTransportReset && !idempotentPreHeaderReset) {
+      throw error;
+    }
+    const backoffMs = staleReusedSocket
+      ? 0
+      : retryBackoffDelayMs(0, {
+        baseDelayMs: COLD_RESET_RETRY_BASE_DELAY_MS,
+        maxDelayMs: COLD_RESET_RETRY_MAX_DELAY_MS,
+      });
+    const elapsedBeforeBackoff = Math.max(0, Date.now() - startedAt);
+    if (headerTimeoutMs > 0 && headerTimeoutMs - elapsedBeforeBackoff <= backoffMs) {
+      throw error;
+    }
+    if (backoffMs > 0) {
+      try {
+        await sleepWithAbort(backoffMs, signal);
+      } catch (abortErr) {
+        throw createAbortedSendError(url, startedAt, abortErr, {
+          reusedSocket: error.reusedSocket,
+          connectMs: error.connectMs,
+          writeFinishMs: error.writeFinishMs,
+          bytesWritten: error.bytesWritten,
+        });
+      }
+    }
+    if (signal.aborted) {
+      throw createAbortedSendError(url, startedAt, signal.reason);
+    }
+    const remainingHeaderMs = headerTimeoutMs > 0
+      ? Math.max(1, headerTimeoutMs - Math.max(0, Date.now() - startedAt))
+      : headerTimeoutMs;
+    const remainingConnectMs = connectTimeoutMs > 0 && remainingHeaderMs > 0
+      ? Math.min(connectTimeoutMs, remainingHeaderMs)
+      : connectTimeoutMs;
+    return await sendExactlyOnce(url, headers, body, signal, remainingHeaderMs, remainingConnectMs, method, onceSend, pinnedAddresses, true);
   }
 }
 
@@ -644,6 +810,7 @@ export interface ResolveAndSendOptions {
   readonly headerTimeoutMs?: number;
   readonly connectTimeoutMs?: number;
   readonly method?: "POST" | "GET";
+  readonly idempotent?: boolean;
   readonly onSend?: () => void;
   readonly onAddressesRefreshed?: (addresses: readonly PinnedAddress[]) => void;
   readonly resolve?: typeof resolvePublicAddresses;
@@ -672,6 +839,7 @@ export async function resolveAndSendExactly(
   signal: AbortSignal,
   options: ResolveAndSendOptions,
 ): Promise<{ response: ExactResponse; addresses: readonly PinnedAddress[] }> {
+  const startedAt = Date.now();
   const resolve = options.resolve ?? resolvePublicAddresses;
   const send = options.send ?? sendExactly;
   const invalidate = options.invalidate ?? invalidatePositiveDnsCache;
@@ -682,6 +850,7 @@ export async function resolveAndSendExactly(
     options.onSend?.();
   } : undefined;
   let addresses = options.initialAddresses;
+  const firstSendOptions = options.idempotent ? { idempotent: true } : undefined;
   try {
     const response = await send(
       url,
@@ -693,6 +862,7 @@ export async function resolveAndSendExactly(
       options.method ?? "POST",
       onceSend,
       rotatedAddresses(addresses, options.rotateIndex),
+      firstSendOptions,
     );
     return { response, addresses };
   } catch (error) {
@@ -726,6 +896,16 @@ export async function resolveAndSendExactly(
     if (!Array.isArray(refreshed.addresses) || refreshed.addresses.length === 0) {
       throw error;
     }
+    const elapsedMs = Math.max(0, Date.now() - startedAt);
+    if (options.headerTimeoutMs !== undefined && options.headerTimeoutMs > 0 && elapsedMs >= options.headerTimeoutMs) {
+      throw error;
+    }
+    const remainingHeaderMs = options.headerTimeoutMs !== undefined && options.headerTimeoutMs > 0
+      ? Math.max(1, options.headerTimeoutMs - elapsedMs)
+      : options.headerTimeoutMs;
+    const remainingConnectMs = options.connectTimeoutMs !== undefined && options.connectTimeoutMs > 0 && remainingHeaderMs !== undefined && remainingHeaderMs > 0
+      ? Math.min(options.connectTimeoutMs, remainingHeaderMs)
+      : options.connectTimeoutMs;
     addresses = refreshed.addresses;
     options.onAddressesRefreshed?.(addresses);
     const response = await send(
@@ -733,11 +913,12 @@ export async function resolveAndSendExactly(
       headers,
       body,
       signal,
-      options.headerTimeoutMs,
-      options.connectTimeoutMs,
+      remainingHeaderMs,
+      remainingConnectMs,
       options.method ?? "POST",
       onceSend,
       rotatedAddresses(addresses, options.rotateIndex),
+      { ...(options.idempotent ? { idempotent: true } : {}), disableFreshSocketRetry: true },
     );
     return { response, addresses };
   }

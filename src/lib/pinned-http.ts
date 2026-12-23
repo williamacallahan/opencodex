@@ -1,41 +1,35 @@
 import http, { type ClientRequest, type IncomingMessage, type RequestOptions } from "node:http";
 import https from "node:https";
-import type { Socket } from "node:net";
 import { classifyContentCoding, isNullBodyStatus } from "./http-response-semantics";
-import { pinnedDialOptions, type PinnedAddress } from "./pinned-dial";
+import {
+  clearPinnedIdleSocketTimeout,
+  configurePinnedAgent,
+  pinnedDialOptions,
+  releaseOnTlsHandshakeDone,
+  sharedColdTlsDialGate,
+  type PinnedAddress,
+} from "./pinned-dial";
 
 const PINNED_IDLE_SOCKET_TIMEOUT_MS = 10_000;
-function destroyPinnedIdleSocket(this: Socket): void {
-  this.destroy();
-}
-function createPinnedAgent<T extends http.Agent | https.Agent>(agent: T): T {
-  const baseGetName = agent.getName.bind(agent);
-  agent.getName = (options?: Parameters<typeof baseGetName>[0]): string => {
-    const pinnedPoolKey = (options as { _pinnedPoolKey?: string } | undefined)?._pinnedPoolKey ?? "";
-    return `${baseGetName(options)}:${pinnedPoolKey}`;
-  };
-  agent.on("free", (socket: Socket) => {
-    socket.removeListener("timeout", destroyPinnedIdleSocket);
-    if (socket.destroyed) return;
-    socket.once("timeout", destroyPinnedIdleSocket);
-    socket.setTimeout(PINNED_IDLE_SOCKET_TIMEOUT_MS);
-  });
-  return agent;
-}
-const pinnedHttpsAgent = createPinnedAgent(new https.Agent({
+const pinnedHttpsAgent = configurePinnedAgent(new https.Agent({
   keepAlive: true,
   keepAliveMsecs: PINNED_IDLE_SOCKET_TIMEOUT_MS,
   maxSockets: 256,
   maxFreeSockets: 32,
   scheduling: "lifo",
-}));
-const pinnedHttpAgent = createPinnedAgent(new http.Agent({
+}), {
+  getIdleSocketTimeoutMs: () => PINNED_IDLE_SOCKET_TIMEOUT_MS,
+  coldTlsDialGate: sharedColdTlsDialGate,
+});
+const pinnedHttpAgent = configurePinnedAgent(new http.Agent({
   keepAlive: true,
   keepAliveMsecs: PINNED_IDLE_SOCKET_TIMEOUT_MS,
   maxSockets: 256,
   maxFreeSockets: 32,
   scheduling: "lifo",
-}));
+}), {
+  getIdleSocketTimeoutMs: () => PINNED_IDLE_SOCKET_TIMEOUT_MS,
+});
 
 export type { PinnedAddress };
 
@@ -215,6 +209,8 @@ function pinnedHttpRequest(
     let req: ClientRequest | undefined;
     let connectTimer: ReturnType<typeof setTimeout> | undefined;
     let firstByteTimer: ReturnType<typeof setTimeout> | undefined;
+    let releaseDial: (() => void) | undefined;
+    let cancelQueuedDial: ((error?: Error) => void) | undefined;
     const clearConnectTimer = () => {
       if (connectTimer !== undefined) clearTimeout(connectTimer);
       connectTimer = undefined;
@@ -223,9 +219,26 @@ function pinnedHttpRequest(
       if (firstByteTimer !== undefined) clearTimeout(firstByteTimer);
       firstByteTimer = undefined;
     };
+    const armConnectTimer = () => {
+      if (connectTimeoutMs === undefined || connectTimer !== undefined || settled) return;
+      connectTimer = setTimeout(
+        () => fail(new PinnedHttpError("connect_timeout", `${context} connect timed out`)),
+        connectTimeoutMs,
+      );
+    };
+    const releaseDialPermit = () => {
+      const release = releaseDial;
+      releaseDial = undefined;
+      release?.();
+    };
     const fail = (error: unknown) => {
       clearConnectTimer();
       clearFirstByteTimer();
+      signal?.removeEventListener("abort", onAbort);
+      const cancel = cancelQueuedDial;
+      cancelQueuedDial = undefined;
+      cancel?.(error instanceof Error ? error : new Error(String(error)));
+      releaseDialPermit();
       try { req?.destroy(); } catch { /* ignore */ }
       if (settled) return;
       settled = true;
@@ -239,7 +252,9 @@ function pinnedHttpRequest(
         firstByteTimeoutMs,
       );
     };
-    const requestOptions: RequestOptions & { servername?: string; _pinnedPoolKey?: string } = {
+    const onAbort = () => fail(signal?.reason instanceof Error ? signal.reason : new Error("aborted"));
+    const unpooledHttps = parsed.protocol === "https:" && options?.rejectUnauthorized === false;
+    const requestOptions: RequestOptions & { servername?: string; _pinnedPoolKey?: string; _dialSignal?: AbortSignal } = {
       protocol: parsed.protocol,
       hostname: parsed.hostname,
       port: parsed.port || (parsed.protocol === "https:" ? 443 : 80),
@@ -247,8 +262,9 @@ function pinnedHttpRequest(
       method,
       headers: requestHeaders,
       ...pinnedDialOptions(pinned),
+      ...(signal ? { _dialSignal: signal } : {}),
       agent: parsed.protocol === "https:"
-        ? (options?.rejectUnauthorized === false ? false : pinnedHttpsAgent)
+        ? (unpooledHttps ? false : pinnedHttpsAgent)
         : pinnedHttpAgent,
       ...(parsed.protocol === "https:"
         ? {
@@ -259,6 +275,7 @@ function pinnedHttpRequest(
     };
 
     const onResponse = (response: IncomingMessage) => {
+      releaseDialPermit();
       clearConnectTimer();
       clearFirstByteTimer();
       const status = response.statusCode ?? 0;
@@ -394,53 +411,86 @@ function pinnedHttpRequest(
     };
 
     const requestFn = parsed.protocol === "https:" ? https.request : http.request;
-    req = requestFn(requestOptions, onResponse);
-    if (usesLegacyIdleTimeout) startFirstByteTimer();
-    const onAbort = () => fail(signal?.reason instanceof Error ? signal.reason : new Error("aborted"));
-    req.on("socket", (socket) => {
-      socket.removeListener("timeout", destroyPinnedIdleSocket);
-      socket.setTimeout(0);
-      try { socket.setNoDelay(true); } catch { /* ignore */ }
-      const connectedEvent = parsed.protocol === "https:" ? "secureConnect" : "connect";
-      if (!socket.connecting) {
-        if (!usesLegacyIdleTimeout) startFirstByteTimer();
+    const startRequest = (dialRelease?: () => void) => {
+      if (settled || signal?.aborted) {
+        dialRelease?.();
         return;
       }
-      if (connectTimeoutMs !== undefined) {
-        connectTimer = setTimeout(
-          () => fail(new PinnedHttpError("connect_timeout", `${context} connect timed out`)),
-          connectTimeoutMs,
-        );
+      releaseDial = dialRelease;
+      try {
+        req = requestFn(requestOptions, onResponse);
+      } catch (error) {
+        fail(error);
+        return;
       }
-      socket.once(connectedEvent, () => {
-        clearConnectTimer();
-        if (!usesLegacyIdleTimeout) startFirstByteTimer();
+      if (usesLegacyIdleTimeout) startFirstByteTimer();
+      req.on("socket", (socket) => {
+        clearPinnedIdleSocketTimeout(socket);
+        try { socket.setNoDelay(true); } catch { /* ignore */ }
+        if (releaseDial) {
+          const release = releaseDial;
+          releaseDial = releaseOnTlsHandshakeDone(socket, release);
+        }
+        const connectedEvent = parsed.protocol === "https:" ? "secureConnect" : "connect";
+        if (!socket.connecting) {
+          clearConnectTimer();
+          if (!usesLegacyIdleTimeout) startFirstByteTimer();
+          return;
+        }
+        armConnectTimer();
+        socket.once(connectedEvent, () => {
+          clearConnectTimer();
+          if (!usesLegacyIdleTimeout) startFirstByteTimer();
+        });
+        socket.once("error", () => {
+          clearConnectTimer();
+          clearFirstByteTimer();
+        });
+        socket.once("close", () => {
+          clearConnectTimer();
+          clearFirstByteTimer();
+        });
       });
-      socket.once("error", () => {
+      if (usesLegacyIdleTimeout) {
+        req.setTimeout(legacyIdleTimeoutMs, () => fail(new Error(`${context} timed out`)));
+      }
+      req.on("error", error => {
+        signal?.removeEventListener("abort", onAbort);
+        fail(error);
+      });
+      req.on("close", () => {
+        releaseDialPermit();
         clearConnectTimer();
         clearFirstByteTimer();
+        signal?.removeEventListener("abort", onAbort);
       });
-      socket.once("close", () => {
-        clearConnectTimer();
-        clearFirstByteTimer();
-      });
-    });
-    if (usesLegacyIdleTimeout) {
-      req.setTimeout(legacyIdleTimeoutMs, () => fail(new Error(`${context} timed out`)));
-    }
-    req.on("error", error => {
-      signal?.removeEventListener("abort", onAbort);
-      fail(error);
-    });
-    req.on("close", () => {
-      clearConnectTimer();
-      clearFirstByteTimer();
-      signal?.removeEventListener("abort", onAbort);
-    });
+      if (signal?.aborted && !settled) onAbort();
+      if (settled) return;
+      req.end(body);
+    };
+
     signal?.addEventListener("abort", onAbort, { once: true });
-    if (signal?.aborted && !settled) onAbort();
-    if (settled) return;
-    req.end(body);
+    if (signal?.aborted && !settled) {
+      onAbort();
+      return;
+    }
+    if (parsed.protocol === "https:") armConnectTimer();
+    if (unpooledHttps) {
+      const handle = sharedColdTlsDialGate.acquireSyncOrQueue(
+        release => {
+          cancelQueuedDial = undefined;
+          startRequest(release);
+        },
+        error => {
+          cancelQueuedDial = undefined;
+          fail(error ?? (signal?.reason instanceof Error ? signal.reason : new Error("aborted")));
+        },
+        signal,
+      );
+      if (!settled && req === undefined) cancelQueuedDial = handle.cancel;
+    } else {
+      startRequest();
+    }
   });
 }
 

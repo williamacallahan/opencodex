@@ -1,4 +1,5 @@
-import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { createServer as createNetServer, type AddressInfo } from "node:net";
 import type { AgyUpstreamSendError as AgyUpstreamSendErrorType } from "../../src/server/agy-passthrough-send";
 import type { CodexWsStageRecord } from "../../src/server/responses/codex-ws-wire";
 
@@ -33,8 +34,10 @@ const {
 const { PinnedHttpError } = await import("../../src/lib/pinned-http");
 const {
   AgyUpstreamSendError,
+  logPassthroughUpstreamFailure,
   PassthroughEgressPolicyError,
   resolveAndSendExactly,
+  sendExactly,
 } = await import("../../src/server/agy-passthrough-send");
 const { NativeComboWsEvidence } = await import("../../src/server/responses/combo-stream-evidence");
 
@@ -446,5 +449,152 @@ describe("passthrough DNS cache and connect retry", () => {
     expect(run({ type: "error", code: "server_is_overloaded", status: 503, status_code: 503 })).toBe("");
     expect(run({ type: "error", code: "server_is_overloaded", message: { nested: "bad" } })).toBe("");
     expect(run({ type: "error", code: "server_is_overloaded", unknown_extra: true })).toBe("");
+  });
+
+  test("AgyUpstreamSendError records connect/write telemetry and bounds pre-write vs idempotent transport retries", async () => {
+    // 1. Post-flush pre-header ECONNRESET: non-idempotent POST is NOT retried and records connectMs/writeFinishMs/bytesWritten.
+    let flushConnections = 0;
+    const postFlushServer = createNetServer(socket => {
+      flushConnections += 1;
+      socket.once("data", () => {
+        if (flushConnections <= 1) {
+          socket.destroy();
+          return;
+        }
+        socket.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+      });
+    });
+    await new Promise<void>(resolve => postFlushServer.listen(0, "127.0.0.1", resolve));
+    const postFlushPort = (postFlushServer.address() as AddressInfo).port;
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const target = new URL(`http://127.0.0.1:${postFlushPort}/v1internal:generateContent`);
+      const nonIdempotentErr = await sendExactly(
+        target,
+        new Headers({ "content-type": "application/json" }),
+        new TextEncoder().encode('{"prompt":"once"}'),
+        new AbortController().signal,
+        2_000,
+        2_000,
+      ).then(() => undefined, caught => caught as AgyUpstreamSendErrorType);
+      expect(nonIdempotentErr).toBeInstanceOf(AgyUpstreamSendError);
+      expect(flushConnections).toBe(1);
+      expect(nonIdempotentErr!.phase).toBe("headers");
+      expect(nonIdempotentErr!.code).toBe("ECONNRESET");
+      expect(typeof nonIdempotentErr!.connectMs).toBe("number");
+      expect(typeof nonIdempotentErr!.writeFinishMs).toBe("number");
+      expect(nonIdempotentErr!.bytesWritten).toBeGreaterThan(0);
+
+      logPassthroughUpstreamFailure({
+        prefix: "[agy-passthrough]",
+        requestId: "req-telemetry-1",
+        targetKey: "method",
+        target: "/v1internal:generateContent",
+        account: "acct-1",
+        defaultPhase: "unknown",
+        startedAt: Date.now(),
+        cancelled: false,
+        draining: false,
+      }, nonIdempotentErr);
+      const logged = JSON.parse(String(warnSpy.mock.calls.at(-1)?.[0]).replace("[agy-passthrough] upstream failure ", "")) as Record<string, unknown>;
+      expect(logged.connectMs).toBe(nonIdempotentErr!.connectMs);
+      expect(logged.writeFinishMs).toBe(nonIdempotentErr!.writeFinishMs);
+      expect(logged.bytesWritten).toBe(nonIdempotentErr!.bytesWritten);
+
+      // 2. Same post-flush pre-header ECONNRESET with `idempotent: true` retries once on a fresh socket and succeeds.
+      flushConnections = 0;
+      const recovered = await sendExactly(
+        new URL(`http://127.0.0.1:${postFlushPort}/v1internal:loadCodeAssist`),
+        new Headers({ "content-type": "application/json" }),
+        new TextEncoder().encode("{}"),
+        new AbortController().signal,
+        2_000,
+        2_000,
+        "POST",
+        undefined,
+        undefined,
+        { idempotent: true },
+      );
+      expect(recovered.status).toBe(200);
+      expect(await new Response(recovered.body).text()).toBe("ok");
+      expect(flushConnections).toBe(2);
+
+      // 3. Tight total deadline leaving no room for retry backoff fails without exceeding caller budget.
+      flushConnections = 0;
+      await expect(sendExactly(
+        new URL(`http://127.0.0.1:${postFlushPort}/v1internal:loadCodeAssist`),
+        new Headers({ "content-type": "application/json" }),
+        new TextEncoder().encode("{}"),
+        new AbortController().signal,
+        40,
+        40,
+        "POST",
+        undefined,
+        undefined,
+        { idempotent: true },
+      )).rejects.toMatchObject({ name: "AgyUpstreamSendError", phase: "headers", code: "ECONNRESET" });
+      expect(flushConnections).toBe(1);
+
+      // 4. Caller abort during retry backoff aborts immediately without issuing a second attempt.
+      flushConnections = 0;
+      const abortCtrl = new AbortController();
+      const abortServer = createNetServer(socket => {
+        flushConnections += 1;
+        socket.once("data", () => {
+          socket.destroy();
+          setTimeout(() => abortCtrl.abort(new Error("caller-aborted-backoff")), 15);
+        });
+      });
+      await new Promise<void>(resolve => abortServer.listen(0, "127.0.0.1", resolve));
+      const abortPort = (abortServer.address() as AddressInfo).port;
+      try {
+        await expect(sendExactly(
+          new URL(`http://127.0.0.1:${abortPort}/v1internal:loadCodeAssist`),
+          new Headers({ "content-type": "application/json" }),
+          new TextEncoder().encode("{}"),
+          abortCtrl.signal,
+          2_000,
+          2_000,
+          "POST",
+          undefined,
+          undefined,
+          { idempotent: true },
+        )).rejects.toMatchObject({ name: "AgyUpstreamSendError", phase: "aborted" });
+        expect(flushConnections).toBe(1);
+      } finally {
+        await new Promise<void>(resolve => abortServer.close(() => resolve()));
+      }
+    } finally {
+      warnSpy.mockRestore();
+      await new Promise<void>(resolve => postFlushServer.close(() => resolve()));
+    }
+
+    // 5. Verified pre-write TLS ECONNRESET (bytesWritten === 0, no writeFinishMs) gets 1 bounded retry even on non-idempotent POST.
+    let preTlsConnections = 0;
+    const preTlsDrop = createNetServer(socket => {
+      preTlsConnections += 1;
+      setTimeout(() => socket.destroy(), 10);
+    });
+    await new Promise<void>(resolve => preTlsDrop.listen(0, "127.0.0.1", resolve));
+    const preTlsPort = (preTlsDrop.address() as AddressInfo).port;
+    try {
+      const preWriteErr = await sendExactly(
+        new URL(`https://127.0.0.1:${preTlsPort}/v1internal:streamGenerateContent`),
+        new Headers({ "content-type": "application/json" }),
+        new TextEncoder().encode('{"prompt":"pre-tls"}'),
+        new AbortController().signal,
+        2_000,
+        1_000,
+      ).then(() => undefined, caught => caught as AgyUpstreamSendErrorType);
+      expect(preWriteErr).toBeInstanceOf(AgyUpstreamSendError);
+      expect(preTlsConnections).toBe(2);
+      expect(preWriteErr!.phase).toBe("connect");
+      expect(preWriteErr!.code).toBe("ECONNRESET");
+      expect(preWriteErr!.connectMs).toBeUndefined();
+      expect(preWriteErr!.writeFinishMs).toBeUndefined();
+      expect(preWriteErr!.bytesWritten).toBe(0);
+    } finally {
+      await new Promise<void>(resolve => preTlsDrop.close(() => resolve()));
+    }
   });
 });
