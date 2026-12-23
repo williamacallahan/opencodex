@@ -36,8 +36,6 @@ import {
 } from "../ws-bridge";
 import {
   CodexAccountCooldownError,
-  CodexMainAccountHardLockError,
-  CodexPoolExhaustedError,
   cooldownErrorMessage,
   cooldownErrorResponse,
 } from "../../codex/auth-context";
@@ -472,10 +470,10 @@ export function createWebsocketHandler(
                 const accountSelector = typeof payload.model === "string"
                   ? codexAccountNamespaceForModel(config.codexAccountNamespaces, payload.model)
                   : undefined;
-                if (err instanceof CodexMainAccountHardLockError || err instanceof CodexPoolExhaustedError) {
+                const refusal = cooldownErrorResponse(err, Date.now(), accountSelector);
+                const body = await refusal.json() as { error: Record<string, unknown> };
+                if (body.error.type === "usage_limit_reached") {
                   // Same terminal usage-limit body and Retry-After as HTTP (#7046).
-                  const refusal = cooldownErrorResponse(err, Date.now(), accountSelector);
-                  const body = await refusal.json() as { error: Record<string, unknown> };
                   sendJsonFrame(ws, buildWsErrorFrame(429, body.error, refusal.headers));
                   return;
                 }

@@ -329,8 +329,10 @@ describe("combo exhaustion reports the primary's quota refusal", () => {
       const logCtx = { model: "", provider: "" } as RequestLogContext;
       const response = await loggedCombo(config, logCtx);
       expect(hosts).toEqual(["primary.example", "fallback.example"]);
-      expect(response.status).toBe(primary);
-      expect(await response.text()).toContain("weekly usage limit reached");
+      // The fallback's own refusal cools it too, but no wait repairs that: the usage limit is the answer.
+      expect(response.status).toBe(429);
+      expect(await response.json()).toMatchObject({ error: { code: "usage_limit_reached",
+        message: "Usage limit reached for model-primary on primary. The provider did not give a return date." } });
       expect(logCtx.upstreamError).toContain("weekly usage limit reached");
       expect(logCtx.attempts).toMatchObject([
         { provider: "primary", status: primary, sendCount: 1 },
@@ -655,7 +657,7 @@ describe("zero-attempt combo refusal names why each target was excluded", () => 
     expect(response.status).toBe(503);
     const { error } = await response.json() as { error: { code: string; message: string } };
     expect(error.code).toBe("combo_unavailable");
-    expect(error.message).toMatch(/^No available targets for combo \(5 targets; target 1 \(gone\): provider missing; target 2 \(off\): provider disabled; target 3 \(spent\): quota exhausted; target 4 \(cooling\): cooldown; target 5 \(metered\): ineligible for this request\) \(retry in ~\d+s\)$/);
+    expect(error.message).toMatch(/^No available targets for combo \(5 targets; target 1 \(gone\): provider missing; target 2 \(off\): provider disabled; target 3 \(spent\): out of usage, no return date given; target 4 \(cooling\): rate limited \(too many requests\) for \d+[sm]; target 5 \(metered\): ineligible for this request\) \(retry in ~\d+s\)$/);
   });
 });
 

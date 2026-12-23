@@ -11,6 +11,7 @@
 import {
   claimApiKeyProbeIfExpired,
   getKeyCooldownUntil,
+  getKeySpentAllowance,
   isKeyInCooldown,
   MAX_QUOTA_COOLDOWN_MS,
   morphUltraDailyAllowanceResetAt,
@@ -43,6 +44,8 @@ import type { OcxConfig, OcxProviderConfig, RateLimitRetryPolicy, ResetReplayPol
 import { OPENCODE_GO_SESSION_HEADER } from "./opencode-go-transport";
 import { resolveProviderTransport, type OcxProviderTransport } from "./xai-transport";
 import { sweepExpiredOnWrite } from "../lib/state-store-sweeper";
+import { QUOTA_RESET_SCAN_BYTES, quotaResetFromBody } from "../lib/quota-reset-text";
+import { heldAllowance, pooledUsageLimit, usageLimitEvidenceFromBody, type UsageLimitEvidence } from "../lib/usage-limit";
 import { ProviderApiKeyPausedError } from "./api-key-pause-state";
 // quota-key-accounts imports only node:crypto, the key store and the quota types -- NOT
 // providers/quota.ts -- so the cached reader reaches the dispatch path without dragging the
@@ -118,11 +121,12 @@ function replayOnlyResponse(response: Response, chunks: readonly Uint8Array[]): 
  * before streaming the unread remainder. A rotation storm must not be gated on
  * reading N full error payloads. Any failure — no body, already consumed, slow,
  * malformed — returns undefined and leaves the `Retry-After` path in charge.
+ * `usageLimit` is what the same prefix says about a spent allowance, for the rotation to record.
  */
 export async function readQuotaResetAt(
   response: Response,
   nowOrOptions: number | QuotaResetReadOptions = {},
-): Promise<{ at: number | undefined; response: Response }> {
+): Promise<{ at: number | undefined; response: Response; usageLimit?: UsageLimitEvidence }> {
   const options = typeof nowOrOptions === "number" ? { now: nowOrOptions } : nowOrOptions;
   const now = options.now ?? Date.now();
   const headerReset = responseHeaderQuotaResetAt(response.headers, now);
@@ -208,7 +212,8 @@ export async function readQuotaResetAt(
       },
     });
     transferred = true;
-    return { at: parseQuotaResetAt(text, now), response: rebuiltResponse(response, rest) };
+    const usageLimit = usageLimitEvidenceFromBody(response.status, text, response.headers.get("retry-after"), now);
+    return { at: parseQuotaResetAt(text, now), response: rebuiltResponse(response, rest), ...(usageLimit ? { usageLimit } : {}) };
   } catch (error) {
     const clientAborted = options.signal?.aborted === true;
     void reader.cancel(error).catch(() => {}).finally(() => {
@@ -224,111 +229,18 @@ export async function readQuotaResetAt(
   }
 }
 
-/**
- * How much of a 429 body is read and scanned for the reset instant.
- *
- * Bounds the READ, not just the parse: this runs on the rotation path, once per
- * rotated key under a rate-limit storm, and the body is upstream-controlled.
- * OpenRouter's rate_limit_error JSON is a few hundred bytes.
- */
-const QUOTA_RESET_SCAN_BYTES = 4_096;
-
-/**
- * Reset instant an upstream declared in a 429 *body*, in epoch ms.
- *
- * Only the body carries this: OpenRouter sends no `Retry-After` for a quota
- * exhaustion, so the header path (`parseRetryAfterMs`) sees nothing and falls
- * back to `DEFAULT_COOLDOWN_MS`. Returns undefined for anything it cannot read
- * as a date, so an unparsable body keeps today's behaviour exactly.
- */
-/**
- * Whether `YYYY-MM-DD…` names a day that exists.
- *
- * `Date.parse` does NOT reject an out-of-range day: measured on Bun,
- * `2026-02-30T00:00:00Z` yields March 2 and `2026-04-31T00:00:00Z` yields
- * May 1, so a malformed upstream body would park a key past the instant it
- * actually named. Only the month is rejected outright (`2026-13-01` is NaN).
- *
- * Checked on the date text alone rather than by round-tripping the parsed
- * instant, because a value carrying an explicit offset (`…T23:00+05:30`)
- * legitimately lands on a different UTC day than the one written.
- */
-function isRealCalendarDate(value: string): boolean {
-  const [year, month, day] = value.slice(0, 10).split("-").map(Number);
-  if (month < 1 || month > 12 || day < 1) return false;
-  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
-  const lengths = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  return day <= lengths[month - 1]!;
+/** The spent allowance a refused response states, read from a copy so the caller keeps the original. */
+export async function peekUsageLimit(response: Response | undefined): Promise<UsageLimitEvidence | undefined> {
+  if (response?.status !== 429 || !response.body || response.bodyUsed || response.body.locked) return undefined;
+  const peeked = await readQuotaResetAt(response.clone());
+  void peeked.response.body?.cancel().catch(() => {});
+  return peeked.usageLimit;
 }
 
-const CLINEPASS_LIMIT_RESET_RE = /reached your (?:5-hour|weekly|monthly) clinepass limit\b[\s\S]{0,120}?limit resets in\s+((?:\d{1,4}\s*[dhms]\s*)+)/i;
-const DURATION_PART_RE = /(\d{1,4})\s*([dhms])/gi;
-const DURATION_UNIT_MS: Readonly<Record<string, number>> = {
-  d: 86_400_000,
-  h: 3_600_000,
-  m: 60_000,
-  s: 1_000,
-};
-
-function parseClinepassResetAt(text: string, now: number): number | undefined {
-  const match = CLINEPASS_LIMIT_RESET_RE.exec(text);
-  if (!match?.[1]) return undefined;
-  let totalMs = 0;
-  for (const part of match[1].matchAll(DURATION_PART_RE)) {
-    const amount = Number(part[1]);
-    const unit = part[2]?.toLowerCase() ?? "";
-    const unitMs = DURATION_UNIT_MS[unit];
-    if (!Number.isFinite(amount) || !unitMs) continue;
-    totalMs += amount * unitMs;
-  }
-  if (!(totalMs > 0) || !Number.isFinite(totalMs)) return undefined;
-  return now + Math.min(totalMs, MAX_QUOTA_COOLDOWN_MS);
-}
-
+/** The reset a 429 body declares, capped at the longest hold a key may be given. */
 export function parseQuotaResetAt(body: string | null | undefined, now = Date.now()): number | undefined {
-  const text = body?.slice(0, QUOTA_RESET_SCAN_BYTES);
-  if (!text) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return parseClinepassResetAt(text, now);
-  }
-  if (!parsed || typeof parsed !== "object") return parseClinepassResetAt(text, now);
-  const error = (parsed as { error?: unknown }).error;
-  if (!error || typeof error !== "object") return parseClinepassResetAt(text, now);
-  const code = (error as { code?: unknown }).code;
-  const message = (error as { message?: unknown }).message;
-  if (typeof message === "string") {
-    const clineReset = parseClinepassResetAt(message, now);
-    if (clineReset !== undefined) return clineReset;
-  }
-  if ((code !== "rate_limit_error" && code !== 429) || typeof message !== "string") return undefined;
-  if (!/^(?:Weekly|Monthly) Limit Exhausted\b/i.test(message.trim())) return undefined;
-  // `will reset at 2026-09-09 03:30:06` / `... at 2026-09-09T03:30:06Z` / `resets at <date>`
-  const match = /reset[s]?\s+at\s+([0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)?)/i.exec(message);
-  if (!match) return undefined;
-  // Pin a bare `YYYY-MM-DD hh:mm:ss` to UTC explicitly.
-  //
-  // ECMA-262 says a date-TIME form with no offset is LOCAL time, and Node follows
-  // that: `Date.parse("2026-09-09 03:30:06")` differs from the UTC reading by the
-  // host offset (7h on a PDT box, measured). Bun currently returns the UTC value
-  // for the same string, so on this runtime the normalisation is a no-op today —
-  // which is exactly why it is written out rather than relied upon. If Bun ever
-  // conforms, an un-normalised parse would silently shift every park-until by the
-  // operator's offset, and the early direction resumes the 429 loop.
-  //
-  // A consequence worth knowing: no Bun test can observe this branch being
-  // removed. The explicit-zone case below is the part the suite can pin.
-  const raw = match[1].includes("T") || /(?:Z|[+-][0-9]{2}:?[0-9]{2})$/.test(match[1])
-    ? match[1]
-    : `${match[1].replace(" ", "T")}Z`;
-  if (!isRealCalendarDate(match[1])) return undefined;
-  const at = Date.parse(raw);
-  if (!Number.isFinite(at)) return undefined;
-  // Already past, or beyond the cap: not usable as a park-until instant.
-  if (at <= now) return undefined;
-  return Math.min(at, now + MAX_QUOTA_COOLDOWN_MS);
+  const at = quotaResetFromBody(body, now);
+  return at === undefined ? undefined : Math.min(at, now + MAX_QUOTA_COOLDOWN_MS);
 }
 
 /**
@@ -436,6 +348,19 @@ function parseRetryAfterMs(value: string | null | undefined, now = Date.now()): 
 export function hasKeyPoolFailover(provider: OcxProviderConfig): boolean {
   if (provider.authMode === "oauth" || provider.authMode === "forward") return false;
   return (provider.apiKeyPool?.length ?? 0) >= 2;
+}
+
+/**
+ * The usage limit a key pool states after one key was refused, or undefined while another key is free
+ * or only briefly held. `evidence` speaks for the refused key, whether or not it is marked yet.
+ */
+export function apiKeyPoolUsageLimit(
+  providerName: string, provider: OcxProviderConfig, evidence: UsageLimitEvidence, now: number,
+): UsageLimitEvidence | undefined {
+  if (!hasKeyPoolFailover(provider)) return evidence;
+  return pooledUsageLimit(evidence, (provider.apiKeyPool ?? []).filter(key => !key.disabled).map(key => heldAllowance(
+    getKeyCooldownUntil(providerName, key.id, now), getKeySpentAllowance(providerName, key.id, now), now,
+  )), now);
 }
 
 /**
@@ -781,6 +706,7 @@ export function rateLimitRetryDelayMs(
 export function recordDistributedKeyFailure(
   config: OcxConfig, providerName: string, selection: ProviderApiKeySelection | undefined,
   status: 401 | 429 | "billing", now = Date.now(), retryAfter?: string | null, quotaResetAt?: number,
+  usageLimit?: UsageLimitEvidence,
 ): boolean {
   const provider = config.providers[providerName];
   if (!selection?.distributed || !provider || provider.authMode === "oauth" || provider.authMode === "forward") return false;
@@ -789,7 +715,7 @@ export function recordDistributedKeyFailure(
   const delay = status === "billing" ? ANTHROPIC_BILLING_COOLDOWN_MS : status === 401 ? MAX_COOLDOWN_MS : quotaResetAt !== undefined
     ? Math.max(1, quotaResetAt - now) : parseRetryAfterMs(retryAfter, now) ?? DEFAULT_COOLDOWN_MS;
   for (const entry of provider.apiKeyPool ?? []) if (entry.key === failed.key) {
-    setKeyCooldown(providerName, entry.id, now + delay);
+    setKeyCooldown(providerName, entry.id, now + delay, status === 429 ? usageLimit : undefined, now);
   }
   sweepExpiredOnWrite(now);
   return true;
@@ -805,6 +731,7 @@ function rotateKeyAfterFailure(
   attemptedSelection?: ProviderApiKeySelection,
   quotaResetAt?: number,
   acceptsFreshProvider?: (provider: OcxProviderConfig) => boolean,
+  usageLimit?: UsageLimitEvidence,
 ): OcxProviderConfig | null {
   const provider = config.providers[providerName];
   if (!provider) return null;
@@ -812,7 +739,7 @@ function rotateKeyAfterFailure(
 
   if (attemptedSelection?.distributed) {
     if (acceptsFreshProvider && !acceptsFreshProvider(provider)) return null;
-    if (!recordDistributedKeyFailure(config, providerName, attemptedSelection, failureStatus, now, retryAfterHeader, quotaResetAt)) return null;
+    if (!recordDistributedKeyFailure(config, providerName, attemptedSelection, failureStatus, now, retryAfterHeader, quotaResetAt, usageLimit)) return null;
     if (!(provider.apiKeyPool ?? []).some(entry => !entry.disabled && !isKeyInCooldown(providerName, entry.id, now))) return null;
     return allocateDistributedKey(providerName, provider, now);
   }
@@ -886,7 +813,7 @@ function rotateKeyAfterFailure(
       : quotaResetAt !== undefined
         ? Math.max(quotaResetAt - now, 1)
         : parseRetryAfterMs(retryAfterHeader, now) ?? DEFAULT_COOLDOWN_MS;
-    setKeyCooldown(providerName, outcome.value.failedId, now + cooldownMs);
+    setKeyCooldown(providerName, outcome.value.failedId, now + cooldownMs, failureStatus === 429 ? usageLimit : undefined, now);
     sweepExpiredOnWrite(now);
   }
   if ("exhaustedCount" in outcome.value) {
@@ -918,8 +845,9 @@ export function rotateKeyOn429(
   attemptedKey?: string,
   attemptedSelection?: ProviderApiKeySelection,
   quotaResetAt?: number,
+  usageLimit?: UsageLimitEvidence,
 ): OcxProviderConfig | null {
-  return rotateKeyAfterFailure(config, providerName, 429, retryAfterHeader, now, attemptedKey, attemptedSelection, quotaResetAt);
+  return rotateKeyAfterFailure(config, providerName, 429, retryAfterHeader, now, attemptedKey, attemptedSelection, quotaResetAt, undefined, usageLimit);
 }
 
 /**
@@ -944,6 +872,8 @@ interface RotateProviderTransportOptions {
   retryAfter?: string | null;
   /** Epoch ms from `parseQuotaResetAt`, when the upstream dated the reset in its body. */
   quotaResetAt?: number;
+  /** What the refused body says about a spent allowance; recorded beside the failed key's cooldown. */
+  usageLimit?: UsageLimitEvidence;
   now?: number;
   attemptedKey?: string;
   attemptedSelection?: ProviderApiKeySelection;
@@ -970,6 +900,7 @@ export function rotateProviderTransportOn429(
     options.attemptedKey,
     options.attemptedSelection ?? routedProvider._apiKeyAttempt,
     options.quotaResetAt,
+    options.usageLimit,
   );
   if (!rotated) return null;
   return applyRotatedTransport(providerName, routedProvider, rotated, options.promptCacheKey);

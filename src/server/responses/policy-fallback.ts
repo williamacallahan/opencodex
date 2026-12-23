@@ -2,6 +2,9 @@ import { comboFailureDecision, isProviderModerationRefusal } from "../../combos/
 import { readBoundedResponseBody } from "../../lib/bounded-body";
 import { isVerifiedModelNotInPlanResponse } from "../../lib/errors";
 import { isShadowSourceModel } from "../../lib/shadow-call";
+import { formatClientRetryAfter } from "../../lib/client-retry-after";
+import { attachModelHolds, isUsageLimited, modelHoldMessage, modelHoldsOf, nameModelHolds, nextAvailableAt, type ModelHold } from "../../lib/usage-limit";
+import { comboUnavailableResponse, usageLimitResponse } from "./core-errors";
 import { isNonReplayableResponse } from "../../lib/upstream-retry";
 import { finishRequestAttempt, type RequestLogContext } from "../request-log";
 import { linkRequestSessionLane } from "../request-log-conversation";
@@ -172,6 +175,36 @@ function finishFailedPolicyAttempt(logCtx: RequestLogContext, status: number): v
   delete logCtx.terminalIncompleteReason;
 }
 
+/** Why one dispatched candidate could not serve, read from its refusal before the next one replaces it. */
+function candidateHold(response: Response, { provider, model }: { provider: string; model: string }, now = Date.now()): ModelHold {
+  const held = modelHoldsOf(response);
+  if (held?.length) return nameModelHolds(held, provider, model)[0]!;
+  const { status } = response;
+  // An empty hold list is one spent account the provider can serve around: neither kind of limit.
+  const kind = status === 429 && !held ? "rate_limit"
+    : status >= 400 && status < 500 && status !== 408 && status !== 429 ? "refused" : "failing";
+  const wait = formatClientRetryAfter(response.headers.get("retry-after"), now);
+  return { provider, model, kind, until: wait === undefined ? null : now + Number(wait) * 1000 };
+}
+
+/**
+ * Every candidate has refused. When a spent allowance is among the reasons, answer for all of them as
+ * a combo does: the last refusal alone can name a later date and tell the client not to retry.
+ */
+async function exhaustedPolicyAnswer(holds: readonly ModelHold[], last: Response): Promise<Response> {
+  const waiting = holds.filter(hold => hold.kind !== "refused");
+  if (holds.length < 2 || !waiting.some(hold => hold.kind === "usage_limit")) return last;
+  try { await last.body?.cancel(); } catch { /* the answer for every candidate replaces this body */ }
+  const now = Date.now();
+  if (isUsageLimited(waiting)) return usageLimitResponse(waiting, now);
+  const sooner = nextAvailableAt(waiting.filter(hold => hold.kind !== "usage_limit"));
+  return attachModelHolds(comboUnavailableResponse(modelHoldMessage(waiting, now), {
+    retryAfter: sooner !== null && sooner > now ? String(Math.ceil((sooner - now) / 1000)) : undefined,
+    presentation: "combo",
+    dispatched: true,
+  }), waiting);
+}
+
 /**
  * Run a Responses request and, only for an explicitly selected policy profile,
  * hop to the next eligible policy candidate after a retryable pre-success
@@ -264,13 +297,15 @@ export async function handleResponsesWithPolicyFallback(
   let current = resolvedPolicyTarget(config, initialTrace.selected);
   const policyRoute = `policy/${initialTrace.profile!.id}`;
   let toolChoiceRefusalsOnly = isMandatoryToolChoiceRefusal(response);
+  const holds = new Map<string, ModelHold>();
 
   while (!storedPool401ReplayDispatched && await shouldHopPolicyCandidate(response, req.signal)) {
     if (req.signal.aborted) return response;
+    holds.set(candidateKey(current), candidateHold(response, current));
     const next = rankPolicyFallbackCandidates(initialTrace, tried)
       .find(candidate => staysWithinPolicyAfterRedirect(config, policyEligibility, candidate, policyScope.triedDestinations));
     if (!next) {
-      if (!toolChoiceRefusalsOnly) return response;
+      if (!toolChoiceRefusalsOnly) return exhaustedPolicyAnswer([...holds.values()], response);
       try { await response.body?.cancel(); } catch { /* the terminal diagnostic replaces this body */ }
       return mandatoryToolChoiceUnavailableResponse();
     }

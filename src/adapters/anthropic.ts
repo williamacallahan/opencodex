@@ -8,6 +8,7 @@ import { createAdapterTierMetadata, type AdapterTierMetadata } from "../provider
 import { ANTHROPIC_FAST_MODE_BETA, mergeAnthropicBetaHeader } from "../providers/anthropic-fast";
 import { createToolCallIdAllocator } from "./tool-call-id";
 import { debugDroppedFrame } from "../lib/debug";
+import { usageLimitEvidence } from "../lib/usage-limit";
 import type {
   AdapterEvent,
   OcxAssistantMessage,
@@ -1671,11 +1672,13 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
               }
               case "error": {
                 const err = data.error as { message?: unknown; type?: unknown; code?: unknown; status?: unknown } | undefined;
+                const resetsAt = err && usageLimitEvidence(429, { ...err })?.resetsAt;
                 yield { type: "error", message: typeof err?.message === "string" ? err.message : "Anthropic error",
                   ...(typeof err?.type === "string" ? { errorType: err.type } : {}),
                   ...(typeof err?.code === "string" ? { code: err.code } : {}),
                   ...(typeof err?.status === "number" && Number.isInteger(err.status) && err.status >= 400 && err.status <= 599
                     ? { status: err.status } : {}),
+                  ...(resetsAt ? { resetsAt } : {}),
                 };
                 return;
               }

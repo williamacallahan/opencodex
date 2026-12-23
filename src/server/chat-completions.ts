@@ -1,11 +1,14 @@
+import { accountUsageLimitPayload } from "../lib/messages-error-body";
 import { hasResponseMediaType } from "../lib/http-response-semantics";
 import { EncodedPrefixBody } from "../usage/outbound-prefix";
 import { projectLocalModelRefusalLog } from "./request-log-failure-detail";
 import { carryWorkflowRefusal } from "./workflow-refusal";
 import { clientFacingModelLabel, clientFacingModelText, type ClientFacingModelLabel } from "../lib/error-destination";
 import { wasAccountAutoPaused } from "../lib/account-auto-pause-response";
-import { permanentComboRefusal } from "./responses/core-errors";
-import { ownedChatErrorPayload, isProxyError, LOCAL_CHAT_ERROR_MESSAGES, markProxyError } from "../lib/client-error-body";
+import { permanentComboRefusal, usageLimitResponse } from "./responses/core-errors";
+import { attachModelHolds, isUsageLimitCode, isUsageLimited, modelHoldsOf, nameModelHolds, unnamedUsageHold, usageLimitEvidence, type UsageLimitEvidence } from "../lib/usage-limit";
+import { comboStreamHolds, providerUsageHolds } from "./responses/provider-usage-limit";
+import { ownedChatErrorPayload, isProxyError, LOCAL_CHAT_ERROR_MESSAGES, markProxyError, proxyErrorPresentation } from "../lib/client-error-body";
 import { NativeHarnessRefusal, nativeHarnessOnly, nativeHarnessVendorForName } from "../lib/native-harness";
 import { deliverableResponsesJson } from "../responses/completion";
 import { ChatCompletionsStreamError, ownedChatErrorResponse } from "../chat/outbound";
@@ -31,6 +34,7 @@ import { normalizeChatImageParts } from "../chat/image-parts";
 import { chatHasInstructionImage } from "../adapters/claude-cli/instruction-images";
 import {
   chatCompletionsErrorResponse,
+  chatUsageLimitFailure,
   collectChatCompletion,
   isChatCompletionsStreamError,
   responsesJsonToChatCompletion,
@@ -390,6 +394,12 @@ async function handleChatCompletionsWithBudget(
     ? antigravityDirectDeclineReason(settledRoute, chatBody, config, { cacheDiagnostics: cacheDiagnosticsObserving() })
     : undefined;
   const directRoute = settledRoute && !chatNativeRoute && antigravityDecline === undefined ? settledRoute : null;
+  // Asked about the target that sent the refusal: a combo re-picks its target at dispatch.
+  const usageHolds = (evidence: UsageLimitEvidence) => {
+    const holds = providerUsageHolds(config, logCtx.spendPoolId ?? settledRoute?.providerName ?? "",
+      logCtx.activeAttempt?.model ?? settledRoute?.modelId ?? "", evidence, undefined, settledRoute?.codexAccountId);
+    return settledRoute?.combo ? comboStreamHolds(holds) : holds;
+  };
   const envelope = protocolSettings.unrepresentable === "reject" || nativeChatCombos
     ? createProtocolEnvelope({ inbound: "chat", body: chatBody, translatorBudget })
     : undefined;
@@ -687,7 +697,7 @@ async function handleChatCompletionsWithBudget(
     // point of the lane is that neither direction passes through the internal Responses body.
     ...(directRoute && directConversation
       ? {
-        clientEncoder: { protocol: "chat" as const, stream, model: requestedModel, requestLane: "direct" as const },
+        clientEncoder: { protocol: "chat" as const, stream, model: requestedModel, usageHolds, requestLane: "direct" as const },
         directRequest: {
           protocol: "chat" as const,
           providerName: directRoute.providerName,
@@ -705,7 +715,7 @@ async function handleChatCompletionsWithBudget(
         },
       }
       : directEncodersApply(config, settledRoute)
-        ? { clientEncoder: { protocol: "chat" as const, stream, model: requestedModel } }
+        ? { clientEncoder: { protocol: "chat" as const, stream, model: requestedModel, usageHolds } }
         : {}),
   }).finally(() => {
     if (internalBodyBytes > 0) {
@@ -729,6 +739,7 @@ async function handleChatCompletionsWithBudget(
     let message = `upstream error (${upstream.status})`;
     let upstreamCode: string | null | undefined;
     let upstreamType: string | undefined;
+    let usageRecord: Record<string, unknown> = {};
     try {
       const text = await upstream.text();
       try {
@@ -747,6 +758,7 @@ async function handleChatCompletionsWithBudget(
         message = upstreamMessage
           ? redactSecretString(upstreamMessage).slice(0, 500)
           : rawFallback;
+        usageRecord = nested ?? parsed;
         const structuredType = nested?.type ?? parsed.type;
         const structuredCode = nested?.code ?? parsed.code;
         if (typeof structuredType === "string") upstreamType = structuredType;
@@ -755,6 +767,14 @@ async function handleChatCompletionsWithBudget(
         if (text) message = `upstream error (${upstream.status}): ${redactSecretString(text).slice(0, 400)}`;
       }
     } catch { /* keep fallback */ }
+    const usageEvidence = isUsageLimitCode(upstreamType) || isUsageLimitCode(upstreamCode) ? usageLimitEvidence(upstream.status, usageRecord, upstream.headers.get("retry-after")) : undefined;
+    // A refusal with its own local wording (the main-account lock) shares the code, not the meaning.
+    const holds = modelHoldsOf(upstream) ?? (usageEvidence && !proxyErrorPresentation(upstream) ? [unnamedUsageHold(usageEvidence.resetsAt)] : undefined);
+    if (isUsageLimited(holds) && !isReplayRefusalResponse(upstream)) {
+      const refusal = usageLimitResponse(nameModelHolds(holds, settledRoute?.providerName ?? "", settledRoute?.modelId ?? requestedModel));
+      return logIds ? responseWithDeferredRequestLog(refusal, logIds.requestId, logIds.start, logCtx) : refusal;
+    }
+    const accountSpent = holds?.length === 0;
     const classified = classifyError(
       upstream.status,
       upstreamType
@@ -820,7 +840,7 @@ async function handleChatCompletionsWithBudget(
     });
     const localReason = logCtx.errorCode ?? (wasAccountAutoPaused(upstream) ? "credentials_paused" : undefined);
     const proxyAuthored = isProxyError(upstream) || LOCAL_CHAT_ERROR_MESSAGES.has(logCtx.errorCode ?? "");
-    const rewritten = new Response(proxyAuthored ? legacyEnvelope : JSON.stringify(ownedChatErrorPayload({ status, type: classified.type, code: classified.code,
+    const rewritten = new Response(accountSpent && !replayRefusal ? JSON.stringify(accountUsageLimitPayload()) : proxyAuthored ? legacyEnvelope : JSON.stringify(ownedChatErrorPayload({ status, type: classified.type, code: classified.code,
       evidence: { status: upstream.status, type: upstreamType, code: upstreamCode ?? undefined, message },
       localReason,
       ...(isShutdownInterrupted(upstream) ? { contract: "shutdown_interrupted" as const } : {}),
@@ -841,6 +861,7 @@ async function handleChatCompletionsWithBudget(
       : rewritten;
   }
 
+
   const isEventStream = hasResponseMediaType(upstream.headers, "text/event-stream");
   // JSON below has a bounded parser and a finish-once origin logger; do not tap its body twice.
   const response = logIds && isEventStream
@@ -851,7 +872,7 @@ async function handleChatCompletionsWithBudget(
     const failureVerdictSink: FailureVerdictSink = {};
     const encoding = EncodedPrefixBody.forStream(logCtx, !stream);
     const chatSse = responsesSseToChatCompletionsSse(withRestartCutTail(response.body, { cutSignal: turnCut.signal, receipt: dispatchReceiptOf(logIds?.turnAdmissionLease), callerSignal: req.signal, wire: "converter" }), requestedModel, {
-      translatorBudget, failureVerdictSink, proxyErrorContext: logCtx, encoding,
+      translatorBudget, failureVerdictSink, proxyErrorContext: logCtx, encoding, usageHolds,
       ...(isNativePassthroughSseResponse(upstream) ? { onNamedTerminal: event => {
         namedOutcome = chatTerminalRow(event);
         // Buffered callers can still fail while folding; live callers already have their terminal batch.
@@ -881,6 +902,8 @@ async function handleChatCompletionsWithBudget(
     } catch (err) {
       const restartCut = restartCutOf();
       if (restartCut) return finishCollected(restartCut);
+      // A collected spent allowance is answered like one refused before the stream.
+      if (isChatCompletionsStreamError(err) && isUsageLimited(err.usageHolds)) return finishCollected(usageLimitResponse(err.usageHolds));
       return finishCollected(isChatCompletionsStreamError(err) ? err.toResponse(failureVerdictSink)
         : ownedChatErrorResponse(502, err instanceof Error ? err.message : String(err), "server_error"));
     }
@@ -910,6 +933,12 @@ async function handleChatCompletionsWithBudget(
   if (status === "failed") {
     const error = (json as { error?: { message?: string; type?: string; code?: string | null } }).error;
     const message = redactSecretString(error?.message ?? "upstream request failed");
+    const usageLimit = chatUsageLimitFailure((error ?? {}) as Record<string, unknown>, requestedModel, usageHolds);
+    if (usageLimit) {
+      const { usageHolds: holds } = usageLimit.details;
+      return finishJson(isUsageLimited(holds) ? usageLimitResponse(holds)
+        : attachModelHolds(ownedChatErrorResponse(429, usageLimit.message, usageLimit.details.type, usageLimit.details.code, undefined, true), holds));
+    }
     const classified = classifyError(502, error?.type ?? "server_error", message);
     if (error?.code === "translation_buffer_limit") {
       classified.code = "translation_buffer_limit";

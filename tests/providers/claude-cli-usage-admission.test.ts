@@ -319,7 +319,7 @@ describe("claude-cli adapter admission", () => {
     const events: AdapterEvent[] = [];
     await adapter.runTurn!({ ...parsed, modelId: "claude-x resets 9pm (UTC)" },
       { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, event => events.push(event));
-    expect(events).toEqual([expect.objectContaining({ type: "error", status: 429, code: "claude_subscription_cooldown", message: "paused" })]);
+    expect(events).toEqual([expect.objectContaining({ type: "error", status: 429, code: "usage_limit_reached", message: "paused" })]);
     expect(spawned).toBe(0);
   });
 
@@ -374,7 +374,7 @@ describe("claude-cli adapter admission", () => {
     }
   });
 
-  test("an exhausted subscription is refused with a 429 cooldown before any spawn", async () => {
+  test("an exhausted subscription is refused with a 429 usage limit before any spawn", async () => {
     let spawned = 0;
     const adapter = createClaudeCliAdapter(provider, {
       usageAdmission: async () => ({ state: "exhausted", checkedAt: 0, resetAt: Date.now() + 60_000, message: "paused" }),
@@ -383,7 +383,7 @@ describe("claude-cli adapter admission", () => {
     });
     const events: AdapterEvent[] = [];
     await adapter.runTurn!(parsed, { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, event => events.push(event));
-    expect(events).toEqual([expect.objectContaining({ type: "error", status: 429, code: "claude_subscription_cooldown", message: "paused" })]);
+    expect(events).toEqual([expect.objectContaining({ type: "error", status: 429, code: "usage_limit_reached", message: "paused" })]);
     expect(spawned).toBe(0);
   });
 
@@ -423,7 +423,8 @@ test("an exhausted Claude subscription is refused before dispatch with 429 and R
       body: JSON.stringify({ model: "claude-cli/claude-sonnet-5-5", stream: false, input: "hello" }) });
     const body = await res.json() as any;
     expect(res.status).toBe(429);
-    expect(body.error.code).toBe("claude_subscription_cooldown");
+    expect(body.error).toMatchObject({ type: "usage_limit_reached", code: "usage_limit_reached", resets_at: Math.ceil(resetAt / 1000) });
+    expect(body.error.message).toStartWith("Usage limit reached for claude-sonnet-5-5 on claude-cli. Next available ");
     const retryAfter = Number(res.headers.get("retry-after"));
     expect(retryAfter).toBeGreaterThan(60);
     expect(retryAfter).toBeLessThanOrEqual(90);

@@ -1145,8 +1145,9 @@ Codex stops on this answer and shows when to try again instead of retrying until
 "exceeded retry limit". The last account's own spent-quota refusal gets the same answer once no
 replacement is left. If any held account is only throttled, revalidating a model family, or
 refused for entitlement, the answer stays the retryable `rate_limit_exceeded`. Combo targets keep
-the rate-limit form so the combo can move to its next target. Native `/v1/messages` keeps
-Anthropic's `rate_limit_error` type; its message names the usage limit.
+the rate-limit form so the combo can move to its next target. On `/v1/messages` the
+message names the model, the provider and the next return date; Claude Code receives it as 402
+`billing_error`, and other clients as Anthropic's 429 `rate_limit_error`.
 
 A quota cooldown lifts early once a fresh usage reading (the dashboard Providers page, or
 `ocx account list anthropic --quota --refresh`) shows every window the refusal rejected below

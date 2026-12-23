@@ -1,5 +1,6 @@
 import { NativeHarnessRefusal } from "../lib/native-harness";
 import { carryProxyError } from "../lib/client-error-body";
+import { attachModelHolds, unnamedUsageHold, usageLimitEvidenceFromBody, type UsageLimitEvidence } from "../lib/usage-limit";
 import { carryAnthropicRefusalCredential } from "../oauth/anthropic-account-refusal";
 import type { createAnthropicThinkingRecovery } from "../server/responses/anthropic-thinking-recovery";
 import { markSidecarContextOverflow, sidecarLoopTerminalEvent, upstreamErrorCode, type SidecarLoopFailure } from "../server/responses/context-overflow";
@@ -27,6 +28,7 @@ import { isAnthropicInstanceId } from "../providers/anthropic-instance-id";
 import { cloneProviderOpaqueToolCallMetadata } from "../responses/provider-opaque-metadata";
 import type { AttemptRecoveryKind } from "../usage/log";
 import { bridgeToResponsesSSE } from "../bridge";
+import { observeUsageLimit, usageLimitErrorEvent } from "../bridge/internal";
 import { isTruncatedStopReason } from "../responses/truncated-stop-reason";
 import { clearableDeadline, idleDeadline } from "../lib/abort";
 import { readBoundedResponseBody } from "../lib/bounded-body";
@@ -301,12 +303,25 @@ class LoopError extends Error {
     readonly status: number,
     message: string,
     readonly event?: Extract<AdapterEvent, { type: "error" }>,
-    readonly detail?: Pick<SidecarLoopFailure, "upstreamCode" | "nonReplayable" | "verifiedPlanRefusal">,
+    readonly detail?: Pick<SidecarLoopFailure, "upstreamCode" | "nonReplayable" | "verifiedPlanRefusal"> & { usageLimit?: UsageLimitEvidence },
     readonly sourceResponse?: Response,
   ) {
     super(message);
     this.name = "LoopError";
   }
+}
+
+/** A spent allowance the loop read from an adapter error, kept through the eager and streamed answers. */
+function spentLoopError(event: Extract<AdapterEvent, { type: "error" }>): LoopError {
+  return new LoopError(429, event.message, event, { usageLimit: { resetsAt: event.resetsAt ?? null } });
+}
+
+/** The stream form of an HTTP refusal that stated a spent allowance. */
+function refusedUsageEvent(e: unknown): Extract<AdapterEvent, { type: "error" }> | undefined {
+  if (!(e instanceof LoopError) || e.event || !e.detail?.usageLimit) return undefined;
+  const { resetsAt } = e.detail.usageLimit;
+  return usageLimitErrorEvent({ type: "error", code: "usage_limit_reached", message: e.message,
+    ...(resetsAt !== null ? { resetsAt } : {}) });
 }
 
 function loopFailure(e: LoopError): SidecarLoopFailure {
@@ -635,6 +650,8 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
         if (errorEvent.code === "translation_buffer_limit") {
           throw new TranslatorBudgetExceededError("retained_collectors", TRANSLATOR_MAX_TURN_BYTES);
         }
+        const spent = usageLimitErrorEvent(errorEvent);
+        if (spent) throw spentLoopError(spent);
         // Keep a runTurn adapter's own overflow verdict; every other error stays a generic 502.
         throw new LoopError(502, errorEvent.message, errorEvent.code === "context_length_exceeded" ? errorEvent : undefined);
       }
@@ -827,8 +844,12 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
             prepared.response);
         }
         const suffix = formatted ? `: ${formatted.slice(0, 400)}` : "";
+        const nonReplayable = isNonReplayableResponse(prepared.response);
+        // The rebuilt envelope drops the code and the date, so a spent allowance is read here.
+        const usageLimit = nonReplayable ? undefined : usageLimitEvidenceFromBody(prepared.response.status,
+          body.displaySafe && !body.truncated ? body.text : "", prepared.response.headers.get("retry-after"));
         throw new LoopError(prepared.response.status, `Provider error ${prepared.response.status}${suffix}`, undefined,
-          { upstreamCode, nonReplayable: isNonReplayableResponse(prepared.response) }, prepared.response);
+          { upstreamCode, nonReplayable, usageLimit }, prepared.response);
       }
       return { ...prepared, retryThinking: async () => {
         cachedRequest = undefined;
@@ -871,6 +892,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
   const consumeIterationEvents = async function* (prepared: IterationResponse): AsyncGenerator<AdapterEvent, IterationSplit> {
     const events: AdapterEvent[] = prepared.collectedEvents ?? [];
     const iterationBudget = prepared.collectedEvents ? undefined : createIterationEventBudget();
+    let spent: Extract<AdapterEvent, { type: "error" }> | undefined;
     try {
       if (iterationBudget) {
         const parse = async function* (current: IterationResponse): AsyncGenerator<AdapterEvent> {
@@ -879,7 +901,9 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
             return;
           }
           try {
-            yield* parseStreamWithProgress(current.response, current.responseAdapter.parseStream.bind(current.responseAdapter), {
+            const adapterEvents: ProviderAdapter["parseStream"] = (response, budget) =>
+              observeUsageLimit(current.responseAdapter.parseStream(response, budget), event => { spent = event; });
+            yield* parseStreamWithProgress(current.response, adapterEvents, {
               signal, inactivityTimeoutMs: stallTimeoutMs, translatorBudget,
               preserveAdapterError: deps.thinkingRecovery !== undefined,
               onErrorUsage: usage => { hiddenUsage = addUsage(hiddenUsage, usage); },
@@ -916,6 +940,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
         { type: "error", status: 429, errorType: "rate_limit_error", code: error.code, message: error.message, retryable: false });
       if (error instanceof RoutedModelInactivityError || error instanceof WebSearchConsumerInactivityError) throw new LoopError(504, error.message);
       if (error instanceof WebSearchStreamProtocolError) throw new LoopError(502, error.message);
+      if (spent && !isNonReplayableResponse(prepared.response)) throw spentLoopError(spent);
       throw new LoopError(502, `Provider stream error: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       iterationBudget?.dispose();
@@ -952,6 +977,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
       if (e instanceof LoopError) {
         const failure = loopFailure(e);
         const failed = carryProxyError(e, markSidecarContextOverflow(jsonError(e.status, e.message, e.event), failure));
+        if (e.detail?.usageLimit) attachModelHolds(failed, [unnamedUsageHold(e.detail.usageLimit.resetsAt, e.detail.usageLimit.recheckAt)]);
         if (e.sourceResponse) carryAnthropicRefusalCredential(e.sourceResponse, failed);
         if (failure.verifiedPlanRefusal) markVerifiedModelNotInPlanResponse(failed);
         return failed;
@@ -1218,7 +1244,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
           } else {
             // A later iteration's overflow ends the turn as the main path's terminal
             // context_length_exceeded, so Codex compacts instead of resending (#7316).
-            const terminal = e instanceof LoopError ? sidecarLoopTerminalEvent(loopFailure(e)) : undefined;
+            const terminal = (e instanceof LoopError ? sidecarLoopTerminalEvent(loopFailure(e)) : undefined) ?? refusedUsageEvent(e);
             yield {
               type: "error",
               ...(terminal ?? {

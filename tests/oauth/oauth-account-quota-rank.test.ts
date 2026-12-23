@@ -361,6 +361,7 @@ describe("modular Responses model-family forwarding", () => {
     expect(source).toContain("preferredInitialAccount(config, route.providerName, Date.now(), route.modelId)");
   });
 
+  // The call ends open: arguments after the routed model carry what the refusal said about the allowance.
   for (const [owner, retryAfter] of [
     ["passthrough-dispatch.ts", 'upstreamResponse.headers.get("retry-after")'],
     ["adapter-dispatch.ts", 'upstreamResponse.headers.get("retry-after")'],
@@ -374,7 +375,7 @@ describe("modular Responses model-family forwarding", () => {
       expect(source.replace(/\s+/g, " ")).toContain(
         "rotateGenericOAuthAccountOn429( config, route.providerName, "
           + "transportState.genericFailoverAccountId, " + retryAfter
-          + ", Date.now(), route.modelId, )",
+          + ", Date.now(), route.modelId, ",
       );
     });
   }

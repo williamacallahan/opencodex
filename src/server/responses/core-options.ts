@@ -1,3 +1,4 @@
+import type { ModelHold, UsageLimitEvidence } from "../../lib/usage-limit";
 import type { CodexWsPreludeVerdict } from "./codex-ws-wire";
 import type { IssuedReasoningProof, LookupItemIssuer } from "../../responses/reasoning-replay-cache";
 import type { ClientFacingModelLabel } from "../../lib/error-destination";
@@ -71,6 +72,8 @@ export interface ConsumedComboFailure {
   relayRetryAfterHeader?: string | null;
   /** Upstream Codex quota-window reset timestamps used for combo cooldowns. */
   resetAt?: string[];
+  /** The refusal says a usage allowance is spent. Client wording only; never read for routing. */
+  usageLimit?: UsageLimitEvidence;
   /** Reserved for 040 usage attribution without adding another body read. */
   usage?: OcxUsage;
   /**
@@ -98,6 +101,8 @@ export interface ClientEncoderOption {
   stream: boolean;
   model: string;
   inputTokenFloor?: number;
+  /** Asks the settled route what a streamed usage limit means for the whole provider. */
+  usageHolds?: (evidence: UsageLimitEvidence) => readonly ModelHold[] | undefined;
   /**
    * `direct` when the request side also skipped the internal Responses body (the Antigravity
    * direct lane), so the attempt's request path is traced as `[inbound, ir, upstream]`.

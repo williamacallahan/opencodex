@@ -403,6 +403,8 @@ anlamları kararlıdır:
 | --- | --- | --- |
 | 401 | `authentication_error` | Gerekli bir proxy kabul kimlik bilgisi eksik veya geçersiz |
 | 403 | `origin_rejected` | Bir Responses/OpenAI veri düzlemi isteği veya WebSocket yükseltmesi izin verilmeyen bir kaynaktan geldi |
+| 429 | `usage_limit_reached` | Modelin tüm sağlayıcılarının kullanım hakkı tükenmiştir. Mesaj her sağlayıcıyı ve bir sonraki dönüş tarihini belirtir; `resets_at` bunların ilkini epoch saniyesi olarak verir. Claude Code, her 429'u "not your usage limit" olarak etiketlediği için bunu 402 `billing_error` olarak alır |
+| 429 | `rate_limit_exceeded` | Kısa sürede çok fazla istek; `Retry-After` sonrasında yeniden deneyin |
 | 503 | `combo_unavailable` | Seçilen komdodaki her hedef kullanılamaz, soğumada, devre dışı veya başka şekilde uygun değil |
 | 400 | `unreadable_encrypted_agent_task` | Şifrelenmiş bir v2 çalışan görevinin onu işleyebilecek uygun kurallı ChatGPT hedefi veya `allowEncryptedV2AgentTasks: true` ile açıkça güvenilen doğrudan anahtar kimlik doğrulamalı Responses hedefi yok |
 | 426 | `upgrade_required` | Responses WebSocket aktarımı devre dışı bırakıldı veya yükseltme başarısız oldu; HTTP kullanın |

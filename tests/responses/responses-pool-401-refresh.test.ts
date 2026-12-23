@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { accountUsageLimitPayload } from "../../src/lib/messages-error-body";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1638,7 +1639,8 @@ describe("Codex account retries share the workflow send ceiling", () => {
 
         expect(response.status).toBe(limit === 1 ? 429 : 200);
         const body = await response.json();
-        if (limit === 1) expect(body).toEqual(originalBody);
+        // The other account was never tried, so the refused one's "usage limit" must not stop the client.
+        if (limit === 1) expect(body).toEqual(accountUsageLimitPayload());
         else expect(body).toMatchObject({ id: "resp_alternate" });
         expect(harness.sends).toEqual(limit === 1
           ? ["Bearer rejected-access"] : ["Bearer rejected-access", "Bearer other-access"]);
@@ -1778,7 +1780,7 @@ describe("Codex account retries share the workflow send ceiling", () => {
     );
 
     expect(response.status).toBe(429);
-    expect(await response.json()).toEqual(originalBody);
+    expect(await response.json()).toEqual(accountUsageLimitPayload());
     expect(harness.sends).toEqual(["Bearer rejected-access"]);
     expect(budget.used).toBe(1);
     expect(rootSends()).toBe(1);

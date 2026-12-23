@@ -1,6 +1,7 @@
 import { parseRetryAfterMs } from "../combos";
 import { classifyError, parseRetryAfterFromMessage } from "./errors";
 import { formatClientRetryAfter } from "./client-retry-after";
+import { usageLimitEvidenceFromBody } from "./usage-limit";
 
 export { formatClientRetryAfter, MAX_CLIENT_RETRY_AFTER_SECONDS } from "./client-retry-after";
 
@@ -41,6 +42,8 @@ export function resolveClientRetryAfter(opts: {
   includeDefault?: boolean;
   /** Responses-side client advice: an overloaded 503 with no upstream advice gets the short default. */
   overloadedDefault?: boolean;
+  /** A native combo child's Retry-After sets its target cooldown, so a spent allowance keeps the default there. */
+  usageLimitDefault?: boolean;
 }): string | undefined {
   const now = opts.now ?? Date.now();
   const fromHeader = validateClientRetryAfterHeader(opts.upstreamRetryAfter, now);
@@ -57,6 +60,8 @@ export function resolveClientRetryAfter(opts: {
     return DEFAULT_RETRYABLE_429_RETRY_AFTER_SEC;
   }
   if (opts.status !== 429) return undefined;
+  // A spent usage allowance is not a backoff problem either: two seconds would only repeat the refusal.
+  if (!opts.usageLimitDefault && usageLimitEvidenceFromBody(429, message)) return undefined;
   const classified = classifyError(429, "rate_limit_error", message || "Too Many Requests");
   if (classified.type === "insufficient_quota" || classified.code === "insufficient_quota") {
     return undefined;

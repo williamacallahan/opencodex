@@ -148,6 +148,7 @@ import {
   rateLimitRetryPolicyFor,
   rateLimitRetryDelayMs,
   transientRetryPolicyFor,
+  peekUsageLimit,
 } from "../../providers/key-failover";
 import type { AttemptRecoveryKind } from "../../usage/log";
 import { resolveWireProtocolOverride } from "../adapter-resolve";
@@ -1531,6 +1532,8 @@ export async function preparePassthroughExchange(
             upstreamResponse.headers.get("retry-after"),
             Date.now(),
             route.modelId,
+            true,
+            await peekUsageLimit(upstreamResponse),
           );
           let snapshot: OAuthAccessSnapshot | undefined;
           if (nextAccountId) {

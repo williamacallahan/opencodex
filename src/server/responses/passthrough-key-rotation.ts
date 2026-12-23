@@ -34,6 +34,7 @@ export async function rotatePassthroughKeyOn429<T>(options: {
   const rotated = rotateProviderTransportOn429(config, route.providerName, route.provider, {
     retryAfter: targetResponse.headers.get("retry-after"),
     quotaResetAt: peeked.at,
+    usageLimit: peeked.usageLimit,
     attemptedKey: route.provider.apiKey,
     promptCacheKey: parsed.options.promptCacheKey,
   });

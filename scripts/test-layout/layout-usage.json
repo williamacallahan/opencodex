@@ -19,6 +19,10 @@
   "provider-failure-detail.test.ts": "usage",
   "upstream-condition.test.ts": "lib",
   "client-retry-after.test.ts": "lib",
+  "spent-allowance-evidence.test.ts": "lib",
+  "responses-usage-limit-answers.test.ts": "responses",
+  "responses-usage-limit-paths.test.ts": "responses",
+  "responses-stream-usage-limit.test.ts": "responses",
   "client-retry-after-sites.test.ts": "server",
   "upstream-error-detail-boundaries.test.ts": "server",
   "request-log-identity-bounds.test.ts": "usage",
@@ -62,5 +66,8 @@
   "usage-archive-object-locks.test.ts": "usage",
   "usage-archive-expiry-crash.test.ts": "usage",
   "request-history-removal-cooldown.test.ts": "usage",
-  "request-history-time-bounds.test.ts": "usage"
+  "request-history-time-bounds.test.ts": "usage",
+  "generic-pool-usage-limit.test.ts": "oauth",
+  "openrouter-pool-usage-limit.test.ts": "providers",
+  "responses-usage-limit-surfaces.test.ts": "responses"
 }

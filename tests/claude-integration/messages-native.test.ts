@@ -444,7 +444,7 @@ describe("managed native Messages", () => {
     { providerName: "opencode-zen", upstreamRetryAfter: "37", expectedRetryAfter: "37" },
     { providerName: "anth", upstreamRetryAfter: undefined, expectedRetryAfter: "2" },
     { providerName: "opencode-zen", upstreamRetryAfter: undefined, expectedRetryAfter: "15", upstreamMessage: "Too Many Requests" },
-    { providerName: "opencode-zen", upstreamRetryAfter: undefined, expectedRetryAfter: "2", upstreamMessage: "The usage limit has been reached", expectedGuidance: false },
+    { providerName: "opencode-zen", upstreamRetryAfter: undefined, expectedRetryAfter: null, upstreamMessage: "The usage limit has been reached", expectedGuidance: false },
     { providerName: "opencode-zen", upstreamRetryAfter: undefined, expectedRetryAfter: "2", upstreamCode: "insufficient_quota", expectedGuidance: false },
   ]) test(`native ${providerName} 429 preserves pacing policy with Retry-After ${upstreamRetryAfter ?? "absent"} and ${upstreamMessage}`, async () => {
     const config = fixtureConfig(1);
@@ -485,7 +485,9 @@ describe("managed native Messages", () => {
       if (upstreamRetryAfter) expect(message).not.toContain("Try again in 15s");
       else expect(message).toContain("Try again in 15s");
     } else {
-      expect(message).toBe(upstreamCode === "insufficient_quota" ? "The provider account has no remaining quota or credits." : "The provider rate limit was reached; retry later.");
+      expect(message).toBe(upstreamCode === "insufficient_quota" ? "The provider account has no remaining quota or credits."
+        : expectedRetryAfter === null ? `Usage limit reached for claude-x on ${providerName}. The provider did not give a return date.`
+          : "The provider rate limit was reached; retry later.");
     }
     // The row carries the classified condition, never the provider's message.
     expect(row.upstreamError).toBeUndefined();

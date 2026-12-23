@@ -8,6 +8,7 @@ import { isKiroAccountProfileRefusal } from "../adapters/kiro-refusal";
 import type { OcxComboTarget } from "../types";
 import { targetKey } from "./types";
 import { MAX_RELAY_COOLDOWN_MS, PersistedCooldownMap, type PersistableCooldown } from "./cooldown-store";
+import { isUsageLimitCode, isUsageLimitText, RATE_LIMIT_MAX_WAIT_MS, type ModelHold, type UsageLimitEvidence } from "../lib/usage-limit";
 import { registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
 import { isDefiniteContextOverflow } from "../lib/context-overflow-verdict";
 
@@ -305,6 +306,8 @@ export function coolComboTarget(
     scope?: NonNullable<PersistableCooldown["scope"]>;
     code?: string | null;
     message?: string;
+    /** What the refusal said about its allowance; null when only one account is spent. Recorded for the client answer; never changes the duration. */
+    usageLimit?: UsageLimitEvidence | null;
   },
 ): boolean {
   const now = options?.now ?? Date.now();
@@ -342,16 +345,49 @@ export function coolComboTarget(
       }) ? COMBO_REQUEST_RATE_COOLDOWN_MS : DEFAULT_COOLDOWN_MS);
   const key = cooldownMapKey(comboId, target);
   const cooldownUntil = now + (serverDelayMs ?? Math.min(Math.max(cooldownMs, 1), MAX_COOLDOWN_MS));
-  if (options?.preserveLongerCooldown && (targetCooldowns.get(key)?.cooldownUntil ?? 0) > cooldownUntil) return true;
+  const usageLimit = options?.usageLimit === null ? { accountOnly: true as const } : options?.usageLimit ? { usageLimit: {
+    ...(options.usageLimit.resetsAt !== null ? { resetsAt: options.usageLimit.resetsAt } : {}),
+    ...(options.usageLimit.recheckAt !== undefined ? { recheckAt: options.usageLimit.recheckAt } : {}),
+  } } : {};
+  const existing = targetCooldowns.get(key);
+  if (options?.preserveLongerCooldown && existing && existing.cooldownUntil > cooldownUntil) {
+    // The longer wait stands, but the newer refusal still says why the target cannot serve.
+    if (options.usageLimit) targetCooldowns.set(key, { ...existing, ...usageLimit });
+    return true;
+  }
   targetCooldowns.set(key, {
     revision: ++nextCooldownRevision,
     cooldownUntil,
     status: options?.status,
     kind: isQuotaCooldown ? "quota" : "transient",
     ...(options?.status === 429 ? { scope: options.scope ?? "target" } : {}),
+    ...usageLimit,
   });
   sweepExpiredOnWrite(now);
   return true;
+}
+
+/** Why a cooling target is held, for the client answer. An allowance whose reset has passed no longer explains it. */
+export function comboTargetHold(
+  comboId: string,
+  target: Pick<OcxComboTarget, "provider" | "model">,
+  now = Date.now(),
+): ModelHold | undefined {
+  const entry = targetCooldowns.get(cooldownMapKey(comboId, target));
+  if (!entry || entry.cooldownUntil <= now) return undefined;
+  const { provider, model } = target;
+  const resetsAt = entry.usageLimit?.resetsAt;
+  if (entry.usageLimit && (resetsAt === undefined || resetsAt > now)) {
+    return { provider, model, kind: "usage_limit", until: resetsAt ?? null,
+      ...(entry.usageLimit.recheckAt !== undefined ? { recheckAt: Math.max(entry.usageLimit.recheckAt, entry.cooldownUntil) } : {}) };
+  }
+  const { status, cooldownUntil: until } = entry;
+  // A cooldown recorded without the fact still shows it: request-rate windows never run for hours. Its
+  // end is this table's cap, not a return date.
+  if (entry.accountOnly) return { provider, model, kind: "failing", until };
+  if (status === 429 && until - now > RATE_LIMIT_MAX_WAIT_MS) return { provider, model, kind: "usage_limit", until: null };
+  if (status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429) return { provider, model, kind: "refused", until: null };
+  return { provider, model, kind: status === 429 && entry.kind !== "quota" ? "rate_limit" : "failing", until };
 }
 
 export function earliestComboCooldown(
@@ -763,15 +799,11 @@ function isExactInvalidReasoningEffortRefusal(status: number, message: string, c
  * what to black out, so `isProviderScopedQuotaCap` and the scope/decision paths stay untouched
  * and a Codex 502 still resolves `target` scope and `hop` through `status >= 500`.
  */
-// `1308` is the vendor code for a spent five-hour window and carries no prose of its own when the
-// upstream reports it bare, so it belongs here too. The rest of QUOTA_LIMIT_CODES stays out: those
-// are quota-limit codes whose window length this gateway has no evidence for, and guessing long on
-// them would hold a target that may clear sooner.
-const ACCOUNT_EXHAUSTION_CODES = new Set(["usage_limit_exceeded", "usage_limit_reached", "1308"]);
-// Token-plan windows (Alibaba's DeepSeek/Qwen plans) report "Your token-plan 1-week quota has been
-// exhausted" (#5494). The match is anchored to that phrasing: a looser "quota ... exhausted" would
-// also catch per-minute limits, and this arm outranks the transient rate-limit duration.
-const ACCOUNT_EXHAUSTION_TEXT = /usage limit (?:has been )?reached|token-plan\s+\S+\s+quota has been exhausted|(?:account|weekly|monthly|daily)\s*(?:usage\s+)?quota (?:(?:has been |is )?exhausted|exceeded)/i;
+// The vocabulary lives in `lib/usage-limit.ts`, shared with the client-facing wording. `1308` is the
+// vendor code for a spent five-hour window and carries no prose of its own when the upstream reports
+// it bare, so it belongs there too. The rest of QUOTA_LIMIT_CODES stays out: those are quota-limit
+// codes whose window length this gateway has no evidence for, and guessing long on them would hold a
+// target that may clear sooner.
 
 /**
  * Determines whether an error signals that an account's quota or usage window has been exhausted.
@@ -791,7 +823,7 @@ function isAccountWindowExhausted(
   status?: number,
 ): boolean {
   const normalized = normalizedFailureCode(code);
-  if (ACCOUNT_EXHAUSTION_CODES.has(normalized) || normalized === "insufficient_quota") {
+  if (isUsageLimitCode(normalized) || normalized === "insufficient_quota") {
     return true;
   }
   // On HTTP 400 (Bad Request / parameter validation), prose alone is not authoritative evidence
@@ -801,7 +833,7 @@ function isAccountWindowExhausted(
   if (status === 400 || status === 422) {
     return false;
   }
-  return ACCOUNT_EXHAUSTION_TEXT.test(message.toLowerCase());
+  return isUsageLimitText(message);
 }
 
 function isProviderScopedQuotaCap(
@@ -825,7 +857,7 @@ function isProviderScopedQuotaCap(
 /** A structured account-window exhaustion code; prose never qualifies (a request can echo it). */
 function hasAccountExhaustionCode(code?: string | null): boolean {
   const normalized = normalizedFailureCode(code);
-  return ACCOUNT_EXHAUSTION_CODES.has(normalized) || normalized === "insufficient_quota";
+  return isUsageLimitCode(normalized) || normalized === "insufficient_quota";
 }
 
 /**

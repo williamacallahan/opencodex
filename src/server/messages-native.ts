@@ -1,3 +1,6 @@
+import { attachModelHolds, usageLimitEvidence, type ModelHold } from "../lib/usage-limit";
+import { httpStatusFromTerminalError } from "../lib/errors";
+import { comboStreamHolds, providerUsageHolds, refusalUsageHolds } from "./responses/provider-usage-limit";
 import { MessagesSseFrameContext, messagesSseEchoRenamedError, messagesSseFrameHooks } from "../lib/messages-sse-error-presentation";
 import { createMessagesSseErrorFilter } from "./messages-sse-error-filter";
 import type { MessagesFailureVerdictSink } from "../claude/failure-verdict";
@@ -53,7 +56,7 @@ import { decodeRequestBody, logRequestBodyUploadTimeout, readBoundedStrictMessag
 import { claudeCodeAgentId, effortFromOutputConfig, nativeAnthropicProjection, resolveInboundModel } from "../claude/inbound";
 import { oauthSessionKeyFromParts } from "../oauth/session-affinity-key";
 import { claudeRequestShape } from "./claude-request-shape";
-import { anthropicErrorBody, anthropicErrorResponse, claudeOverflowSsePayload, claudePromptTooLongMessage, collectAnthropicMessage, isContextOverflowText, isThroughputLimitText } from "../claude/outbound";
+import { anthropicErrorBody, anthropicErrorResponse, claudeOverflowSsePayload, claudePromptTooLongMessage, collectAnthropicMessage, isContextOverflowText, isThroughputLimitText, usageLimitSentence } from "../claude/outbound";
 import type { AdmissionLease } from "../lib/admission";
 import { readBoundedResponseBody } from "../lib/bounded-body";
 import { classifyError } from "../lib/errors";
@@ -86,7 +89,7 @@ import { distributedKeyPhysicalFetch, distributedKeyResponseOwner, recordDistrib
 import { isProviderApiKeyPaused, ProviderApiKeyPausedError } from "../providers/api-key-pause";
 import { providerApiKeySelectionIsCurrent, resolveCurrentProviderApiKeyTransport } from "../providers/api-key-selection";
 import { RequestPacingQueueOverloadError } from "../providers/request-pacing";
-import {
+import { peekUsageLimit,
   hasKeyPoolFailover,
   rateLimitRetryDelayMs,
   rateLimitRetryPolicyFor,
@@ -638,7 +641,10 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
         : `${scope} have reached their usage limit${date ? `; the first one resets at ${date}` : ""}`;
       finishLog(429, error.message);
       const usageKind = error.usageLimit === null ? undefined : error.modelFamilyExhausted === "Fable" ? "usage_fable" : date === undefined ? undefined : "usage";
-      const response = markProxyError(fail(429, message, "rate_limit_error"), usageKind);
+      const response = attachModelHolds(markProxyError(fail(429, message, "rate_limit_error"), usageKind),
+        error.usageLimit === null ? undefined : [{ provider: route.providerName, model: route.modelId, kind: "usage_limit",
+          // A reset already behind us is no return date; the account is worth trying again now.
+          ...(date === undefined ? { until: null } : (reset as number) > Date.now() ? { until: reset as number } : { until: null, recheckAt: Date.now() + 1000 }) }]);
       // A spent usage window whose reset is unknown or more than 300 s away is final for this
       // attempt (same rule as formatUsageLimitReachedResponse); a transient hold is unchanged.
       const final = error.usageLimit !== null && (date === undefined || (reset as number) - Date.now() > 300_000);
@@ -1191,6 +1197,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
           now: Date.now(),
           attemptedKey: activeProvider.apiKey,
           attemptedSelection: activeProvider._apiKeyAttempt,
+          usageLimit: await peekUsageLimit(response),
         });
         pendingDistributedFailure = undefined; // Rotation already records this physical failure.
         if (!rotated) break;
@@ -1429,7 +1436,9 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
       upstream.abort();
       return fail(499, "Client cancelled request", "api_error");
     }
-    return retainUpstreamMessagesRequestId(attachCredentialMask(nativeMessagesErrorResponse(response, bodyText, logCtx, finishLog, route.providerName, activeProvider), dispatchMask), response.headers);
+    const usageHolds = refusalUsageHolds(config, route, response, bodyText);
+    return retainUpstreamMessagesRequestId(attachModelHolds(attachCredentialMask(nativeMessagesErrorResponse(response, bodyText, logCtx, finishLog, route.providerName, activeProvider,
+      sendBudget !== undefined || usageHolds?.length === 0), dispatchMask), usageHolds), response.headers);
   }
 
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
@@ -1447,6 +1456,22 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
     const renamed = oauthToolNames
       ? restoreOAuthToolNamesInSse(observed, oauthToolNames, translatorBudget)
       : observed;
+    // A usage limit can also arrive inside a 200 stream, where only the error frame states it.
+    let streamHolds: readonly ModelHold[] | undefined;
+    const streamUsageLimit = (error: Rec) => {
+      const text = (value: unknown) => typeof value === "string" ? value : undefined;
+      const evidence = usageLimitEvidence(httpStatusFromTerminalError(
+        { type: text(error.type), code: text(error.code), message: text(error.message) }) ?? 502, error);
+      if (!evidence) return undefined;
+      streamHolds = providerUsageHolds(config, route.providerName, route.modelId, evidence);
+      if (sendBudget) streamHolds = comboStreamHolds(streamHolds);
+      return { message: usageLimitSentence(evidence, streamHolds, route.modelId), spentAccount: streamHolds?.length === 0 };
+    };
+    // Before output a combo judges this frame to hop and cool, so its wording stays; only the verdict is kept.
+    const clientUsageLimit = (error: Rec) => {
+      const spent = streamUsageLimit(error);
+      return !sendBudget || replay.committed ? spent : undefined;
+    };
     const frames = new MessagesSseFrameContext();
     const echoed = echoRequestedModel(renamed, echoModel ?? requestedModel, frames);
     let toolRefusal: string | undefined;
@@ -1458,7 +1483,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
       : echoed;
     if (requestedStream) {
       transferTurnToStream();
-      const clientFilter = createMessagesSseErrorFilter(frames);
+      const clientFilter = createMessagesSseErrorFilter(frames, clientUsageLimit);
       const relayed = tapAnthropicSseForLog(source, logCtx, (status, meta) => {
         try {
           cleanupAbort();
@@ -1483,7 +1508,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
       if (sendBudget) {
         try {
           const preflight = await preflightNativeMessagesResponse(attachCredentialMask(delivered, dispatchMask), logCtx, translatorBudget, replay);
-          if (preflight.kind === "failed") { bindUsage(logCtx.usage); return preflight.response; }
+          if (preflight.kind === "failed") { bindUsage(logCtx.usage); return attachModelHolds(preflight.response, streamHolds); }
           delivered = new Response(watchFirstOutput(preflight.response.body!), { status: preflight.response.status, headers: preflight.response.headers });
         } catch (error) {
           committed ||= replay.committed || replay.pending;
@@ -1556,7 +1581,11 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
           baselineOverflow ? "invalid_request_error" : "api_error");
         const overflow = messagesOverflowPresentation((legacy.error as Rec).message);
         if (baselineOverflow) return failEvidence(400, text, "invalid_request_error", undefined, overflow, error, legacy);
-        return failEvidence(502, text, "api_error", undefined, overflow, error, legacy);
+        const spent = streamUsageLimit(error);
+        // A combo child keeps its status, which sets its cooldown; a direct turn is answered like a pre-stream refusal.
+        const failed = spent && !sendBudget ? fail(429, spent.message, "rate_limit_error", undefined, text)
+          : failEvidence(502, text, "api_error", undefined, overflow, error, legacy);
+        return attachModelHolds(failed, spent && streamHolds);
       }
       const finalStatus = collectorVerdictSink.collectedErrorEvent ? 502 : 200;
       finishLog(finalStatus);
@@ -1667,7 +1696,7 @@ function isNativeOverflowError(error: Rec, message: string): boolean {
  * Messages path, so a client sees the same contract on either lane: transient 5xx become 529
  * with a retry hint, and a proxy-side replay refusal keeps its no-retry marking.
  */
-function nativeMessagesErrorResponse(response: Response, bodyText: string, logCtx: RequestLogContext, finishLog: NativeMessagesFinishLog, providerName: string, provider: OcxProviderConfig): Response {
+function nativeMessagesErrorResponse(response: Response, bodyText: string, logCtx: RequestLogContext, finishLog: NativeMessagesFinishLog, providerName: string, provider: OcxProviderConfig, usageLimitDefault: boolean): Response {
   let upstreamType: string | undefined;
   let upstreamCode: string | undefined;
   let upstreamMessage: string | undefined;
@@ -1715,7 +1744,8 @@ function nativeMessagesErrorResponse(response: Response, bodyText: string, logCt
   const upstreamRetryAfter = response.headers.get("retry-after");
   const retryAfter = replayRefusal
     ? undefined
-    : resolveClientRetryAfter({ status: response.status, message: safeMessage, upstreamRetryAfter })
+    // A combo child's advice also sets its target's cooldown, which this wording must not lengthen.
+    : resolveClientRetryAfter({ status: response.status, message: safeMessage, upstreamRetryAfter, usageLimitDefault })
       ?? (upstreamRetryAfter?.trim() === "0" ? "0" : undefined);
   finishLog(response.status, safeMessage);
   const headers = new Headers({ "Content-Type": "application/json" });

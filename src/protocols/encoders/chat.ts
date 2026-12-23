@@ -27,7 +27,10 @@ import {
   dataFrame,
   isChatCompletionsStreamError,
   type ChatCompletionsStreamFailure,
+  type UsageHoldsResolver,
 } from "../../chat/outbound";
+import { isUsageLimited } from "../../lib/usage-limit";
+import { usageLimitResponse } from "../../server/responses/core-errors";
 import {
   encodeAdapterEventStream,
   type AdapterEventEncodeOptions,
@@ -44,9 +47,10 @@ export interface ChatCompletionEncodeOptions extends AdapterEventEncodeOptions {
   model: string;
   failureVerdictSink?: FailureVerdictSink;
   proxyErrorContext?: object;
+  usageHolds?: UsageHoldsResolver;
 }
 
-function createChatCompletionWriter(sink: ClientFrameSink, model: string, failureVerdictSink?: FailureVerdictSink, proxyErrorContext?: object): ClientWireWriter {
+function createChatCompletionWriter(sink: ClientFrameSink, model: string, failureVerdictSink?: FailureVerdictSink, proxyErrorContext?: object, usageHolds?: UsageHoldsResolver): ClientWireWriter {
   const id = completionId();
   const created = Math.floor(Date.now() / 1000);
   let started = false;
@@ -246,8 +250,8 @@ function createChatCompletionWriter(sink: ClientFrameSink, model: string, failur
         }
         return;
       }
-      const failure = chatCompletionsFailedResponse((terminal.error ?? {}) as unknown as Rec);
-      fail(failure.message, { ...failure.details, proxyAuthored: hasProxyErrorMessage(proxyErrorContext, failure.message, failure.details) });
+      const failure = chatCompletionsFailedResponse((terminal.error ?? {}) as unknown as Rec, { model, usageHolds });
+      fail(failure.message, { ...failure.details, proxyAuthored: failure.details.proxyAuthored || hasProxyErrorMessage(proxyErrorContext, failure.message, failure.details) });
     },
     overflow() {
       fail("upstream translation buffer exceeded the safe limit", {
@@ -265,7 +269,7 @@ export function encodeChatCompletionSse(
   events: AsyncIterable<AdapterEvent>,
   options: ChatCompletionEncodeOptions,
 ): ReadableStream<Uint8Array> {
-  return encodeAdapterEventStream(events, sink => createChatCompletionWriter(sink, options.model, options.failureVerdictSink, options.proxyErrorContext), options);
+  return encodeAdapterEventStream(events, sink => createChatCompletionWriter(sink, options.model, options.failureVerdictSink, options.proxyErrorContext, options.usageHolds), options);
 }
 
 /**
@@ -287,7 +291,8 @@ export async function collectChatCompletionResponse(
     });
   } catch (err) {
     if (isChatCompletionsStreamError(err)) {
-      return err.toResponse(failureVerdictSink);
+      // A collected spent allowance is answered like one refused before the stream.
+      return isUsageLimited(err.usageHolds) ? usageLimitResponse(err.usageHolds) : err.toResponse(failureVerdictSink);
     }
     return ownedChatErrorResponse(502, err instanceof Error ? err.message : String(err), "server_error");
   }

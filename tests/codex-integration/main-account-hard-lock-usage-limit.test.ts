@@ -10,19 +10,21 @@ import {
   CodexAccountCooldownError,
   CodexMainAccountCreditsOffError,
   CodexMainAccountHardLockError,
-  MAIN_HARD_LOCK_MIN_POOL_RETRY_MS,
   cooldownErrorResponse,
   resolveCodexAuthContext,
 } from "../../src/codex/auth-context";
+import { MAIN_HARD_LOCK_MIN_POOL_RETRY_MS } from "../../src/codex/cooldown-refusal";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountNeedsReauth, markAccountNeedsReauth } from "../../src/codex/account-runtime-state";
 import { reconcileMainCodexAccountRuntimeState, resetMainCodexAccountIdentityTrackingForTests } from "../../src/codex/account-lifecycle";
 import * as mainAccount from "../../src/codex/main-account";
 import { captureMainQuotaWriter } from "../../src/codex/main-account-cache";
-import { clearAccountQuota, setAccountQuotaFromParsed } from "../../src/codex/quota";
+import { clearAccountQuota, setAccountQuotaFromParsed, updateAccountQuota } from "../../src/codex/quota";
 import { clearCodexUpstreamHealth, clearThreadAccountMap } from "../../src/codex/routing";
 import { setAccountHealth } from "../../src/codex/routing/health-store";
 import { nextCodexPoolRecoveryAt } from "../../src/codex/routing/pool-recovery";
+import { providerUsageLimit } from "../../src/server/responses/provider-usage-limit";
+import { modelHoldsOf } from "../../src/lib/usage-limit";
 import { setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
 import { mapCodexAuthContextErrorToResponse } from "../../src/server/responses/codex-auth-error";
 import type { OcxConfig } from "../../src/types";
@@ -161,13 +163,18 @@ describe("hard-lock refusal contract", () => {
     expect(cooldownErrorResponse(unknownMain, now).headers.get("retry-after")).toBe("600");
   });
 
-  test("other cooldown classes keep the retryable rate-limit contract", async () => {
+  test("a plain cooldown stays a retryable rate limit, and a spent account is a usage limit", async () => {
     const now = 1_800_000_000_000;
     const cooldown = cooldownErrorResponse(new CodexAccountCooldownError("pool-fixture", now + 30_000), now);
     expect(cooldown.headers.get("retry-after")).toBe("30");
     expect((await body(cooldown)).type).toBe("rate_limit_error");
     const credits = cooldownErrorResponse(new CodexMainAccountCreditsOffError(now + 30_000), now);
-    expect((await body(credits)).type).toBe("rate_limit_error");
+    expect(await body(credits)).toMatchObject({ type: "usage_limit_reached", resets_at: (now + 30_000) / 1000 });
+    // A stale credit reading is rechecked in minutes: still a usage limit, and still worth retrying then.
+    const recheck = cooldownErrorResponse(new CodexMainAccountCreditsOffError(Date.now() + 86_400_000, true));
+    expect(recheck.headers.get("x-should-retry")).toBeNull();
+    expect(Number(recheck.headers.get("retry-after"))).toBeLessThanOrEqual(300);
+    expect((await body(recheck)).type).toBe("usage_limit_reached");
   });
 });
 
@@ -258,6 +265,7 @@ describe("exhausted pool without a main login", () => {
     const response = mapCodexAuthContextErrorToResponse(error, { now })!;
     expect(response.status).toBe(429);
     expect(Number(response.headers.get("retry-after"))).toBe(2 * 3_600);
+    // A cooldown follows request-rate refusals too, so without a spent window it is not called a usage limit.
     expect((await body(response)).type).toBe("rate_limit_error");
   });
 
@@ -308,5 +316,107 @@ describe("exhausted pool with a briefly held main login", () => {
     const response = mapCodexAuthContextErrorToResponse(error, { now })!;
     expect(response.status).toBe(429);
     expect(Number(response.headers.get("retry-after"))).toBe(5 * 60);
+  });
+});
+
+describe("one refused seat against the whole ChatGPT pool", () => {
+  const MODEL = "gpt-6.2-sol";
+  const DAY = 86_400_000;
+  const spend = (id: string, days: number): number => {
+    const resetAt = Math.floor((Date.now() + days * DAY) / 1000) * 1000;
+    updateAccountQuota(id, 100, resetAt / 1000);
+    return resetAt;
+  };
+  const hold = (id: string, ms = 60_000): void =>
+    setAccountHealth(id, { consecutiveFailures: 1, lastFailureStatus: 429, cooldownUntil: Date.now() + ms });
+  const poolOnly = (ids: string[]): OcxConfig => {
+    rmSync(join(home, "auth.json"), { force: true });
+    reconcileMainCodexAccountRuntimeState();
+    return { ...config(ids), activeCodexAccountId: undefined };
+  };
+
+  test("a seat that can still serve means the provider is not out of usage", () => {
+    const cfg = poolOnly([POOL_A, POOL_B]);
+    const resetsAt = spend(POOL_A, 3);
+    expect(providerUsageLimit(cfg, "openai", MODEL, { resetsAt })).toBeUndefined();
+  });
+
+  test("the usable main login counts as a seat", () => {
+    const cfg = { ...config([POOL_A]), codexMainAccountHardLock: false };
+    const resetsAt = spend(POOL_A, 3);
+    expect(providerUsageLimit(cfg, "openai", MODEL, { resetsAt })).toBeUndefined();
+  });
+
+  test("the date is the first allowance reset, never a probe cooldown", () => {
+    const cfg = poolOnly([POOL_A, POOL_B]);
+    const first = spend(POOL_A, 2);
+    const later = spend(POOL_B, 5);
+    hold(POOL_A); hold(POOL_B);
+    expect(providerUsageLimit(cfg, "openai", MODEL, { resetsAt: later })).toEqual({ resetsAt: first });
+  });
+
+  test("the refusal dates the seat whose stored reading is older than it", () => {
+    const cfg = poolOnly([POOL_A]);
+    const resetsAt = Date.now() + 3 * DAY;
+    hold(POOL_A);
+    expect(providerUsageLimit(cfg, "openai", MODEL, { resetsAt })).toEqual({ resetsAt });
+  });
+
+  test("a sibling held only by a request-rate cooldown is not out of usage", () => {
+    const cfg = poolOnly([POOL_A, POOL_B]);
+    hold(POOL_A); hold(POOL_B, 6 * 3_600_000);
+    expect(providerUsageLimit(cfg, "openai", MODEL, { resetsAt: Date.now() + 3 * DAY })).toBeUndefined();
+  });
+
+  test("a dated refusal excuses its own seat, not a sibling that is back in seconds", () => {
+    const cfg = poolOnly([POOL_A, POOL_B]);
+    const resetsAt = spend(POOL_A, 3);
+    hold(POOL_A); hold(POOL_B, 45_000);
+    expect(providerUsageLimit(cfg, "openai", MODEL, { resetsAt })).toBeUndefined();
+  });
+
+  test("a Direct or pinned request cannot move, so the refused account's date stands beside an idle seat", () => {
+    const cfg = poolOnly([POOL_A, POOL_B]);
+    const resetsAt = spend(POOL_A, 3);
+    expect(providerUsageLimit(cfg, "openai", MODEL, { resetsAt }, Date.now(), POOL_A)).toEqual({ resetsAt });
+    cfg.providers.openai!.codexAccountMode = "direct";
+    expect(providerUsageLimit(cfg, "openai", MODEL, { resetsAt })).toEqual({ resetsAt });
+  });
+
+  test("a locked main login that returns first gives the date", () => {
+    const cfg = config([POOL_A]);
+    const resetsAt = spend(POOL_A, 5);
+    const mainReset = Math.floor((Date.now() + DAY) / 1000) * 1000;
+    setAccountQuotaFromParsed(MAIN, { weeklyPercent: 98, weeklyResetAt: mainReset / 1000 }, undefined, captureMainQuotaWriter(accountId));
+    expect(providerUsageLimit(cfg, "openai", MODEL, { resetsAt })).toEqual({ resetsAt: mainReset });
+  });
+
+  test("Luna is not out while Reserve on a spent seat has not refused", () => {
+    const cfg = poolOnly([POOL_A]);
+    const resetsAt = spend(POOL_A, 3);
+    expect(providerUsageLimit(cfg, "openai", "gpt-6-luna", { resetsAt })).toBeUndefined();
+    expect(providerUsageLimit(cfg, "openai", MODEL, { resetsAt })).toEqual({ resetsAt });
+  });
+
+  test("an account spending credits is only cooling down, however full its window", async () => {
+    const cfg = { ...poolOnly([POOL_A]), creditCodexAccountIds: [POOL_A] };
+    const weeklyResetAt = Math.floor((Date.now() + 3 * DAY) / 1000);
+    setAccountQuotaFromParsed(POOL_A, { weeklyPercent: 100, weeklyResetAt, credits: { hasCredits: true, unlimited: false, balance: 50, observedAt: Date.now() } });
+    hold(POOL_A);
+    const response = cooldownErrorResponse(new CodexAccountCooldownError(POOL_A, Date.now() + 60_000));
+    expect((await body(response)).type).toBe("rate_limit_error");
+    expect(Number(response.headers.get("retry-after"))).toBeLessThanOrEqual(60);
+    expect(cfg.creditCodexAccountIds).toEqual([POOL_A]);
+  });
+
+  test("the main lock is a usage limit only once the window is really spent", () => {
+    const lock = () => modelHoldsOf(cooldownErrorResponse(new CodexMainAccountHardLockError({ resetAt: Date.now() + DAY } as never)));
+    const observe = (weeklyPercent: number) => setAccountQuotaFromParsed(MAIN,
+      { weeklyPercent, weeklyResetAt: Math.floor((Date.now() + DAY) / 1000) }, undefined, captureMainQuotaWriter(accountId));
+    config();
+    observe(98);
+    expect(lock()).toBeUndefined();
+    observe(100);
+    expect(lock()).toMatchObject([{ kind: "usage_limit" }]);
   });
 });

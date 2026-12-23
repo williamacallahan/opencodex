@@ -27,7 +27,7 @@ import {
 } from "../../images";
 import type { AdapterRequest, ProviderAdapter } from "../../adapters/base";
 import type { OcxParsedRequest, OcxUsage } from "../../types";
-import { rotateProviderTransportOn429, rateLimitRetryPolicyFor } from "../../providers/key-failover";
+import { rotateProviderTransportOn429, rateLimitRetryPolicyFor, peekUsageLimit } from "../../providers/key-failover";
 import {
   isGenericOAuthFailoverEnabled,
   rotateGenericOAuthAccountOn429,
@@ -43,7 +43,9 @@ import { unwrapUpstreamRetryEvidenceError } from "../../codex/auth-context";
 import { AdmissionModelDeniedError, admissionModelDeniedResponse, projectAdmissionModelDeniedLog } from "../admission-model-scope";
 import { noteKiroMonthlyRefusal, noteKiroServedSuccess } from "../../providers/kiro-usage";
 import { persistKiroAccountState } from "../../providers/kiro-account-state-disk";
-import { anthropicPoolCooldownResponse, readDisplaySafeErrorText } from "./core-errors";
+import { anthropicPoolCooldownResponse, readDisplaySafeErrorText, usageLimitResponse } from "./core-errors";
+import { providerUsageHolds } from "./provider-usage-limit";
+import { attachModelHolds, isUsageLimited, modelHoldsOf } from "../../lib/usage-limit";
 import { sidecarContextOverflowResponse } from "./context-overflow";
 import {
   ANTHROPIC_POOL_MAX_FAILOVERS_PER_REQUEST,
@@ -63,6 +65,21 @@ import { isAntigravityRawValidationRefusal } from "./antigravity-validation-refu
 import { createSidecarSendBudget } from "./sidecar-send-budget";
 import { stripReplayedSearchPairs } from "../../web-search/sidecar-search-replay";
 import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
+
+/**
+ * A sidecar loop keeps only the allowance its first refusal named, with no route. Answer it for the
+ * provider as the main path does; an empty hold list records that the provider can still serve.
+ */
+function answerLoopUsageLimit(
+  config: ResponsesRequestContext["config"], route: { providerName: string; modelId: string }, response: Response,
+): Response {
+  const held = modelHoldsOf(response);
+  if (!isUsageLimited(held)) return response;
+  const holds = providerUsageHolds(config, route.providerName, route.modelId, { resetsAt: held[0].until, recheckAt: held[0].recheckAt })!;
+  if (!isUsageLimited(holds)) return attachModelHolds(response, holds);
+  void response.body?.cancel().catch(() => {});
+  return usageLimitResponse(holds);
+}
 
 /** One responsibility of the Responses request pipeline; state owners are explicit. */
 export async function executeResponsesSidecars(
@@ -343,6 +360,7 @@ export async function executeResponsesSidecars(
     const rotated = !originalResponse || originalResponse.status === 429
       ? rotateProviderTransportOn429(config, route.providerName, route.provider, {
       retryAfter,
+      usageLimit: await peekUsageLimit(originalResponse),
       now: Date.now(),
       attemptedKey: route.provider.apiKey,
       promptCacheKey: parsed.options.promptCacheKey,
@@ -376,7 +394,7 @@ export async function executeResponsesSidecars(
       if (!hop.allowed) return null;
       const nextAccountId = route.providerName === "kiro" ? rotateGenericOAuthAccountOnRefusal(
         config, route.providerName, transportState.genericFailoverAccountId,
-        refusal, retryAfter, Date.now(), route.modelId, monthlyCooldownMs,
+        refusal, retryAfter, Date.now(), route.modelId, monthlyCooldownMs, true, await peekUsageLimit(originalResponse),
       ) : rotateGenericOAuthAccountOn429(
         config,
         route.providerName,
@@ -384,6 +402,8 @@ export async function executeResponsesSidecars(
         retryAfter,
         Date.now(),
         route.modelId,
+        true,
+        await peekUsageLimit(originalResponse),
       );
       if (!nextAccountId) {
         hop.permit?.release();
@@ -662,7 +682,7 @@ export async function executeResponsesSidecars(
     const imgScopeRefusal = sidecarScopeRefusal(imgLoopResponse);
     if (imgScopeRefusal) return imgScopeRefusal;
     // A provider overflow on the first iteration answers as the main path's context failure (#7316).
-    const imgResponse = options.comboAttempt ? imgLoopResponse : sidecarContextOverflowResponse(imgLoopResponse, {
+    const imgResponse = options.comboAttempt ? imgLoopResponse : sidecarContextOverflowResponse(answerLoopUsageLimit(config, route, imgLoopResponse), {
       stream: parsed.stream, modelId: clientFacingModelText(options.clientModelLabel), translatorBudget,
     });
     if (imgResponse.body) {
@@ -816,7 +836,7 @@ export async function executeResponsesSidecars(
     // A provider overflow on the first iteration answers as the main path's context failure (#7316).
     const wsResponse = poolUsageLimit ? anthropicPoolCooldownResponse(poolUsageLimit, { logCtx })
       : options.comboAttempt ? loopResponse
-        : sidecarContextOverflowResponse(loopResponse, {
+        : sidecarContextOverflowResponse(answerLoopUsageLimit(config, route, loopResponse), {
           stream: parsed.stream, modelId: clientFacingModelText(options.clientModelLabel), translatorBudget,
         });
     // Register the sidecar stream as an active turn so drainAndShutdown waits for (or aborts)

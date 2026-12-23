@@ -166,6 +166,8 @@ export async function preflightNativeMessagesResponse(
       const error = {
         ...(typeof failure.type === "string" ? { type: failure.type } : {}),
         ...(typeof failure.code === "string" ? { code: failure.code } : {}), message,
+        ...(typeof failure.resets_at === "number" ? { resets_at: failure.resets_at } : {}),
+        ...(typeof failure.resets_in_seconds === "number" ? { resets_in_seconds: failure.resets_in_seconds } : {}),
       };
       const failed = attachCredentialMask(Response.json({ error: {
         ...error, ...(error.type ? { type: ANTHROPIC_ERROR_TYPES.get(error.type) ?? mask(error.type) } : {}),

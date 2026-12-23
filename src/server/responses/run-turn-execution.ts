@@ -1,4 +1,3 @@
-import { formatClientRetryAfter } from "../../lib/client-retry-after";
 import { resolveAdmissionModelScope } from "../admission-model-scope";
 import { mapSpendLedgerStorageError } from "./spend-storage-error";
 import type { ResponsesRequestContext, ResponsesAdmissionState } from "./core-options";
@@ -9,6 +8,9 @@ import type { ResponsesEffects } from "./response-effects";
 import type { ResponsesSendBudget } from "./request-send-budget";
 import type { ResponsesCompletionPolicy } from "./completion-policy";
 import { linkAbortSignal, runTurnAdapterSseResponses } from "./core-lifetime";
+import { usageLimitResponse } from "./core-errors";
+import { providerUsageHolds } from "./provider-usage-limit";
+import { attachModelHolds, usageLimitEvidence } from "../../lib/usage-limit";
 import { createAdapterEventQueue, preflightAdapterEvents, classifyZeroOutputTokenLimit, isContentEvent, DEFAULT_MAX_REASONING_HOLD_MS, type AdapterEventPreflight } from "../../adapters/run-turn-queue";
 import {
   bindRouteReasoningReplayScope,
@@ -37,7 +39,7 @@ import { tryAlternateAfterTerminalRefresh } from "../../oauth/kiro-terminal-fail
 import { resolveWireProtocolOverride } from "../adapter-resolve";
 import { formatErrorResponse, bridgeToResponsesSSE, buildResponseJSON } from "../../bridge";
 import { redactSecretString } from "../../lib/redact";
-import { adapterFailureFromEvent } from "../../bridge/internal";
+import { adapterFailureFromEvent, usageLimitErrorEvent } from "../../bridge/internal";
 import { resolveClientRetryAfter } from "../../lib/retry-after";
 import { DEFAULT_STALL_TIMEOUT_SEC, resolveStallTimeoutSec } from "../../stall-timeout";
 import { jsonUtf8Bytes } from "../../lib/json-byte-size";
@@ -87,6 +89,14 @@ const RUNTURN_WS_ROUTE_STATE_KEYS = [
   "_dropForeignReasoningItemIds",
   "_reasoningReplayScope",
 ] as const;
+
+/** A runTurn refusal reaches the rotation as an event, so its spent allowance is read from the event. */
+function refusedTurnUsageLimit(error: Extract<AdapterEvent, { type: "error" }>) {
+  return usageLimitEvidence(429, {
+    message: error.message, type: error.errorType, code: error.code,
+    ...(error.resetsAt !== undefined ? { resets_at: error.resetsAt / 1000 } : {}),
+  });
+}
 
 /** One responsibility of the Responses request pipeline; state owners are explicit. */
 export async function executeResponsesRunTurn(
@@ -210,15 +220,10 @@ export async function executeResponsesRunTurn(
     if (usage.state === "exhausted") {
       cancelResponseCompletion();
       releaseSearchProbeLease();
-      const refusal = new Response(JSON.stringify({ error: {
-        type: "rate_limit_error", code: "claude_subscription_cooldown", param: null,
-        message: usage.message ?? "Claude subscription usage is exhausted.",
-      } }), {
-        status: 429,
-        headers: { "Content-Type": "application/json",
-          ...(usage.resetAt ? { "Retry-After": formatClientRetryAfter(Math.max(1, Math.ceil((usage.resetAt - Date.now()) / 1000)))! } : {}),
-        },
-      });
+      // A spent subscription is a usage limit with its return date, never a rate limit. Evidence
+      // is given and the CLI has one subscription, so the answer always holds this provider.
+      const refusal = usageLimitResponse(providerUsageHolds(config, route.providerName, route.modelId,
+        usage.recheckAt !== undefined ? { resetsAt: null, recheckAt: usage.recheckAt } : { resetsAt: usage.resetAt ?? null })!);
       markResponseNonReplayable(refusal);
       return refusal;
     }
@@ -585,7 +590,7 @@ export async function executeResponsesRunTurn(
       try {
         const rotate = error.status === 401 ? rotateProviderTransportOn401 : rotateProviderTransportOn429;
         const rotated = rotate(config, route.providerName, failed, {
-          attemptedKey: failed.apiKey, attemptedSelection: failed._apiKeyAttempt,
+          attemptedKey: failed.apiKey, attemptedSelection: failed._apiKeyAttempt, usageLimit: refusedTurnUsageLimit(error),
           promptCacheKey: parsed.options.promptCacheKey,
         });
         if (!rotated || failedKeys.size >= keyAttemptLimit || failedKeys.has(rotated.apiKey ?? "") || runTurnAbort.signal.aborted) {
@@ -657,6 +662,8 @@ export async function executeResponsesRunTurn(
         null,
         Date.now(),
         route.modelId,
+        true,
+        refusedTurnUsageLimit(error),
       );
       if (!nextAccountId) {
         hop.permit?.release();
@@ -814,6 +821,11 @@ export async function executeResponsesRunTurn(
         message: undeclaredToolCallMessage(),
       };
     };
+    // An HTTP refusal built from an adapter error drops its date, so the allowance travels beside it.
+    const holdSpentAllowance = (failure: Response, event: AdapterEvent) => {
+      const spent = event.type === "error" ? usageLimitErrorEvent(event) : undefined;
+      if (spent) attachModelHolds(failure, providerUsageHolds(config, route.providerName, route.modelId, { resetsAt: spent.resetsAt ?? null }));
+    };
     const grokDevinPreflight = !options.comboAttempt && logCtx.surface === "grok" && inboundWire === "responses"
       && transportState.runTurnAdapter.name === "devin";
     const grokRateLimitResponse = (preflight: AdapterEventPreflight): Response | undefined => {
@@ -881,15 +893,18 @@ export async function executeResponsesRunTurn(
           if (preflight.error?.usage) transportState.bindKeyUsageFromBridge(preflight.error.usage);
           runTurnAbort.abort();
           queue.close();
-          const classified = adapterFailureFromEvent(preflight.error ?? {
-            type: "error", status: 502, message: "Adapter ended before producing a response",
-          });
+          const childError = preflight.error ?? {
+            type: "error" as const, status: 502, message: "Adapter ended before producing a response",
+          };
+          const classified = adapterFailureFromEvent({ ...childError, ...childError.reportedAs });
           const storageRefusal = preflight.error?.code === SPEND_LEDGER_STORAGE_UNAVAILABLE_CODE;
           const failure = formatErrorResponse(storageRefusal ? 503 : classified.httpStatus,
             storageRefusal ? SPEND_LEDGER_STORAGE_UNAVAILABLE_CODE : classified.error.type,
             redactSecretString(classified.error.message), {
-              code: classified.error.code, classified: true, upstreamCode: preflight.error?.code ?? null,
+              code: classified.error.code, classified: true,
+              upstreamCode: { ...childError, ...childError.reportedAs }.code ?? null,
             });
+          holdSpentAllowance(failure, childError);
           // A replay-unsafe heartbeat means the adapter already ran a local side effect, so the
           // combo must not send this turn to another target: the failure stays with this child.
           if (preflight.replayUnsafe) markResponseNonReplayable(failure);
@@ -1115,16 +1130,19 @@ export async function executeResponsesRunTurn(
           : undefined;
         if (!firstMeaningful || firstMeaningful.type === "error" || classifiedError) {
           if (classifiedError?.usage) transportState.bindKeyUsageFromBridge(classifiedError.usage);
-          const classified = adapterFailureFromEvent(classifiedError ?? (firstMeaningful?.type === "error"
+          const childError = classifiedError ?? (firstMeaningful?.type === "error"
             ? firstMeaningful
-            : { type: "error", status: 502, message: "Adapter ended before producing a response" }));
+            : { type: "error" as const, status: 502, message: "Adapter ended before producing a response" });
+          const reported = { ...childError, ...childError.reportedAs };
+          const classified = adapterFailureFromEvent(reported);
           const storageRefusal = firstMeaningful?.type === "error" && firstMeaningful.code === SPEND_LEDGER_STORAGE_UNAVAILABLE_CODE;
           const failure = formatErrorResponse(storageRefusal ? 503 : classified.httpStatus,
             storageRefusal ? SPEND_LEDGER_STORAGE_UNAVAILABLE_CODE : classified.error.type,
             redactSecretString(classified.error.message), {
               code: classified.error.code, classified: true,
-              upstreamCode: classifiedError?.code ?? (firstMeaningful?.type === "error" ? firstMeaningful.code : null) ?? null,
+              upstreamCode: reported.code ?? null,
             });
+          holdSpentAllowance(failure, childError);
           if (replayUnsafe) markResponseNonReplayable(failure);
           return failure;
         }

@@ -19,6 +19,8 @@ export type ClaudeAdmission = {
   state: "available" | "exhausted" | "unknown";
   checkedAt: number;
   resetAt?: number;
+  /** Set when `resetAt` is only the next usage read because a full window named no reset. */
+  recheckAt?: number;
   message?: string;
 };
 type Identity = { key: string; access: string };
@@ -121,7 +123,9 @@ function admission(snapshot: ClaudeUsageSnapshot, model: string, now: number): C
     const resets = exhausted.map(w => w.resetAt).filter(finite);
     // Unknown reset windows require another read after the short cache, not an invented reset date.
     const resetAt = resets.length === exhausted.length ? Math.max(...resets) : Math.max(snapshot.checkedAt + CACHE_MS, ...resets);
-    return { state: "exhausted", checkedAt: snapshot.checkedAt, resetAt, message: `Claude subscription limits are exhausted. Claude launches are paused until ${formatClaudeReset(resetAt)}, then usage will be checked again.` };
+    // A known reset later than that read is still the date; the read itself never is.
+    const undated = resets.length !== exhausted.length && !resets.includes(resetAt);
+    return { state: "exhausted", checkedAt: snapshot.checkedAt, resetAt, ...(undated ? { recheckAt: resetAt } : {}), message: `Claude subscription limits are exhausted. Claude launches are paused until ${formatClaudeReset(resetAt)}, then usage will be checked again.` };
   }
   return { state: quota ? "available" : "unknown", checkedAt: snapshot.checkedAt };
 }

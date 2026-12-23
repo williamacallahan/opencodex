@@ -38,6 +38,10 @@ export interface PersistableCooldown {
   status?: number;
   scope?: "target" | "provider";
   kind?: "quota" | "transient";
+  /** The refusal said the usage allowance is spent; `resetsAt` (epoch ms) is absent when it named no date. */
+  usageLimit?: { resetsAt?: number; recheckAt?: number };
+  /** One account or key behind the target refused and another could serve, so a long wait is no provider-wide limit. */
+  accountOnly?: true;
 }
 type StoredRow = Omit<PersistableCooldown, "revision">;
 
@@ -66,6 +70,11 @@ function parseStoredRows(text: string): Record<string, StoredRow> {
       ...("status" in value && typeof value.status === "number" ? { status: value.status } : {}),
       ...("scope" in value && (value.scope === "target" || value.scope === "provider") ? { scope: value.scope } : {}),
       ...("kind" in value && (value.kind === "quota" || value.kind === "transient") ? { kind: value.kind } : {}),
+      ...("accountOnly" in value && value.accountOnly === true ? { accountOnly: true as const } : {}),
+      ...("usageLimit" in value && value.usageLimit !== null && typeof value.usageLimit === "object" ? {
+        usageLimit: Object.fromEntries(Object.entries(value.usageLimit)
+          .filter(([field, at]) => (field === "resetsAt" || field === "recheckAt") && typeof at === "number" && Number.isFinite(at))),
+      } : {}),
     };
   }
   return rows;

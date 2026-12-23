@@ -1,7 +1,8 @@
 import { confirmedResponsesEvent } from "../responses/completion";
 import type { EncodedPrefixBody } from "../usage/outbound-prefix";
 import type { UpstreamConditionEvidence } from "../lib/upstream-condition";
-import { ownedAnthropicErrorPayload, messagesOverflowPresentation } from "../lib/messages-error-body";
+import { isUsageLimitCode, modelHoldMessage, unnamedUsageHold, usageLimitEvidence, type ModelHold, type UsageLimitEvidence } from "../lib/usage-limit";
+import { ACCOUNT_USAGE_LIMIT_MESSAGE, ownedAnthropicErrorPayload, messagesOverflowPresentation } from "../lib/messages-error-body";
 import { proxyMessagePresentation, markProxyError, hasProxyErrorMessage, hasProxyIncomplete, hasRestartRefusalDelivered } from "../lib/client-error-body";
 import { admitMessagesFailure, collectMessagesFailure, type MessagesFailureVerdictSink } from "./failure-verdict";
 import { anthropicProgressEnvelope, isAnthropicProgressMirror } from "../responses/anthropic-progress";
@@ -437,6 +438,12 @@ export function anthropicIncompleteOutcome(
   };
 }
 
+/** The sentence for a limit stated inside a stream, from the settled route's verdict when it gave one. */
+export function usageLimitSentence(evidence: UsageLimitEvidence, holds: readonly ModelHold[] | undefined, model: string): string {
+  return holds?.length === 0 ? ACCOUNT_USAGE_LIMIT_MESSAGE
+    : modelHoldMessage(holds ?? [{ ...unnamedUsageHold(evidence.resetsAt, evidence.recheckAt), model }]);
+}
+
 /**
  * The HTTP status a Responses `response.failed` error object maps to on the Anthropic wire.
  * Internal failure envelopes carry the classified {type, code, message} but no numeric status,
@@ -446,6 +453,8 @@ export function anthropicIncompleteOutcome(
 export function anthropicFailedStatus(error: Rec, message: string): number {
   const code = typeof error.code === "string" ? error.code : undefined;
   if (isContextOverflowError(error, message)) return 400;
+  // A spent allowance streamed after an HTTP 200 is a refusal of this caller, not a server fault to retry.
+  if (isUsageLimitCode(code) || isUsageLimitCode(error.type)) return 429;
   return code === "translation_buffer_limit"
     ? 413
     : typeof error.status === "number"
@@ -497,6 +506,8 @@ export function responsesSseToAnthropicSse(
     encoding?: EncodedPrefixBody;
     proxyErrorContext?: object;
     translatorBudget: TranslatorBudget;
+    /** Asks the settled route what a streamed usage limit means; one account's refusal is not the provider's. */
+    usageHolds?: (evidence: UsageLimitEvidence) => readonly ModelHold[] | undefined;
     /**
      * This proxy's count of the prompt it forwarded, published on `message_start` only when the
      * upstream sent no confirmed usage before the first frame. See `messageSnapshot` (#4857).
@@ -694,7 +705,7 @@ export function responsesSseToAnthropicSse(
       // (devlog/_plan/260716_claudecode_hardening/020). On win32 mid-stream socket
       // resets reach the reader catch (no failed-tail relay) and stay api_error —
       // same as today, deliberate residual.
-      const fail = (status: number, message: string, upstreamDerived = false, code?: string, local = false, contract?: "stream_incomplete" | "transport_failed", evidence?: UpstreamConditionEvidence) => {
+      const fail = (status: number, message: string, upstreamDerived = false, code?: string, local = false, contract?: "stream_incomplete" | "transport_failed", evidence?: UpstreamConditionEvidence, usageLimit?: UsageLimitEvidence) => {
         // finish/fail sets terminated before closeOpenBlock. A closure-time
         // allocation failure must still emit one error, without retrying closure.
         if (terminated && (code !== "translation_buffer_limit" || terminalDelivered)) return;
@@ -703,9 +714,12 @@ export function responsesSseToAnthropicSse(
         const type = code === "translation_buffer_limit" ? "request_too_large"
           : upstreamDerived && isTransientUpstreamStatus(status) ? "overloaded_error" : anthropicErrorType(status);
         const legacy = anthropicErrorBody(status, message, type, code);
-        const payload = ownedAnthropicErrorPayload({ status, type, code, evidence: evidence ?? { status, message },
+        const holds = usageLimit && opts.usageHolds?.(usageLimit);
+        // One spent account of several states no provider-level code; a client that branches on it would stop.
+        const payload = ownedAnthropicErrorPayload({ status, type, code: usageLimit && holds?.length !== 0 ? "usage_limit_reached" : code, evidence: evidence ?? { status, message },
           overflow: messagesOverflowPresentation((legacy.error as Rec).message),
           condition: code === "context_length_exceeded" && isThroughputLimitText(message) ? "rate_limited" : undefined, contract,
+          ...(usageLimit ? { usageLimitMessage: usageLimitSentence(usageLimit, holds, model) } : {}),
           ...(local ? { localError: markProxyError({ message }, proxyMessagePresentation(opts.proxyErrorContext, message, { type: evidence?.type, code: evidence?.code ?? code })) } : {}),
         });
         const admitted = () => admitMessagesFailure(opts.failureVerdictSink, payload, legacy);
@@ -1019,13 +1033,17 @@ export function responsesSseToAnthropicSse(
             // refusal this proxy delivered counts; a provider event that merely carries the code is an ordinary upstream error.
             const deterministic = code === UNDECLARED_TOOL_CALL_ERROR_CODE || code === REASONING_LOOP_ERROR_CODE
               || (code === UPSTREAM_RESET_REPLAY_REFUSED_CODE && hasRestartRefusalDelivered(opts.proxyErrorContext));
+            // The backend can name a spent window in the prose of a 502; that is still no server fault.
+            const usageLimit = deterministic ? undefined : usageLimitEvidence(status, error);
+            const answered = usageLimit ? 429 : status;
             fail(
-              status,
+              answered,
               message,
               !deterministic,
               deterministic ? code : isContextOverflowError(error, message) ? "context_length_exceeded" : undefined,
               hasProxyErrorMessage(opts.proxyErrorContext, message, { type: typeof error.type === "string" ? error.type : undefined, code }),
-              undefined, { status, message, type: typeof error.type === "string" ? error.type : undefined, code },
+              undefined, { status: answered, message, type: typeof error.type === "string" ? error.type : undefined, code },
+              usageLimit,
             );
             break;
           }

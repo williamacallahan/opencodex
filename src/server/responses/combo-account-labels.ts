@@ -1,4 +1,5 @@
 import type { OcxConfig } from "../../types";
+import type { UsageLimitEvidence } from "../../lib/usage-limit";
 import { baseProviderLabel } from "../../providers/label";
 import { getAccountSet } from "../../oauth/store";
 import { anthropicRefusalCredentialIsCurrent, isAnthropicAccountScoped429 } from "../../oauth/anthropic-account-refusal";
@@ -37,6 +38,7 @@ export function cooledPoolAccountLabel(config: OcxConfig, providerName: string, 
  */
 export function cooledGenericOAuthAccountLabel(
   config: OcxConfig, providerName: string, modelId: string, label: string | undefined, retryAfter: string | undefined,
+  usageLimit?: UsageLimitEvidence,
 ): string | undefined {
   const provider = config.providers[providerName];
   if (!label || !provider || !isGenericFailoverProvider(providerName, provider)) return undefined;
@@ -44,7 +46,7 @@ export function cooledGenericOAuthAccountLabel(
   const matches = getAccountSet(providerName)?.accounts.filter(account =>
     oauthAccountLogLabel(account.id, base) === label) ?? [];
   return matches.length === 1
-    && rotateGenericOAuthAccountOn429(config, providerName, matches[0]!.id, retryAfter, Date.now(), modelId, false)
+    && rotateGenericOAuthAccountOn429(config, providerName, matches[0]!.id, retryAfter, Date.now(), modelId, false, usageLimit)
     ? label : undefined;
 }
 

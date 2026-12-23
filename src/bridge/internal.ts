@@ -21,6 +21,7 @@ import { truncationReasonFor } from "../responses/truncated-stop-reason";
 import { REASONING_LOOP_ERROR_CODE } from "../lib/upstream-retry";
 import { formatRetryAfterAdvice } from "../lib/retry-delay";
 import { usageDisplayTotalTokens } from "../usage/totals";
+import { usageLimitEvidence } from "../lib/usage-limit";
 
 export function uuid(): string {
   return crypto.randomUUID().replace(/-/g, "");
@@ -179,9 +180,11 @@ export function bindTerminalMask(event: AdapterEvent, mask: Mask): AdapterEvent 
 export function terminalMask(event: TerminalDiagnostic, fallback?: Mask): Mask | undefined {
   return (event as TerminalDiagnostic & { [physicalMask]?: Mask })[physicalMask] ?? fallback;
 }
-export function publicAdapterError(error: OcxErrorPayload, mask?: Mask): OcxErrorPayload {
+type AdapterError = OcxErrorPayload & { resets_at?: number };
+export function publicAdapterError(error: AdapterError, mask?: Mask): AdapterError {
   if (!mask) return error;
-  return { message: mask(error.message), type: OPENAI_ERROR_TYPES.get(error.type) ?? mask(error.type),
+  return { ...(error.resets_at !== undefined ? { resets_at: error.resets_at } : {}),
+    message: mask(error.message), type: OPENAI_ERROR_TYPES.get(error.type) ?? mask(error.type),
     code: error.code === null ? null : OPENAI_ERROR_CODES.get(error.code) ?? OPENAI_ERROR_TYPES.get(error.code) ?? mask(error.code) };
 }
 export function publicIncompleteDetails(event: Extract<AdapterEvent, { type: "incomplete" }>, fallback?: Mask) {
@@ -191,7 +194,32 @@ export function publicIncompleteDetails(event: Extract<AdapterEvent, { type: "in
     ...(event.retryable !== undefined ? { retryable: event.retryable } : {}) };
 }
 
-export function adapterFailureFromEvent(event: Extract<AdapterEvent, { type: "error" }>): { httpStatus: number; error: OcxErrorPayload } {
+/**
+ * The failure of a spent allowance in the form every surface reads (429, the usage-limit code and its
+ * reset), or undefined when the event states none. For producers that would otherwise flatten it.
+ */
+export function usageLimitErrorEvent(
+  event: Extract<AdapterEvent, { type: "error" }>,
+): Extract<AdapterEvent, { type: "error" }> | undefined {
+  const evidence = usageLimitEvidence(event.status ?? 502, { code: event.code, type: event.errorType, message: event.message });
+  if (!evidence) return undefined;
+  const resetsAt = event.resetsAt ?? evidence.resetsAt ?? undefined;
+  return { ...event, status: 429, errorType: "usage_limit_reached", code: "usage_limit_reached",
+    ...(resetsAt !== undefined ? { resetsAt } : {}) };
+}
+
+/** A sidecar reader keeps only an adapter error's message, so a spent allowance is read on the way in. */
+export async function* observeUsageLimit(
+  events: AsyncIterable<AdapterEvent>,
+  spent: (event: Extract<AdapterEvent, { type: "error" }> | undefined) => void,
+): AsyncGenerator<AdapterEvent> {
+  for await (const event of events) {
+    if (event.type === "error") spent(usageLimitErrorEvent(event));
+    yield event;
+  }
+}
+
+export function adapterFailureFromEvent(event: Extract<AdapterEvent, { type: "error" }>): { httpStatus: number; error: AdapterError } {
   const message = event.code === REASONING_LOOP_ERROR_CODE ? clientErrorCodeMessage(event.code)! : redactSecretString(event.message);
   if (event.status === undefined && event.errorType === undefined && event.code === undefined) {
     return adapterFailureFromMessage(message);
@@ -200,7 +228,8 @@ export function adapterFailureFromEvent(event: Extract<AdapterEvent, { type: "er
   let httpStatus = event.status ?? fallback.httpStatus;
   // With an explicit status and no upstream type, the message-inferred type must not override
   // the status ("Caller authentication temporarily unavailable" beside a real 503).
-  const error = classifyError(httpStatus, event.errorType ?? (event.status !== undefined ? "upstream_error" : fallback.error.type), message);
+  const error: AdapterError = classifyError(httpStatus, event.errorType ?? (event.status !== undefined ? "upstream_error" : fallback.error.type), message);
+  if (event.resetsAt !== undefined) error.resets_at = Math.ceil(event.resetsAt / 1000);
   if (event.errorType !== undefined) error.type = event.errorType;
   if (event.code !== undefined) error.code = event.code;
   // Codex only parses a streamed retry delay for these canonical rate-limit codes.

@@ -804,7 +804,7 @@ immediate upstream directive, just like `Retry-After: 0`. Set `waitForCooldownMs
 request to wait for the earliest eligible target cooldown, up to that cap on each selection attempt,
 and then make one fresh selection. A request may therefore wait up to `hops × waitForCooldownMs`
 across multiple failover hops. Before any target is attempted, the default `0` fails closed immediately with HTTP 503 when
-every eligible target is cooling; that `combo_unavailable` 503 carries a `Retry-After` header equal
+every eligible target is cooling (or HTTP 429 `usage_limit_reached` when all of them are out of usage); that `combo_unavailable` 503 carries a `Retry-After` header equal
 to the earliest remaining cooldown among eligible targets, rounded up to whole seconds with a minimum of 1. Waits are not jittered, so
 synchronized wake-ups are possible. An aborted request cancels this wait and returns the normal
 `client_cancelled` response; it does not dispatch a backup target after cancellation. A combo target
@@ -1138,10 +1138,16 @@ Every target is currently ineligible: for example, its provider is disabled, it 
 it has already been attempted for this request, or an encrypted v2 task excludes it. Check target
 provider state and recent upstream errors. When no target was attempted, the error message lists
 why each target was skipped, for example
-`No available targets for combo (2 targets; target 1 (openai): quota exhausted; target 2 (anthropic): cooldown)`. The client error names targets by position and provider only; the service log records the target's position and provider when it fails or when the proxy waits out its cooldown.
+`No available targets for combo (2 targets; target 1 (openai): out of usage until 2026-12-26 21:59 UTC (in 3d 0h); target 2 (anthropic): rate limited (too many requests) for 2m)`. The client error names targets by position and provider only; the service log records the target's position and provider when it fails or when the proxy waits out its cooldown.
 When a cooling target sets the earliest recovery, the response carries it in `Retry-After` and the
 message names the same wait, for example `(retry in ~2m)`, so a client that hides the header still
-shows it. The Claude Messages listener adds the same wait to its fixed combo sentence.
+shows it. The Claude Messages listener names the same reasons.
+
+When every usable target is out of usage, the answer is a usage limit instead: it names the model, each
+provider, and the date each one returns, for example `Usage limit reached for gpt-6.2-sol on every
+available provider. Next available: openai 2026-12-26 21:59 UTC (in 3d 0h); codex-lb 2026-12-27 04:10 UTC
+(in 3d 7h).` Clients are told not to retry it automatically.
+
 For cooldowns, follow an observed `Retry-After` value first;
 Codex reset headers also take precedence over `cooldownMs`.
 If neither upstream signal is usable, the configured `cooldownMs` applies, or the upstream fallback applies

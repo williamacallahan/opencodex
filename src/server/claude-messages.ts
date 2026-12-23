@@ -3,7 +3,9 @@ import { EncodedPrefixBody, outboundTranscript } from "../usage/outbound-prefix"
 import { projectLocalModelRefusalLog } from "./request-log-failure-detail";
 import { NativeHarnessRefusal, nativeHarnessOnly, nativeHarnessVendorForName } from "../lib/native-harness";
 import { AmbiguousModelIdError } from "../providers/slug-codec";
-import { ownedDisabledModelResponse, normalizeMessagesProxyRefusal, ownedAnthropicErrorPayload, ownedAnthropicErrorResponse, messagesOverflowPresentation, messagesRelayedOverflowPresentation } from "../lib/messages-error-body";
+import { attachModelHolds, isUsageLimitCode, modelHoldMessage, modelHoldsOf, nameModelHolds, unnamedUsageHold, usageLimitEvidence, type ModelHold, type UsageLimitEvidence } from "../lib/usage-limit";
+import { comboStreamHolds, providerUsageHolds } from "./responses/provider-usage-limit";
+import { ACCOUNT_USAGE_LIMIT_MESSAGE, ownedDisabledModelResponse, normalizeMessagesProxyRefusal, ownedAnthropicErrorPayload, ownedAnthropicErrorResponse, messagesOverflowPresentation, messagesRelayedOverflowPresentation } from "../lib/messages-error-body";
 import { CLAUDE_CONTEXT_OVERFLOW_MESSAGE, isProxyError, markProxyError, carryProxyError, attachComboFailureEvidence, comboFailureEvidence, proxyErrorPresentation, rememberRestartRefusalDelivered } from "../lib/client-error-body";
 import type { MessagesFailureVerdictSink } from "../claude/failure-verdict";
 import { clientFacingModelLabel, clientFacingModelText } from "../lib/error-destination";
@@ -904,7 +906,8 @@ async function handleClaudeMessagesWithBudget(
     // Before any route-specific shaping, so a request that leaves the lane is shaped as the bridge's.
     if (directPlan && !messagesDirectPlanHolds(directPlan, route, bridgeBody() as Rec, config)) directLeaveError = leaveDirectPlan();
     if (directEncodersApply(config, route)) {
-      clientEncoder = { protocol: "messages", stream, model: clientFacingModelText(clientModelLabel), inputTokenFloor: claudeRequestTokenFloor() };
+      clientEncoder = { protocol: "messages", stream, model: clientFacingModelText(clientModelLabel),
+        usageHolds: evidence => settledRoute && providerUsageHolds(config, settledRoute.providerName, settledRoute.modelId, evidence, undefined, settledRoute.codexAccountId), inputTokenFloor: claudeRequestTokenFloor() };
     }
     // Combos, policies, and hard-lock fallbacks settle their concrete target in handleResponses,
     // so defer target-specific shaping here until the final adapter runs.
@@ -975,7 +978,8 @@ async function handleClaudeMessagesWithBudget(
   // The direct lane answers through the direct encoder whatever `directEncoders` says: neither
   // direction passes through the internal Responses body.
   if (directRoute) {
-    clientEncoder = { protocol: "messages", stream, model: clientFacingModelText(clientModelLabel), inputTokenFloor: claudeRequestTokenFloor(), requestLane: "direct" };
+    clientEncoder = { protocol: "messages", stream, model: clientFacingModelText(clientModelLabel),
+        usageHolds: evidence => settledRoute && providerUsageHolds(config, settledRoute.providerName, settledRoute.modelId, evidence, undefined, settledRoute.codexAccountId), inputTokenFloor: claudeRequestTokenFloor(), requestLane: "direct" };
   }
 
   // PF-08: a managed-key Anthropic route sends its Messages body natively. The caller-forward
@@ -1362,6 +1366,7 @@ async function handleClaudeMessagesWithBudget(
     let catalogRefusal = false;
     let originalType: string | undefined;
     let originalCode: string | undefined;
+    let usageEvidence: UsageLimitEvidence | undefined;
     try {
       const text = await response.text();
       try {
@@ -1373,6 +1378,8 @@ async function handleClaudeMessagesWithBudget(
         const errorObject = typeof parsed?.error === "object" && parsed.error ? parsed.error : {};
         originalType = typeof errorObject.type === "string" ? errorObject.type : undefined;
         originalCode = typeof errorObject.code === "string" ? errorObject.code : undefined;
+        // Only a structured verdict: this body may already be the proxy's own rebuilt wording.
+        if (isUsageLimitCode(originalCode) || isUsageLimitCode(originalType)) usageEvidence = usageLimitEvidence(response.status, errorObject, response.headers.get("retry-after"));
         // An uncoded overflow counts too (#8127); a rate-limit or credential status never does.
         contextError = errorObject.code === "context_length_exceeded"
           || (![401, 403, 429].includes(response.status) && Boolean(nested || flat)
@@ -1427,8 +1434,13 @@ async function handleClaudeMessagesWithBudget(
     const decidedCode = replayRefusal ? UPSTREAM_RESET_REPLAY_REFUSED_CODE : contextError ? "context_length_exceeded" : catalogRefusal ? UNDECLARED_TOOL_CALL_ERROR_CODE : originalCode === REASONING_LOOP_ERROR_CODE ? originalCode : undefined;
     const legacy = anthropicErrorBody(outStatus, message, undefined, decidedCode);
     const legacyBody = JSON.stringify(legacy);
+    // The Responses pipeline names the route when it knows it; a sidecar or run-turn refusal has only its body.
+    // A refusal with its own local wording (the main-account lock) shares the code, not the meaning.
+    const held = modelHoldsOf(response) ?? (usageEvidence && !proxyErrorPresentation(response) ? [unnamedUsageHold(usageEvidence.resetsAt)] : undefined);
+    const holds = held && nameModelHolds(held, settledRoute?.providerName ?? "", settledRoute?.modelId ?? "");
     const out = new Response(JSON.stringify(ownedAnthropicErrorPayload({
       status: outStatus,
+      ...(holds?.length === 0 ? { usageLimitMessage: ACCOUNT_USAGE_LIMIT_MESSAGE } : {}),
       evidence: { status: response.status, type: originalType, code: originalCode, message },
       code: decidedCode,
       overflow: messagesOverflowPresentation((legacy.error as Rec).message),
@@ -1443,13 +1455,23 @@ async function handleClaudeMessagesWithBudget(
     if (outStatus === 529 && response.status === 503 && proxyErrorPresentation(response) === "combo") {
       markProxyError(out, "combo");
     }
+    if (!replayRefusal && !contextError) attachModelHolds(out, holds);
     return attachComboFailureEvidence(carryProxyError(response, carryReplayRefusal(response, out)), legacyBody);
   }
+
+  // Asked about the target that sent the refusal: a combo re-picks its target at dispatch. The
+  // answer is kept because a collected turn leaves with it.
+  let streamHolds: readonly ModelHold[] | undefined;
+  const usageHolds = (evidence: UsageLimitEvidence) => {
+    const holds = providerUsageHolds(config, logCtx.spendPoolId ?? settledRoute?.providerName ?? "",
+      logCtx.activeAttempt?.model ?? settledRoute?.modelId ?? "", evidence, undefined, settledRoute?.codexAccountId);
+    return streamHolds = settledRoute?.combo ? comboStreamHolds(holds) : holds;
+  };
 
   if (hasResponseMediaType(response.headers, "text/event-stream") && response.body) {
     const failureVerdictSink: MessagesFailureVerdictSink = {};
     const anthropicSse = responsesSseToAnthropicSse(withRestartCutTail(response.body, { cutSignal: turnCut.signal, receipt: dispatchReceiptOf(logIds?.turnAdmissionLease), callerSignal: req.signal, wire: "converter", onRestartRefusal: () => rememberRestartRefusalDelivered(logCtx) }), clientFacingModelText(clientModelLabel), {
-      translatorBudget, encoding: EncodedPrefixBody.forStream(logCtx, !stream),
+      translatorBudget, encoding: EncodedPrefixBody.forStream(logCtx, !stream), usageHolds,
       nativeReasoningSelector,
       nativeReasoningTagFor: blob => nativeReasoningTag(nativeReasoningMint.owner, blob),
       failureVerdictSink: stream ? undefined : failureVerdictSink, proxyErrorContext: logCtx,
@@ -1506,6 +1528,10 @@ async function handleClaudeMessagesWithBudget(
       return ownedAnthropicErrorResponse({ status: 413, type: "request_too_large", code: "translation_buffer_limit",
         evidence: { status: 413, message: originalMessage }, overflow: messagesRelayedOverflowPresentation("", legacy) }, legacy);
     }
+    // A spent allowance leaves as one refused before the stream would, holds and all.
+    if (isError && streamHolds) {
+      return attachModelHolds(new Response(JSON.stringify(message), { status: 429, headers: { "Content-Type": "application/json" } }), streamHolds);
+    }
     // A declared client refusal keeps its 4xx: as a 502 Claude Code retries a verdict that cannot
     // change. Server classes and rate limits keep the 502 this path has always answered. A 400
     // worded as a client close answers the 499 httpStatusFromTerminalError logs for it.
@@ -1548,6 +1574,13 @@ async function handleClaudeMessagesWithBudget(
         status: 400, type: "invalid_request_error", code: "context_length_exceeded", overflow: messagesOverflowPresentation((legacy.error as Rec).message),
         ...(throughput ? { condition: "rate_limited" as const } : {}), evidence: { status: 400, message: originalMessage },
       }), { status: 400 });
+    }
+    const usageLimit = error && usageLimitEvidence(502, error);
+    if (usageLimit) {
+      const holds = usageHolds(usageLimit);
+      return attachModelHolds(Response.json(ownedAnthropicErrorPayload({ status: 429, type: "rate_limit_error", code: holds?.length === 0 ? undefined : "usage_limit_reached",
+        usageLimitMessage: holds?.length ? modelHoldMessage(holds) : ACCOUNT_USAGE_LIMIT_MESSAGE,
+        evidence: { status: 429, message: originalMessage } }), { status: 429 }), holds);
     }
     const legacy = anthropicErrorBody(502, originalMessage, "api_error");
     return Response.json(ownedAnthropicErrorPayload({ status: 502, type: "api_error",
