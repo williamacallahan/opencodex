@@ -639,6 +639,11 @@ export function chooseAgyAccount(request: AgyAccountRequest, now = Date.now()): 
     const callerAccount = callerEntry?.accountId;
     const callerFresh = callerEntry !== undefined && now - callerEntry.at < CALLER_AFFINITY_TTL_MS;
     if (!request.mayRotate && callerFresh && callerAccount !== undefined && usable(callerAccount)) {
+      if (pinned && pinned.accountId !== callerAccount) {
+        const returnedFrom = consumeDetour(digest, pinned.accountId);
+        recordPoolSeatRelease(oauthAccountLogLabel(pinned.accountId, ANTIGRAVITY_OAUTH_STORE_KEY), now);
+        request.onDecision?.({ poolMove: { fromAccountId: returnedFrom ?? pinned.accountId, cause: "pool_usage_limit" } });
+      }
       sessionAffinity.set(digest, callerAccount, accountSet, now);
       return { kind: "account", accountId: callerAccount };
     }

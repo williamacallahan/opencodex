@@ -6,7 +6,7 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { MAIN_CODEX_ACCOUNT_ID } from "./account-id";
 import { codexConversationIdentity } from "./lineage";
-import { getThreadAffinity, getModelDetourAffinity, deleteThreadAffinity, deleteModelDetourAffinity, notePendingReleaseReason, type CodexAffinityDecision, type CodexAffinityReason, type ThreadAffinityEntry } from "./routing/thread-affinity";
+import { getThreadAffinity, getModelDetourAffinity, deleteThreadAffinity, deleteModelDetourAffinity, notePendingPoolMove, notePendingReleaseReason, poolMoveCauseForRelease, type CodexAffinityDecision, type CodexAffinityReason, type ThreadAffinityEntry } from "./routing/thread-affinity";
 import type { CodexQuotaScope } from "./routing/health-store";
 import { classifyCodexUpstreamOutcome } from "./routing/cooldown-math";
 import type { CodexAuthContext } from "./auth-context";
@@ -106,7 +106,9 @@ export function releaseRequestOwnedMainOnOutcome(ctx: CodexAuthContext, outcome:
   // account. Retire it too so the next placement reports the release rather than reuse. If
   // main was itself bound and another turn has since rebound elsewhere, keep that newer entry.
   const callerMainDetour = ctx.affinityDecision?.move === "detour";
-  if (matches(snapshot.ordinary, ordinary) && (ordinary?.accountId === MAIN_CODEX_ACCOUNT_ID || mainDetour || callerMainDetour)) {
+  const releasedOrdinaryFrom = matches(snapshot.ordinary, ordinary) && (ordinary?.accountId === MAIN_CODEX_ACCOUNT_ID || mainDetour || callerMainDetour)
+    ? ordinary?.accountId : undefined;
+  if (releasedOrdinaryFrom !== undefined) {
     deleteThreadAffinity(key, scope);
     released = true;
   }
@@ -114,5 +116,9 @@ export function releaseRequestOwnedMainOnOutcome(ctx: CodexAuthContext, outcome:
     deleteModelDetourAffinity(key, selectedModelId, scope);
     released = true;
   }
-  if (released) notePendingReleaseReason(key, reason);
+  if (released) {
+    notePendingReleaseReason(key, reason);
+    const poolCause = poolMoveCauseForRelease(reason, false);
+    if (poolCause) notePendingPoolMove(key, { fromAccountId: releasedOrdinaryFrom ?? MAIN_CODEX_ACCOUNT_ID, cause: poolCause });
+  }
 }

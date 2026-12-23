@@ -53,7 +53,7 @@ function startTrackedServer(port = 0): ReturnType<typeof startServer> {
 
 // Each rotation prints its key-failover line and a warning for the 429 that caused it; every served request ends with its cache line.
 const logs = captureConsoleEachTest(["info", "warn"]);
-const UPSTREAM_FAILURE = /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ caller=bun:via-opencodex route=\/v1\/(responses|chat\/completions) attempt=[12] provider=\S+ model=\S+ status=(429 type=unknown code=unknown cause=rate-limit final=(200|502)|502 type=server_error code=unknown cause=upstream-fault final=502|200 type=(unknown|server_error) code=unknown cause=empty-output final=200)$/;
+const UPSTREAM_FAILURE = /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ caller=bun:via-opencodex route=\/v1\/(responses|chat\/completions) attempt=[12] provider=\S+ model=\S+ status=(429 type=unknown code=unknown cause=rate-limit final=(200|502)|502 type=server_error code=unknown cause=upstream-fault final=502|200 type=(unknown|server_error) code=unknown cause=empty-output final=200)(?: terminal=true)?$/;
 const OPERATOR_LOG = [
   /^\[opencodex\] level=info event=prompt_cache\.outcome provider_name=\S+ /, UPSTREAM_FAILURE,
   /^\[key-failover\] \S+: (401|429) on key \S+; rotating to key \S+$/, /^\[key-failover\] cli-pool: all 2 keys in cooldown after (401|429); returning the upstream status to the client$/, /^\[upstream-retry\] transient 503 \(127\.0\.0\.1:\d+\) — retrying \(\d+\/\d+\)$/,

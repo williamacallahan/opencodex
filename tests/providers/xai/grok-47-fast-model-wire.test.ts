@@ -36,7 +36,7 @@ let server: Server | undefined;
 // Every served request prints its cache line, each scope refusal and the combo's failed first target print one
 // warning, and each started server notes that the test directory's socket path exceeds the unix-socket limit.
 const logs = captureConsoleEachTest(["info", "warn"]);
-const SCOPE_REFUSAL = /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ caller=unknown route=\/v1\/(responses|responses\/compact|chat\/completions|messages) attempt=0 provider=unknown model=unknown status=403 type=unknown code=unknown cause=credential-rejected final=403$/;
+const SCOPE_REFUSAL = /^\[opencodex\] level=warn upstream failure request=ocx-[0-9a-f]+ caller=unknown route=\/v1\/(responses|responses\/compact|chat\/completions|messages) attempt=0 provider=unknown model=unknown status=403 type=unknown code=unknown cause=credential-rejected final=403 terminal=true$/;
 const scopeRefusals = (): string[] => logs.lines("warn").filter(line => SCOPE_REFUSAL.test(line));
 
 beforeEach(() => {

@@ -21,7 +21,7 @@ const ALLOWED_LOGS = [
   /^\[(?:responses|responses-compact|chat-completions|claude-messages|messages-native|ollama)\] request body upload timeout \{/,
   /^\[opencodex\] level=info event=prompt_cache\.outcome /,
   /^\[opencodex\] level=warn local refusal .* status=408 reason=request_body_upload_timeout$/,
-  /^\[opencodex\] level=warn upstream failure .* status=408 .* final=408$/,
+  /^\[opencodex\] level=warn upstream failure .* status=408 .* final=408 terminal=true$/,
   /^\[local-control\] socket path is too long; ocx link status will use the TCP listener$/,
 ];
 afterEach(() => {

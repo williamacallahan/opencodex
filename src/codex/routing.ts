@@ -990,6 +990,7 @@ export function resolveCodexAccountForThreadDetailed(
           promoteActiveCodexAccount(config, cooler);
         }
         bindThreadAffinity(threadId, cooler, now, quotaScope); // rebinds + resets clocks
+        recordCodexQuotaSeatRelease(config, entry.accountId, now);
         const poolMove = { fromAccountId: entry.accountId, cause: "pool_usage_limit" } as const;
         return { status: "selected", accountId: cooler, affinity: { move: "rebound", reason: "quota_headroom", poolMove } };
       }
@@ -1056,6 +1057,7 @@ export function resolveCodexAccountForThreadDetailed(
               ?? "quota_headroom";
       const poolCause = poolMoveCauseForRelease(releaseReason, failoverReady);
       if (poolCause) notePendingPoolMove(threadId, { fromAccountId: entry.accountId, cause: poolCause });
+      if (releaseReason === "quota_headroom") recordCodexQuotaSeatRelease(config, entry.accountId, now);
       deleteThreadAffinity(threadId, quotaScope);
     } else {
       preserveExistingModelScopedAffinity = true;

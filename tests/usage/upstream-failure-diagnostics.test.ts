@@ -90,7 +90,7 @@ test("upstream failures record the error code and request id without the body", 
   expect(warnings).toEqual([]);
   const lines = finalWarnings(log, 502, "failed");
   expect(lines).toEqual([
-    "[opencodex] level=warn upstream failure request=req-final-1 caller=unknown route=unknown attempt=0 provider=openai model=fixture-model status=502 type=server_error code=server_error cause=upstream-fault final=502 upstream_request_id=req_abc123",
+    "[opencodex] level=warn upstream failure request=req-final-1 caller=unknown route=unknown attempt=0 provider=openai model=fixture-model status=502 type=server_error code=server_error cause=upstream-fault final=502 upstream_request_id=req_abc123 terminal=true",
   ]);
   expect(lines.join("\n")).not.toContain("not a token");
   expect(lines.join("\n")).not.toContain("secret upstream body");
@@ -191,6 +191,21 @@ test("each failed attempt prints one line and a successful attempt prints none",
   expect(lines[0]).toContain("attempt=1 provider=prov-a model=model-a status=429");
   expect(lines[1]).toContain("attempt=2 provider=prov-b model=model-b status=503");
   expect(lines[1]).toContain("final=200");
+  expect(lines[0]).not.toContain("terminal=true");
+  expect(lines[1]).not.toContain("terminal=true");
+});
+
+test("multi-attempt failure marks only the final attempt terminal=true", () => {
+  const log: RequestLogContext = {
+    ...context(),
+    attempts: [attemptRow(1, "prov-a", "model-a", 503), attemptRow(2, "prov-b", "model-b", 503), attemptRow(3, "prov-c", "model-c", 503)],
+  };
+  const lines = finalWarnings(log, 503, "failed");
+  expect(lines).toHaveLength(3);
+  expect(lines[0]).not.toContain("terminal=true");
+  expect(lines[1]).not.toContain("terminal=true");
+  expect(lines[2]).toContain("attempt=3");
+  expect(lines[2]).toContain("terminal=true");
 });
 
 test("a client abort (499) is not an upstream failure", () => {
@@ -1295,7 +1310,7 @@ describe("hub upstream failure correlation metadata", () => {
     }, () => {}));
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toBe(
-      "[opencodex] level=warn upstream failure request=ocx-no-hdr-1 caller=researchly:session-abc route=/v1/responses attempt=0 provider=openai model=fixture-model status=502 type=unknown code=unknown cause=upstream-fault final=502",
+      "[opencodex] level=warn upstream failure request=ocx-no-hdr-1 caller=researchly:session-abc route=/v1/responses attempt=0 provider=openai model=fixture-model status=502 type=unknown code=unknown cause=upstream-fault final=502 terminal=true",
     );
     expect(warnings[0]).not.toContain("upstream_request_id=");
   });
