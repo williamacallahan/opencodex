@@ -825,7 +825,7 @@ describe("a failover combo moves past a native Codex overload that preceded any 
     });
     const response = await sendWithSpendLedger(config);
     expect(response.status).toBe(429);
-    expect(await response.text()).toContain("weekly usage limit reached");
+    expect(await response.text()).toContain("Usage limit reached for gpt-5.5 on primary.");
     const row = getRequestLogEntries().find(row => row.requestId === response.headers.get("x-opencodex-request-id"));
     expect(row?.attempts).toMatchObject([{ status: 429, sendCount: 1, usage: { inputTokens: 13, outputTokens: 2 } }, { status: 403, sendCount: 1 }]);
     const primary = spendSnapshot("primary");

@@ -36,7 +36,7 @@ import {
   sealRequestAttemptIdentity,
   recordAttemptCredentialSource, notePendingUpstreamResponseHeaders,
 } from "../request-log";
-import { anthropicPoolCooldownResponse, clientCancelledResponse, readDisplaySafeErrorText, readDisplaySafeErrorBody, turnCutResponse } from "./core-errors";
+import { accountUsageLimitResponse, anthropicPoolCooldownResponse, usageLimitResponse, clientCancelledResponse, readDisplaySafeErrorText, readDisplaySafeErrorBody, turnCutResponse } from "./core-errors";
 import { ServerShutdownError } from "../../lib/abort";
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { redactSecretString } from "../../lib/redact";
@@ -47,6 +47,7 @@ import { withProviderRequestSlot } from "../../providers/request-pacing";
 import { providerFetch, fetchWithHeaderTimeout, safeHostLabel } from "./fetch-helpers";
 import { isAnthropicBillingKeyPool, rotateAnthropicBillingKeyOnResponse } from "../../providers/anthropic-billing-recovery";
 import {
+  peekUsageLimit,
   transientRetryPolicyFor,
   resetReplayPolicyFor,
   rateLimitRetryPolicyFor,
@@ -105,6 +106,8 @@ import { createAnthropicThinkingRecovery } from "./anthropic-thinking-recovery";
 import { shouldAttemptImageTierRetry } from "../image-retry";
 import { isTransientConsoleGoUploadRejection } from "../../providers/opencode-zen-rate-limit";
 import { formatAdapterUpstreamFailure } from "./adapter-failure-message";
+import { refusalUsageHolds } from "./provider-usage-limit";
+import { isUsageLimited } from "../../lib/usage-limit";
 import { consumeComboFailure } from "./core-combo-failure";
 import { streamingContextOverflowResponse, jsonContextOverflowResponse, lateAttributionLimitResponse } from "./context-overflow";
 import { OllamaLateAttributionBudgetError } from "../../adapters/ollama-native";
@@ -1285,6 +1288,7 @@ export async function prepareAdapterExchange(
           attemptedKey: route.provider.apiKey,
           promptCacheKey: parsed.options.promptCacheKey,
           quotaResetAt,
+          usageLimit: peeked.usageLimit,
         });
         if (!rotated) break;
         if (billingRecoveryActive && (options.abortSignal?.aborted || upstream.signal.aborted)) {
@@ -1562,6 +1566,8 @@ export async function prepareAdapterExchange(
           upstreamResponse.headers.get("retry-after"),
           Date.now(),
           route.modelId,
+          true,
+          await peekUsageLimit(upstreamResponse),
         );
         if (!nextAccountId) {
           hop.permit?.release();
@@ -1899,6 +1905,9 @@ export async function prepareAdapterExchange(
         : null;
       // Combo children returned above; the flag is passed anyway so this site states the same rule.
       if (poolUsageLimit) return anthropicPoolCooldownResponse(poolUsageLimit, { comboAttempt: options.comboAttempt, logCtx });
+      // Any other provider that names its own spent allowance gets the same answer, with its date.
+      const usageHolds = isNonReplayableResponse(upstreamResponse) ? undefined
+        : refusalUsageHolds(config, route, upstreamResponse, errorText);
       // Upstreams occasionally echo request details in error bodies — scrub token-shaped
       // material before it reaches the client-facing error surface.
       const upstreamRetryAfter = upstreamResponse.headers.get("retry-after");
@@ -1915,6 +1924,9 @@ export async function prepareAdapterExchange(
         errorType: normalized.type, code: normalized.code,
         message: "Structured upstream failure observed before client formatting",
       });
+      // Only after that event: compaction recovery judges the upstream status, not the reworded 429.
+      if (isUsageLimited(usageHolds)) return usageLimitResponse(usageHolds);
+      if (usageHolds) return accountUsageLimitResponse();
       const retryAfter = normalized.cyberPolicy
         ? undefined
         : resolveClientRetryAfter({

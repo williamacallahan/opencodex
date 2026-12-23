@@ -5,6 +5,7 @@
  * kept only where a retry can succeed: a transient throttle, an entitlement refusal, a family
  * revalidation in flight, or a combo child whose combo owns the next hop.
  */
+import { formatReturnDate } from "../../../src/lib/usage-limit";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { acquireOwnedSpendHome } from "../../helpers/owned-spend-home";
 import { mkdtempSync } from "node:fs";
@@ -415,8 +416,8 @@ test("Messages usage-limit refusal names Fable and surviving Claude capacity whe
   const req = new Request("http://localhost/v1/messages", { method: "POST" });
   const fableMessages = await normalizeMessagesProxyRefusal(req, anthropicPoolCooldownResponse(fableRefusal));
   const fableError = await errorOf(fableMessages);
-  expect(String(fableError.message)).toContain("Every account that can serve Fable has reached its Fable usage limit; other Claude models (such as Opus or Sonnet) still have capacity.");
-  expect(String(fableError.message)).toContain("retry in ~52m");
+  expect(String(fableError.message)).toContain(`Next available ${formatReturnDate(second + 52 * MINUTE).split(" (")[0]}`);
+  expect(String(fableError.message)).toContain("Other Claude models (such as Opus or Sonnet) still have capacity.");
 
   // Under a strict route pinned solely to Seat 0 (whose shared quota is spent), Fable is not blamed even if Seat 1 outside the route were open.
   clearAnthropicAccountPoolState();
@@ -430,5 +431,6 @@ test("Messages usage-limit refusal names Fable and surviving Claude capacity whe
   expect(allRefusal.modelFamilyExhausted).toBeUndefined();
   const allMessages = await normalizeMessagesProxyRefusal(req, anthropicPoolCooldownResponse(allRefusal));
   const allError = await errorOf(allMessages);
-  expect(String(allError.message)).toContain("Every account that can serve this model has reached its usage limit. Wait for a reset or choose another model");
+  expect(String(allError.message)).toStartWith("Usage limit reached for ");
+  expect(String(allError.message)).not.toContain("Other Claude models");
 });

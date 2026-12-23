@@ -1,5 +1,6 @@
 import { isCyberPolicyCode } from "../../lib/errors";
 import { redactSecretString } from "../../lib/redact";
+import { usageLimitEvidence } from "../../lib/usage-limit";
 import type { AdapterEvent, OcxUsage } from "../../types";
 
 // 260715 (issue #126): surface upstream error detail through the web-search sidecar loop.
@@ -105,6 +106,8 @@ export function upstreamErrorEvent(
     : typeof details?.status === "number" && Number.isInteger(details.status)
       ? details.status
       : codeStatus;
+  // The event is all that survives a 200 stream, so a spent allowance's return date is read here.
+  const resetsAt = details && usageLimitEvidence(429, { ...details })?.resetsAt;
   return {
     type: "error",
     message,
@@ -112,5 +115,6 @@ export function upstreamErrorEvent(
     ...(code !== undefined ? { code } : {}),
     ...(errorType !== undefined ? { errorType } : {}),
     ...(status !== undefined ? { status } : {}),
+    ...(resetsAt ? { resetsAt } : {}),
   };
 }

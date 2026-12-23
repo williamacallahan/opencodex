@@ -444,9 +444,10 @@ catches in `adapter-dispatch.ts` and the passthrough catch; the final non-combo 
 `adapter-dispatch.ts` and the first-iteration 429 of a routed web-search loop in `sidecar-execution.ts`
 use `anthropicPoolUsageLimitAfterRefusal` after recovery found no replacement.
 Combo children keep the earlier `rate_limit_error` body and wording, so combo hop and target-cooldown
-classification are unchanged. Native Messages keeps Anthropic's `rate_limit_error` type; the strict lane forwards the refusal unchanged except for that proven-alternate hold ([strict Messages](../transports/strict-messages.md#byte-preserving-transport)). The image
-bridge terminal, opt-in empty-completion continuations and Chat Completions translation keep their
-existing rate-limit identity.
+classification are unchanged; the usage limit itself travels beside that body
+([usage limits and rate limits](../data-planes/usage-limits.md)). Native Messages answers
+Claude Code with 402 `billing_error` and other clients with Anthropic's `rate_limit_error` type; the strict lane forwards the refusal unchanged except for that proven-alternate hold ([strict Messages](../transports/strict-messages.md#byte-preserving-transport)). The image
+bridge terminal and opt-in empty-completion continuations keep their existing rate-limit identity.
 
 `captureAnthropicCooldownRecovery` claims any live 429 refusal that named a rejected window, plus a
 reset-derived aggregate refusal, regardless of deadline source. A claim forces a fresh usage

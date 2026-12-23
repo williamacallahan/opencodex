@@ -1,6 +1,8 @@
 /** Process-local cooldown state shared by selection validation and key failover. */
+import type { UsageLimitEvidence } from "../lib/usage-limit";
+
 const KEY_PROBE_LEASE_MS = 10_000;
-const keyCooldowns = new Map<string, { cooldownUntil: number; probeInFlightUntil?: number }>();
+const keyCooldowns = new Map<string, { cooldownUntil: number; probeInFlightUntil?: number; spent?: UsageLimitEvidence }>();
 const clearListeners = new Set<(providerName?: string, keyId?: string) => void>();
 const clearAtByProvider = new Map<string, number>();
 let lastClearAllAt = 0;
@@ -18,9 +20,20 @@ export function getLastKeyCooldownClearAt(providerName: string): number {
   return Math.max(lastClearAllAt, clearAtByProvider.get(providerName) ?? 0);
 }
 
-export function setKeyCooldown(providerName: string, keyId: string, cooldownUntil: number): void {
+export function setKeyCooldown(
+  providerName: string, keyId: string, cooldownUntil: number, spent?: UsageLimitEvidence, now = Date.now(),
+): void {
   const key = cooldownKey(providerName, keyId);
-  keyCooldowns.set(key, { cooldownUntil: Math.max(keyCooldowns.get(key)?.cooldownUntil ?? 0, cooldownUntil) });
+  const old = keyCooldowns.get(key);
+  // A later ordinary refusal inside a running hold does not hand a spent allowance back.
+  const mark = spent ?? (old && old.cooldownUntil > now ? old.spent : undefined);
+  keyCooldowns.set(key, { cooldownUntil: Math.max(old?.cooldownUntil ?? 0, cooldownUntil), ...(mark ? { spent: mark } : {}) });
+}
+
+/** The spent allowance stated by the refusal behind a key's running cooldown; it dies with that cooldown. */
+export function getKeySpentAllowance(providerName: string, keyId: string, now = Date.now()): UsageLimitEvidence | undefined {
+  const entry = keyCooldowns.get(cooldownKey(providerName, keyId));
+  return entry && entry.cooldownUntil > now ? entry.spent : undefined;
 }
 
 export function isKeyInCooldown(providerName: string, keyId: string, now = Date.now()): boolean {

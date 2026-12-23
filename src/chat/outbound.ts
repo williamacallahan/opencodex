@@ -3,7 +3,9 @@ import type { EncodedPrefixBody } from "../usage/outbound-prefix";
 import { boundedServiceTier } from "../lib/response-service-tier";
 import { isLikelyRealAnthropicThinkingSignature } from "../responses/reasoning-envelope";
 import { ownedChatErrorPayload, CLIENT_ERROR_CONTRACTS, hasProxyErrorMessage, hasProxyIncomplete, type ClientErrorContract } from "../lib/client-error-body";
-import { legacyFailureVerdict, legacyStreamErrorStatus as streamErrorStatus, type FailureVerdictSink } from "./failure-verdict";
+import { legacyFailureVerdict, legacyStreamErrorStatus as streamErrorStatus, type FailureVerdict, type FailureVerdictSink } from "./failure-verdict";
+import { ACCOUNT_USAGE_LIMIT_MESSAGE } from "../lib/messages-error-body";
+import { attachModelHolds, isUsageLimitCode, modelHoldMessage, nextAvailableAt, unnamedUsageHold, usageLimitEvidence, type ModelHold, type UsageLimitEvidence } from "../lib/usage-limit";
 /**
  * Chat Completions outbound: internal /v1/responses output -> OpenAI Chat Completions shapes.
  *
@@ -21,6 +23,7 @@ import {
 } from "../lib/translator-budget";
 import {
   classifyError,
+  httpStatusFromTerminalError,
   cyberPolicyErrorType,
   CYBER_POLICY_ERROR_CODE,
   isCyberPolicyCode,
@@ -126,6 +129,7 @@ export class ChatCompletionsStreamError extends Error {
   readonly code: string | null;
   readonly retryable?: false;
   readonly contract?: ClientErrorContract;
+  readonly usageHolds?: readonly ModelHold[];
 
   constructor(message: string, options: ChatCompletionsStreamFailure = {}) {
     super(message);
@@ -135,6 +139,7 @@ export class ChatCompletionsStreamError extends Error {
     this.code = options.code ?? null;
     this.retryable = options.retryable;
     this.contract = options.contract;
+    this.usageHolds = options.usageHolds;
   }
 
   static invalidCompletion(): ChatCompletionsStreamError {
@@ -144,7 +149,7 @@ export class ChatCompletionsStreamError extends Error {
   toResponse(sink?: FailureVerdictSink): Response {
     const response = ownedChatErrorResponse(this.status, this.message, this.type, this.code, this.contract ?? sink?.contract, sink?.proxyAuthored);
     if (this.retryable === false) applyReplayRefusalClientHeaders(response.headers);
-    return response;
+    return attachModelHolds(response, this.usageHolds);
   }
 }
 
@@ -191,6 +196,40 @@ export interface ChatCompletionsStreamFailure {
   code?: string | null;
   type?: string;
   status?: number;
+  /** What the settled route said a spent allowance means; the collected answer is built from it. */
+  usageHolds?: readonly ModelHold[];
+  /** When the spent allowance returns, epoch milliseconds. */
+  resetsAt?: number;
+}
+
+/** Asks the settled route what a streamed usage limit means; one account's refusal is not the provider's. */
+export type UsageHoldsResolver = (evidence: UsageLimitEvidence) => readonly ModelHold[] | undefined;
+
+/**
+ * The streamed failure for a spent allowance, or undefined when the record states none. The sentence
+ * is the proxy's own, so it is marked as such and no rate-limit or server wording replaces it.
+ */
+export function chatUsageLimitFailure(
+  error: Rec, model: string, usageHolds?: UsageHoldsResolver,
+): { message: string; details: ChatCompletionsStreamFailure } | undefined {
+  const code = typeof error.code === "string" ? error.code : null;
+  const status = typeof error.status === "number" ? error.status
+    : isTerminalRefusalCode(code) ? 400
+      : httpStatusFromTerminalError({ type: typeof error.type === "string" ? error.type : undefined, code,
+        message: typeof error.message === "string" ? error.message : "" });
+  const evidence = usageLimitEvidence(status, error);
+  if (!evidence) return undefined;
+  const holds = usageHolds?.(evidence);
+  const answer = { status: 429, proxyAuthored: true, ...(holds ? { usageHolds: holds } : {}) };
+  // One spent account of several is retryable: the provider-level code would tell the client to stop.
+  if (holds?.length === 0) {
+    return { message: ACCOUNT_USAGE_LIMIT_MESSAGE, details: { ...answer, type: "rate_limit_error", code: "rate_limit_exceeded" } };
+  }
+  const resetsAt = holds ? nextAvailableAt(holds) : evidence.resetsAt;
+  return {
+    message: modelHoldMessage(holds ?? [{ ...unnamedUsageHold(evidence.resetsAt, evidence.recheckAt), model }]),
+    details: { ...answer, type: "usage_limit_reached", code: "usage_limit_reached", ...(resetsAt !== null ? { resetsAt } : {}) },
+  };
 }
 
 /**
@@ -216,6 +255,9 @@ function legacyChatCompletionsStreamErrorPayload(
   } else if (details?.code === "invalid_refusal") {
     classified.code = details.code;
     classified.type = "upstream_error";
+  } else if (details?.code === "usage_limit_reached") {
+    classified.message = safeMessage;
+    classified.code = classified.type = details.code;
   } else if (isCyberPolicyCode(details?.code) || classified.code === CYBER_POLICY_ERROR_CODE) {
     classified.code = CYBER_POLICY_ERROR_CODE;
     classified.type = cyberPolicyErrorType(details?.type);
@@ -237,6 +279,8 @@ function legacyChatCompletionsStreamErrorPayload(
         type: classified.type,
         param: null,
         code: classified.code,
+        ...(classified.code === "usage_limit_reached" && details?.resetsAt !== undefined
+          ? { resets_at: Math.ceil(details.resetsAt / 1000) } : {}),
       },
     },
     bounded: translatorOverflow || details?.code === "invalid_refusal" || details === INVALID_COMPLETION,
@@ -245,8 +289,13 @@ function legacyChatCompletionsStreamErrorPayload(
 
 export function chatCompletionsStreamErrorPayload(message: string, details?: ChatCompletionsStreamFailure) {
   const legacy = legacyChatCompletionsStreamErrorPayload(message, details);
-  const verdict = legacyFailureVerdict(legacy.payload);
+  const verdict: FailureVerdict & { usageHolds?: readonly ModelHold[] } = legacyFailureVerdict(legacy.payload);
   const error = legacy.payload.error as { message: string; type: string; code: string | null };
+  // The verdict otherwise guesses a status from the wording, and a date sentence would read as a 502.
+  if (error.code === "usage_limit_reached" || details?.usageHolds) {
+    verdict.status = 429;
+    if (details?.usageHolds) verdict.usageHolds = details.usageHolds;
+  }
   return { bounded: legacy.bounded, verdict, payload: details?.proxyAuthored ? legacy.payload : ownedChatErrorPayload({
     status: verdict.status, type: error.type, code: error.code, contract: details?.contract,
     evidence: { status: verdict.status, type: error.type, code: error.code ?? undefined, message },
@@ -263,7 +312,11 @@ export function ownedChatErrorResponse(status: number, message: string, type?: s
 }
 
 /** How a Responses `response.failed` error object becomes a streamed Chat failure. */
-export function chatCompletionsFailedResponse(error: Rec): { message: string; details: ChatCompletionsStreamFailure } {
+export function chatCompletionsFailedResponse(
+  error: Rec, route: { model: string; usageHolds?: UsageHoldsResolver } = { model: "" },
+): { message: string; details: ChatCompletionsStreamFailure } {
+  const usageLimit = chatUsageLimitFailure(error, route.model, route.usageHolds);
+  if (usageLimit) return usageLimit;
   const message = typeof error.message === "string" ? error.message : "upstream request failed";
   const code = typeof error.code === "string" ? error.code : null;
   const type = typeof error.type === "string" ? error.type : undefined;
@@ -321,6 +374,7 @@ export function responsesSseToChatCompletionsSse(
   upstream: ReadableStream<Uint8Array>,
   model: string,
   opts: { translatorBudget: TranslatorBudget; failureVerdictSink?: FailureVerdictSink; proxyErrorContext?: object; encoding?: EncodedPrefixBody;
+    usageHolds?: UsageHoldsResolver;
     /** A terminal chosen by event name, not the payload type that stops the native relay. */
     onNamedTerminal?: (event: Rec & { type: string }) => void },
 ): ReadableStream<Uint8Array> {
@@ -854,8 +908,8 @@ export function responsesSseToChatCompletionsSse(
             const details = isRec(response.incomplete_details) ? response.incomplete_details : {};
             if (details.reason === UPSTREAM_RESET_REPLAY_REFUSED_CODE) {
               // The proxy's restart refusal tail: a final error, the same one the failed form carries.
-              const failure = chatCompletionsFailedResponse(isRec(response.error) ? response.error : {});
-              fail(failure.message, { ...failure.details, proxyAuthored: hasProxyErrorMessage(opts.proxyErrorContext, failure.message, failure.details) });
+              const failure = chatCompletionsFailedResponse(isRec(response.error) ? response.error : {}, { model, usageHolds: opts.usageHolds });
+              fail(failure.message, { ...failure.details, proxyAuthored: failure.details.proxyAuthored || hasProxyErrorMessage(opts.proxyErrorContext, failure.message, failure.details) });
               break;
             }
             const outcome = chatCompletionsIncompleteOutcome(details.reason, details.message);
@@ -874,8 +928,8 @@ export function responsesSseToChatCompletionsSse(
           }
           case "response.failed": {
             const response = isRec(data.response) ? data.response : {};
-            const failure = chatCompletionsFailedResponse(isRec(response.error) ? response.error : {});
-            fail(failure.message, { ...failure.details, proxyAuthored: hasProxyErrorMessage(opts.proxyErrorContext, failure.message, failure.details) });
+            const failure = chatCompletionsFailedResponse(isRec(response.error) ? response.error : {}, { model, usageHolds: opts.usageHolds });
+            fail(failure.message, { ...failure.details, proxyAuthored: failure.details.proxyAuthored || hasProxyErrorMessage(opts.proxyErrorContext, failure.message, failure.details) });
             break;
           }
           default:
@@ -1243,7 +1297,7 @@ export async function collectChatCompletion(
             ? 502
             : isTerminalRefusalCode(code) || isCyberPolicyMessage(message)
               ? 400
-              : streamErrorStatus(message);
+              : isUsageLimitCode(code) ? 429 : streamErrorStatus(message);
           const streamError = new ChatCompletionsStreamError(message, {
             status,
             type: code === "translation_buffer_limit" ? "upstream_error" : type,

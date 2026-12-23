@@ -136,7 +136,8 @@ describe("Luna relay cooldown", () => {
     cfg.combos!.luna!.waitForCooldownMs = 0;
     metered = () => Response.json({ error: { code: "insufficient_quota", message: "Weekly quota exhausted" } },
       { status: 502, headers: { "retry-after": "86400", "x-should-retry": "false" } });
-    expect((await post(cfg)).status).toBe(502);
+    // The 502 names a spent weekly quota, so the client is told that instead of a server fault.
+    expect((await post(cfg)).status).toBe(429);
     expect(isComboTargetInCooldown("luna", luna, now + 86_399_999)).toBe(true);
     expect(isComboTargetInCooldown("luna", luna, now + 86_400_000)).toBe(false);
   });

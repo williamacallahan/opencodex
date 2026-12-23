@@ -46,6 +46,7 @@ export {
   earliestComboCooldown,
   earliestComboCooldownExpiry,
   isComboTargetInCooldown,
+  comboTargetHold,
   isTransientRequestRateLimit,
   parseRetryAfterMs,
   remainingComboCooldownMs,

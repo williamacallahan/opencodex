@@ -1,4 +1,5 @@
 import { errorDestinationText, providerErrorDestinationLabel } from "../lib/error-destination";
+import { modelHoldText, type ModelHold, type UsageLimitEvidence } from "../lib/usage-limit";
 import type { OcxComboTarget, OcxConfig } from "../types";
 import { getCachedProviderRoutingQuota } from "../providers/quota-routing-cache";
 import { providerAllowsAutoRollover } from "../providers/auto-rollover";
@@ -7,6 +8,7 @@ import { sleepWithAbort } from "../lib/upstream-retry";
 import {
   clearComboTargetCooldownIfUnchanged,
   comboTargetCooldownRevision,
+  comboTargetHold,
   coolComboTarget,
   earliestComboCooldown,
   isComboTargetInCooldown,
@@ -79,6 +81,10 @@ export type ComboExclusionReasons = string & { readonly [exclusionBrand]: true }
 export interface ComboExclusionEvidence {
   allProvidersUnavailable: boolean;
   cooldownUntil?: number;
+  /** Keys of the targets nothing holds back, so the holds below are not the whole story. */
+  selectable: readonly string[];
+  /** Why each target that could serve this request cannot right now; targets it could never use are left out. */
+  holds: readonly ModelHold[];
 }
 
 export class NoAvailableComboTargetsError extends Error {
@@ -131,9 +137,14 @@ export function comboTargetSkipTrigger(
   return providerExclusionReason(config, target, now) === "quota exhausted" ? "quota_exhausted" : "unavailable";
 }
 
+/** An eligibility check can exhaust the translator budget; the target still was not picked. */
+function fitsRequest(eligible: (target: NormalizedComboTarget) => boolean, target: NormalizedComboTarget): boolean {
+  try { return eligible(target); } catch { return false; }
+}
+
 /**
  * Why each target of a combo cannot be picked right now, for a zero-attempt refusal. Only the
- * target index, validated provider label and a closed exclusion reason are named.
+ * target index, validated provider label, a closed exclusion reason and a formatted date are named.
  */
 export function describeComboExclusions(
   config: OcxConfig,
@@ -146,6 +157,8 @@ export function describeComboExclusions(
   const targets = getCombo(config, comboId)?.targets ?? [];
   let allProvidersUnavailable = targets.length > 0;
   let cooldownUntil: number | undefined;
+  const holds: ModelHold[] = [];
+  const selectable: string[] = [];
   const reasons = targets.flatMap((target, index) => {
     const providerReason = providerExclusionReason(config, target, now);
     const notAdmitted = target.metered && selection?.meteredAllowed === false;
@@ -155,12 +168,7 @@ export function describeComboExclusions(
     // Zero-wait selection skips the eligibility predicate for cooling targets. Only check
     // it when producing the refusal, never on a successful request or after a wait scan.
     if (!reason && eligible && (!cooldown || selection?.checkCooled)) {
-      try {
-        if (!eligible(target)) reason = "ineligible for this request";
-      } catch {
-        // An eligibility check can exhaust the translator budget; the target still was not picked.
-        reason = "ineligible for this request";
-      }
+      if (!fitsRequest(eligible, target)) reason = "ineligible for this request";
     }
     if (!reason && cooldown) {
       cooldownUntil = Math.min(cooldownUntil ?? cooldown.expiry, cooldown.expiry);
@@ -169,11 +177,22 @@ export function describeComboExclusions(
     if (!reason && targetReasonOverride?.targetKey === targetKey(target)) {
       reason = targetReasonOverride.reason;
     }
-    return reason ? [`target ${index + 1} (${errorDestinationText(providerErrorDestinationLabel(target.provider))}): ${reason}`] : [];
+    const { provider, model } = target;
+    let hold: ModelHold | undefined;
+    if (reason === "quota exhausted") {
+      const quota = getCachedProviderRoutingQuota(provider, config.providers[provider]!, now);
+      hold = { provider, model, kind: "usage_limit", until: exhaustedQuotaReturnsAt(quota, now, model) };
+    } else if (reason === "cooldown") hold = comboTargetHold(comboId, target, now);
+    else if (reason === "reserve-cooldown" || reason === "reserve-unavailable") hold = { provider, model, kind: "reserve_unavailable", until: null };
+    // Selection never asked whether a spent or unchecked cooling target fits this request; its date must not be offered if not.
+    const unchecked = eligible && (providerReason === "quota exhausted" || (cooldown && !selection?.checkCooled));
+    if (hold && (!unchecked || fitsRequest(eligible, target))) holds.push(hold);
+    if (reason === undefined) selectable.push(targetKey(target));
+    return reason ? [`target ${index + 1} (${errorDestinationText(providerErrorDestinationLabel(target.provider))}): ${hold && hold.kind !== "reserve_unavailable" ? modelHoldText(hold, now) : reason}`] : [];
   }).join("; ");
   return {
     reasons: `${targets.length} target${targets.length === 1 ? "" : "s"}${reasons ? `; ${reasons}` : ""}` as ComboExclusionReasons,
-    evidence: { allProvidersUnavailable, cooldownUntil },
+    evidence: { allProvidersUnavailable, cooldownUntil, selectable, holds },
   };
 }
 
@@ -222,23 +241,35 @@ function customWindowAppliesToModel(window: ProviderQuotaWindow, model: string |
   return model.toLowerCase().includes(family);
 }
 
+/** Every spent allowance that keeps this model from being served; `resetAt` is absent when the provider named none. */
+function exhaustedQuotaWindows(quota: ProviderQuota | null, now: number, model?: string): Array<{ resetAt?: number }> {
+  if (!quota) return [];
+  const windows = [
+    { percent: quota.fiveHourPercent, resetAt: quota.fiveHourResetAt },
+    { percent: quota.weeklyPercent, resetAt: quota.weeklyResetAt },
+    { percent: quota.monthlyPercent, resetAt: quota.monthlyResetAt },
+    ...(quota.customWindows ?? []).filter(window => customWindowAppliesToModel(window, model)),
+  ].filter(window => quotaWindowExhausted(window.percent, window.resetAt, now));
+  const creditsSpent = quota.creditsUsd?.unlimited !== true
+    && typeof quota.creditsUsd?.percent === "number"
+    && Number.isFinite(quota.creditsUsd.percent)
+    && quota.creditsUsd.percent >= 100
+    && quota.creditsUsd.remaining <= 0;
+  return creditsSpent ? [...windows, {}] : windows;
+}
+
 export function cachedProviderQuotaIsExhausted(
   quota: ProviderQuota | null,
   now = Date.now(),
   model?: string,
 ): boolean {
-  if (!quota) return false;
-  if (quotaWindowExhausted(quota.fiveHourPercent, quota.fiveHourResetAt, now)) return true;
-  if (quotaWindowExhausted(quota.weeklyPercent, quota.weeklyResetAt, now)) return true;
-  if (quotaWindowExhausted(quota.monthlyPercent, quota.monthlyResetAt, now)) return true;
-  if (quota.customWindows?.some(window => customWindowAppliesToModel(window, model)
-    && quotaWindowExhausted(window.percent, window.resetAt, now))) return true;
-  if (quota.creditsUsd?.unlimited !== true
-      && typeof quota.creditsUsd?.percent === "number"
-      && Number.isFinite(quota.creditsUsd.percent)
-      && quota.creditsUsd.percent >= 100
-      && quota.creditsUsd.remaining <= 0) return true;
-  return false;
+  return exhaustedQuotaWindows(quota, now, model).length > 0;
+}
+
+/** When every spent window has reset, or null when one of them names no date. */
+function exhaustedQuotaReturnsAt(quota: ProviderQuota | null, now: number, model: string): number | null {
+  const resets = exhaustedQuotaWindows(quota, now, model).map(window => window.resetAt);
+  return resets.length > 0 && resets.every(at => at !== undefined && Number.isFinite(at)) ? Math.max(...resets as number[]) : null;
 }
 
 /**
@@ -585,6 +616,8 @@ export function advanceComboAfterFailure(
     status?: number;
     code?: string | null;
     message?: string;
+    /** What the refusal said about its allowance; recorded on the cooldown for the client answer. */
+    usageLimit?: UsageLimitEvidence | null;
     /** Disable Reserve-only cooldown release when Reserve has already been evaluated for this turn. */
     allowReserveCooldownRelease?: boolean;
     /** Account-qualified provider label of the account this failure came from, when a pool resolved one. */

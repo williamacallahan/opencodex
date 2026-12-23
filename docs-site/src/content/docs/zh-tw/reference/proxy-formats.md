@@ -293,6 +293,8 @@ Data-plane 金鑰不是管理憑證。管理 API 使用獨立的管理秘密；�
 | --- | --- | --- |
 | 401 | `authentication_error` | 必填的代理許可憑證缺失或無效 |
 | 403 | `origin_rejected` | Responses/OpenAI data-plane 請求或 WebSocket 升級來自不允許的來源 |
+| 429 | `usage_limit_reached` | 該模型的所有供應商都已用完用量。訊息會列出每個供應商及其下次恢復日期，`resets_at` 是其中最早的一個（epoch 秒）。Claude Code 會將其視為 402 `billing_error`，因為它把每個 429 都標記為 "not your usage limit" |
+| 429 | `rate_limit_exceeded` | 短時間內請求過多；請在 `Retry-After` 後重試 |
 | 503 | `combo_unavailable` | 所選組合中的每個目標都不可用、在冷卻中、停用或因其他原因不合格 |
 | 400 | `unreadable_encrypted_agent_task` | 加密的 v2 worker task 沒有可處理它的合格規範 ChatGPT 目標或明確信任的 Responses 目標 |
 | 426 | `upgrade_required` | Responses WebSocket 傳輸被停用或升級失敗；請使用 HTTP |

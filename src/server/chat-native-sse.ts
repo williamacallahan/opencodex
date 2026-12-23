@@ -3,7 +3,7 @@ import { extractOpenAIChatUsage } from "../adapters/openai-chat/response-events"
 import type { OcxProviderConfig } from "../types";
 import { ownedChatErrorPayload, canonicalSseErrorBlock } from "../lib/client-error-body";
 import { legacyFailureVerdict, type FailureVerdictSink } from "../chat/failure-verdict";
-import { chatCompletionsErrorBody, type ChatCompletionsCollectorSource } from "../chat/outbound";
+import { chatCompletionsErrorBody, chatCompletionsStreamErrorPayload, chatUsageLimitFailure, type ChatCompletionsCollectorSource, type UsageHoldsResolver } from "../chat/outbound";
 import { classifyError, cyberPolicyErrorType, CYBER_POLICY_ERROR_CODE, isCyberPolicyCode, UNDECLARED_TOOL_CALL_ERROR_CODE } from "../lib/errors";
 import { redactSecretString } from "../lib/redact";
 import {
@@ -82,16 +82,26 @@ export function structuredError(value: unknown): {
 }
 
 /** Preserve the ordinary relay representation, replacing only choice error objects. */
-export function normalizeChatChoiceErrors(value: Rec): Rec {
+export function normalizeChatChoiceErrors(value: Rec, usageLimit?: ReturnType<typeof nativeChatUsageLimit>): Rec {
   if (!Array.isArray(value.choices)) return value;
   return { ...value, choices: value.choices.map(choice => {
     if (!isRec(choice) || choice.error === undefined || choice.error === null) return choice;
+    const spent = usageLimit?.(choice.error);
+    if (spent) return { ...choice, error: spent.payload.error };
     const original = structuredError({ error: choice.error }) ?? { message: "upstream error" };
     const status = original.status ?? 502;
     const { message, type, code } = ownedChatErrorPayload({ status, type: original.type, code: original.code,
       evidence: { ...original, status, code: original.code ?? undefined } }).error;
     return { ...choice, error: { message, type, code } };
   }) };
+}
+
+/** A spent allowance keeps its date; the status-derived wording would call it a rate limit or a server fault. */
+export function nativeChatUsageLimit(model: string, usageHolds?: UsageHoldsResolver) {
+  return (record: unknown) => {
+    const failure = isRec(record) ? chatUsageLimitFailure(record, model, usageHolds) : undefined;
+    return failure && chatCompletionsStreamErrorPayload(failure.message, failure.details);
+  };
 }
 
 function normalizedChunk(value: Rec, requestedModel: string): Rec {
@@ -172,6 +182,7 @@ interface NativeChatSseOptions {
   provider?: Pick<OcxProviderConfig, "adapter" | "authMode" | "baseUrl">;
   requestedModel: string;
   failureVerdictSink?: FailureVerdictSink;
+  usageHolds?: UsageHoldsResolver;
   collectorSource?: ChatCompletionsCollectorSource;
   translatorBudget: TranslatorBudget;
   signal: AbortSignal;
@@ -317,6 +328,7 @@ export function nativeChatSse(
     try { void reader.cancel(new Error(safeMessage)).catch(() => {}); } catch { /* already closed */ }
     try { controller.close(); } catch { /* already closed */ }
   };
+  const usageLimitError = nativeChatUsageLimit(options.requestedModel, options.usageHolds);
   const processBlock = (
     controller: ReadableStreamDefaultController<Uint8Array>,
     block: string,
@@ -368,6 +380,19 @@ export function nativeChatSse(
     const chunk = normalizeNativeChatContent(parsed, options.provider);
     const error = structuredError(chunk);
     if (error) {
+      const usageLimit = usageLimitError(chunk.error);
+      if (usageLimit) {
+        enqueue(controller, canonicalSseErrorBlock(usageLimit.payload));
+        if (options.failureVerdictSink) {
+          options.failureVerdictSink.verdict = usageLimit.verdict;
+          options.failureVerdictSink.proxyAuthored = true;
+        }
+        releaseBuffer();
+        settle(429, error.message);
+        try { void reader.cancel(new Error(error.message)).catch(() => {}); } catch { /* already closed */ }
+        controller.close();
+        return;
+      }
       const status = error.status ?? 502;
       const classified = classifyError(status, error.type ?? "upstream_error", error.message);
       if (isCyberPolicyCode(error.code) || classified.code === CYBER_POLICY_ERROR_CODE) {
@@ -434,14 +459,14 @@ export function nativeChatSse(
       // These frames keep the ordinary relay's control flow; only client bytes change.
       const flat = structuredError({ error: chunk })!;
       const status = flat.status ?? 502;
-      const payload = ownedChatErrorPayload({ status, type: flat.type, code: flat.code,
+      const payload = usageLimitError(chunk)?.payload.error ?? ownedChatErrorPayload({ status, type: flat.type, code: flat.code,
         evidence: { ...flat, status, code: flat.code ?? undefined } }).error;
       options.collectorSource?.retain(JSON.stringify(payload), chunk);
       relay(controller, (eventName === "error" ? "event: error\n" : "") + canonicalSseErrorBlock(payload));
     } else {
       const normalized = normalizedChunk(chunk, options.requestedModel);
       const choiceError = choices.some(choice => isRec(choice) && choice.error !== undefined && choice.error !== null);
-      relay(controller, choiceError ? canonicalSseErrorBlock(normalizeChatChoiceErrors(normalized))
+      relay(controller, choiceError ? canonicalSseErrorBlock(normalizeChatChoiceErrors(normalized, usageLimitError))
         : replaceSseDataPayload(block, JSON.stringify(normalized)) + delimiter);
     }
   };

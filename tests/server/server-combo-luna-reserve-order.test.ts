@@ -1940,7 +1940,7 @@ describe("combo Luna leg order: native Reserve, relay, native ordinary, metered"
     const unavailRes = await post(unavailCfg, { store: false });
     expect(unavailRes.status).toBe(503);
     expect(unavailRes.text).toContain("target 1 (openai): reserve-cooldown");
-    expect(unavailRes.text).toContain("target 2 (relay): cooldown");
+    expect(unavailRes.text).toContain("target 2 (relay): rate limited (too many requests) for ");
   });
 
 

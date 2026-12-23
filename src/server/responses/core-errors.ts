@@ -1,3 +1,4 @@
+import { accountUsageLimitPayload } from "../../lib/messages-error-body";
 import type { ComboExclusionEvidence, ComboExclusionReasons } from "../../combos/resolve";
 import type { ComboSelectionRefusalReason } from "../request-log-terminal-status";
 import { isProxyError, markProxyError } from "../../lib/client-error-body";
@@ -25,6 +26,7 @@ import {
 } from "../request-decompress";
 import { comboCooldownRetryAfterSeconds, NoAvailableComboTargetsError } from "../../combos";
 import type { AgentTaskRecoveryFailureReason } from "./agent-task-recovery";
+import { attachModelHolds, isFinalUsageLimit, isUsageLimited, modelHoldMessage, nextAvailableAt, unnamedUsageHold, type ModelHold } from "../../lib/usage-limit";
 
 /**
  * Materialize an upstream error body only when the bounded reader observed a complete,
@@ -147,7 +149,7 @@ export function decodeRequestErrorResponse(
 
 export function comboUnavailableResponse(
   message: string,
-  options?: { retryAfter?: string | null; presentation?: "combo"; noRetry?: boolean },
+  options?: { retryAfter?: string | null; presentation?: "combo"; noRetry?: boolean; dispatched?: boolean },
 ): Response {
   const headers = new Headers({ "Content-Type": "application/json" });
   if (options?.noRetry) headers.set(REPLAY_REFUSAL_NO_RETRY_HEADER, REPLAY_REFUSAL_NO_RETRY_VALUE);
@@ -159,20 +161,52 @@ export function comboUnavailableResponse(
   return markProxyError(new Response(
     JSON.stringify({
       // Built from the header value itself, so an HTTP-date cannot make the body and header disagree.
-      error: { message: appendClientRetryIn(message, advice), type: "server_error", code: "combo_unavailable" },
+      error: { message: appendClientRetryIn(message, advice),
+        ...(options?.dispatched ? { type: "rate_limit_error", code: "rate_limit_exceeded" } : { type: "server_error", code: "combo_unavailable" }) },
     }),
-    { status: 503, headers },
+    // Targets that were tried and answered with limits stay a 429: callers start their own fallback on it.
+    { status: options?.dispatched ? 429 : 503, headers },
   ), options?.presentation);
 }
 
 
-export function comboUnavailable(comboId: string, now = Date.now(), reasons?: ComboExclusionReasons, selection?: { noRetry: boolean; cooldownUntil?: number }): Response {
-  return comboUnavailableResponse(new NoAvailableComboTargetsError(comboId, reasons).message, {
+/** One account is spent and another can serve: a short retry, never the spent account's own wait. */
+export function accountUsageLimitResponse(relayed?: Headers): Response {
+  const headers = new Headers(relayed);
+  for (const name of ["content-length", "content-encoding", REPLAY_REFUSAL_NO_RETRY_HEADER]) headers.delete(name);
+  headers.set("content-type", "application/json");
+  headers.set("retry-after", "2");
+  return markProxyError(attachModelHolds(new Response(JSON.stringify(accountUsageLimitPayload()), { status: 429, headers }), []));
+}
+
+/** Every model that could serve this request is out of usage: HTTP 429 `usage_limit_reached` with the first return date. */
+export function usageLimitResponse(holds: readonly ModelHold[], now = Date.now()): Response {
+  const next = nextAvailableAt(holds);
+  const final = isFinalUsageLimit(holds, now);
+  const retryAt = final ? next : Math.min(...holds.flatMap(hold => [hold.until, hold.recheckAt ?? null]).filter(at => at !== null));
+  const response = formatUsageLimitReachedResponse(modelHoldMessage(holds, now), next,
+    retryAt === null ? null : Math.max(1, Math.ceil((retryAt - now) / 1000)));
+  // A recheck within minutes can serve the next attempt, however far away the reset is.
+  if (!final) response.headers.delete(REPLAY_REFUSAL_NO_RETRY_HEADER);
+  return markProxyError(attachModelHolds(response, holds));
+}
+
+export function comboUnavailable(comboId: string, now = Date.now(), reasons?: ComboExclusionReasons, selection?: { noRetry: boolean; cooldownUntil?: number; holds?: readonly ModelHold[]; dispatched?: boolean }): Response {
+  const holds = selection?.holds ?? [];
+  // A refused credential is no reason to wait, and must not turn the other targets' date into an outage.
+  const waiting = holds.filter(hold => hold.kind !== "refused");
+  // A spent allowance is not an outage: say so, with its date, instead of a 503 that invites a retry in minutes.
+  if (isUsageLimited(waiting)) return usageLimitResponse(waiting, now);
+  // The exclusion list names only targets selection passed over, not the ones this request just tried.
+  const message = selection?.dispatched ? modelHoldMessage(holds, now) : new NoAvailableComboTargetsError(comboId, reasons).message;
+  return attachModelHolds(comboUnavailableResponse(message, {
     retryAfter: !selection ? comboCooldownRetryAfterSeconds(comboId, now)
       : selection.cooldownUntil && selection.cooldownUntil > now ? String(Math.ceil((selection.cooldownUntil - now) / 1000)) : undefined,
     presentation: reasons === undefined ? undefined : "combo",
     noRetry: selection?.noRetry,
-  });
+    dispatched: selection?.dispatched,
+    // An empty list has its own meaning: one account is spent and the provider can still serve.
+  }), holds.length > 0 ? holds : undefined);
 }
 
 export function permanentComboRefusal(response: Response, code: unknown): boolean {
@@ -205,7 +239,7 @@ export function recordComboSelectionRefusal(logCtx: RequestLogContext, options: 
 
 export function routedComboUnavailable(error: NoAvailableComboTargetsError, logCtx: RequestLogContext, receipt?: TurnDispatchReceipt): Response {
   const noRetry = recordComboSelectionRefusal(logCtx, { comboId: error.comboId, receipt, reason: comboExclusionLogReason(error.exclusionEvidence) });
-  return comboUnavailable(error.comboId, undefined, error.reasons, { noRetry, cooldownUntil: error.exclusionEvidence?.cooldownUntil });
+  return comboUnavailable(error.comboId, undefined, error.reasons, { noRetry, cooldownUntil: error.exclusionEvidence?.cooldownUntil, holds: error.exclusionEvidence?.holds });
 }
 
 
@@ -265,13 +299,15 @@ export function anthropicPoolCooldownResponse(
   },
   options: { comboAttempt?: boolean; logCtx?: { errorCode?: string } } = {},
 ): Response {
+  // The combo keeps its short cooldown wording, so the fact itself travels beside the body.
+  const holds = refusal.usageLimit === null ? undefined : [unnamedUsageHold(refusal.usageLimit.resetsAt)];
   if (refusal.usageLimit !== null && !options.comboAttempt) {
     if (options.logCtx) options.logCtx.errorCode = "usage_limit_reached";
     const usageKind = refusal.modelFamilyExhausted === "Fable" ? "usage_fable" : refusal.usageLimit.resetsAt === null ? undefined : "usage";
-    return markProxyError(formatUsageLimitReachedResponse(refusal.message, refusal.usageLimit.resetsAt, refusal.retryAfterSeconds), usageKind);
+    return attachModelHolds(markProxyError(formatUsageLimitReachedResponse(refusal.message, refusal.usageLimit.resetsAt, refusal.retryAfterSeconds), usageKind), holds);
   }
-  return markProxyError(formatErrorResponse(429, "rate_limit_error", refusal.retryableMessage,
-    refusal.retryAfterSeconds === null ? undefined : { retryAfter: String(refusal.retryAfterSeconds) }));
+  return attachModelHolds(markProxyError(formatErrorResponse(429, "rate_limit_error", refusal.retryableMessage,
+    refusal.retryAfterSeconds === null ? undefined : { retryAfter: String(refusal.retryAfterSeconds) })), holds);
 }
 
 

@@ -1006,6 +1006,8 @@ Errors use the client dialect's envelope where needed, but these status/code mea
 | --- | --- | --- |
 | 401 | `authentication_error` | A required proxy admission credential is missing or invalid |
 | 403 | `origin_rejected` | A Responses/OpenAI data-plane request or WebSocket upgrade came from a disallowed origin |
+| 429 | `usage_limit_reached` | Every provider for the model is out of usage. The message names each provider and its next return date, and `resets_at` is the first one in epoch seconds. Claude Code receives this as 402 `billing_error`, because it labels every 429 "not your usage limit" |
+| 429 | `rate_limit_exceeded` | Too many requests in a short time; retry after `Retry-After` |
 | 503 | `combo_unavailable` | Every target in the selected combo is unavailable, in cooldown, disabled, or otherwise ineligible |
 | 400 | `unreadable_encrypted_agent_task` | An encrypted v2 worker task has no eligible canonical ChatGPT target or direct key-auth Responses target explicitly trusted with `allowEncryptedV2AgentTasks: true` that can consume it |
 | 426 | `upgrade_required` | The Responses WebSocket transport is disabled or the upgrade failed; use HTTP |

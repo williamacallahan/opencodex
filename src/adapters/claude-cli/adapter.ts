@@ -15,7 +15,7 @@ import {
   CODEBUDDY_TOOL_LIMITS,
 } from "../codebuddy/tool-bridge";
 import { CLAUDE_CLI_PROFILES, type ClaudeCliProfile } from "./profiles";
-import { checkClaudeUsageAdmission, containsClaudeResetClock, recordClaudeUsageRefusal, type ClaudeAdmission } from "./usage-admission";
+import { checkClaudeUsageAdmission, containsClaudeResetClock, parseClaudeReset, recordClaudeUsageRefusal, type ClaudeAdmission } from "./usage-admission";
 import { buildStableClaudeConversationInput, CLAUDE_REPLAY_SYSTEM_PROMPT, stableClaudeToolBridge } from "./stable-replay";
 import { NativeHarnessRefusal, nativeHarnessOnly } from "../../lib/native-harness";
 
@@ -174,6 +174,27 @@ export function withClaudeLoginHint(emit: (event: AdapterEvent) => void): (event
   };
 }
 
+// The CLI's own wording for a spent subscription. A "rate limit" sentence must not match.
+const CLAUDE_SPENT_LIMIT = /^\s*(?:You['’]ve hit your (?:(?:weekly|daily|monthly|session|usage|5-hour|Opus|Sonnet|Haiku|Fable)\s+)*limit|Claude AI usage limit reached(?:\|(\d{9,11}))?)/i;
+
+/**
+ * The CLI reports a spent subscription as an unclassified execution error, which every surface
+ * answers as a server failure. A model id that carries the reset clock may be echoed back, so no
+ * date is read from a turn that has one.
+ */
+function withClaudeUsageLimit(emit: (event: AdapterEvent) => void, modelId: string): (event: AdapterEvent) => void {
+  return event => {
+    const spent = event.type === "error" && event.errorType === "upstream_error" ? CLAUDE_SPENT_LIMIT.exec(event.message) : null;
+    if (!spent || event.type !== "error") return emit(event);
+    const epoch = spent[1] ? Number(spent[1]) * 1000 : undefined;
+    const resetsAt = containsClaudeResetClock(modelId) ? undefined
+      : epoch !== undefined && epoch > Date.now() ? epoch : parseClaudeReset(event.message);
+    emit({ ...event, status: 429, errorType: "usage_limit_reached", code: "usage_limit_reached",
+      reportedAs: { status: event.status, errorType: event.errorType, code: event.code },
+      ...(resetsAt !== undefined ? { resetsAt } : {}) });
+  };
+}
+
 /**
  * Create the Claude Code CLI adapter: one headless, sessionless turn per request.
  *
@@ -201,7 +222,8 @@ export function createClaudeCliAdapter(provider: OcxProviderConfig, deps: Claude
       }
       const admission = await (deps.usageAdmission ?? checkClaudeUsageAdmission)(parsed.modelId);
       if (admission.state === "exhausted") {
-        emit({ type: "error", message: admission.message ?? "Claude subscription usage is exhausted; launches are paused until the reset.", status: 429, errorType: "rate_limit_error", code: "claude_subscription_cooldown", retryable: false });
+        emit({ type: "error", message: admission.message ?? "Claude subscription usage is exhausted; launches are paused until the reset.", status: 429, errorType: "usage_limit_reached", code: "usage_limit_reached", retryable: false,
+          ...(admission.recheckAt === undefined && admission.resetAt ? { resetsAt: admission.resetAt } : {}) });
         return;
       }
       // Developer instructions are folded into a text-only system prompt, not replayed as user data.
@@ -273,7 +295,7 @@ export function createClaudeCliAdapter(provider: OcxProviderConfig, deps: Claude
           provider,
           parsed,
           incoming,
-          emit: withClaudeLoginHint(emit),
+          emit: withClaudeLoginHint(withClaudeUsageLimit(emit, parsed.modelId)),
           onCliOutputError: message => {
             // The model id is caller input that reaches the CLI verbatim, and the CLI may reflect it
             // inside its own error wording. When the model id itself carries the reset-clock

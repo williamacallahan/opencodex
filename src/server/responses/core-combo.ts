@@ -152,6 +152,9 @@ import { comboRequestedEffortLabel } from "./combo-requested-effort";
 import { clientWireOf } from "../inference/client-wire";
 import { resolveContextPrincipal } from "../auth-cors";
 import { requireDispatchReceipt } from "../../lib/provider-admission-wait";
+import { attachModelHolds } from "../../lib/usage-limit";
+import { ComboLimitLedger, cooledOwnerUsageLimit, heldUsageLimitAnswer, ownerUsageLimitAnswer } from "./combo-limit-ledger";
+import { localPoolUsageLimit, providerUsageHolds } from "./provider-usage-limit";
 import { cooledGenericOAuthAccountLabel, cooledPoolAccountLabel, creditRefusedAnthropicAccountLabel } from "./combo-account-labels";
 
 
@@ -644,7 +647,7 @@ export async function executeComboResponses(
     if (expiry === undefined && handleOwner) return !meteredAllowed && combo.targets.some(t => t.metered && handleOwner?.permitsProvider(scopedRoute(t)?.providerName ?? "") && earliestComboCooldownExpiry(comboId, [t], now) === undefined) ? meteredConsentRequiredResponse(comboId) : unavailableCodexTurnOwnerResponse();
     if (expiry !== undefined) noteSelectionRefusal("combo-selection-owner-cooldown", true);
     else if (missingStore) noteSelectionRefusal("combo-selection-owner-unavailable");
-    const refusal = expiry !== undefined ? comboUnavailableResponse("The conversation owner is cooling down. No request was sent.", {
+    const refusal = expiry !== undefined ? cooledOwnerUsageLimit(comboId, target!, now) ??  comboUnavailableResponse("The conversation owner is cooling down. No request was sent.", {
       retryAfter: String(Math.max(1, Math.ceil((expiry - now) / 1000))),
     }) : missingStore ? comboUnavailableResponse("The recorded conversation store is unavailable. No request was sent.")
       : markProxyError(formatErrorResponse(409, "invalid_request_error", "The owner of this conversation state is unavailable. The request was not sent."));
@@ -817,7 +820,7 @@ export async function executeComboResponses(
     const reason = extra?.reason === "reserve-cooldown" ? "combo-selection-reserve-cooldown"
       : !eligibleCooldown && extra ? "combo-selection-reserve-unavailable" : comboExclusionLogReason(evidence);
     const noRetry = noteSelectionRefusal(reason, eligibleCooldown || extra?.reason === "reserve-cooldown");
-    return comboUnavailable(comboId, now, reasons, { noRetry, cooldownUntil: eligibleCooldown ? cooldownUntil : undefined });
+    return comboUnavailable(comboId, now, reasons, { noRetry, cooldownUntil: eligibleCooldown ? cooldownUntil : undefined, holds: evidence.holds });
   };
   const requiredToolsUnavailable = () => comboUnavailableResponse("No available targets for combo; targets cannot preserve mandatory tool_choice", {
     noRetry: noteSelectionRefusal("combo-selection-required-tools"),
@@ -1072,6 +1075,7 @@ export async function executeComboResponses(
   // Snapshotted before dispatch: a 401/403 inside this ladder cools its own provider, and that
   // fresh cooldown is not a reason the request found no target.
   const quotaCooldownSnapshot = snapshotComboQuotaCooldowns(config, comboId);
+  const limitLedger = new ComboLimitLedger();
   // Adopting the failed child copies its local refusal onto the request row; that row names the
   // refusal only when the combo hands that refusal back, not when it answers 503 for the cooled ladder.
   const exhaustedFailure = (targetsExhausted = false): Response => {
@@ -1097,6 +1101,8 @@ export async function executeComboResponses(
     if (targetsExhausted && toolChoiceRefusalsOnly === true) return comboUnavailableResponse("No available targets for combo; attempted targets cannot preserve mandatory tool_choice");
     if (!lastFailure || ![400, 401, 403].includes(lastFailure.status)) return restoredRefusal?.deliver() ?? lastFailure!;
     if (quotaFailure) return quotaFailure;
+    const spentBefore = lastFailure.status === 400 ? undefined : heldUsageLimitAnswer(config, comboId, targetEligible, meteredAllowed);
+    if (spentBefore) return spentBefore;
     // The quota-refused target was cooled before this request picked, so the ladder never saw
     // its refusal. The cooldown, with its Retry-After, is still the honest answer.
     let quotaCooldownUntil: number | undefined;
@@ -1783,6 +1789,8 @@ export async function executeComboResponses(
     if (failureDecision === "stop") {
       attemptEvidence.hopBlockedBy = hopVeto ?? "failure-policy";
       adoptFailedChildLog(childLog);
+      const ownerSpent = hopVeto === "continuation-owner" ? ownerUsageLimitAnswer(config, pick.target, failure, targetRoute?.codexAccountId) : undefined;
+      if (ownerSpent) return ownerSpent;
       return classifyOverflow ? contextOverflowResponse() : lastFailure;
     }
     // Retain a confirmed target context refusal when later retryable failures exhaust the ladder.
@@ -1827,7 +1835,7 @@ export async function executeComboResponses(
       )
       : cooledPoolAccountLabel(config, pick.target.provider, pick.target.model, poolAccountLabel, failure.response)
       ?? (failure.response.status === 429 && failureCooldownScope === "target"
-      ? cooledGenericOAuthAccountLabel(config, pick.target.provider, pick.target.model, childLog.accountLogLabel, failure.retryAfter)
+      ? cooledGenericOAuthAccountLabel(config, pick.target.provider, pick.target.model, childLog.accountLogLabel, failure.retryAfter, failure.usageLimit)
       : undefined);
     // The target still cools on the pool's own refusal (the anti-hammer guard), but for the local
     // fallback rather than the pool's restated per-account Retry-After.
@@ -1835,6 +1843,11 @@ export async function executeComboResponses(
       config, pick.target.provider, failure.response.status, failedAccount, failureNow,
     );
     const codexLocalRefusal = isCodexAccountCooldownResponse(failure.response);
+    const usageEvidence = failure.usageLimit ?? (attempt.sendCount === 0 && failure.response.status === 429
+      ? localPoolUsageLimit(config, pick.target.provider, pick.target.model, failureNow) : undefined);
+    const usageHolds = providerUsageHolds(config, pick.target.provider, pick.target.model, usageEvidence, failureNow, targetRoute?.codexAccountId);
+    attachModelHolds(failure.response, usageHolds);
+    limitLedger.note(failedTargetKey, failure.response.status, usageHolds?.[0], failedAccount !== undefined || usageHolds?.length === 0);
     if (lunaLegs && lunaStage === "relay" && failedTargetKey === lunaLegs.relayKey
       && !relayProvedNotStarted(childLog, attempt.sendCount)
       && (preflight?.kind === "failed" || failure.origin === "sse-preflight" || ![401, 402, 403, 429].includes(failure.response.status))) {
@@ -1869,6 +1882,7 @@ export async function executeComboResponses(
       status: failure.response.status,
       code: failure.upstreamCode,
       message: failure.classificationText,
+      usageLimit: usageHolds?.length === 0 ? null : usageHolds?.[0] && { resetsAt: usageHolds[0].until, recheckAt: usageHolds[0].recheckAt },
       failedAccount,
       onTargetCooled: target => {
         failedTargetCooled ||= targetKey(target) === failedTargetKey;
@@ -1971,5 +1985,5 @@ export async function executeComboResponses(
       : undefined;
     return contextOverflowResponse(localMessage);
   }
-  return failure;
+  return limitLedger.answer(failure, config, combo, comboId, { eligible: targetEligible, meteredAllowed });
 }

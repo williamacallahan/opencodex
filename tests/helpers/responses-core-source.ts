@@ -42,12 +42,14 @@ export const RESPONSES_CORE_MODULES = [
   "combo-body-size.ts",
   // Reached from core-combo.ts: a continuing conversation stays on the lane's previous target (#7298).
   "combo-conversation-pin.ts",
+  "combo-limit-ledger.ts",
   // Reached from core-combo.ts: combo failure attribution and account labels, split out for the line ratchet.
   "combo-account-labels.ts",
   // Reached from core-combo.ts: the Luna Reserve leg order across the native pool and codex-lb.
   "combo-luna-legs.ts",
   "owner-capacity-refusal.ts",
   "pool-response-alternate.ts",
+  "provider-usage-limit.ts",
   "reserve-compaction.ts",
   "reserve-refusal-body.ts",
   "reserve-seat-dispatch.ts",

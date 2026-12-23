@@ -213,7 +213,7 @@ const nativeFailRows = [
     "disposition": "fixed producer display with original diagnostic used only for baseline recovery selection"
   },
   {
-    "call": "const response = markProxyError(fail(429, message, \"rate_limit_error\"), usageKind);",
+    "call": "const response = attachModelHolds(markProxyError(fail(429, message, \"rate_limit_error\"), usageKind),",
     "disposition": "local construction identity selects fixed Messages guidance; original status/evidence remains internal"
   },
   {
@@ -331,6 +331,10 @@ const nativeFailRows = [
   {
     "call": "if (localMessage !== undefined) return markProxyError(fail(502, localMessage, \"api_error\", undefined, text), logCtx.failureDetail?.code === \"body_overflow\" ? \"body_overflow\" : logCtx.failureDetail?.code === \"body_stall\" ? \"body_stall\" : undefined);",
     "disposition": "local construction identity selects fixed Messages guidance; original status/evidence remains internal"
+  },
+  {
+    "call": "const failed = spent && !sendBudget ? fail(429, spent.message, \"rate_limit_error\", undefined, text)",
+    "disposition": "proxy-written sentence for a spent allowance stated inside the stream"
   },
   {
     "call": "if (req.signal.aborted) return fail(499, \"Client cancelled request\", \"api_error\");",
