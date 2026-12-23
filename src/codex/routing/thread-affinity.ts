@@ -4,6 +4,7 @@ import { retainedUtf8Bytes } from "../../lib/admission";
 import { clearAllCodexPoolRefreshFailures } from "../pool-refresh-backoff";
 import type { CodexThreadLineage } from "../lineage";
 import type { CodexLocalRefusalCode } from "../local-refusal";
+import type { CodexAccountUnusableReason } from "../account-usability";
 import type { CodexQuotaScope } from "./health-store";
 import type { TransientProbeLease } from "../../routing/probe-lease";
 import { clearPoolRecoveryState } from "../../routing/probe-lease";
@@ -108,9 +109,14 @@ export const CODEX_AFFINITY_REASONS = Object.freeze({
 });
 export type CodexAffinityReason = keyof typeof CODEX_AFFINITY_REASONS;
 
-export interface CodexAffinityDecision {
-  move: CodexAffinityMove;
+export interface CodexAffinityRelease {
   reason: CodexAffinityReason;
+  /** The failed usability check, only when observed during selection of the bound account. */
+  unusableReason?: CodexAccountUnusableReason;
+}
+
+export interface CodexAffinityDecision extends CodexAffinityRelease {
+  move: CodexAffinityMove;
   /** Pool account that served this thread on transient detour just before returning home. */
   returnedFromDetourAccountId?: string;
   /** The local refusal that made the final check replace the selected seat with this one. */
@@ -137,14 +143,14 @@ export function poolMoveCauseForRelease(reason: CodexAffinityReason, failoverRea
 /** The decision to report once a binding has been released and selection starts over. */
 export function affinityAfterRelease(
   threadId: string | null,
-  releaseReason: CodexAffinityReason | undefined,
+  release: CodexAffinityRelease | undefined,
 ): CodexAffinityDecision {
   const poolMove = threadId === null ? undefined : pendingPoolMoves.get(threadId);
   // Reported now, so it must not be reported again by the next request.
   clearPendingReleaseReason(threadId);
-  return releaseReason === undefined
+  return release === undefined
     ? { move: "new_bind", reason: "healthy" }
-    : { move: "rebound", reason: releaseReason, ...(poolMove ? { poolMove } : {}) };
+    : { move: "rebound", ...release, ...(poolMove ? { poolMove } : {}) };
 }
 
 /**
@@ -155,14 +161,12 @@ export function affinityAfterRelease(
  */
 export function affinityOnNoAccount(
   threadId: string | null,
-  releaseReason: CodexAffinityReason | undefined,
+  release: CodexAffinityRelease | undefined,
 ): CodexAffinityDecision | undefined {
-  if (releaseReason === undefined) return undefined;
-  // Hand it forward as well as reporting it. A reason derived from the entry this request just
-  // released lives only in a local, so without this the next resolve finds no entry and no
-  // pending reason and calls the rebind a fresh healthy bind.
-  notePendingReleaseReason(threadId, releaseReason);
-  return { move: "cleared", reason: releaseReason };
+  if (release === undefined) return undefined;
+  // Keep the same evidence for the next resolve that actually selects an account.
+  notePendingReleaseReason(threadId, release);
+  return { move: "cleared", ...release };
 }
 
 export const CODEX_THREAD_AFFINITY_IDLE_TTL_MS = 24 * 60 * 60_000;
@@ -262,7 +266,7 @@ export function clearThreadAccountMapForAccount(
     for (const [scope, entry] of affinities) {
       if (entry.accountId === accountId && affinities.delete(scope)) {
         threadAffinityEntryTotal = Math.max(0, threadAffinityEntryTotal - 1);
-        notePendingReleaseReason(threadId, reason);
+        notePendingReleaseReason(threadId, { reason });
       }
     }
     if (affinities.size === 0) threadAccountMap.delete(threadId);
@@ -360,7 +364,7 @@ export function peekConversationStateStoredIssuerAccount(bindingKey: string): st
  * inside the outcome recorder, and the next request arrives with nothing left to explain why it
  * is starting cold. Bounded, because it is a diagnostic and must not become a leak.
  */
-const pendingReleaseReasons = new Map<string, CodexAffinityReason>();
+const pendingReleaseReasons = new Map<string, CodexAffinityRelease>();
 /** The seat a resolve released for a pool cause, reported with that release by the same thread's resolve. */
 const pendingPoolMoves = new Map<string, CodexPoolMove>();
 const MAX_PENDING_RELEASE_REASONS = 4096;
@@ -374,16 +378,16 @@ export function notePendingPoolMove(threadId: string | null, poolMove: CodexPool
   pendingPoolMoves.set(threadId, poolMove);
 }
 
-export function notePendingReleaseReason(threadId: string | null, reason: CodexAffinityReason): void {
+export function notePendingReleaseReason(threadId: string | null, release: CodexAffinityRelease): void {
   if (threadId === null) return;
   if (!pendingReleaseReasons.has(threadId) && pendingReleaseReasons.size >= MAX_PENDING_RELEASE_REASONS) {
     const oldest = pendingReleaseReasons.keys().next();
     if (!oldest.done) pendingReleaseReasons.delete(oldest.value);
   }
-  pendingReleaseReasons.set(threadId, reason);
+  pendingReleaseReasons.set(threadId, release);
 }
 
-export function peekPendingReleaseReason(threadId: string | null): CodexAffinityReason | undefined {
+export function peekPendingReleaseReason(threadId: string | null): CodexAffinityRelease | undefined {
   if (threadId === null) return undefined;
   return pendingReleaseReasons.get(threadId);
 }

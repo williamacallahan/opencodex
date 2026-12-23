@@ -100,6 +100,7 @@ import {
   CODEX_THREAD_AFFINITY_REEVAL_INTERVAL_MS,
   CODEX_TRANSIENT_AFFINITY_HOLD_MS,
   type CodexAffinityReason,
+  type CodexAffinityRelease,
   type CodexThreadResolution,
   type ThreadAffinityEntry,
 } from "./routing/thread-affinity";
@@ -108,6 +109,7 @@ import {
   applyFailureFailover,
   applyQuotaAutoSwitch,
   codexAccountBlockReason,
+  codexAccountSelectionBlock,
   getEligiblePoolAccounts,
   getPoolAccountPlanForSelection,
   hasCodexQuotaHeadroom,
@@ -952,9 +954,7 @@ export function resolveCodexAccountForThreadDetailed(
     }
   }
 
-  // Why the binding went away, when it did. Carried to the selection below so the request that
-  // pays for a cold prefix can say what it paid for.
-  let releaseReason: CodexAffinityReason | undefined;
+  let release: CodexAffinityRelease | undefined;
   const entry = threadId ? getThreadAffinity(threadId, quotaScope) : undefined;
   if (threadId && entry) {
     if (isThreadAffinityExpired(entry, now)) {
@@ -962,10 +962,9 @@ export function resolveCodexAccountForThreadDetailed(
       return { status: "expired", accountId: entry.accountId, affinity: { move: "cleared", reason: "expired" } };
     }
     const generationLive = isThreadAffinityGenerationLive(entry);
-    const selectableForSharedState = generationLive
-      && isCodexAccountSelectable(config, entry.accountId, now, quotaScope, sharedSelectionOptions);
-    const selectableForRequest = selectableForSharedState
-      && isCodexAccountSelectable(config, entry.accountId, now, quotaScope, selectionOptions);
+    const sharedBlock = generationLive ? codexAccountSelectionBlock(config, entry.accountId, now, quotaScope, sharedSelectionOptions) : undefined;
+    const selectableForSharedState = generationLive && !sharedBlock;
+    const selectionBlock = selectableForSharedState ? codexAccountSelectionBlock(config, entry.accountId, now, quotaScope, selectionOptions) : sharedBlock;
     const failoverReady = shouldFailover(config, entry.accountId, now);
     // A quota refusal outranks every affinity preference, including `pool.cacheAffinity`:
     // the account has already told this thread it cannot serve it.
@@ -975,7 +974,7 @@ export function resolveCodexAccountForThreadDetailed(
       && !quotaRefused
       && !failoverReady;
     if (
-      selectableForRequest
+      selectableForSharedState && !selectionBlock
       && !quotaRefused
       // Affined threads must leave a failing account once the streak trips failover
       // (soft-avoid covers the first-hit case; this catches post-avoid residual streaks).
@@ -1047,7 +1046,7 @@ export function resolveCodexAccountForThreadDetailed(
           affinity: { move: "rebound", reason: "transient_hold_expired" },
         };
       }
-      releaseReason = !generationLive
+      const reason = !generationLive
         ? "generation"
         : quotaRefused
           ? "quota_refusal"
@@ -1055,17 +1054,17 @@ export function resolveCodexAccountForThreadDetailed(
             ? "transient_hold_expired"
             : codexAccountBlockReason(config, entry.accountId, now, quotaScope, selectionOptions)
               ?? "quota_headroom";
-      const poolCause = poolMoveCauseForRelease(releaseReason, failoverReady);
+      // Preserve the existing release policy. Only the initial eligibility check can supply detail.
+      release = reason === "unusable" && selectionBlock?.reason === "unusable" ? selectionBlock : { reason };
+      const poolCause = poolMoveCauseForRelease(reason, failoverReady);
       if (poolCause) notePendingPoolMove(threadId, { fromAccountId: entry.accountId, cause: poolCause });
-      if (releaseReason === "quota_headroom") recordCodexQuotaSeatRelease(config, entry.accountId, now);
+      if (reason === "quota_headroom") recordCodexQuotaSeatRelease(config, entry.accountId, now);
       deleteThreadAffinity(threadId, quotaScope);
     } else {
       preserveExistingModelScopedAffinity = true;
     }
   }
-  // A release recorded by the outcome path (a 429 clears the pin before the next request even
-  // arrives) is the reason this request is starting cold, so it outranks having found nothing.
-  releaseReason ??= peekPendingReleaseReason(threadId);
+  release ??= peekPendingReleaseReason(threadId);
 
   // FIRST PLACEMENT for a child thread (#4546, wp8). A child with no binding of its own used
   // to bind under the raw parent id -- an entry unrelated to the root's real binding -- or
@@ -1091,16 +1090,16 @@ export function resolveCodexAccountForThreadDetailed(
         accountId: lineagePick.accountId,
         // A pending release still outranks the hint as the reported reason, and consuming it
         // here is what stops the next request reporting the same release a second time.
-        affinity: releaseReason === undefined
+        affinity: release === undefined
           ? { move: "new_bind", reason: lineagePick.reason }
-          : affinityAfterRelease(threadId, releaseReason),
+          : affinityAfterRelease(threadId, release),
       };
     }
   }
 
-  const idlePick = !entry && !releaseReason && !hadModelAffinity
+  const idlePick = !entry && !release && !hadModelAffinity
     ? pickIdleWindowAccount(config, threadId, now, true, quotaScope, selectionOptions) : null;
-  if (idlePick) return { status: "selected", accountId: idlePick, affinity: affinityAfterRelease(threadId, releaseReason) };
+  if (idlePick) return { status: "selected", accountId: idlePick, affinity: affinityAfterRelease(threadId, release) };
   // A request-scoped roster may still contain unhealthy candidates. Non-quota strategies return
   // before the quota/failover helpers below, so prefer only shared-healthy roster members here;
   // otherwise RR/fill-first can immediately re-pick a known failing account even when another
@@ -1140,7 +1139,7 @@ export function resolveCodexAccountForThreadDetailed(
       // the thing the preference exists to protect.
       if (sharesActiveSelection(strategyPick, selectionOptions)) promoteActiveCodexAccount(config, strategyPick);
     }
-    return { status: "selected", accountId: strategyPick, affinity: affinityAfterRelease(threadId, releaseReason) };
+    return { status: "selected", accountId: strategyPick, affinity: affinityAfterRelease(threadId, release) };
   }
 
   let active = getEffectiveActiveCodexAccountId(config);
@@ -1151,9 +1150,9 @@ export function resolveCodexAccountForThreadDetailed(
         selectionOptions?.nativeMainSelectionOnly === true
         && selectionOptions.modelEligibleAccountIds !== undefined
       ) {
-        return { status: "selected", accountId: MAIN_CODEX_ACCOUNT_ID, affinity: affinityAfterRelease(threadId, releaseReason) };
+        return { status: "selected", accountId: MAIN_CODEX_ACCOUNT_ID, affinity: affinityAfterRelease(threadId, release) };
       }
-      return { status: "none", affinity: affinityOnNoAccount(threadId, releaseReason) };
+      return { status: "none", affinity: affinityOnNoAccount(threadId, release) };
     }
     if (!isIndependentCodexQuotaScope(quotaScope) && !modelScopedSelection) {
       if (sharesActiveSelection(selected, selectionOptions)) promoteActiveCodexAccount(config, selected);
@@ -1189,15 +1188,15 @@ export function resolveCodexAccountForThreadDetailed(
       // return main only as a non-mutating sentinel so the caller's atomic claim can
       // classify maintenance. Do not fall through to the configured-but-ineligible
       // active account or persist/bind this synthetic selection.
-      return { status: "selected", accountId: MAIN_CODEX_ACCOUNT_ID, affinity: affinityAfterRelease(threadId, releaseReason) };
+      return { status: "selected", accountId: MAIN_CODEX_ACCOUNT_ID, affinity: affinityAfterRelease(threadId, release) };
     } else if (
       hasConfiguredPoolAccount(config, active, selectionOptions)
       && !isCodexAccountPaused(config, active)
       && !isCodexAccountRotationExcluded(config, active, now, selectionOptions)
     ) {
-      return { status: "selected", accountId: active, affinity: affinityAfterRelease(threadId, releaseReason) };
+      return { status: "selected", accountId: active, affinity: affinityAfterRelease(threadId, release) };
     } else {
-      return { status: "none", affinity: affinityOnNoAccount(threadId, releaseReason) };
+      return { status: "none", affinity: affinityOnNoAccount(threadId, release) };
     }
   }
   // Before applyQuotaAutoSwitch: its sync disk write would otherwise persist a
@@ -1242,14 +1241,14 @@ export function resolveCodexAccountForThreadDetailed(
   active = preferModelEntitledAccount(config, active, now, quotaScope, selectionOptions);
   if (!isCodexAccountUsable(config, active, selectionOptions)) {
     return hasConfiguredPoolAccount(config, active, selectionOptions)
-      ? { status: "selected", accountId: active, affinity: affinityAfterRelease(threadId, releaseReason) }
-      : { status: "none", affinity: affinityOnNoAccount(threadId, releaseReason) };
+      ? { status: "selected", accountId: active, affinity: affinityAfterRelease(threadId, release) }
+      : { status: "none", affinity: affinityOnNoAccount(threadId, release) };
   }
-  if (isCodexAccountPaused(config, active)) return { status: "none", affinity: affinityOnNoAccount(threadId, releaseReason) };
+  if (isCodexAccountPaused(config, active)) return { status: "none", affinity: affinityOnNoAccount(threadId, release) };
   if (getCodexQuotaHealthSnapshot(active, quotaScope, now)) {
     return hasConfiguredPoolAccount(config, active, selectionOptions)
-      ? { status: "selected", accountId: active, affinity: affinityAfterRelease(threadId, releaseReason) }
-      : { status: "none", affinity: affinityOnNoAccount(threadId, releaseReason) };
+      ? { status: "selected", accountId: active, affinity: affinityAfterRelease(threadId, release) }
+      : { status: "none", affinity: affinityOnNoAccount(threadId, release) };
   }
   if (threadId) {
     if (preserveExistingModelScopedAffinity) {
@@ -1258,7 +1257,7 @@ export function resolveCodexAccountForThreadDetailed(
       bindThreadAffinity(threadId, active, now, quotaScope);
     }
   }
-  return { status: "selected", accountId: active, affinity: affinityAfterRelease(threadId, releaseReason) };
+  return { status: "selected", accountId: active, affinity: affinityAfterRelease(threadId, release) };
 }
 
 function recordCodexQuotaSeatRelease(config: OcxConfig, accountId: string, now: number): void {
@@ -1489,7 +1488,7 @@ export function recordCodexUpstreamOutcome(
       };
       setScopedHealth(accountId, quotaScope, cooldown);
       if (meta.poolReserve && ownsLease && meta.threadId && getThreadAffinity(meta.threadId, quotaScope)?.accountId === accountId) {
-        notePendingReleaseReason(meta.threadId, "quota_refusal");
+        notePendingReleaseReason(meta.threadId, { reason: "quota_refusal" });
         notePendingPoolMove(meta.threadId, { fromAccountId: accountId, cause: "pool_usage_limit" });
         deleteThreadAffinity(meta.threadId, quotaScope);
       }

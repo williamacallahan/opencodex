@@ -3,13 +3,14 @@ import { mkdtempSync} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleManagementAPI } from "../../src/server/management-api";
+import { addFinalRequestLog, noteCodexSelectionAffinity, type RequestLogContext } from "../../src/server/request-log";
 import { ManagementRequest } from "../helpers/management-auth";
 import { appendUsageEntry, resetUsageReadCacheForTests, type PersistedUsageEntry } from "../../src/usage/log";
 import { closeRequestHistoryIndex } from "../../src/routing/history/indexer";
 import { candidateCapabilityEvidence } from "../../src/routing/capability";
 import type { OcxConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
-import { captureConsoleEachTest } from "../helpers/captured-console";
+import { captureConsole, captureConsoleEachTest } from "../helpers/captured-console";
 
 let testDir = "";
 let previousHome: string | undefined;
@@ -135,6 +136,34 @@ describe("route explainability (RI-09)", () => {
     expect(response.status).toBe(200);
     const body = await response.json() as { affinity?: { move?: string; reason?: string | null } };
     expect(body.affinity).toEqual({ move: "rebound", reason: "quota_refusal" });
+  });
+
+  test.each([false, true])("request history only keeps the final decision's usability check (replaced: %s)", async replaced => {
+    const logCtx: RequestLogContext = { provider: "openai", model: "m1", adapter: "openai-responses" };
+    noteCodexSelectionAffinity(logCtx, { accountId: "seat", affinityDecision: {
+      move: "rebound", reason: "unusable", unusableReason: "pool_only",
+    } });
+    if (replaced) noteCodexSelectionAffinity(logCtx, { accountId: "another-seat", affinityDecision: {
+      move: "rebound", reason: "unusable",
+    } });
+    const outcomeLog = captureConsole(["info"], /event=prompt_cache\.outcome\b/);
+    try {
+      addFinalRequestLog("explain-check", Date.now(), logCtx, 200);
+    } finally {
+      outcomeLog.restore();
+    }
+    expect(outcomeLog.lines("info")).toHaveLength(1);
+
+    const detail = await apiGet("/api/request-history/explain-check", config());
+    expect(detail.status).toBe(200);
+    const row = await detail.json();
+    expect(row.affinityReason).toBe("unusable");
+    expect(row.affinityUnusableReason).toBe(replaced ? undefined : "pool_only");
+    const explanation = await apiGet("/api/request-history/explain-check/route-decision", config());
+    expect(explanation.status).toBe(200);
+    expect((await explanation.json()).affinity).toEqual({
+      move: "rebound", reason: "unusable", ...(replaced ? {} : { unusableReason: "pool_only" }),
+    });
   });
 
   test("a row with no account decision explains with a null affinity block", async () => {

@@ -252,7 +252,8 @@ describe("codex routing", () => {
       expect(resolveCodexAccountForThreadDetailed(
         threadId, config, now + 1, "shared", selectionOptions, modelId,
       )).toEqual({ status: "selected", accountId: "b", affinity: preserve
-        ? { move: "new_bind", reason: "healthy" } : { move: "rebound", reason: "unusable" } });
+        ? { move: "new_bind", reason: "healthy" }
+        : { move: "rebound", reason: "unusable", unusableReason: "model_not_entitled" } });
       expect(config.activeCodexAccountId).toBe(expectedShared);
       expect(config.activeCodexAccountPinned).toBe(preserve ? "a" : undefined);
       expect(getEffectiveActiveCodexAccountId(config)).toBe(expectedShared);

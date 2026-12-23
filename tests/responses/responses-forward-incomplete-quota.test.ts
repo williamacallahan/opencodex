@@ -373,6 +373,6 @@ test("caller-owned main streamed terminal releases only on a refusal", async () 
   expect(getThreadAffinity(key, "shared")?.accountId).toBe("__main__");
   record!("incomplete", 429);
   expect(getThreadAffinity(key, "shared")).toBeUndefined();
-  expect(peekPendingReleaseReason(key)).toBe("quota_refusal");
-  affinityAfterRelease(key, "quota_refusal"); clearThreadAccountMap();
+  expect(peekPendingReleaseReason(key)).toEqual({ reason: "quota_refusal" });
+  affinityAfterRelease(key, { reason: "quota_refusal" }); clearThreadAccountMap();
 });

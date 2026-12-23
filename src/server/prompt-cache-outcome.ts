@@ -199,9 +199,9 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   const reboundCause = logCtx?.affinity === "rebound" && logCtx?.affinityReason !== undefined
     && logCtx.affinityReason !== "quota_headroom"
     ? poolMoveCauseForRelease(logCtx.affinityReason, false) : undefined;
-  const accountMoveCause: PoolMoveCause | "credential_changed" | undefined = moveFrom === undefined ? undefined
+  const accountMoveCause: PoolMoveCause | "credential_changed" | "unknown" | undefined = moveFrom === undefined ? undefined
     : logCtx?.affinityReason === "unusable"
-      ? "credential_changed"
+      ? family === "openai" ? "unknown" : "credential_changed"
       : poolMove
         ?? (keyRotationMove ? "pool_key_rotation"
         : transientDetourMove ? "pool_transient_detour"
@@ -266,7 +266,8 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     ["agy_usage_observation", logCtx?.agyUsageObservation],
     ["reuse_schema", 1],
     ["reuse_expectation", reuse.reuse_expectation],
-    ["reuse_reason", reuse.reuse_reason],
+    ["reuse_reason", accountMoveCause === "unknown" && reuse.reuse_reason === "credential_changed"
+      ? "unknown" : reuse.reuse_reason],
     ["reuse_scope", reuse.reuse_scope],
     ["reuse_epoch", reuse.reuse_epoch],
     ["reuse_coverage", reuse.reuse_coverage],
@@ -279,9 +280,10 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     ["break_streak", breakStreak],
     // Why the conversation's serving account changed on this turn; absent while it held.
     ["account_move_cause", accountMoveCause],
-    // The one classification a consumer needs: a pool placement, a replaced binding, or a release
-    // stays quiet, and only a credential change pages. Derived here so no rule re-lists the pool causes.
-    ["account_move_class", accountMoveCause === undefined ? undefined : accountMoveCause === "credential_changed" ? "credential" : "pool"],
+    // The legacy credential class keeps unexplained moves visible to the alert; it is not proof of a login change.
+    ["account_move_class", accountMoveCause === undefined ? undefined
+      : accountMoveCause === "credential_changed" || accountMoveCause === "unknown" ? "credential" : "pool"],
+    ["affinity_unusable_reason", logCtx?.affinityReason === "unusable" ? logCtx.affinityUnusableReason : undefined],
     // The account that served the turn, for providers whose provider_id does not carry one (the
     // Antigravity pass-through), and the harness session where no conversation id exists: a
     // conversation key served by two accounts lost its prompt cache at the provider.

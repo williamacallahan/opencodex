@@ -65,19 +65,16 @@ export interface CodexAccountUsabilityOptions {
  * selection: an operator whose model quietly disappeared needs to know that one account fell out
  * and why, not merely that the pool got smaller (#4212).
  */
-export type CodexAccountUnusableReason =
-  | "model_not_entitled"
-  | "pool_only"
-  | "main_hard_locked"
-  | "main_traffic_blocked"
-  | "legacy_pool_sentinel"
-  | "needs_reauth"
-  | "main_credential_unavailable"
-  | "not_in_pool"
-  | "missing_credential"
-  | "deleted"
-  | "validation_pending"
-  | "duplicate_main";
+const CODEX_ACCOUNT_UNUSABLE_REASONS = {
+  model_not_entitled: true, pool_only: true, main_hard_locked: true, main_traffic_blocked: true,
+  legacy_pool_sentinel: true, needs_reauth: true, main_credential_unavailable: true,
+  not_in_pool: true, missing_credential: true, deleted: true, validation_pending: true, duplicate_main: true,
+};
+export type CodexAccountUnusableReason = keyof typeof CODEX_ACCOUNT_UNUSABLE_REASONS;
+
+export function isKnownCodexAccountUnusableReason(value: unknown): value is CodexAccountUnusableReason {
+  return typeof value === "string" && Object.hasOwn(CODEX_ACCOUNT_UNUSABLE_REASONS, value);
+}
 
 /** `codexPool.poolOnly` (#7410): automatic Pool resolution never serves native main. */
 export function codexPoolOnlyExcludesMain(config: Pick<OcxConfig, "codexPool"> | undefined): boolean {

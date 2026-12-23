@@ -4,6 +4,8 @@ This doc owns how Codex pool session pins and conversation-state issuers survive
 `src/codex/routing/thread-affinity.ts` keeps the live maps and calls the store at every bind, delete, clear and lookup.
 The conversation key, cohort anchors and lineage are owned by [OpenAI Provider Account Modes](openai-tiers.md);
 the single-writer lease is owned by [Responses spend](../transports/responses-spend.md).
+The bounded pending-release map holds diagnostic reasons, including any observed usability check,
+for the next selection. It does not write that evidence to the affinity store.
 
 `src/codex/routing/thread-affinity-store.ts` restores eligible pool bindings after a graceful proxy restart for up to 24 hours idle. Session-bearing requests and session-less requests anchored on their immediate parent have derivable anchors. Deeper session-less chains, keys derived under another config home, legacy raw-parent keys and evicted anchors remain memory-only. Removed, re-logged, expired or identity-less accounts are not restored; normal selection and usability rules still apply.
 

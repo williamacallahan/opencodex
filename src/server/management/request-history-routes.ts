@@ -170,7 +170,8 @@ export async function handleRequestHistoryRoutes(ctx: ManagementContext): Promis
         // The account decision belongs in the why-this-route answer: a rebound with its cause is
         // the difference between "the pool moved this conversation" and "this is a new session".
         affinity: entry.affinity
-          ? { move: entry.affinity, reason: entry.affinityReason ?? null }
+          ? { move: entry.affinity, reason: entry.affinityReason ?? null,
+            ...(entry.affinityUnusableReason ? { unusableReason: entry.affinityUnusableReason } : {}) }
           : null,
         attemptSequence: entry.attempts ?? [],
         outcome: {

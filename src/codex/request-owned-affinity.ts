@@ -39,7 +39,10 @@ export function honestAffinityDecision(
   // This is a selection-time snapshot, immediately after the synchronous selector returns.
   if (affinityKey && (getThreadAffinity(affinityKey, quotaScope)?.accountId === accountId
     || getModelDetourAffinity(affinityKey, modelId, quotaScope)?.accountId === accountId)) return decision;
-  if (decision.move === "rebound") return { move: "cleared", reason: decision.reason };
+  if (decision.move === "rebound") return {
+    move: "cleared", reason: decision.reason,
+    ...(decision.unusableReason ? { unusableReason: decision.unusableReason } : {}),
+  };
   return { move: "unbound", reason: affinityKey ? decision.reason : requestOwnedKeyWithheld ? "request_owned" : "no_conversation" };
 }
 
@@ -117,7 +120,7 @@ export function releaseRequestOwnedMainOnOutcome(ctx: CodexAuthContext, outcome:
     released = true;
   }
   if (released) {
-    notePendingReleaseReason(key, reason);
+    notePendingReleaseReason(key, { reason });
     const poolCause = poolMoveCauseForRelease(reason, false);
     if (poolCause) notePendingPoolMove(key, { fromAccountId: releasedOrdinaryFrom ?? MAIN_CODEX_ACCOUNT_ID, cause: poolCause });
   }

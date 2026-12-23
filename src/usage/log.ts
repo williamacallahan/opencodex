@@ -6,6 +6,7 @@ import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, read,
 import { join } from "node:path";
 import { getConfigDir } from "../config";
 import type { CodexAffinityMove, CodexAffinityReason } from "../codex/routing";
+import { isKnownCodexAccountUnusableReason, type CodexAccountUnusableReason } from "../codex/account-usability";
 import { CODEX_AFFINITY_REASONS } from "../codex/routing/thread-affinity";
 import { enforceAppOwnedMemoryBudgetIfNeeded } from "../lib/app-owned-memory";
 import { recordOwnedConfigPath } from "../lib/config-ownership";
@@ -428,6 +429,7 @@ export interface PersistedUsageEntry extends UpstreamErrorDiagnostics, RequestAt
    */
   affinity?: CodexAffinityMove;
   affinityReason?: CodexAffinityReason;
+  affinityUnusableReason?: CodexAccountUnusableReason;
   /**
    * Set when this request dropped account-bound continuation after a Codex pool
    * account change. Never an account identifier.
@@ -1056,9 +1058,7 @@ function normalizeUsageEntry(entry: PersistedUsageEntry, projectDiagnostics = up
     && KNOWN_CONVERSATION_STATE_SCRUBS.has(entry.conversationStateScrub)
     ? entry.conversationStateScrub
     : undefined;
-  const routeDecision = entry.routeDecision
-    ? normalizeRouteDecisionTrace(entry.routeDecision)
-    : undefined;
+  const routeDecision = normalizeRouteDecisionTrace(entry.routeDecision);
   const jevDecision = normalizePersistedJevDecision(entry.jevDecision);
   const spend = normalizeRequestSpend(entry.spend);
   const protocolTrace = parseProtocolTraceV1(entry.protocolTrace);
@@ -1155,6 +1155,8 @@ function normalizeUsageEntry(entry: PersistedUsageEntry, projectDiagnostics = up
     ...(terminalSource ? { terminalSource } : {}),
     ...(affinity ? { affinity } : {}),
     ...(affinityReason ? { affinityReason } : {}),
+    ...(affinityReason === "unusable" && isKnownCodexAccountUnusableReason(entry.affinityUnusableReason)
+      ? { affinityUnusableReason: entry.affinityUnusableReason } : {}),
     ...(conversationStateScrub ? { conversationStateScrub } : {}),
     // Closed code, classified condition and numeric reset only; upstream text is never kept.
     ...errorDetailFor(entry),

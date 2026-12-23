@@ -325,6 +325,7 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
   affinity?: CodexAffinityMove;
   /** Why the binding was kept, moved, or released (#4546). */
   affinityReason?: CodexAffinityReason;
+  affinityUnusableReason?: PersistedUsageEntry["affinityUnusableReason"];
   /** The request resolved affinity read-only (a subagent or count_tokens), so it cannot own the seat it is placed on. */
   affinityReadOnly?: boolean;
   /** The session held no binding at all, so a read-only placement is the pool's move rather than a dropped credential binding. */
@@ -449,6 +450,7 @@ export interface RequestLogEntry extends UpstreamErrorDiagnostics, RequestAttrib
   affinity?: CodexAffinityMove;
   /** Why that decision was made (#4546): a move is the expensive event, so it names its cause. */
   affinityReason?: CodexAffinityReason;
+  affinityUnusableReason?: PersistedUsageEntry["affinityUnusableReason"];
   /** The first local refusal when the final check replaced the selected seat; the replacement served the turn. */
   seatRefusal?: CodexLocalRefusalCode;
   /**
@@ -673,12 +675,14 @@ export function requestLogEntryFromPersistedUsage(
  * gone at the next restart — the same whitelist trap #4592 hit one layer up.
  */
 function persistedAffinityFields(
-  entry: Pick<RequestLogEntry, "affinity" | "affinityReason">,
-): Pick<PersistedUsageEntry, "affinity" | "affinityReason"> {
+  entry: Pick<RequestLogEntry, "affinity" | "affinityReason" | "affinityUnusableReason">,
+): Pick<PersistedUsageEntry, "affinity" | "affinityReason" | "affinityUnusableReason"> {
   if (!isKnownAffinityMove(entry.affinity)) return {};
   return {
     affinity: entry.affinity,
     ...(isKnownAffinityReason(entry.affinityReason) ? { affinityReason: entry.affinityReason } : {}),
+    ...(entry.affinityReason === "unusable" && entry.affinityUnusableReason
+      ? { affinityUnusableReason: entry.affinityUnusableReason } : {}),
   };
 }
 
@@ -1343,6 +1347,7 @@ export function noteAffinityMove(
 ): void {
   logCtx.affinity = move;
   logCtx.affinityReason = reason;
+  delete logCtx.affinityUnusableReason;
   (logCtx.affinityMoveReasons ??= []).push(reason);
 }
 
@@ -1353,13 +1358,15 @@ export function noteAffinityMove(
  */
 export function noteCodexSelectionAffinity(
   logCtx: RequestLogContext,
-  authCtx: CodexAuthContext,
+  authCtx: Pick<CodexAuthContext, "accountId" | "affinityDecision">,
   config?: Pick<OcxConfig, "codexAccounts">,
 ): void {
   const decision = authCtx.affinityDecision;
   if (!decision) return;
   logCtx.affinity = decision.move;
   logCtx.affinityReason = decision.reason;
+  if (decision.unusableReason) logCtx.affinityUnusableReason = decision.unusableReason;
+  else delete logCtx.affinityUnusableReason;
   if (decision.seatRefusal) logCtx.seatRefusal = decision.seatRefusal;
   if (decision.returnedFromDetourAccountId && config) {
     logCtx.returnedFromTransientDetourAccount = codexPoolAccountLogLabel(decision.returnedFromDetourAccountId, config);
@@ -1747,6 +1754,7 @@ function writeFinalRequestLog(
     ...(loggedUsage || cacheProvenance !== "unknown" ? { cacheProvenance } : {}),
     ...(logCtx.affinity ? { affinity: logCtx.affinity } : {}),
     ...(logCtx.affinityReason ? { affinityReason: logCtx.affinityReason } : {}),
+    ...(logCtx.affinityUnusableReason ? { affinityUnusableReason: logCtx.affinityUnusableReason } : {}),
     ...(logCtx.seatRefusal ? { seatRefusal: logCtx.seatRefusal } : {}),
     ...(logCtx.conversationStateScrub === "account-change"
       ? { conversationStateScrub: "account-change" }

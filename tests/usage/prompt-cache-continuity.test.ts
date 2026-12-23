@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { MAIN_CODEX_ACCOUNT_ID } from "../../src/codex/account-id";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountNeedsReauth } from "../../src/codex/auth-api";
 import { clearPoolRotationState } from "../../src/codex/pool-rotation";
@@ -11,7 +12,7 @@ import {
   recordCodexUpstreamOutcome,
   resolveCodexAccountForThreadDetailed,
 } from "../../src/codex/routing";
-import { clearThreadAccountMap, noteThreadTransientDetour } from "../../src/codex/routing/thread-affinity";
+import { bindThreadAffinity, clearThreadAccountMap, clearThreadAccountMapForAccount, noteThreadTransientDetour } from "../../src/codex/routing/thread-affinity";
 import { clearPoolSeatReleases, recordPoolSeatRelease } from "../../src/lib/pool-seat-release";
 import { promptCacheBreakSnapshot, resetPromptCacheBreaks } from "../../src/server/prompt-cache-breaks";
 import { PromptCacheContinuity } from "../../src/server/prompt-cache-continuity";
@@ -526,6 +527,33 @@ describe("Codex pool routing account_move_cause attribution", () => {
     clearAccountNeedsReauth("acct-b");
     if (prevHome === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = prevHome;
     removeTreeWithRetry(home);
+  });
+
+  test.each(["observed", "pre-cleared", "no replacement yet"])("a cold main rebind preserves only observed eligibility evidence (%s)", path => {
+    const config: OcxConfig = { ...poolConfig, codexPool: { poolOnly: true } };
+    bindThreadAffinity("main-rebind", MAIN_CODEX_ACCOUNT_ID, T0);
+    const previous = promptCacheOutcomeLine(turn({ provider: "openai", prompt: 60_000, cached: 59_000 }), {
+      ...context(shape("tools"), "main"), provider: "openai",
+    });
+    if (path === "pre-cleared") clearThreadAccountMapForAccount(MAIN_CODEX_ACCOUNT_ID);
+    if (path === "no replacement yet") {
+      const none = resolveCodexAccountForThreadDetailed("main-rebind", { ...config, codexAccounts: [] }, T0 + 1);
+      expect(none).toMatchObject({ status: "none", affinity: { move: "cleared", reason: "unusable" } });
+    }
+
+    const next = resolveCodexAccountForThreadDetailed("main-rebind", config, T0 + MINUTE);
+    if (next.status !== "selected") throw new Error(`Expected a pooled continuation, got ${next.status}`);
+    expect(next.accountId).toBe("acct-a");
+    const movedCtx: RequestLogContext = { ...context(shape("tools"), "pa11111"), provider: "openai-pa11111" };
+    noteCodexSelectionAffinity(movedCtx, { accountId: next.accountId, affinityDecision: next.affinity }, config);
+    const moved = promptCacheOutcomeLine(turn({ provider: "openai-pa11111", startMinute: 1, prompt: 61_000, cached: 0 }), movedCtx);
+    expect(field(previous, "account")).toBe("main");
+    expect(field(moved, "account")).toBe("pa11111");
+    expect(field(moved, "key_hash")).toBe(field(previous, "key_hash"));
+    expect(field(moved, "account_move_class")).toBe("credential");
+    expect(field(moved, "account_move_cause")).toBe("unknown");
+    expect(outcome(moved)).toBe("moved/unknown");
+    expect(field(moved, "affinity_unusable_reason")).toBe(path === "pre-cleared" ? undefined : "pool_only");
   });
 
   test("Codex 429 release logs pool_usage_limit while 401 reauth keeps credential_changed", () => {

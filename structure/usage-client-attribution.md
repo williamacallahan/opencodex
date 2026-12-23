@@ -499,7 +499,15 @@ A first turn reports
 `src/server/prompt-cache-outcome.ts` with `account_move_cause` — `pool_usage_limit`,
 `pool_transient_detour`, `pool_placement`, `pool_binding_moved`, or `pool_key_rotation` — whenever
 `account_move_class=pool`), and a prompt under half the previous one `fill/prefix_changed`; none of
-those carries expected or lost tokens. `src/server/prompt-cache-observer.ts` persists
+those carries expected or lost tokens. An OpenAI account move with an `unusable` affinity release
+reports `account_move_cause=unknown` instead of inferring a credential change. Its legacy
+`account_move_class=credential` keeps the move visible to account-move alerts; the class does not
+identify the cause. When the original bound-account eligibility check observed the usability failure,
+`prompt_cache.outcome` logs its code as `affinity_unusable_reason`. Request history keeps the same
+optional code as `affinityUnusableReason` and returns it as `affinity.unusableReason` in the route
+explanation. An earlier clear with no observed check leaves the code absent.
+
+`src/server/prompt-cache-observer.ts` persists
 `pool-seat-releases.json` beside `prompt-cache-continuity.json` so usage-limit seat releases survive
 restarts. A turn that
 arrived before the remembered turn finished is not judged and never replaces a later arrival. A

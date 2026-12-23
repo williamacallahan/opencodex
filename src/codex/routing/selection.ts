@@ -5,7 +5,7 @@ import { pinnedCodexAccountId } from "../account-priority";
 import { codexSelectionPriorityLookup } from "../account-preservation";
 import { isSelectableCodexPoolAccount } from "../account-id";
 import { isAccountNeedsReauth } from "../account-runtime-state";
-import { isCodexAccountUsable, type CodexAccountUsabilityOptions } from "../account-usability";
+import { codexAccountUnusableReason, isCodexAccountUsable, type CodexAccountUsabilityOptions } from "../account-usability";
 import { isCodexPoolRefreshCooling } from "../pool-refresh-backoff";
 import {
   normalizeAccountPoolStickyLimit,
@@ -32,7 +32,7 @@ import {
   isIndependentCodexQuotaScope,
   type CodexQuotaScope,
 } from "./health-store";
-import { bindThreadAffinity, type CodexAffinityReason } from "./thread-affinity";
+import { bindThreadAffinity, type CodexAffinityReason, type CodexAffinityRelease } from "./thread-affinity";
 import {
   getEffectiveActiveCodexAccountId,
   manualPreferenceBlocks,
@@ -147,26 +147,9 @@ export function isCodexAccountSelectable(
   quotaScope?: CodexQuotaScope,
   selectionOptions?: CodexAccountUsabilityOptions,
 ): boolean {
-  return !isCodexAccountPaused(config, accountId)
-    && !isCodexAccountPlanExcluded(config, accountId)
-    && !isCodexAccountHeldAtUsageLimit(config, accountId, now, selectionOptions)
-    && getCodexQuotaHealthSnapshot(accountId, quotaScope, now) === null
-    && !isCodexQuotaAvoided(accountId, quotaScope, now)
-    && !isCodexAccountSoftAvoided(accountId, now)
-    && !isCodexPoolRefreshCooling(accountId, now)
-    && isCodexAccountUsable(config, accountId, selectionOptions);
+  return codexAccountSelectionBlock(config, accountId, now, quotaScope, selectionOptions) === undefined;
 }
 
-/**
- * Which guard in {@link isCodexAccountSelectable} refused this account, if any.
- *
- * Deliberately the same predicates in the same order as that function, because the point is to
- * REPORT the guard that actually fired rather than to re-derive a plausible-looking cause. An
- * earlier version of the release reason checked only a subset and let a paused, plan-excluded,
- * cooled-down or quota-avoided release fall through to a quota fallback, which named something
- * routing never used -- a diagnostic that is confidently wrong in exactly the cases an operator
- * would consult it for (#4598).
- */
 export function codexAccountBlockReason(
   config: OcxConfig,
   accountId: string,
@@ -174,15 +157,26 @@ export function codexAccountBlockReason(
   quotaScope?: CodexQuotaScope,
   selectionOptions?: CodexAccountUsabilityOptions,
 ): CodexAffinityReason | undefined {
-  if (isCodexAccountPaused(config, accountId)) return "paused";
-  if (isCodexAccountPlanExcluded(config, accountId)) return "plan_excluded";
-  if (isCodexAccountHeldAtUsageLimit(config, accountId, now, selectionOptions)) return "credits_off";
-  if (getCodexQuotaHealthSnapshot(accountId, quotaScope, now) !== null) return "cooldown";
-  if (isCodexQuotaAvoided(accountId, quotaScope, now)) return "quota_avoided";
-  if (isCodexAccountSoftAvoided(accountId, now)) return "transient";
-  if (isCodexPoolRefreshCooling(accountId, now)) return "transient";
-  if (!isCodexAccountUsable(config, accountId, selectionOptions)) return "unusable";
-  return undefined;
+  return codexAccountSelectionBlock(config, accountId, now, quotaScope, selectionOptions)?.reason;
+}
+
+/** The first guard that failed in this evaluation, not a new check of an earlier decision. */
+export function codexAccountSelectionBlock(
+  config: OcxConfig,
+  accountId: string,
+  now: number,
+  quotaScope?: CodexQuotaScope,
+  selectionOptions?: CodexAccountUsabilityOptions,
+): CodexAffinityRelease | undefined {
+  if (isCodexAccountPaused(config, accountId)) return { reason: "paused" };
+  if (isCodexAccountPlanExcluded(config, accountId)) return { reason: "plan_excluded" };
+  if (isCodexAccountHeldAtUsageLimit(config, accountId, now, selectionOptions)) return { reason: "credits_off" };
+  if (getCodexQuotaHealthSnapshot(accountId, quotaScope, now) !== null) return { reason: "cooldown" };
+  if (isCodexQuotaAvoided(accountId, quotaScope, now)) return { reason: "quota_avoided" };
+  if (isCodexAccountSoftAvoided(accountId, now)) return { reason: "transient" };
+  if (isCodexPoolRefreshCooling(accountId, now)) return { reason: "transient" };
+  const unusableReason = codexAccountUnusableReason(config, accountId, selectionOptions);
+  return unusableReason === undefined ? undefined : { reason: "unusable", unusableReason };
 }
 
 /**

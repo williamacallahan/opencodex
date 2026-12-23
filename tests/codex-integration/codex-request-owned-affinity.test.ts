@@ -469,9 +469,9 @@ test.each([[401, "unusable"], [403, "unusable"], [402, "quota_refusal"], [429, "
     releaseRequestOwnedMainOnOutcome({ kind: "main", accountId: null, affinityKey: key, affinityBindingSnapshot: captureRequestOwnedAffinityBindings(key, "shared", "gpt-5.5") }, status, "gpt-5.5");
     expect(getThreadAffinity(key, "shared")).toBeUndefined();
     expect(getModelDetourAffinity(key, "gpt-5.5", "shared")).toBeUndefined();
-    expect(peekPendingReleaseReason(key)).toBe(reason);
+    expect(peekPendingReleaseReason(key)).toEqual({ reason });
     expect(peekConversationStateIssuer(key)).toBe("__main__");
-    affinityAfterRelease(key, reason);
+    affinityAfterRelease(key, { reason });
     clearThreadAccountMap();
   },
 );
@@ -507,16 +507,16 @@ test("a failed caller-main model detour releases its ordinary and detour entries
     releaseRequestOwnedMainOnOutcome(context, 429, "gpt-5.5");
     expect(getThreadAffinity(key, "shared")).toBeUndefined();
     expect(getModelDetourAffinity(key, "gpt-5.5", "shared")).toBeUndefined();
-    expect(peekPendingReleaseReason(key)).toBe("quota_refusal");
-    affinityAfterRelease(key, "quota_refusal");
+    expect(peekPendingReleaseReason(key)).toEqual({ reason: "quota_refusal" });
+    affinityAfterRelease(key, { reason: "quota_refusal" });
     bindThreadAffinity(key, "a", Date.now(), "shared");
     releaseRequestOwnedMainOnOutcome({ ...context, affinityDecision: { move: "reused", reason: "healthy" } }, 429, "gpt-5.5");
     expect(getThreadAffinity(key, "shared")?.accountId).toBe("a");
     expect(peekPendingReleaseReason(key)).toBeUndefined();
     releaseRequestOwnedMainOnOutcome({ ...context, affinityBindingSnapshot: captureRequestOwnedAffinityBindings(key, "shared", "gpt-5.5"), affinityDecision: { move: "detour", reason: "cooldown" } }, 429, "gpt-5.5");
     expect(getThreadAffinity(key, "shared")).toBeUndefined();
-    expect(peekPendingReleaseReason(key)).toBe("quota_refusal");
-    affinityAfterRelease(key, "quota_refusal");
+    expect(peekPendingReleaseReason(key)).toEqual({ reason: "quota_refusal" });
+    affinityAfterRelease(key, { reason: "quota_refusal" });
     const sameTime = Date.now();
     bindThreadAffinity(key, "a", sameTime, "shared");
     bindModelDetourAffinity(key, "__main__", sameTime, "gpt-5.5", "shared");
