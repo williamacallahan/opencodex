@@ -1,0 +1,52 @@
+{
+  "asOf": "2026-12-23",
+  "providers": {
+    "openai": {
+      "unit": "Codex credits (https://learn.chatgpt.com/docs/pricing, read 2026-12-23; no cache-write charge)",
+      "rates": {
+        "gpt-6.3-astra": { "input": 200, "cacheRead": 10, "cacheWrite": 200, "output": 1000 },
+        "gpt-6.2-astra": { "input": 200, "cacheRead": 10, "cacheWrite": 200, "output": 1000 },
+        "gpt-6.2-sol": { "input": 50, "cacheRead": 2.5, "cacheWrite": 50, "output": 250 },
+        "gpt-6.1-sol": { "input": 50, "cacheRead": 2.5, "cacheWrite": 50, "output": 250 },
+        "gpt-6.1-terra": { "input": 25, "cacheRead": 1.25, "cacheWrite": 25, "output": 125 },
+        "gpt-6-luna": { "input": 2.5, "cacheRead": 0.25, "cacheWrite": 2.5, "output": 12.5 }
+      },
+      "plans": {
+        "pro": { "label": "ChatGPT Pro 200", "weeklyUnits": { "value": 23480, "stderr": 140 } },
+        "promax": { "label": "ChatGPT Pro 500", "weeklyUnits": { "value": 58350, "stderr": 340 } }
+      },
+      "models": [
+        { "models": ["gpt-6.2-sol", "gpt-6.1-sol"], "label": "GPT-6.2 Sol", "basis": "reference", "weight": { "value": 1, "stderr": 0 }, "tokenMix": { "input": 0.02248, "cacheRead": 0.97572, "cacheWrite5m": 0, "cacheWrite1h": 0, "output": 0.0018 } },
+        { "models": ["gpt-6.1-terra"], "label": "GPT-6.1 Terra", "note": "published at half Sol's rate; measured use fits 1.4 to 2.1 times Sol's tokens.", "basis": "published", "weight": { "value": 1, "stderr": 0 }, "tokenMix": { "input": 0.03758, "cacheRead": 0.96071, "cacheWrite5m": 0, "cacheWrite1h": 0, "output": 0.00171 } },
+        { "models": ["gpt-6-luna"], "label": "GPT-6 Luna", "note": "published rate, only checked to within about half; Luna Reserve adds an undisclosed amount.", "basis": "published", "weight": { "value": 1, "stderr": 0 }, "tokenMix": { "input": 0.06756, "cacheRead": 0.92956, "cacheWrite5m": 0, "cacheWrite1h": 0, "output": 0.00288 } },
+        { "models": ["gpt-6.3-astra"], "label": "GPT-6.3 Astra", "basis": "measured", "weight": { "value": 0.412, "stderr": 0.005 }, "tokenMix": { "input": 0.01453, "cacheRead": 0.98422, "cacheWrite5m": 0, "cacheWrite1h": 0, "output": 0.00125 } },
+        { "models": ["gpt-6.2-astra"], "label": "GPT-6.2 Astra", "basis": "measured", "superseded": true, "weight": { "value": 1.173, "stderr": 0.012 }, "tokenMix": { "input": 0.0177, "cacheRead": 0.98032, "cacheWrite5m": 0, "cacheWrite1h": 0, "output": 0.00198 } }
+      ],
+      "promotions": []
+    },
+    "anthropic": {
+      "unit": "API list dollars of Claude Fable 5.2 (https://platform.claude.com/docs/en/about-claude/pricing, read 2026-12-23; Opus and Sonnet cached reads halved from $0.20 and $0.10 to match the meter)",
+      "rates": {
+        "claude-fable-5-2": { "input": 8, "cacheRead": 0.2, "cacheWrite": 10, "output": 40 },
+        "claude-opus-5-6": { "input": 4, "cacheRead": 0.1, "cacheWrite": 5, "output": 20 },
+        "claude-opus-5-5": { "input": 4, "cacheRead": 0.1, "cacheWrite": 5, "output": 20 },
+        "claude-sonnet-5-6": { "input": 2, "cacheRead": 0.05, "cacheWrite": 2.5, "output": 10 },
+        "claude-sonnet-5-5": { "input": 2, "cacheRead": 0.05, "cacheWrite": 2.5, "output": 10 },
+        "claude-haiku-5-5": { "input": 0.1, "cacheRead": 0.01, "cacheWrite": 0.125, "output": 0.5 },
+        "claude-haiku-4-5-20251001": { "input": 1, "cacheRead": 0.1, "cacheWrite": 1.25, "output": 5 }
+      },
+      "plans": {
+        "max_20x": { "label": "Claude Max 20x", "weeklyUnits": { "value": 1228, "stderr": 11 } }
+      },
+      "models": [
+        { "models": ["claude-fable-5-2"], "label": "Claude Fable 5.2", "basis": "reference", "weight": { "value": 1, "stderr": 0 }, "weeklyShareCap": 0.5, "tokenMix": { "input": 0.00042, "cacheRead": 0.97984, "cacheWrite5m": 0.00776, "cacheWrite1h": 0.00814, "output": 0.00384 } },
+        { "models": ["claude-opus-5-6", "claude-opus-5-5"], "label": "Claude Opus 5.6", "note": "measured mostly on Opus 5.5; the first 5.6 weeks agree within 8%.", "basis": "measured", "weight": { "value": 0.557, "stderr": 0.012 }, "tokenMix": { "input": 0.00036, "cacheRead": 0.98306, "cacheWrite5m": 0.00637, "cacheWrite1h": 0.00784, "output": 0.00237 } },
+        { "models": ["claude-sonnet-5-6", "claude-sonnet-5-5"], "label": "Claude Sonnet 5.6", "note": "measured on Sonnet 5.5; 5.6 is assumed to be charged the same.", "basis": "measured", "weight": { "value": 0.832, "stderr": 0.014 }, "tokenMix": { "input": 0.00003, "cacheRead": 0.96103, "cacheWrite5m": 0.03428, "cacheWrite1h": 0.0013, "output": 0.00336 } },
+        { "models": ["claude-haiku-5-5", "claude-haiku-4-5-20251001"], "label": "Claude Haiku 5.5", "basis": "published", "superseded": true, "weight": { "value": 1, "stderr": 0 }, "tokenMix": { "input": 0.00022, "cacheRead": 0.84754, "cacheWrite5m": 0.11447, "cacheWrite1h": 0.02066, "output": 0.01711 } }
+      ],
+      "promotions": [
+        { "name": "Holiday 2026", "source": "https://support.claude.com/en/articles/19096155-holiday-2026-usage-promotion", "from": "2026-12-21T19:00:00Z", "to": "2027-01-04T00:00:00Z", "usageMultiplier": 0.5 }
+      ]
+    }
+  }
+}
