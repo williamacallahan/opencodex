@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -233,12 +233,60 @@ for (const [label, offsetMs] of [["expired", -25 * 60 * 60_000], ["future", 60 *
   }));
 }
 
-test("main account bindings and issuers do not survive release", () => withSeededHome(home => {
+function writeMainAuth(home: string, accountId: string): void {
+  const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
+  const payload = Buffer.from(JSON.stringify({
+    "https://api.openai.com/auth": { chatgpt_account_id: accountId },
+  })).toString("base64url");
+  const token = `${header}.${payload}.synthetic`;
+  writeFileSync(join(home, "auth.json"), JSON.stringify({
+    auth_mode: "chatgpt",
+    tokens: {
+      id_token: token,
+      access_token: token,
+      refresh_token: `refresh-${accountId}`,
+      account_id: accountId,
+    },
+  }));
+}
+
+test("main account thread binding persists with ready gate and valid auth.json while issuers stay memory-only", () => withSeededHome(home => {
+  writeMainAuth(home, "acct-main-1");
   matrix(home, "write-main");
-  const result = matrix(home, "read");
-  expect(result.before).toBeUndefined();
+  const result = matrix(home, "read-main-ready");
+  expect(result.before).toBe("__main__");
+  expect(result.rows).toBe(1);
   expect(result.issuer).toBeUndefined();
+  expect(result.issuers).toBe(0);
 }));
+
+test("main account thread binding is deferred while startup gate is blocked and restores once ready", () => withSeededHome(home => {
+  writeMainAuth(home, "acct-main-1");
+  matrix(home, "write-main");
+  const result = matrix(home, "read-main-blocked");
+  expect(result.blocked).toBeUndefined();
+  expect(result.blockedRows).toBe(0);
+  expect(result.ready).toBe("__main__");
+  expect(result.rows).toBe(1);
+  expect(result.issuer).toBeUndefined();
+  expect(result.issuers).toBe(0);
+}));
+
+for (const [label, mutate] of [
+  ["missing", (home: string) => rmSync(join(home, "auth.json"))],
+  ["malformed", (home: string) => writeFileSync(join(home, "auth.json"), "{invalid")],
+  ["changed", (home: string) => writeMainAuth(home, "acct-main-2")],
+] as const) {
+  test(`main account thread binding is discarded when auth.json is ${label}`, () => withSeededHome(home => {
+    writeMainAuth(home, "acct-main-1");
+    matrix(home, "write-main");
+    mutate(home);
+    const result = matrix(home, "read-main-ready");
+    expect(result.before).toBeUndefined();
+    expect(result.rows).toBe(0);
+    expect(result.issuer).toBeUndefined();
+  }));
+}
 
 test("session-less depth one restores while depth two places independently", () => {
   for (const [action, expected] of [["depth-one", "a"], ["depth-two", "b"]] as const) withSeededHome(home => {

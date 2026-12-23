@@ -6,7 +6,7 @@ import { readCodexAccountRecord, removeCodexAccountCredential, saveCodexAccountC
 import { codexPoolAffinityKey } from "../../src/codex/auth-context";
 import { recordCodexThreadLineage } from "../../src/codex/lineage";
 import { runPassiveRead } from "../../src/lib/passive-read";
-import { adoptStoredThreadRows, awaitCodexAffinityWorkerFlushesForTests, flushCodexAffinityStoreForTests } from "../../src/codex/routing/thread-affinity-store";
+import { adoptStoredThreadRows, awaitCodexAffinityWorkerFlushesForTests, flushCodexAffinityStoreForTests, registerCodexAffinityMainStartupGate } from "../../src/codex/routing/thread-affinity-store";
 import { recordCodexUpstreamOutcome, resolveCodexAccountForThread, resolveCodexAccountForThreadDetailed } from "../../src/codex/routing";
 import { bindThreadAffinity, clearConversationStateIssuerMap, clearThreadAccountMap, clearThreadAccountMapForAccount, deleteThreadAffinity, deleteThreadAffinitiesForAccount, getThreadAffinity, handOffThreadAffinityGeneration, peekConversationStateIssuer, rememberConversationStateIssuer } from "../../src/codex/routing/thread-affinity";
 import type { OcxConfig } from "../../src/types";
@@ -132,8 +132,34 @@ if (action.startsWith("depth-")) {
   }
   if (action === "race-issuer") rememberConversationStateIssuer(key, "a", undefined, { generation: record.generation, chatgptAccountId: record.credential!.chatgptAccountId });
 } else if (action === "write-main") {
+  registerCodexAffinityMainStartupGate(() => true);
   bindThreadAffinity(key, "__main__", Date.now());
   rememberConversationStateIssuer(key, "__main__");
+} else if (action === "read-main-blocked") {
+  registerCodexAffinityMainStartupGate(() => false);
+  const blocked = getThreadAffinity(key)?.accountId;
+  const blockedRows = adoptStoredThreadRows(key, Date.now()).length;
+  registerCodexAffinityMainStartupGate(() => true);
+  const ready = getThreadAffinity(key)?.accountId;
+  const issuer = peekConversationStateIssuer(key);
+  lease.release();
+  const db = new Database(join(process.env.OPENCODEX_HOME!, "codex-affinity.sqlite"));
+  const rows = db.query("SELECT account_id FROM threads WHERE account_id='__main__'").all().length;
+  const issuers = db.query("SELECT count(*) AS n FROM issuers").get() as { n: number };
+  db.close();
+  console.log(JSON.stringify({ blocked, blockedRows, ready, issuer, rows, issuers: issuers.n }));
+  process.exit(0);
+} else if (action === "read-main-ready") {
+  registerCodexAffinityMainStartupGate(() => true);
+  const before = getThreadAffinity(key)?.accountId;
+  const issuer = peekConversationStateIssuer(key);
+  lease.release();
+  const db = new Database(join(process.env.OPENCODEX_HOME!, "codex-affinity.sqlite"));
+  const rows = db.query("SELECT account_id FROM threads WHERE account_id='__main__'").all().length;
+  const issuers = db.query("SELECT count(*) AS n FROM issuers").get() as { n: number };
+  db.close();
+  console.log(JSON.stringify({ before, issuer, rows, issuers: issuers.n }));
+  process.exit(0);
 } else if (action === "lease") {
   const second = acquireSpendLedgerOwner();
   const token = mintSpendLedgerStorage("codex-affinity.sqlite");

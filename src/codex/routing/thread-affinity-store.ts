@@ -37,6 +37,7 @@ import {
 import { assertNotRealHomeUnderTest } from "../../lib/test-home-guard";
 import { hardenSecretPath } from "../../lib/windows-secret-acl";
 import { readCodexAccountRecord } from "../account-store";
+import { nativeIdentityHash, readNativeEnvelopeResult, resolveNativeProfileContext } from "../native-profile-store";
 import { isRequestOwnedAffinityKey } from "../request-owned-affinity-key";
 import { setCodexConversationAnchorObserver } from "../lineage";
 import type { CodexQuotaScope } from "./health-store";
@@ -195,6 +196,11 @@ let needsClear = false;
 /** Anchors of the last retired scope, handed to the next scope of the same home. */
 let carried: { home: string; anchors: Scope["anchors"]; threadKeys: Scope["threadKeys"]; issuerKeys: Scope["issuerKeys"] } | undefined;
 let reader: LiveReader | undefined;
+let mainStartupGateReady: (() => boolean) | undefined;
+
+export function registerCodexAffinityMainStartupGate(isReady: () => boolean): void {
+  mainStartupGateReady = isReady;
+}
 
 export function registerCodexAffinityLiveState(value: LiveReader): void {
   reader = value;
@@ -630,7 +636,23 @@ function rowKey(
 export function codexAffinityIdentityFence(
   accountId: string,
 ): string | undefined {
-  if (accountId === "__main__") return undefined;
+  if (accountId === "__main__") {
+    const s = usable();
+    if (!s?.secret || mainStartupGateReady?.() !== true) return undefined;
+    let context: ReturnType<typeof resolveNativeProfileContext>;
+    try {
+      context = resolveNativeProfileContext();
+    } catch {
+      return undefined;
+    }
+    const read = readNativeEnvelopeResult(context.authPath);
+    if (read.status !== "ok") return undefined;
+    try {
+      return identityFence(`${context.homeId}\0${nativeIdentityHash(s.secret, read.envelope.accountId)}`);
+    } finally {
+      read.envelope.raw.fill(0);
+    }
+  }
   const record = readCodexAccountRecord(accountId);
   if (
     !record?.credential ||
@@ -1092,6 +1114,7 @@ export function adoptStoredThreadRows(
       last_used_at: number;
     }[];
     const result: StoredThreadRow[] = [];
+    let deferredMain = false;
     for (const r of rows) {
       // Do not adopt or enqueue cleanup of an old row that the live batch has replaced.
       if (s.log.some(op =>
@@ -1099,6 +1122,10 @@ export function adoptStoredThreadRows(
         (op.kind === "deleteAccount" && op.args[0] === r.account_id) ||
         (op.kind === "deleteKeyAccount" && op.key === rk && op.args[1] === r.account_id),
       )) continue;
+      if (r.account_id === "__main__" && mainStartupGateReady?.() !== true) {
+        deferredMain = true;
+        continue;
+      }
       if (
         !validScope(r.scope) ||
         !Number.isFinite(r.created_at) ||
@@ -1129,9 +1156,11 @@ export function adoptStoredThreadRows(
         lastUsedAt: r.last_used_at,
       });
     }
-    for (const row of rows) consulted(s, `t:${rk}:${row.scope}`);
-    if (scopeName !== undefined) consulted(s, `t:${rk}:${scopeName}`);
-    else consulted(s, `t:${rk}:*`);
+    if (!deferredMain) {
+      for (const row of rows) consulted(s, `t:${rk}:${row.scope}`);
+      if (scopeName !== undefined) consulted(s, `t:${rk}:${scopeName}`);
+      else consulted(s, `t:${rk}:*`);
+    }
     return result;
   } catch {
     warning();
@@ -1194,7 +1223,7 @@ export function isThreadRowPersisted(
 ): boolean {
   if (isRequestOwnedAffinityKey(key)) return false;
   const s = usable();
-  if (!s || s.poisoned || row.accountId === "__main__" || !row.fence) return false;
+  if (!s || s.poisoned || !row.fence) return false;
   const rk = rowKey(s, key, "conversation");
   return !!rk && s.persistedThreads.get(`${rk}\0${scopeName}`) === `${row.accountId}\0${row.fence}\0${row.createdAt}`;
 }
@@ -1215,8 +1244,8 @@ export function recordThreadBind(
   row: StoredThreadRow,
 ): void {
   if (isRequestOwnedAffinityKey(key)) return;
-  const s = writableScope(row.accountId !== "__main__" && !!row.fence);
-  if (!s || row.accountId === "__main__" || !row.fence) return;
+  const s = writableScope(!!row.fence);
+  if (!s || !row.fence) return;
   const rk = rowKey(s, key, "conversation");
   if (!rk) return;
   rememberThreadKey(s, key, rk, scopeName, row.accountId);

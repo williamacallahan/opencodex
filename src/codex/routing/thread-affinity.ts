@@ -7,7 +7,7 @@ import type { CodexLocalRefusalCode } from "../local-refusal";
 import type { CodexQuotaScope } from "./health-store";
 import type { TransientProbeLease } from "../../routing/probe-lease";
 import { clearPoolRecoveryState } from "../../routing/probe-lease";
-import { identityFence, adoptStoredThreadRows, adoptStoredIssuer, CODEX_UNKNOWN_CONVERSATION_STATE_ISSUER, registerCodexAffinityLiveState, isThreadRowPersisted, isIssuerRowPersisted, recordThreadBind, recordThreadTouch, recordThreadDelete, recordThreadAccountDeleted, recordAccountPinsCleared, recordAllCleared, recordIssuerSet, recordIssuerTouch, recordIssuerDelete, recordIssuersCleared } from "./thread-affinity-store";
+import { codexAffinityIdentityFence, identityFence, adoptStoredThreadRows, adoptStoredIssuer, CODEX_UNKNOWN_CONVERSATION_STATE_ISSUER, registerCodexAffinityLiveState, isThreadRowPersisted, isIssuerRowPersisted, recordThreadBind, recordThreadTouch, recordThreadDelete, recordThreadAccountDeleted, recordAccountPinsCleared, recordAllCleared, recordIssuerSet, recordIssuerTouch, recordIssuerDelete, recordIssuersCleared } from "./thread-affinity-store";
 export { CODEX_UNKNOWN_CONVERSATION_STATE_ISSUER } from "./thread-affinity-store";
 
 export type ThreadAffinityEntry = {
@@ -430,12 +430,17 @@ function getThreadAffinityForScope(
 
 function adoptThreadAffinities(threadId: string, now: number, scopeName?: ThreadAffinityScope): void {
   for (const row of adoptStoredThreadRows(threadId, now, scopeName)) {
-    const record = readCodexAccountRecord(row.accountId);
-    if (!record?.credential || record.deletedAt != null || identityFence(record.quotaHistoryIdentity) !== row.fence) continue;
+    const isMain = row.accountId === MAIN_CODEX_ACCOUNT_ID;
+    const record = isMain ? undefined : readCodexAccountRecord(row.accountId);
+    if (
+      isMain
+        ? codexAffinityIdentityFence(row.accountId) !== row.fence
+        : (!record?.credential || record.deletedAt != null || identityFence(record.quotaHistoryIdentity) !== row.fence)
+    ) continue;
     const scope = row.scope as ThreadAffinityScope;
     const affinities = threadAccountMap.get(threadId) ?? new Map<ThreadAffinityScope, ThreadAffinityEntry>();
     if (affinities.has(scope)) continue;
-    affinities.set(scope, { accountId: row.accountId, generation: record.generation, identityFence: row.fence, createdAt: row.createdAt, lastUsedAt: row.lastUsedAt, lastReevalAt: now });
+    affinities.set(scope, { accountId: row.accountId, generation: isMain ? 0 : record!.generation, identityFence: row.fence, createdAt: row.createdAt, lastUsedAt: row.lastUsedAt, lastReevalAt: now });
     threadAccountMap.set(threadId, affinities);
     threadAffinityEntryTotal += 1;
   }
@@ -602,16 +607,17 @@ function bindThreadAffinityForScope(
   observed?: Pick<ThreadAffinityEntry, "createdAt" | "lastUsedAt" | "lastReevalAt">,
 ): void {
   if (!admissibleAffinityComponent(threadId) || !admissibleAffinityComponent(accountId)) return;
-  const record = accountId === MAIN_CODEX_ACCOUNT_ID ? undefined : readCodexAccountRecord(accountId);
-  if (accountId !== MAIN_CODEX_ACCOUNT_ID && (!record?.credential || record.deletedAt != null)) return;
+  const isMain = accountId === MAIN_CODEX_ACCOUNT_ID;
+  const record = isMain ? undefined : readCodexAccountRecord(accountId);
+  if (!isMain && (!record?.credential || record.deletedAt != null)) return;
   pruneExpiredThreadAffinities(now);
   recordThreadTouch(threadId, scope);
   const affinities = threadAccountMap.get(threadId) ?? new Map<ThreadAffinityScope, ThreadAffinityEntry>();
   const previous = affinities.get(scope);
-  const fence = identityFence(record?.quotaHistoryIdentity);
+  const fence = isMain ? codexAffinityIdentityFence(accountId) : identityFence(record?.quotaHistoryIdentity);
   const entry: ThreadAffinityEntry = {
     accountId,
-    generation: accountId === MAIN_CODEX_ACCOUNT_ID ? 0 : record!.generation,
+    generation: isMain ? 0 : record!.generation,
     identityFence: fence,
     createdAt: observed?.createdAt ?? previous?.createdAt ?? now,
     lastUsedAt: observed?.lastUsedAt ?? now,

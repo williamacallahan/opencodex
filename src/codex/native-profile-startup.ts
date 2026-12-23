@@ -21,6 +21,7 @@ import { scrubNativeMainAuthTempResidues } from "./native-main-auth-temp";
 import { NATIVE_STAGE_SWEEP_INTERVAL_MS } from "./native-profile-stage-store";
 import type { NativeCodexOwnership } from "../integrations/native/ownership-preflight";
 import { isPassiveRead } from "../lib/passive-read";
+import { registerCodexAffinityMainStartupGate } from "./routing/thread-affinity-store";
 
 export type NativeMainStartupGateSnapshot =
   | { status: "ready"; homeId: string | null }
@@ -751,6 +752,7 @@ export function nativeMainStartupGateSnapshot(): NativeMainStartupGateSnapshot {
   if (reason) return serviceOwnershipSnapshot(reason);
   return { ...snapshot };
 }
+registerCodexAffinityMainStartupGate(() => nativeMainStartupGateSnapshot().status === "ready");
 
 /** Read-only: caller-owned credentials must not trigger physical-main ownership reprobes. */
 export function isMainAccountPolicyBindingPending(): boolean {
