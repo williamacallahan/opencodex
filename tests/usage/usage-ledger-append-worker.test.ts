@@ -114,6 +114,12 @@ describe("usage-ledger append worker", () => {
     appendUsageEntry(row("third"));
     const enqueueElapsedMs = performance.now() - callStartedAt;
     expect(enqueueElapsedMs).toBeLessThan(50);
+    expect(heldLedgerAppends().rows).toBe(3);
+
+    // Let the micro-batch timer dispatch all 3 rows as one batch to the held worker.
+    await Bun.sleep(130);
+    expect(landedOffsets).toHaveLength(0);
+    expect(heldLedgerAppends().rows).toBe(3);
 
     // While the worker thread is blocked, serving-thread timers keep ticking and no row is acknowledged yet.
     const ticks: number[] = [];
@@ -140,8 +146,8 @@ describe("usage-ledger append worker", () => {
     expect(idsOf()).toEqual(["first", "second", "third"]);
 
     const writeStats = snapshotRuntimeTelemetryCounters().storageWriteDuration.usage_ledger;
-    expect(writeStats.count).toBe(3);
-    // At least one write stayed blocked for the >=250ms hold duration.
+    // Steady-state micro-batching coalesces the 3 rapid appends into one worker IPC/syscall batch.
+    expect(writeStats.count).toBe(1);
     expect(writeStats.sum).toBeGreaterThanOrEqual(0.2);
   });
 

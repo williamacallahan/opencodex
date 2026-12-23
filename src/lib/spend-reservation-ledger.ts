@@ -613,7 +613,7 @@ const scopeKey = (scope: SpendScope, alias: string): string => scope + "\0" + al
 const sanitizeTokens = (value: number): number =>
   Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
 
-const OBSERVE_BATCH_DELAY_MS = 50;
+const OBSERVE_BATCH_DELAY_MS = 250;
 const OBSERVE_BATCH_MAX_LINES = 64;
 const OBSERVE_BATCH_MAX_BYTES = 32 * 1024;
 const observeBatchFlushers = new Set<() => void>();

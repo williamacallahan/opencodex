@@ -34,6 +34,14 @@ export type UsageAppendWorkerRequest =
   }
   | {
     id: number;
+    op: "appendBatch";
+    configId: number;
+    rows: Uint8Array[];
+    path: string;
+    home: LedgerHome;
+  }
+  | {
+    id: number;
     op: "installSuccessor";
     configId: number;
     opened: LedgerSuccessorHandle;
@@ -64,7 +72,7 @@ type CommandOf<T> = T extends { id: number } ? Omit<T, "id"> : never;
 export type UsageAppendWorkerCommand = CommandOf<UsageAppendWorkerRequest>;
 
 export type UsageAppendWorkerReply =
-  | { id: number; ok: true; endOffset?: number; detachedFd?: number; retireFailure?: string; opened?: boolean; durationMs?: number }
+  | { id: number; ok: true; endOffset?: number; endOffsets?: number[]; detachedFd?: number; retireFailure?: string; opened?: boolean; durationMs?: number }
   | {
     id: number;
     ok: false;
@@ -207,7 +215,7 @@ function handleRequest(request: UsageAppendWorkerRequest): UsageAppendWorkerRepl
     configuredPath = null;
     return retireFailure !== undefined ? { id: request.id, ok: true, retireFailure } : { id: request.id, ok: true };
   }
-  if (request.op === "append") {
+  if (request.op === "append" || request.op === "appendBatch") {
     closePlainHandle();
     const startedAt = performance.now();
     // A respawned worker starts without mayCreate/expectedLive state; refuse loudly instead of bypassing checks.
@@ -218,6 +226,17 @@ function handleRequest(request: UsageAppendWorkerRequest): UsageAppendWorkerRepl
         stage: "open",
         code: "ELEDGER_WORKER_RESET",
         error: "usage ledger worker was reset before this append",
+        durationMs: performance.now() - startedAt,
+      };
+    }
+    const rows = request.op === "appendBatch" ? request.rows : [request.bytes];
+    if (rows.length === 0) {
+      return {
+        id: request.id,
+        ok: true,
+        endOffset: handle?.endOffset ?? 0,
+        endOffsets: [],
+        opened: false,
         durationMs: performance.now() - startedAt,
       };
     }
@@ -268,14 +287,22 @@ function handleRequest(request: UsageAppendWorkerRequest): UsageAppendWorkerRepl
       if (!active.tailSettled) settleLedgerTail(active);
       active.tailSettled = false;
       maybeWaitTestHold();
-      writeAll(active.fd, request.bytes);
-      const endOffset = (active.endOffset += request.bytes.length);
+      const payload = rows.length === 1 ? rows[0]! : Buffer.concat(rows);
+      writeAll(active.fd, payload);
+      let offset = active.endOffset;
+      const endOffsets: number[] = [];
+      for (const rowBytes of rows) {
+        offset += rowBytes.length;
+        endOffsets.push(offset);
+      }
+      active.endOffset = offset;
       active.tailSettled = true;
       active.torn = false;
       return {
         id: request.id,
         ok: true,
-        endOffset,
+        endOffset: offset,
+        ...(request.op === "appendBatch" ? { endOffsets } : {}),
         opened,
         ...(retireFailure !== undefined ? { retireFailure } : {}),
         durationMs: performance.now() - startedAt,

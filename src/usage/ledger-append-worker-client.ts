@@ -138,7 +138,7 @@ export function runUsageAppendWorkerRequest(
         if (workerNeedsConfig) {
           if (command.op === "configure" || command.op === "installSuccessor" || command.op === "close" || command.op === "detach") {
             workerNeedsConfig = false;
-          } else if (command.op === "append") {
+          } else if (command.op === "append" || command.op === "appendBatch") {
             workerNeedsConfig = false;
             // Replay active fenced configuration onto a freshly spawned worker only when it matches this append.
             if (activeConfig && activeConfig.configId === command.configId) {

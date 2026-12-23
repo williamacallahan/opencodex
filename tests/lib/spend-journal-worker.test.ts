@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,6 +14,7 @@ import {
   SPEND_LEDGER_JOURNAL_FILENAME,
 } from "../../src/lib/spend-reservation-ledger";
 import {
+  hasPendingSpendJournalWorkerOps,
   setSpendJournalWorkerBackoffForTests,
   setSpendJournalWorkerHoldForTests,
   terminateSpendJournalWorkerForTests,
@@ -99,6 +100,9 @@ describe("spend-journal worker", () => {
     expect(ledger.markDispatched("send-1")).toBe(true);
     expect(ledger.settle("send-1", { inputTokens: 80, outputTokens: 20 })).toBe(true);
     expect(performance.now() - start).toBeLessThan(50);
+
+    // Wait for the observe-only micro-batch timer to post the coalesced batch onto the held worker.
+    await until(() => hasPendingSpendJournalWorkerOps(join(realpathSync.native(dir), SPEND_LEDGER_JOURNAL_FILENAME)), "spend batch posted");
 
     // Serving-thread timers stay responsive while the worker thread is blocked.
     const ticks: number[] = [];
