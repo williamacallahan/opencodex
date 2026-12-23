@@ -1,51 +1,41 @@
 /**
- * Estimate, or re-measure, how many tokens a ChatGPT or Claude subscription buys per week and month.
+ * Show what a ChatGPT or Claude subscription really costs per million tokens, and how many a week buys.
  *
- *   bun scripts/subscription-capacity.ts [--at <ISO time>] [--mix <model>] [--cached <0..1>] [--json]
- *   bun scripts/subscription-capacity.ts fit --provider openai|anthropic --readings <file> --usage <file> [--since <ISO time>] [--min-percent 50]
+ *   bun scripts/subscription-capacity.ts [--cached <0..1>] [--output <0..1>] [--headless] [--at now|<ISO time>] [--json]
+ *   bun scripts/subscription-capacity.ts fit --provider openai|anthropic --readings <file> --usage <file> [--min-step 5]
  *
- * Without `--at`, estimates describe an ordinary week and month; with it, the week at that time and the
- * month that follows, counting each promotion only while it runs.
- * Each model uses its own observed token mix. `--mix` gives every model that model's mix, which is how to
- * compare models; `--cached` replaces the cached share of prompt tokens, which decides most of the answer.
+ * Every model is shown at one token mix, so rows compare. `--cached` is the cached share of prompt tokens
+ * and `--output` the output share of all tokens; both default to the mix observed in agent traffic.
+ * Without `--at`, estimates describe an ordinary week and month; with it, the week and the month that start
+ * then, counting each promotion only while it runs. `--headless` prices `claude -p` and SDK runs.
  *
  * `fit` reads two JSON Lines files (the `Reading` and `UsageRow` types in lib/subscription-capacity.ts)
  * and prints new values for subscription-capacity.calibration.json. Usage must hold every token each seat
- * spent from any client, or the week looks smaller than it is; leave out windows the provider reset early.
- * When `errorByStartDay` changes sign and stays there, the allowance changed: refit with `--since` that day.
- * Keep those files out of the repository: they describe real accounts.
+ * spent from any client, or the week looks smaller than it is. In its output, a `checks` value far from 1
+ * means a fixed rate no longer holds, `stepsWithoutSpend` above a few means usage is missing, and `errorByDay`
+ * staying on one side of 0 means the allowance changed: refit on readings from after that day.
+ * Keep both files out of the repository: they describe real accounts.
  */
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import calibrationFile from "./subscription-capacity.calibration.json";
 import {
-  estimateCapacity, fitCapacity, tokenMixOf,
-  type Calibration, type CapacityEstimate, type CapacityProvider, type Reading, type TokenCounts, type UsageRow,
+  estimateCapacity, fitCapacity, WEEKS_PER_MONTH,
+  type Calibration, type CapacityEstimate, type CapacityProvider, type Reading, type TokenMix, type UsageRow,
 } from "./lib/subscription-capacity";
 
-const calibration: Calibration = calibrationFile;
+const calibration = calibrationFile as Calibration;
 const PROVIDERS: readonly CapacityProvider[] = ["anthropic", "openai"];
-
-const FIT_FLAGS: ReadonlySet<string> = new Set(["provider", "readings", "usage", "since", "min-percent"]);
+const FIT_FLAGS: ReadonlySet<string> = new Set(["provider", "readings", "usage", "min-step"]);
 
 function jsonLines<Row>(path: string): Row[] {
-  return readFileSync(path, "utf8").split("\n").filter(line => line.trim()).map((line, i) => {
-    try { return JSON.parse(line) as Row; } catch { throw new Error(`${path}:${i + 1} is not JSON`); }
-  });
-}
-
-function mixOf(model: string): TokenCounts {
-  const entry = PROVIDERS.flatMap(provider => calibration.providers[provider].models).find(candidate => candidate.models.includes(model));
-  if (!entry) throw new Error(`No calibration for model ${model}`);
-  return entry.tokenMix;
-}
-
-function estimates(options: { atMs?: number; cachedShare?: number; mix?: TokenCounts }): CapacityEstimate[] {
-  return PROVIDERS.flatMap(provider => {
-    const source = calibration.providers[provider];
-    return Object.keys(source.plans).flatMap(plan => source.models
-      .filter(entry => !entry.superseded)
-      .map(entry => estimateCapacity(calibration, provider, plan, entry.models[0]!, options)));
+  return readFileSync(path, "utf8").split("\n").flatMap((line, i) => {
+    if (!line.trim()) return [];
+    try {
+      const row: unknown = JSON.parse(line);
+      if (typeof row === "object" && row !== null && !Array.isArray(row)) return [row as Row];
+    } catch { /* reported below with its line number */ }
+    throw new Error(`${path}:${i + 1} is not a JSON object`);
   });
 }
 
@@ -56,58 +46,85 @@ function numberFlag(text: string | undefined, name: string, max: number): number
   return value;
 }
 
-function timeFlag(text: string | undefined, name: string): number | undefined {
-  if (text === undefined) return undefined;
-  const value = Date.parse(text);
-  if (Number.isNaN(value)) throw new Error(`--${name} must be an ISO time`);
-  return value;
-}
-
 function required(value: string | undefined, name: string): string {
   if (!value) throw new Error(`fit needs --${name}`);
   return value;
+}
+
+/** The standard mix, with its cached share of the prompt or its output share replaced. */
+function mixFrom(cached: number | undefined, output: number | undefined): TokenMix {
+  const standard = calibration.standardMix;
+  const outputShare = output ?? standard.output;
+  const cachedShare = cached ?? standard.cachedInput / (standard.cachedInput + standard.newInput);
+  return { output: outputShare, cachedInput: (1 - outputShare) * cachedShare, newInput: (1 - outputShare) * (1 - cachedShare) };
+}
+
+/** What the figures below assume about promotions and launch, so no table can be read under the wrong terms. */
+function terms(atMs: number | undefined, headless: boolean): string[] {
+  const now = Date.now();
+  const promotions = PROVIDERS.flatMap(provider => calibration.providers[provider].promotions).map(promotion => {
+    const until = `until ${promotion.to}`;
+    if (atMs !== undefined) return atMs < Date.parse(promotion.to) && atMs + WEEKS_PER_MONTH * 7 * 86_400_000 > Date.parse(promotion.from)
+      ? `${promotion.name} (Claude usage counts at ${promotion.usageMultiplier}x ${until}) is included while it runs, with the allowance spent evenly over time.` : "";
+    return now >= Date.parse(promotion.from) && now < Date.parse(promotion.to)
+      ? `${promotion.name} is running: Claude usage counts at ${promotion.usageMultiplier}x ${until}. These are ordinary weeks; add --at now to include it.` : "";
+  });
+  return [...promotions.filter(Boolean), ...(headless ? ["Headless runs: Claude rows carry the measured extra charge; ChatGPT has none on record."] : [])];
+}
+
+function report(rows: readonly CapacityEstimate[], mix: TokenMix, notes: readonly string[], dated: boolean): void {
+  const planOf = (row: CapacityEstimate) => calibration.providers[row.provider].plans[row.plan]!.label;
+  const dollars = (price: number) => `$${price.toFixed(price < 0.01 ? 4 : 3)}`;
+  const tokens = (count: number) => count >= 1e9 ? `${(count / 1e9).toFixed(count < 1e10 ? 2 : 1)}B` : `${(count / 1e6).toFixed(0)}M`;
+  const percent = (share: number) => `${Number((share * 100).toFixed(2))}%`;
+  console.log(`Calibrated ${calibration.asOf}. Mix: ${percent(mix.newInput)} new input, ${percent(mix.cachedInput)} cached input, ${percent(mix.output)} output.`);
+  for (const note of notes) console.log(note);
+  console.log(`\nEffective price per million tokens when the whole allowance is used${dated ? ", averaged over the month that starts then" : ""}`);
+  console.table(rows.map(row => ({
+    plan: planOf(row), model: row.label, "new input": dollars(row.effectivePrice.newInput), "cached input": dollars(row.effectivePrice.cachedInput),
+    output: dollars(row.effectivePrice.output), "at this mix": dollars(row.effectivePrice.blended), "API price": `${row.apiMultiple.toFixed(0)}x as much`,
+  })));
+  console.log("\nTokens if the seat ran only that model at this mix");
+  console.table(rows.map(row => ({
+    plan: planOf(row), model: row.label, "week total": tokens(row.week.total), "new input": tokens(row.week.newInput), "cached input": tokens(row.week.cachedInput),
+    output: tokens(row.week.output), "month total": tokens(row.monthTotal), "measured within": row.relativeError === undefined ? "untested" : `±${(row.relativeError * 100).toFixed(1)}%`,
+  })));
+  for (const provider of PROVIDERS) {
+    const { note, models } = calibration.providers[provider];
+    if (note) console.log(note);
+    for (const entry of models) if (entry.note && !entry.superseded) console.log(`${entry.label}: ${entry.note}`);
+  }
 }
 
 function main(): void {
   const { values, positionals } = parseArgs({
     args: process.argv.slice(2), allowPositionals: true,
     options: {
-      at: { type: "string" }, mix: { type: "string" }, cached: { type: "string" }, json: { type: "boolean" },
-      provider: { type: "string" }, readings: { type: "string" }, usage: { type: "string" }, since: { type: "string" }, "min-percent": { type: "string" },
+      cached: { type: "string" }, output: { type: "string" }, headless: { type: "boolean" }, at: { type: "string" }, json: { type: "boolean" },
+      provider: { type: "string" }, readings: { type: "string" }, usage: { type: "string" }, "min-step": { type: "string" },
     },
   });
   const command = positionals.join(" ");
   if (command !== "" && command !== "fit") throw new Error(`Unknown command ${command}; expected fit or no command`);
-  const misplaced = Object.keys(values).filter(flag => (command === "fit") !== FIT_FLAGS.has(flag));
-  if (misplaced.length) throw new Error(`--${misplaced[0]} does not apply to ${command === "fit" ? "fit" : "an estimate"}`);
+  const misplaced = Object.keys(values).find(flag => (command === "fit") !== FIT_FLAGS.has(flag));
+  if (misplaced) throw new Error(`--${misplaced} does not apply to ${command === "fit" ? "fit" : "an estimate"}`);
   if (command === "fit") {
     const provider = PROVIDERS.find(candidate => candidate === values.provider);
     if (!provider) throw new Error("fit needs --provider openai or anthropic");
-    const usage = jsonLines<UsageRow>(required(values.usage, "usage"));
-    const minPercent = numberFlag(values["min-percent"], "min-percent", 100), sinceMs = timeFlag(values.since, "since");
-    const result = fitCapacity(calibration, provider, jsonLines<Reading>(required(values.readings, "readings")), usage,
-      { ...(minPercent !== undefined ? { minPercent } : {}), ...(sinceMs !== undefined ? { sinceMs } : {}) });
-    const tokenMix = Object.fromEntries(calibration.providers[provider].models
-      .map(entry => [entry.label, usage.filter(row => entry.models.includes(row.model))] as const)
-      .filter(([, rows]) => rows.length).map(([label, rows]) => [label, tokenMixOf(rows)]));
-    console.log(JSON.stringify({ ...result, tokenMix }, null, 2));
+    const minStep = numberFlag(values["min-step"], "min-step", 100);
+    const result = fitCapacity(calibration, provider, jsonLines<Reading>(required(values.readings, "readings")),
+      jsonLines<UsageRow>(required(values.usage, "usage")), minStep === undefined ? {} : { minStep });
+    console.log(JSON.stringify(result, null, 2));
     return;
   }
-  const atMs = timeFlag(values.at, "at"), cachedShare = numberFlag(values.cached, "cached", 1);
-  const rows = estimates({
-    ...(atMs !== undefined ? { atMs } : {}), ...(cachedShare !== undefined ? { cachedShare } : {}),
-    ...(values.mix !== undefined ? { mix: mixOf(values.mix) } : {}),
-  });
-  if (values.json) { console.log(JSON.stringify(rows, null, 2)); return; }
-  const billions = (tokens: number) => `${(tokens / 1e9).toFixed(tokens < 1e10 ? 2 : 1)}B`;
-  console.log(`Calibrated ${calibration.asOf}. Tokens if the seat ran only that model.`);
-  console.table(rows.map(row => ({
-    plan: calibration.providers[row.provider].plans[row.plan]!.label, model: row.label,
-    "tokens/week": billions(row.weeklyTokens), "tokens/month": billions(row.monthlyTokens),
-    "output/week": `${(row.weeklyOutputTokens / 1e6).toFixed(0)}M`,
-    "sampling error": row.relativeError === undefined ? "published rate" : `±${(row.relativeError * 100).toFixed(0)}%`,
-  })));
-  for (const provider of PROVIDERS) for (const entry of calibration.providers[provider].models) if (entry.note) console.log(`${entry.label}: ${entry.note}`);
+  if (values.at !== undefined && values.at !== "now" && !/^\d{4}-\d{2}-\d{2}(T.+)?$/.test(values.at)) throw new Error("--at must be an ISO time or now");
+  const atMs = values.at === undefined ? undefined : values.at === "now" ? Date.now() : Date.parse(values.at);
+  if (atMs !== undefined && Number.isNaN(atMs)) throw new Error("--at must be an ISO time or now");
+  const mix = mixFrom(numberFlag(values.cached, "cached", 1), numberFlag(values.output, "output", 1));
+  const rows = PROVIDERS.flatMap(provider => Object.keys(calibration.providers[provider].plans).flatMap(plan => calibration.providers[provider].models
+    .filter(entry => !entry.superseded)
+    .map(entry => estimateCapacity(calibration, provider, plan, entry.models[0]!, { mix, ...(atMs === undefined ? {} : { atMs }), ...(values.headless ? { headless: true } : {}) }))));
+  if (values.json) console.log(JSON.stringify(rows, null, 2)); else report(rows, mix, terms(atMs, values.headless === true), atMs !== undefined);
 }
 
 if (import.meta.main) {
