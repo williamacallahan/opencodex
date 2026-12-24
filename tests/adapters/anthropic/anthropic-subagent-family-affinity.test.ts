@@ -460,3 +460,30 @@ test("non-Fable 7d_oi refusal records detour instead of family bind, and retired
     accountId: c!, reason: "manual",
   });
 });
+
+test("a subagent keeps its model-family account across a restart, and a retired one stays retired", async () => {
+  const [a, b, c] = await seed(3);
+  const config = poolConfig({ enabled: true, strategy: "quota", autoSwitchThreshold: 80 });
+  const session = "family-restart", fable = "claude-fable-5-2";
+  const now = Date.now();
+  // The parent's account has no Fable allowance left, so its Fable subagents live on `b`. `c` is the emptiest seat,
+  // which is where a subagent with no saved binding would be placed.
+  setCachedProviderAccountQuotaForTests("anthropic", a!, { weeklyPercent: 10, customWindows: [{ label: "Fable", scope: "model", percent: 100 }] });
+  setCachedProviderAccountQuotaForTests("anthropic", b!, { weeklyPercent: 50, customWindows: [{ label: "Fable", scope: "model", percent: 50 }] });
+  setCachedProviderAccountQuotaForTests("anthropic", c!, { weeklyPercent: 1, customWindows: [{ label: "Fable", scope: "model", percent: 1 }] });
+  bindAnthropicSessionAffinity(session, a!, now);
+  bindAnthropicFamilyAffinity(session, fable, b!, now);
+  const subagent = (at: number) => resolveAnthropicAccountForSession(session, config, at, null, fable, { readOnly: true, allowFamilyAffinityBind: true });
+  expect(subagent(now + 1)).toMatchObject({ accountId: b!, reason: "affinity" });
+
+  await flushAnthropicSessionAffinity();
+  clearAnthropicAccountPoolState();
+  expect(subagent(now + 2)).toMatchObject({ accountId: b!, reason: "affinity" });
+  expect(resolveAnthropicAccountForSession(session, config, now + 2, null, "claude-sonnet-4-5")).toMatchObject({ accountId: a!, reason: "affinity" });
+
+  // The parent moving to another account drops the override, and the restart must not bring it back.
+  bindAnthropicSessionAffinity(session, c!, now + 3);
+  await flushAnthropicSessionAffinity();
+  clearAnthropicAccountPoolState();
+  expect(subagent(now + 4)).toMatchObject({ accountId: c!, reason: "affinity" });
+});

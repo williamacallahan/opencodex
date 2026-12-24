@@ -19,6 +19,9 @@ const WRITE_DELAY_MS = 5_000;
 /** Pure timestamp touches on an unchanged binding coalesce over 5m; explicit flush/shutdown still writes immediately. */
 const TOUCH_WRITE_DELAY_MS = 5 * 60_000;
 const DIGEST_RE = /^[a-f0-9]{64}$/;
+/** A model-family binding shares the entries table under `<session digest>:<family>`; a build without it drops the row as malformed. */
+const FAMILY_KEY_RE = /^[a-f0-9]{64}:[A-Za-z]+$/;
+const familyKey = (key: string, family: string) => `${key}:${family}`;
 type Entry = { accountId: string; lastUsedAt: number; loginFence?: string };
 type FamilyEntry = { accountId: string; lastUsedAt: number; loginFence?: string };
 type DetourOrigin = { homeAccountId: string; detourAccountId: string; cause: AnthropicPoolMove["cause"]; homeLoginFence?: string; detourLoginFence?: string; agentId?: string };
@@ -101,11 +104,13 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     rawRows: readonly PersistedSessionAffinityRow[],
     fences: Fences,
     now: number,
-  ): { kept: Array<[string, Entry]>; droppedDigests: string[] } {
+  ): { kept: Array<[string, Entry]>; families: Array<[string, FamilyEntry]>; droppedDigests: string[] } {
     const deduped = new Map<string, Entry>();
+    const familyRows = new Map<string, FamilyEntry>();
     const dropped = new Set<string>();
     for (const row of rawRows) {
-      if (typeof row.sessionDigest !== "string" || !DIGEST_RE.test(row.sessionDigest)
+      const isFamily = typeof row.sessionDigest === "string" && FAMILY_KEY_RE.test(row.sessionDigest);
+      if (typeof row.sessionDigest !== "string" || (!isFamily && !DIGEST_RE.test(row.sessionDigest))
         || typeof row.accountId !== "string" || row.accountId.length > 512
         || typeof row.loginFence !== "string" || !DIGEST_RE.test(row.loginFence)
         || !Number.isFinite(row.lastUsedAt) || row.lastUsedAt > now) {
@@ -113,22 +118,26 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
         continue;
       }
       // A well-formed row proves this session once held a binding, even when a fence or TTL now rejects it.
-      this.knownKeys.add(row.sessionDigest);
+      if (!isFamily) this.knownKeys.add(row.sessionDigest);
       if (now - row.lastUsedAt > AFFINITY_IDLE_TTL_MS || !this.valid(row, fences)) {
         dropped.add(row.sessionDigest);
         continue;
       }
-      const previous = deduped.get(row.sessionDigest);
+      const target = isFamily ? familyRows : deduped;
+      const previous = target.get(row.sessionDigest);
       if (!previous || previous.lastUsedAt < row.lastUsedAt) {
-        deduped.set(row.sessionDigest, { accountId: row.accountId, lastUsedAt: row.lastUsedAt, loginFence: row.loginFence });
+        target.set(row.sessionDigest, { accountId: row.accountId, lastUsedAt: row.lastUsedAt, loginFence: row.loginFence });
       }
     }
-    const ordered = [...deduped.entries()].sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
-    const dropCount = ordered.length > MAX_AFFINITY_ENTRIES ? ordered.length - MAX_AFFINITY_ENTRIES : 0;
-    for (let i = 0; i < dropCount; i += 1) dropped.add(ordered[i]![0]);
-    const kept = dropCount > 0 ? ordered.slice(dropCount) : ordered;
-    for (const [sessionDigest] of kept) dropped.delete(sessionDigest);
-    return { kept, droppedDigests: [...dropped] };
+    const newest = (rows: Map<string, Entry>) => {
+      const ordered = [...rows.entries()].sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
+      const dropCount = Math.max(0, ordered.length - MAX_AFFINITY_ENTRIES);
+      for (let i = 0; i < dropCount; i += 1) dropped.add(ordered[i]![0]);
+      const kept = ordered.slice(dropCount);
+      for (const [rowKey] of kept) dropped.delete(rowKey);
+      return kept;
+    };
+    return { kept: newest(deduped), families: newest(familyRows), droppedDigests: [...dropped] };
   }
   private readLegacyJson(legacyPath: string, getFences: () => Fences, now: number): LegacyAffinityLoadResult {
     let bytes: Buffer;
@@ -179,11 +188,15 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
       });
       if (loaded.legacyInvalid) console.warn("[anthropic-affinity] snapshot unavailable or invalid; using runtime affinity");
       if (loaded.rows.length > 0) {
-        const { kept, droppedDigests } = this.filterHydratedRows(loaded.rows, resolveFences(), now);
+        const { kept, families, droppedDigests } = this.filterHydratedRows(loaded.rows, resolveFences(), now);
         for (const [sessionDigest, entry] of kept) {
           scope.rows.set(sessionDigest, entry);
           if (!loaded.migrationPersistFailed) scope.persistedKeys.add(sessionDigest);
           if (entry.lastUsedAt > scope.maxLastUsedAt) scope.maxLastUsedAt = entry.lastUsedAt;
+        }
+        for (const [rowKey, entry] of families) {
+          this.familyRows.set(rowKey, entry);
+          if (!loaded.migrationPersistFailed) scope.persistedKeys.add(rowKey);
         }
         if (droppedDigests.length > 0 && !loaded.migratedFromJson && !loaded.migrationPersistFailed) {
           for (const key of droppedDigests) scope.deltas.queueDelete(key);
@@ -252,7 +265,7 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     if (getConfigDir() !== scope.home) { this.resetMemory(); return; }
     const snapshotRevision = scope.revision;
     const delta = scope.deltas.take(() =>
-      [...scope.rows].filter(([, row]) => Boolean(row.loginFence)).map(([sessionDigest, row]) => ({
+      [...scope.rows, ...this.familyRows].filter(([, row]) => Boolean(row.loginFence)).map(([sessionDigest, row]) => ({
         sessionDigest, accountId: row.accountId, loginFence: row.loginFence!, lastUsedAt: row.lastUsedAt,
       })),
     );
@@ -328,33 +341,47 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     return row;
   }
   getFamily(key: string, family: string, snapshot: AccountSnapshot = getAccountSet(this.instance), now = Date.now(), readOnly = false): FamilyEntry | undefined {
-    const famKey = `${key}\0${family}`;
+    const famKey = familyKey(key, family);
+    const fences = this.fences(snapshot);
+    this.current(fences);
     const entry = this.familyRows.get(famKey);
     if (!entry) return undefined;
-    const fences = this.fences(snapshot);
     const account = snapshot?.accounts.find(row => row.id === entry.accountId);
     if (!account || account.paused || account.needsReauth || !fences.has(entry.accountId)
       || fences.get(entry.accountId) !== entry.loginFence || now - entry.lastUsedAt > AFFINITY_IDLE_TTL_MS) {
-      if (!readOnly) this.familyRows.delete(famKey);
+      if (!readOnly) this.dropFamily(famKey);
       return undefined;
     }
     return entry;
   }
   setFamily(key: string, family: string, accountId: string, now = Date.now(), snapshot: AccountSnapshot = getAccountSet(this.instance)): void {
-    const famKey = `${key}\0${family}`;
-    const loginFence = this.fences(snapshot).get(accountId);
+    const famKey = familyKey(key, family);
+    const fences = this.fences(snapshot);
+    const scope = this.current(fences);
+    const entry: FamilyEntry = { accountId, lastUsedAt: now, loginFence: fences.get(accountId) };
+    const previous = this.familyRows.get(famKey);
     this.familyRows.delete(famKey);
-    this.familyRows.set(famKey, { accountId, lastUsedAt: now, loginFence });
+    this.familyRows.set(famKey, entry);
     if (this.familyRows.size > MAX_AFFINITY_ENTRIES) {
       const oldest = this.familyRows.keys().next().value;
-      if (oldest !== undefined) this.familyRows.delete(oldest);
+      if (oldest !== undefined) this.dropFamily(oldest);
+    }
+    if (this.queueEntry(scope, famKey, entry, previous)) {
+      this.changed(scope, previous?.accountId === accountId && previous.loginFence === entry.loginFence);
     }
   }
-  deleteFamily(key: string, family: string): void { this.familyRows.delete(`${key}\0${family}`); }
+  /** The one removal path for a family binding, so a retired one cannot return from disk after a restart. */
+  private dropFamily(famKey: string): void {
+    const scope = this.current();
+    this.familyRows.delete(famKey);
+    if (scope.persistedKeys.delete(famKey)) { scope.deltas.queueDelete(famKey); this.changed(scope); }
+  }
+  deleteFamily(key: string, family: string): void { this.dropFamily(familyKey(key, family)); }
   clearFamilyForKey(key: string, accountId?: string): void {
-    const prefix = `${key}\0`;
+    this.current();
+    const prefix = familyKey(key, "");
     for (const [famKey, entry] of this.familyRows) {
-      if (famKey.startsWith(prefix) && (accountId === undefined || entry.accountId === accountId)) this.familyRows.delete(famKey);
+      if (famKey.startsWith(prefix) && (accountId === undefined || entry.accountId === accountId)) this.dropFamily(famKey);
     }
   }
   clearDetourForKey(key: string): void {
@@ -436,14 +463,15 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
   markReleasedForAccount(accountId: string): void {
     const scope = this.current();
     for (const [key, row] of scope.rows) if (row.accountId === accountId) this.releasedKeys.add(key);
-    for (const [famKey, entry] of this.familyRows) if (entry.accountId === accountId) this.releasedKeys.add(famKey.split("\0", 1)[0]!);
+    for (const [famKey, entry] of this.familyRows) if (entry.accountId === accountId) this.releasedKeys.add(famKey.split(":", 1)[0]!);
     this.trimBindingMemory();
   }
   hasKnownBaseKey(key: string): boolean { return this.knownKeys.has(key); }
   /** Whether this session ever held a binding the pool has not just released for a usage limit. */
   hasCredentialBinding(key: string, family?: string): boolean {
+    this.current();
     if (this.releasedKeys.has(key)) return false;
-    return this.knownKeys.has(key) || (family !== undefined && this.familyRows.has(`${key}\0${family}`));
+    return this.knownKeys.has(key) || (family !== undefined && this.familyRows.has(familyKey(key, family)));
   }
   private trimBindingMemory(): void {
     for (const key of this.knownKeys) { if (this.knownKeys.size <= MAX_AFFINITY_ENTRIES * 4) break; this.knownKeys.delete(key); }
@@ -461,7 +489,7 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     }
     for (const [famKey, entry] of this.familyRows) {
       if (!fences.has(entry.accountId) || fences.get(entry.accountId) !== entry.loginFence || !keep(entry.accountId)
-        || entry.lastUsedAt > now || now - entry.lastUsedAt > AFFINITY_IDLE_TTL_MS) this.familyRows.delete(famKey);
+        || entry.lastUsedAt > now || now - entry.lastUsedAt > AFFINITY_IDLE_TTL_MS) this.dropFamily(famKey);
     }
     for (const [key, origin] of this.detourOrigins) {
       if (!fences.has(origin.homeAccountId) || !fences.has(origin.detourAccountId)
