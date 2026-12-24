@@ -41,6 +41,25 @@ const DIRECT_OVERFLOW_BASELINE_RECOVERY = new Map<string, boolean>([
 const GENERIC_5XX_LANES = new Set(["converter", "direct-stream", "direct-fold", "translated-http", "translated-fold", "translated-json"]);
 const GENERIC_5XX_DIRECT_IDS = new Set(["shared-8128-12", "shared-8128-13"]);
 
+// Reviewed 24645b71b deltas: a spent allowance is answered as a usage limit, no longer as the
+// invalid_request_error or bare 5xx the baseline recorded. Only these six fixtures change.
+const USAGE_LIMIT_CODE_IDS = new Set(["phrase", "none", "other"].map(suffix => `sweep-code-usage_limit_reached-${suffix}`));
+const USAGE_LIMIT_FAULT_IDS = new Set(["phrase", "none", "other"].map(suffix => `sweep-fault-usage-limit-${suffix}`));
+
+/** The reviewed reply for a usage-limit row, or undefined when that row still matches the baseline. */
+function usageLimitReply<T extends object>(lane: Row["lane"], id: string, before: T) {
+  const code = "usage_limit_reached";
+  // The account pool already refused these with 429; the reply gained only its code.
+  if (USAGE_LIMIT_FAULT_IDS.has(id)) return lane.startsWith("native-") ? { ...before, code } : undefined;
+  if (!USAGE_LIMIT_CODE_IDS.has(id)) return undefined;
+  if (lane === "converter" || lane === "direct-stream" || lane === "direct-fold") return { ...before, type: "rate_limit_error", code };
+  // Overflow wording inside a native stream is still read first.
+  if (lane.startsWith("native-fold") && id.endsWith("-phrase")) return undefined;
+  if (!lane.startsWith("native-") && !lane.startsWith("translated-")) return undefined;
+  // translated-json answers before its writer runs, so that row records no writer decision.
+  return { ...before, status: 429, type: "rate_limit_error", code, clientRecognizes: false, ...(lane === "translated-json" ? { internalDecisions: {} } : {}) };
+}
+
 function assertRow(base: Pick<Row, "lane" | "input">, current: Row) {
   const outcome = golden.outcomes[key(base)]!;
   expect(outcome).toBeDefined();
@@ -65,7 +84,8 @@ function assertRow(base: Pick<Row, "lane" | "input">, current: Row) {
   }
   // fc9668d0b made an explicit model_not_found a 404, so the direct writers now name it not_found_error.
   const modelNotFound = base.input.id.startsWith("sweep-code-model_not_found-") && (base.lane === "direct-stream" || base.lane === "direct-fold");
-  const expected = modelNotFound ? { ...before, type: "not_found_error" } : correctedOverflow || correctedGeneric ? {
+  const usageLimit = usageLimitReply(base.lane, base.input.id, before);
+  const expected = usageLimit ?? (modelNotFound ? { ...before, type: "not_found_error" } : correctedOverflow || correctedGeneric ? {
     ...before,
     status: ["direct-fold", "translated-http", "translated-fold", "translated-json"].includes(base.lane) ? 400 : 200,
     clientRecognizes: true,
@@ -74,7 +94,7 @@ function assertRow(base: Pick<Row, "lane" | "input">, current: Row) {
     internalDecisions: base.lane === "direct-fold"
       ? { status: true, writer: true, "direct-collector": true }
       : base.lane === "translated-json" || base.lane === "translated-http" ? { writer: true } : { status: true, writer: true },
-  } : before;
+  } : before);
   if (correctedOverflow) {
     // Keep the original observation explicit; an unrelated baseline change is not a delta.
     expect(before.status).toBe(base.lane === "direct-fold" ? 502 : 200);
@@ -93,7 +113,8 @@ function assertRow(base: Pick<Row, "lane" | "input">, current: Row) {
     expect(before.status).toBe(200);
     expect(base.input.eventLanes).toContain(base.lane);
   }
-  expect(after.status).toBe(fold502 ? 502 : expected.status);
+  expect(after.status).toBe(fold502 && !usageLimit ? 502 : expected.status);
+  if (usageLimit?.status === 429) expect(after.text).toContain(`Usage limit reached for wire-model on ${base.lane === "native-fold-builtin" ? "anthropic" : "fixture"}.`);
   const classification = base.input.classification[base.lane];
   expect(["error", "success"]).toContain(classification);
   expect(classification).toBe(before.classification);
@@ -102,7 +123,7 @@ function assertRow(base: Pick<Row, "lane" | "input">, current: Row) {
     if (!base.input.fault) expect(base.input.eventLanes).toContain(base.lane);
   }
   expect(before.clientRecognizes).toBe(base.input.recovery[base.lane]);
-  expect(after.clientRecognizes).toBe(correctedOverflow || correctedGeneric ? true : base.input.recovery[base.lane]);
+  expect(after.clientRecognizes).toBe(correctedOverflow || correctedGeneric ? true : usageLimit ? usageLimit.clientRecognizes : base.input.recovery[base.lane]);
   expect(after.clientRecognizes).toBe(expected.clientRecognizes);
   expect(after.internalDecisions).toEqual(expected.internalDecisions);
   const passthrough = base.lane === "passthrough" || base.lane === "count_tokens";

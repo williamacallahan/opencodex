@@ -333,7 +333,7 @@ const nativeFailRows = [
     "disposition": "local construction identity selects fixed Messages guidance; original status/evidence remains internal"
   },
   {
-    "call": "const failed = spent && !sendBudget ? fail(429, spent.message, \"rate_limit_error\", undefined, text)",
+    "call": "const failed = spent && !sendBudget ? fail(429, spent.message, \"rate_limit_error\", spent.spentAccount ? undefined : \"usage_limit_reached\", text)",
     "disposition": "proxy-written sentence for a spent allowance stated inside the stream"
   },
   {

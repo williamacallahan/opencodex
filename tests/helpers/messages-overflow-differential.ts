@@ -106,7 +106,9 @@ try {
     if (input.fault) process.stderr.write(`fixture ${lane}/${input.id}\n`);
     const result = await runMessagesOverflowCase(lane, input, acquireSliceSpendHome);
     const passthrough = lane === "passthrough" || lane === "count_tokens";
-    if (!passthrough && input.rawBody === undefined && !input.fault && !input.localBranch && observations.size === 0) throw new Error(`Missing baseline observation for ${lane}/${input.id}`);
+    // A usage limit in a JSON reply is answered before the writer runs, so it has nothing to observe.
+    const answeredBeforeWriter = !base && lane === "translated-json" && input.code === "usage_limit_reached";
+    if (!passthrough && !answeredBeforeWriter && input.rawBody === undefined && !input.fault && !input.localBranch && observations.size === 0) throw new Error(`Missing baseline observation for ${lane}/${input.id}`);
     const internalDecisions: Record<string, boolean> = {};
     for (const [tag, values] of observations) {
       if (values.some(value => value !== values[0])) throw new Error(`Inconsistent ${tag} decisions for ${lane}/${input.id}`);

@@ -1,4 +1,4 @@
-import { attachModelHolds, usageLimitEvidence, type ModelHold } from "../lib/usage-limit";
+import { attachModelHolds, nameModelHolds, unnamedUsageHold, usageLimitEvidence, type ModelHold } from "../lib/usage-limit";
 import { httpStatusFromTerminalError } from "../lib/errors";
 import { comboStreamHolds, providerUsageHolds, refusalUsageHolds } from "./responses/provider-usage-limit";
 import { MessagesSseFrameContext, messagesSseEchoRenamedError, messagesSseFrameHooks } from "../lib/messages-sse-error-presentation";
@@ -1465,7 +1465,8 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
       if (!evidence) return undefined;
       streamHolds = providerUsageHolds(config, route.providerName, route.modelId, evidence);
       if (sendBudget) streamHolds = comboStreamHolds(streamHolds);
-      return { message: usageLimitSentence(evidence, streamHolds, route.modelId), spentAccount: streamHolds?.length === 0 };
+      const named = streamHolds ?? nameModelHolds([unnamedUsageHold(evidence.resetsAt, evidence.recheckAt)], route.providerName, route.modelId);
+      return { message: usageLimitSentence(evidence, named, route.modelId), spentAccount: streamHolds?.length === 0 };
     };
     // Before output a combo judges this frame to hop and cool, so its wording stays; only the verdict is kept.
     const clientUsageLimit = (error: Rec) => {
@@ -1583,7 +1584,7 @@ async function runNativeMessagesAttempt(executionOptions: NativeMessagesExecutio
         if (baselineOverflow) return failEvidence(400, text, "invalid_request_error", undefined, overflow, error, legacy);
         const spent = streamUsageLimit(error);
         // A combo child keeps its status, which sets its cooldown; a direct turn is answered like a pre-stream refusal.
-        const failed = spent && !sendBudget ? fail(429, spent.message, "rate_limit_error", undefined, text)
+        const failed = spent && !sendBudget ? fail(429, spent.message, "rate_limit_error", spent.spentAccount ? undefined : "usage_limit_reached", text)
           : failEvidence(502, text, "api_error", undefined, overflow, error, legacy);
         return attachModelHolds(failed, spent && streamHolds);
       }
