@@ -373,8 +373,8 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
   /** The one removal path for a family binding, so a retired one cannot return from disk after a restart. */
   private dropFamily(famKey: string): void {
     const scope = this.current();
-    this.familyRows.delete(famKey);
-    if (scope.persistedKeys.delete(famKey)) { scope.deltas.queueDelete(famKey); this.changed(scope); }
+    const held = this.familyRows.delete(famKey);
+    if (scope.persistedKeys.delete(famKey) || held) { scope.deltas.queueDelete(famKey); this.changed(scope); }
   }
   deleteFamily(key: string, family: string): void { this.dropFamily(familyKey(key, family)); }
   clearFamilyForKey(key: string, accountId?: string): void {

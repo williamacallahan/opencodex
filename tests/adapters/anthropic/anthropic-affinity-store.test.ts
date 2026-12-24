@@ -158,6 +158,44 @@ test.each(["{bad json", JSON.stringify({ version: 2, entries: [] }), JSON.string
     warning.mockRestore();
   }
 });
+test("load restores only valid family rows and deletes the rest from the store", async () => {
+  const { store, entries } = await snapshot(); const base = entries[0]!, now = Date.now();
+  const families = (count: number, family: string, over: Partial<PersistedRow>) => Array.from({ length: count }, (_, i) => ({
+    ...base, sessionDigest: `${i.toString(16).padStart(64, "0")}:${family}`, lastUsedAt: now - count + i, ...over,
+  }));
+  store.resetMemory();
+  seedPersistedRows([base, ...families(2_001, "Fable", {}), ...families(1, "Opus", { loginFence: "0".repeat(64) }),
+    ...families(1, "Sonnet", { lastUsedAt: now - AFFINITY_IDLE_TTL_MS - 1 }), ...families(1, "not-a-family", {})]);
+  const oldest = "0".repeat(64), second = "1".padStart(64, "0");
+  for (const family of ["Fable", "Opus", "Sonnet", "not-a-family"]) expect(store.getFamily(oldest, family)).toBeUndefined();
+  expect(store.getFamily(second, "Fable")?.accountId).toBe(id);
+  expect(store.get(key)?.accountId).toBe(id);
+  await store.flush();
+  const saved = readPersistedRows().map(row => row.sessionDigest);
+  expect(saved).toHaveLength(2_001);
+  expect(saved.filter(digest => !/^[a-f0-9]{64}(?::Fable)?$/.test(digest) || digest === `${oldest}:Fable`)).toEqual([]);
+});
+
+test("a family binding retired after a failed legacy import stays retired", async () => {
+  const { store, entries } = await snapshot(); const row = entries[0]!;
+  store.setFamily(key, "Fable", id); await store.flush(); store.resetMemory();
+  writeFileSync(legacyPath(), JSON.stringify({ version: 1, entries: [row] }), { mode: 0o600 });
+  const sql = (text: string) => { const db = new Database(path()); try { db.exec(text); } finally { db.close(); } };
+  sql("DELETE FROM meta; CREATE TRIGGER fail_import BEFORE INSERT ON meta BEGIN SELECT RAISE(ABORT, 'injected'); END");
+  const warnings = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    expect(store.getFamily(key, "Fable")?.accountId).toBe(id);
+    expect(warnings).toHaveBeenCalled();
+  } finally { warnings.mockRestore(); }
+  sql("DROP TRIGGER fail_import");
+  await store.flush();
+  expect(readPersistedRows().map(saved => saved.sessionDigest).sort()).toEqual([key, `${key}:Fable`]);
+  store.deleteFamily(key, "Fable"); await store.flush();
+  expect(readPersistedRows().map(saved => saved.sessionDigest)).toEqual([key]);
+  store.resetMemory();
+  expect(store.getFamily(key, "Fable")).toBeUndefined();
+});
+
 test("corrupt SQLite file is ignored without crashing", () => {
   const warning = spyOn(console, "warn").mockImplementation(() => {});
   try {
