@@ -154,6 +154,15 @@ const SESSIONLESS_OPERATIONS: Readonly<Record<string, string>> = {
   "/v1internal:fetchAvailableModels": "models",
   "/v1internal:recordTrajectoryAnalytics": "analytics",
 };
+/** Read-only Cloud Code control RPCs safe to retry once on a pre-header transport reset. */
+const IDEMPOTENT_CONTROL_METHODS: ReadonlySet<string> = new Set([
+  "/v1internal:loadCodeAssist",
+  "/v1internal:fetchAvailableModels",
+  "/v1internal:retrieveUserQuotaSummary",
+  "/v1internal:fetchUserInfo",
+  "/v1internal:fetchAdminControls",
+  "/v1internal:listExperiments",
+]);
 const AGY_USER_AGENT = /^antigravity\/cli\//;
 const REGISTRY_ORIGIN = new URL(PROVIDER_REGISTRY.find(entry => entry.id === ANTIGRAVITY_OAUTH_STORE_KEY)!.baseUrl).origin;
 
@@ -265,7 +274,9 @@ const RECHECK_PATH = /^\/recheck\/([A-Za-z0-9-]{8,64})(\/.*)$/;
  * The only calls a recheck run may send: what `agy models` was seen sending live (start-up, account and quota reads).
  * Anything else, including agy's other inference and quota-changing calls, is refused before an account is chosen.
  */
-const RECHECK_METHOD = /^\/v1internal:(?:loadCodeAssist|fetchAdminControls|fetchUserInfo|retrieveUserQuotaSummary|fetchAvailableModels|listExperiments)$|^\/v1internal\/cascadeNuxes$/;
+function isRecheckMethod(method: string): boolean {
+  return IDEMPOTENT_CONTROL_METHODS.has(method) || method === "/v1internal/cascadeNuxes";
+}
 
 /**
  * The Cloud Code method (and recheck run id) after `/agy/`: `/agy/v1internal:<method>`, an
@@ -1242,7 +1253,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
     }
     const project = body.project;
     // A recheck run reads quota only: a turn on a held account would spend what the check exists to protect.
-    if (parts.recheckRun !== undefined && !RECHECK_METHOD.test(parts.method)) {
+    if (parts.recheckRun !== undefined && !isRecheckMethod(parts.method)) {
       return abandon(403, "a recheck run sends only agy's start-up and quota calls", "recheck-method");
     }
     if (project === undefined && PROJECT_REQUIRED.test(parts.method)) return abandon(400, "a generation call must name its Cloud Code project", "project-required");
@@ -1489,6 +1500,7 @@ export async function handleAgyPassthrough(req: Request, ctx: AgyPassthroughCont
             rotateIndex: attempt,
             headerTimeoutMs: GENERATE_METHOD.test(parts.method) ? undefined : DEFAULT_AGY_RPC_HEADER_TIMEOUT_MS,
             method: upstreamMethod,
+            idempotent: isGetPath || IDEMPOTENT_CONTROL_METHODS.has(parts.method),
             onSend: () => noteAttemptSend(inferenceAttempt.attempt, undefined, attempt > 0 ? "transient-5xx" : undefined),
             onAddressesRefreshed: next => { resolvedAddresses = next; },
           },

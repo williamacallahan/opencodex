@@ -378,6 +378,8 @@ Claude replay сохраняет аутентификацию main только 
 | --- | --- | --- |
 | 401 | `authentication_error` | Отсутствует обязательный credential для proxy-admission или он неверен |
 | 403 | `origin_rejected` | Data-plane запрос или WebSocket-upgrade Responses/OpenAI пришёл с запрещённого origin |
+| 429 | `usage_limit_reached` | У всех провайдеров модели закончилась квота использования. Сообщение называет каждого провайдера и дату его следующего возврата, а `resets_at` — первая из них в epoch-секундах. Claude Code получает это как 402 `billing_error`, потому что помечает каждый 429 как "not your usage limit" |
+| 429 | `rate_limit_exceeded` | Слишком много запросов за короткое время; повторите после `Retry-After` |
 | 503 | `combo_unavailable` | Все цели выбранной combo недоступны, в cooldown, отключены или иным образом не подходят |
 | 400 | `unreadable_encrypted_agent_task` | У шифрованной задачи воркера v2 нет ни подходящей канонической цели ChatGPT, ни прямой Responses-цели с аутентификацией по ключу, явно доверенной через `allowEncryptedV2AgentTasks: true` и способной её обработать |
 | 426 | `upgrade_required` | Транспорт Responses WebSocket выключен или upgrade не удался; используйте HTTP |

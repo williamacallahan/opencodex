@@ -8,16 +8,21 @@ type Rec = Record<string, unknown>;
 const record = (value: unknown): Rec => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Rec : {};
 const encoder = new TextEncoder();
 const overLimit = markProxyError({ message: "The provider stream reported an error." });
-export function messagesSseErrorPayload(data: string): string {
+/** The proxy's answer for a spent allowance an in-stream error states; undefined keeps the ordinary wording. */
+export type MessagesSseUsageLimit = (error: Rec) => { message: string; spentAccount: boolean } | undefined;
+export function messagesSseErrorPayload(data: string, usageLimit?: MessagesSseUsageLimit): string {
   let parsed: unknown;
   try { parsed = JSON.parse(data); } catch { parsed = undefined; }
   const body = record(parsed), nested = body.error;
   // A null, scalar or array error member carries no fields; read the top-level ones, as the buffered paths do.
   const error = nested !== null && typeof nested === "object" && !Array.isArray(nested) ? nested as Rec : body;
-  return JSON.stringify(ownedAnthropicErrorPayload({ status: 502,
-    type: typeof error.type === "string" ? error.type : "api_error",
-    code: typeof error.code === "string" ? error.code : undefined,
-    evidence: { status: 502, type: typeof error.type === "string" ? error.type : undefined,
+  const spent = usageLimit?.(error), status = spent ? 429 : 502;
+  return JSON.stringify(ownedAnthropicErrorPayload({ status,
+    type: spent ? "rate_limit_error" : typeof error.type === "string" ? error.type : "api_error",
+    // One spent account of several states no provider-level code; a client that branches on it would stop.
+    code: spent ? (spent.spentAccount ? undefined : "usage_limit_reached") : typeof error.code === "string" ? error.code : undefined,
+    ...(spent ? { usageLimitMessage: spent.message } : {}),
+    evidence: { status, type: typeof error.type === "string" ? error.type : undefined,
       code: typeof error.code === "string" ? error.code : undefined,
       message: typeof error.message === "string" ? error.message : undefined },
     overflow: messagesSseErrorOverflowPresentation(data, parsed),

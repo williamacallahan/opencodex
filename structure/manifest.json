@@ -549,6 +549,18 @@
       ]
     },
     {
+      "path": "data-planes/usage-limits.md",
+      "tier": 3,
+      "title": "Usage Limits And Rate Limits",
+      "scope": "Which refusals state a spent allowance, how a pooled account's refusal becomes its provider's, the return dates kept on combo cooldowns, and the answer each client surface gives.",
+      "documents": [
+        "src/lib/usage-limit.ts",
+        "src/server/responses/provider-usage-limit.ts",
+        "src/server/responses/combo-limit-ledger.ts",
+        "src/codex/cooldown-refusal.ts"
+      ]
+    },
+    {
       "path": "data-planes/error-detail.md",
       "tier": 3,
       "title": "Proxy-Owned Error Detail",

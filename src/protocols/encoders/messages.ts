@@ -1,3 +1,4 @@
+import { usageLimitEvidence, type ModelHold, type UsageLimitEvidence } from "../../lib/usage-limit";
 import type { UpstreamConditionEvidence } from "../../lib/upstream-condition";
 import { ownedAnthropicErrorPayload, ownedAnthropicErrorResponse, messagesOverflowPresentation, messagesRelayedOverflowPresentation } from "../../lib/messages-error-body";
 import { proxyMessagePresentation, markProxyError, isProxyError, hasProxyErrorMessage } from "../../lib/client-error-body";
@@ -28,6 +29,7 @@ import {
   anthropicErrorType,
   isThroughputLimitText,
   anthropicFailedStatus,
+  usageLimitSentence,
   anthropicIncompleteOutcome,
   anthropicUsage,
   boundedReasoningIdentity,
@@ -61,6 +63,8 @@ export interface AnthropicMessageEncodeOptions extends AdapterEventEncodeOptions
   inputTokenFloor?: number;
   failureVerdictSink?: MessagesFailureVerdictSink;
   proxyErrorContext?: object;
+  /** Asks the settled route what a streamed usage limit means; one account's refusal is not the provider's. */
+  usageHolds?: (evidence: UsageLimitEvidence) => readonly ModelHold[] | undefined;
 }
 
 interface OpenBlock {
@@ -195,13 +199,16 @@ function createAnthropicMessageWriter(
     terminalDelivered = true;
   };
   // Transient upstream statuses become overloaded_error so Anthropic SDK clients back off.
-  const fail = (status: number, message: string, upstreamDerived = false, code?: string, local = false, contract?: "stream_incomplete" | "transport_failed", evidence?: UpstreamConditionEvidence) => {
+  const fail = (status: number, message: string, upstreamDerived = false, code?: string, local = false, contract?: "stream_incomplete" | "transport_failed", evidence?: UpstreamConditionEvidence, usageLimit?: UsageLimitEvidence) => {
     if (terminated && (code !== "translation_buffer_limit" || terminalDelivered)) return;
     terminated = true;
     const type = code === "translation_buffer_limit" ? "request_too_large"
       : upstreamDerived && isTransientUpstreamStatus(status) ? "overloaded_error" : anthropicErrorType(status);
     const legacy = anthropicErrorBody(status, message, type, code);
-    const payload = ownedAnthropicErrorPayload({ status, type, code, evidence: evidence ?? { status, message }, contract,
+    const holds = usageLimit && options.usageHolds?.(usageLimit);
+    // One spent account of several states no provider-level code; a client that branches on it would stop.
+    const payload = ownedAnthropicErrorPayload({ status, type, code: usageLimit && holds?.length !== 0 ? "usage_limit_reached" : code, evidence: evidence ?? { status, message }, contract,
+      ...(usageLimit ? { usageLimitMessage: usageLimitSentence(usageLimit, holds, options.model) } : {}),
       overflow: messagesOverflowPresentation((legacy.error as Rec).message),
       condition: code === "context_length_exceeded" && isThroughputLimitText(message) ? "rate_limited" : undefined,
       ...(local ? { localError: markProxyError({ message }, proxyMessagePresentation(options.proxyErrorContext, message, { type: evidence?.type, code: evidence?.code ?? code })) } : {}),
@@ -413,10 +420,13 @@ function createAnthropicMessageWriter(
       const classified = transportFailure ? { ...error, code: "upstream_stream_error", status: 502 } : error;
       const overflow = isContextOverflowError(classified, message);
       const original = encoderOriginalErrorEvidence(terminal);
-      fail(anthropicFailedStatus(classified, message), message, !deterministic,
+      const failedStatus = anthropicFailedStatus(classified, message);
+      const usageLimit = deterministic || transportFailure ? undefined : usageLimitEvidence(failedStatus, error);
+      const answered = usageLimit ? 429 : failedStatus;
+      fail(answered, message, !deterministic,
         deterministic ? error.code as string : overflow ? "context_length_exceeded" : undefined,
         hasProxyErrorMessage(options.proxyErrorContext, message, { type: typeof error.type === "string" ? error.type : undefined, code: typeof error.code === "string" ? error.code : undefined }), transportFailure ? "transport_failed" : undefined,
-        { ...(original ?? { message, type: typeof error.type === "string" ? error.type : undefined, code: typeof error.code === "string" ? error.code : undefined }), status: original?.status ?? anthropicFailedStatus(classified, message) });
+        { ...(original ?? { message, type: typeof error.type === "string" ? error.type : undefined, code: typeof error.code === "string" ? error.code : undefined }), status: usageLimit ? answered : original?.status ?? failedStatus }, usageLimit);
     },
     overflow() {
       fail(413, "upstream translation buffer exceeded the safe limit", false, "translation_buffer_limit", true);

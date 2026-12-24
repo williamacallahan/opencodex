@@ -377,6 +377,8 @@ data-plane key는 management credential이 아닙니다. management API는 별�
 | --- | --- | --- |
 | 401 | `authentication_error` | 필요한 프록시 admission credential이 없거나 유효하지 않습니다 |
 | 403 | `origin_rejected` | Responses/OpenAI data-plane 요청 또는 WebSocket 업그레이드가 허용되지 않은 origin에서 들어왔습니다 |
+| 429 | `usage_limit_reached` | 모델의 모든 프로바이더가 사용량을 다 쓴 상태입니다. 메시지는 각 프로바이더와 다음 복귀 날짜를 알려 주며, `resets_at`은 그중 가장 이른 시간을 epoch 초로 나타냅니다. Claude Code는 모든 429를 "not your usage limit"으로 표시하므로 이를 402 `billing_error`로 받습니다 |
+| 429 | `rate_limit_exceeded` | 짧은 시간에 요청이 너무 많습니다. `Retry-After` 이후 다시 시도하세요 |
 | 503 | `combo_unavailable` | 선택한 combo의 모든 대상이 사용할 수 없거나, cooldown 중이거나, 비활성화되어 있거나, 다른 이유로 부적합합니다 |
 | 400 | `unreadable_encrypted_agent_task` | 암호화된 v2 worker task를 처리할 수 있는 정규 ChatGPT 대상이나 명시적으로 신뢰한 Responses 대상이 없습니다 |
 | 426 | `upgrade_required` | Responses WebSocket transport가 비활성화되어 있거나 업그레이드에 실패했습니다. HTTP를 사용하십시오 |

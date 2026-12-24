@@ -41,6 +41,7 @@ import { classifyUpstreamCondition, isUpstreamQuotaToken } from "../../lib/upstr
 import { isAnthropicBillingFailure } from "../../providers/anthropic-billing-refusal";
 import { formatErrorResponse } from "../../bridge";
 import { upstreamCodeForComboFailure } from "../../bridge/errors";
+import { isUsageLimited, modelHoldsOf, nextAvailableAt, usageLimitEvidenceFromBody, type UsageLimitEvidence } from "../../lib/usage-limit";
 import { OLLAMA_LATE_ATTRIBUTION_LIMIT_MESSAGE } from "../../adapters/ollama-native";
 import { carryReplayRefusal, carryUpstreamNoRetry, isNonReplayableResponse, isReplayRefusalResponse, markResponseNonReplayable, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../../lib/upstream-retry";
 import { MODEL_NOT_ALLOWED_FOR_KEY } from "../admission-model-scope";
@@ -87,6 +88,9 @@ export async function consumeComboFailure(
   let upstreamMessage: string | undefined;
   let upstreamType: string | undefined;
   let cyberFailure = false;
+  const heldBySource = modelHoldsOf(response);
+  let usageLimit: UsageLimitEvidence | undefined = isUsageLimited(heldBySource)
+    ? { resetsAt: nextAvailableAt(heldBySource), recheckAt: heldBySource.find(hold => hold.recheckAt !== undefined)?.recheckAt } : undefined;
   // Whether the body itself confirms a quota/rate-limit refusal, computed on the SAME read as
   // the classification below. `shouldRetryCodexPoolAccountQuota` cannot be called here without
   // a second body read, so this mirrors its normalization: raw 402/429, or a 5xx whose intact,
@@ -138,6 +142,7 @@ export async function consumeComboFailure(
       const diagnostic = body.utf8Valid === false ? body.text.replace(/\uFFFD+$/u, "") : body.text;
       const normalized = normalizeUpstreamErrorText(diagnostic, fallback);
       cyberFailure = normalized.cyberPolicy;
+      if (utf8Trusted && !cyberFailure && !replayRefusal) usageLimit ??= usageLimitEvidenceFromBody(response.status, diagnostic, response.headers.get("retry-after"), now);
       if (utf8Trusted || cyberFailure) {
         classificationText = normalized.safeText;
         // Keep routing evidence intact; mask the whole diagnostic before taking the public excerpt.
@@ -250,6 +255,7 @@ export async function consumeComboFailure(
     ...(!fatalPolicy && !replayRefusal && quotaStatusOrMessage
       ? { resetAt: codexQuotaOutcomeMeta(response).resetAt }
       : {}),
+    ...(!fatalPolicy && usageLimit ? { usageLimit } : {}),
     ...(usage ? { usage } : {}),
   };
 }

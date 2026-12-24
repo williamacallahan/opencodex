@@ -30,6 +30,8 @@ import { isCodexAccountUsable, type CodexAccountUsabilityOptions } from "../acco
 import { getCodexPoolRefreshCooldownUntil } from "../pool-refresh-backoff";
 import { getAccountQuota } from "../quota";
 import type { OcxConfig } from "../../types";
+import type { UsageLimitEvidence } from "../../lib/usage-limit";
+import { getMainAccountHardLockStatus } from "../main-account-hard-lock";
 import { failureWindowSteersNewThreads } from "./failure-window";
 import {
   codexQuotaAvoidUntil, getCodexAccountSoftAvoidUntil, getCodexQuotaHealthSnapshot, type CodexQuotaScope,
@@ -137,4 +139,44 @@ export function exhaustedCodexPoolRecovery(
   const mainRetryAt = poolAccountRecoveryAt(config, MAIN_CODEX_ACCOUNT_ID, now, quotaScope, selectionOptions);
   return mainRetryAt !== undefined && mainRetryAt < soonest.retryAt
     ? { accountId: MAIN_CODEX_ACCOUNT_ID, retryAt: mainRetryAt } : soonest;
+}
+
+/**
+ * Whether the pool is out of usage, and its first return. Dates come only from spent usage windows: a
+ * routing hold (probe cooldown, quota avoidance capped at hours) ends long before the allowance returns,
+ * and also follows ordinary request-rate refusals. Undefined while any seat can serve, soon or now.
+ * `refused` is what upstream just said about one seat, whose stored reading may be older than the refusal;
+ * it excuses that seat alone, so one seat without a date is accepted only when no dated seat explains it.
+ */
+export function codexPoolUsageLimit(
+  config: OcxConfig,
+  now: number,
+  quotaScope: CodexQuotaScope | undefined,
+  options: { mainCandidate: boolean; refused?: UsageLimitEvidence; selectionOptions?: CodexAccountUsabilityOptions },
+): UsageLimitEvidence | undefined {
+  const { refused, selectionOptions } = options;
+  const seats = (config.codexAccounts ?? []).filter(isSelectableCodexPoolAccount).map(account => account.id);
+  // Without stored seats the refusal was the main login's own.
+  if (seats.length === 0 && refused) return refused;
+  const resets: number[] = [];
+  let undated = 0;
+  for (const id of options.mainCandidate ? [...seats, MAIN_CODEX_ACCOUNT_ID] : seats) {
+    const lock = id === MAIN_CODEX_ACCOUNT_ID ? getMainAccountHardLockStatus(config, now) : undefined;
+    const locked = lock?.state === "blocked" && lock.resetAt !== undefined;
+    const reason = codexAccountBlockReason(config, id, now, quotaScope, selectionOptions);
+    // The main login's quota lock reads as unusable, but it lifts at a known reset.
+    if (reason === "paused" || reason === "plan_excluded" || (reason === "unusable" && !locked)) continue;
+    if (reason === undefined && !locked) return undefined;
+    // A full window does not stop a seat that spends credits, so its hold is an ordinary cooldown.
+    const spent = isCodexAccountHeldAtUsageLimit(config, id, now, selectionOptions);
+    const reset = (spent ? codexUsageLimitResetAt(getAccountQuota(id), getPoolAccountPlanForSelection(config, id, selectionOptions), now) : undefined)
+      ?? (locked ? lock.resetAt : undefined);
+    if (reset === undefined) undated++; else resets.push(reset);
+  }
+  if (undated === 0) return resets.length > 0 ? { resetsAt: Math.min(...resets) } : refused;
+  const refusedSeatDated = refused !== undefined && resets.length > 0
+    && (refused.resetsAt === null || resets.some(reset => Math.abs(reset - refused.resetsAt!) < 60_000));
+  if (!refused || undated > 1 || refusedSeatDated) return undefined;
+  if (refused.resetsAt !== null) resets.push(refused.resetsAt);
+  return resets.length > 0 ? { resetsAt: Math.min(...resets) } : refused;
 }

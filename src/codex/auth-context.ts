@@ -85,7 +85,9 @@ import { ACCOUNT_GATED_NATIVE_OPENAI_MODELS, NATIVE_RESERVE_MODEL } from "./cata
 import type { CodexCooldownSource, CodexQuotaScope } from "./routing";
 import { maskAccountId } from "../lib/privacy";
 import { formatErrorResponse, formatUsageLimitReachedResponse } from "../bridge";
-import { exhaustedCodexPoolRecovery, nextCodexPoolRecoveryAt, poolMainRecoveryAt } from "./routing/pool-recovery";
+import { codexUsageLimitHold, codexUsageLimitResponse, mainHardLockRetryAt, mainHardLockUsageHold } from "./cooldown-refusal";
+import { attachModelHolds, unnamedUsageHold, type UsageLimitEvidence } from "../lib/usage-limit";
+import { codexPoolUsageLimit, exhaustedCodexPoolRecovery, nextCodexPoolRecoveryAt, poolMainRecoveryAt } from "./routing/pool-recovery";
 import { getAccountQuota, isValidWhamHistoryObservation, parseUsageQuota, parseMainPolicyUsageQuota, setAccountQuotaFromParsed } from "./quota";
 import { codexAccountUsesCreditsAfterLimit } from "./account-credit-use";
 import type { CodexAccountMode, OcxConfig, OcxProviderConfig } from "../types";
@@ -530,7 +532,8 @@ export class CodexPoolFailureWindowError extends CodexAccountCooldownError {
 
 /** No account was selected: every pool rotation candidate is held on quota with a known end. */
 export class CodexPoolQuotaHeldError extends CodexAccountCooldownError {
-  constructor(accountId: string, retryAt: number, quotaScope?: CodexQuotaScope) {
+  /** `usageLimit` is set when every seat is held by a spent usage window rather than a request-rate refusal. */
+  constructor(accountId: string, retryAt: number, quotaScope?: CodexQuotaScope, readonly usageLimit?: UsageLimitEvidence) {
     super(accountId, retryAt, undefined, quotaScope);
     this.name = "CodexPoolQuotaHeldError";
     this.message = `No Codex account can serve now: every Codex pool account is held on quota until ${new Date(retryAt).toISOString()}`
@@ -883,23 +886,6 @@ export function cooldownErrorMessage(err: CodexAccountCooldownError, accountSele
     + ` (source: ${err.cooldownSource ?? "default"}).${recovery}`;
 }
 
-/**
- * The soonest a main hard-lock refusal is worth retrying: a sibling pool account's known
- * recovery when it comes first, otherwise main's own reset (#7046). A pool hint is held to at
- * least {@link MAIN_HARD_LOCK_MIN_POOL_RETRY_MS} so a hold about to lapse cannot turn the refusal
- * into a tight retry loop. Null when neither time is known and still in the future.
- */
-export const MAIN_HARD_LOCK_MIN_POOL_RETRY_MS = 60_000;
-export function mainHardLockRetryAt(err: CodexMainAccountHardLockError, now: number): number | null {
-  const future = (value: number | undefined): number | null =>
-    typeof value === "number" && Number.isFinite(value) && value > now ? value : null;
-  const main = future(err.resetAt);
-  const pool = future(err.poolRecoveryAt);
-  const poolRetryAt = pool === null ? null : Math.max(pool, now + MAIN_HARD_LOCK_MIN_POOL_RETRY_MS);
-  if (poolRetryAt !== null && (main === null || poolRetryAt < main)) return poolRetryAt;
-  return main;
-}
-
 /** HTTP form of {@link cooldownErrorMessage}, carrying Retry-After for well-behaved clients. */
 export function cooldownErrorResponse(
   err: CodexAccountCooldownError,
@@ -908,17 +894,20 @@ export function cooldownErrorResponse(
 ): Response {
   if (err instanceof CodexPoolExhaustedError) {
     // Same known-horizon reasoning as the hard lock below: the whole pool is spent until a reset.
-    return formatUsageLimitReachedResponse(err.message, err.resetAt,
-      Math.max(1, Math.ceil((err.resetAt - now) / 1000)));
+    return attachModelHolds(formatUsageLimitReachedResponse(err.message, err.resetAt,
+      Math.max(1, Math.ceil((err.resetAt - now) / 1000))), [unnamedUsageHold(err.resetAt)]);
   }
   if (err instanceof CodexMainAccountHardLockError) {
     // A local policy refusal with a known horizon, not a transient throttle (#7046): Codex keeps
     // a Goal active and sleeps through `rate_limit_exceeded` for the whole Retry-After, but
     // stops on `usage_limit_reached` and shows the reset. The guard itself is unchanged.
     const retryAt = mainHardLockRetryAt(err, now);
-    return formatUsageLimitReachedResponse(cooldownErrorMessage(err, accountSelector), retryAt,
-      retryAt === null ? null : Math.max(1, Math.ceil((retryAt - now) / 1000)));
+    const spent = mainHardLockUsageHold(retryAt, now);
+    return attachModelHolds(formatUsageLimitReachedResponse(cooldownErrorMessage(err, accountSelector), retryAt,
+      retryAt === null ? null : Math.max(1, Math.ceil((retryAt - now) / 1000))), spent && [spent]);
   }
+  const limit = codexUsageLimitHold(err, now);
+  if (limit) return codexUsageLimitResponse(err, limit, now);
   const res = formatErrorResponse(429, "rate_limit_error", cooldownErrorMessage(err, accountSelector));
   const headers = new Headers(res.headers);
   if (!(err instanceof CodexReserveUnavailableError)) {
@@ -1562,7 +1551,8 @@ async function resolveCodexAuthContextUnannotated(
         default: { const exhaustive: never = unavailable; throw exhaustive; }
       }
       const exhausted = quarantinedMain ? undefined : exhaustedCodexPoolRecovery(config, Date.now(), quotaScope, selectionOptions, mainCandidate);
-      if (exhausted) throw new CodexPoolQuotaHeldError(exhausted.accountId, exhausted.retryAt, quotaScope);
+      if (exhausted) throw new CodexPoolQuotaHeldError(exhausted.accountId, exhausted.retryAt, quotaScope,
+        codexPoolUsageLimit(config, Date.now(), quotaScope, { mainCandidate, selectionOptions }));
       throw new CodexPoolAuthenticationError(undefined, { refusal: "pool-no-usable-credential", quarantinedMain });
     }
     accountId = selected;

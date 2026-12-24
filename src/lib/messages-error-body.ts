@@ -1,6 +1,8 @@
-import { carryReplayRefusal, isNonReplayableResponse, markResponseNonReplayable } from "./upstream-retry";
+import { carryReplayRefusal, isNonReplayableResponse, isReplayRefusalResponse, markResponseNonReplayable } from "./upstream-retry";
 import { ANTHROPIC_PRIMARY_INSTANCE } from "../providers/anthropic-instance-id";
-import { appendClientRetryIn } from "./client-retry-after";
+import { interceptEntrypoint } from "../claude/intercept/client-class";
+import { appendClientRetryIn, formatClientRetryAfter } from "./client-retry-after";
+import { isFinalUsageLimit, isUsageLimited, modelHoldMessage, modelHoldsOf, nextAvailableAt, type ModelHold } from "./usage-limit";
 import {
   ANTHROPIC_ERROR_CODES, ANTHROPIC_ERROR_TYPES, CLAUDE_CONTEXT_OVERFLOW_MESSAGE,
   CLIENT_ERROR_CONTRACTS, clientErrorCodeMessage, upstreamContinuationMessage, actionableRefusalMessage, isProxyError, attachComboFailureEvidence, carryProxyError, proxyErrorPresentation, comboFailureEvidence, markProxyError, type ProxyErrorPresentation, type ClientErrorContract,
@@ -74,6 +76,8 @@ export interface OwnedAnthropicErrorOptions {
   overflow?: boolean;
   contract?: ClientErrorContract;
   condition?: UpstreamCondition;
+  /** Proxy-written sentence for a spent allowance the evidence names. */
+  usageLimitMessage?: string;
   /** An object marked by the local producer; serialized fields cannot grant ownership. */
   localError?: { message: string };
 }
@@ -88,6 +92,7 @@ export function ownedAnthropicErrorPayload(options: OwnedAnthropicErrorOptions):
       ?? (options.condition ? upstreamConditionMessage(options.condition) : undefined)
       ?? clientErrorCodeMessage(code)
       ?? upstreamContinuationMessage(options.evidence)
+      ?? options.usageLimitMessage
       ?? upstreamConditionMessage(classifyUpstreamCondition(options.evidence) ?? "upstream_failed");
   return { type: "error", error: { type, message, ...(code ? { code } : {}) } };
 }
@@ -162,20 +167,68 @@ function isMessagesRequest(req: Request): boolean {
   const path = new URL(req.url).pathname;
   return path === "/v1/messages" || path === "/v1/messages/count_tokens";
 }
+/** One account ran out while the provider still has others, so the next attempt can be served. */
+export const ACCOUNT_USAGE_LIMIT_MESSAGE = "The account serving this session reached its usage limit; retry to continue on another account.";
+/** The Chat envelope of the same answer: retryable, because the next attempt reaches another account. */
+export function accountUsageLimitPayload() {
+  return { error: { message: ACCOUNT_USAGE_LIMIT_MESSAGE, type: "rate_limit_error", param: null, code: "rate_limit_exceeded" } };
+}
+
+/**
+ * Claude Code writes "Server is temporarily limiting requests (not your usage limit)" before the
+ * message of every 429 a subscription session receives, whatever the body says. A usage limit that a
+ * retry cannot outlast therefore leaves as 402 `billing_error`, which it shows as written and does not
+ * retry, and one that a retry can outlast as 529. Every other client keeps the 429 its SDK expects.
+ */
+function usageLimitMessagesResponse(req: Request, response: Response, holds: readonly ModelHold[]): Response {
+  const now = Date.now();
+  const next = nextAvailableAt(holds);
+  const claudeCode = interceptEntrypoint(req.headers.get("user-agent")) !== null;
+  const status = !claudeCode ? 429 : isFinalUsageLimit(holds, now) ? 402 : 529;
+  // Without a date the provider's own wait is the best advice there is, so it stands.
+  const final = status === 402 || (isFinalUsageLimit(holds, now) && (next !== null || !response.headers.has("retry-after")));
+  const headers = new Headers(response.headers);
+  for (const name of ["content-length", "content-encoding"]) headers.delete(name);
+  headers.set("content-type", "application/json");
+  if (final) {
+    headers.set("x-should-retry", "false");
+    if (next !== null) headers.set("retry-after", formatClientRetryAfter((next - now) / 1000)!);
+  }
+  const sibling = proxyErrorPresentation(response) === "usage_fable" ? " Other Claude models (such as Opus or Sonnet) still have capacity." : "";
+  const body = { type: "error", error: { type: status === 402 ? "billing_error" : status === 529 ? "overloaded_error" : "rate_limit_error",
+    message: modelHoldMessage(holds, now) + sibling, code: "usage_limit_reached" } };
+  const out = carryProxyError(response, new Response(JSON.stringify(body), { status, headers }));
+  if (isNonReplayableResponse(response)) markResponseNonReplayable(out);
+  const evidence = comboFailureEvidence(response);
+  return evidence === undefined ? out : attachComboFailureEvidence(out, evidence);
+}
+
 export async function normalizeMessagesProxyRefusal(req: Request, response: Response): Promise<Response> {
-  if (!isMessagesRequest(req) || response.ok || !isProxyError(response)) return response;
+  if (response.ok) return response;
+  const holds = modelHoldsOf(response);
+  // The strict listener forwards upstream bytes as they are; only a refusal written here carries holds.
+  const messagesRequest = isMessagesRequest(req) || /^\/strict\/v1\/messages(?:\/count_tokens)?$/.test(new URL(req.url).pathname);
+  if (messagesRequest && isUsageLimited(holds) && !isReplayRefusalResponse(response)) return usageLimitMessagesResponse(req, response, holds);
+  if (messagesRequest && holds?.length === 0 && response.status === 429 && !isReplayRefusalResponse(response)
+    && interceptEntrypoint(req.headers.get("user-agent")) !== null) {
+    const headers = new Headers(response.headers); headers.delete("content-length");
+    return carryProxyError(response, Response.json({ type: "error", error: { type: "overloaded_error", message: ACCOUNT_USAGE_LIMIT_MESSAGE } }, { status: 529, headers }));
+  }
+  if (!isMessagesRequest(req) || !isProxyError(response)) return response;
   const kind = proxyErrorPresentation(response);
   if (kind === undefined) return response;
-  const message = presentationMessage(kind);
+  const message = kind === "combo" && holds?.length ? modelHoldMessage(holds) : presentationMessage(kind);
   if (message === undefined) throw new Error("Unknown local Messages presentation");
   const original = await response.clone().json() as Rec;
   const error = original.error as Rec;
   // A combo or pool usage refusal keeps its earliest recovery; the header is already clamped seconds.
   const presented = kind === "combo" || kind === "usage" || kind === "usage_fable" ? appendClientRetryIn(message, response.headers.get("retry-after")) : message;
-  const next = { ...error, message: messagesOverflowPresentation(error.message) ? CLAUDE_CONTEXT_OVERFLOW_MESSAGE : presented };
+  // Behind a 429 Claude Code would call this "not your usage limit", which is false for the spent target.
+  const overloaded = kind === "combo" && response.status === 429 && holds?.length && interceptEntrypoint(req.headers.get("user-agent")) !== null;
+  const next = { ...error, ...(overloaded ? { type: "overloaded_error" } : {}), message: messagesOverflowPresentation(error.message) ? CLAUDE_CONTEXT_OVERFLOW_MESSAGE : presented };
   if (kind === "scope") delete (next as Rec).model;
   const headers = new Headers(response.headers); headers.delete("content-length");
-  const out = carryProxyError(response, carryReplayRefusal(response, new Response(JSON.stringify({ ...original, error: next }), { status: response.status, headers })));
+  const out = carryProxyError(response, carryReplayRefusal(response, new Response(JSON.stringify({ ...original, error: next }), { status: overloaded ? 529 : response.status, headers })));
   if (isNonReplayableResponse(response)) markResponseNonReplayable(out);
   const evidence = comboFailureEvidence(response);
   return evidence === undefined ? out : attachComboFailureEvidence(out, evidence);

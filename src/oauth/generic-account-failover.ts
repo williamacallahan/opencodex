@@ -48,6 +48,7 @@ import { ACCOUNT_QUOTA_TTL_MS } from "../providers/quota-wire";
 import { sweepExpiredOnWrite } from "../lib/state-store-sweeper";
 import { subscribeOAuthAccountPauseChanges } from "../lib/account-selection-events";
 import type { OcxConfig, OcxProviderConfig } from "../types";
+import { heldAllowance, pooledUsageLimit, type UsageLimitEvidence } from "../lib/usage-limit";
 
 /** Cap same-request rotations so a short Retry-After cannot spin. Mirrors the Anthropic bound. */
 export const GENERIC_OAUTH_MAX_FAILOVERS_PER_REQUEST = 3;
@@ -91,6 +92,8 @@ interface AccountHealth {
   cooldownUntil: number;
   cooldownSource: "retry-after" | "default" | "kiro-suspension" | "auth";
   identity?: string;
+  /** Set when the refusal behind this cooldown stated a spent allowance. */
+  spent?: UsageLimitEvidence;
 }
 
 interface PresenceEntry {
@@ -441,6 +444,38 @@ export function hasEligibleGenericOAuthFailoverTarget(
     ? preferKiroModelSupport(providerName, siblings, requestedModelId) : siblings).length > 0;
 }
 
+/**
+ * The usage limit an OAuth pool states after one account was refused, or undefined while another account
+ * is free or only briefly held. `evidence` speaks for the refused account, whether or not it is marked yet.
+ */
+export function genericPoolUsageLimit(
+  providerName: string, modelId: string, evidence: UsageLimitEvidence, now: number,
+): UsageLimitEvidence | undefined {
+  const set = getAccountSet(providerName);
+  if (!set || set.accounts.length < 2) return evidence;
+  const family = classifyModelFamilyForQuota(providerName, modelId);
+  const allowances: (UsageLimitEvidence | undefined)[] = [];
+  for (const account of set.accounts) {
+    // An account that cannot serve this model neither keeps the answer retryable nor dates it.
+    if (account.paused === true || account.needsReauth === true
+      || (providerName === "google-antigravity" && accountListsModel(providerName, account.id, modelId) === false)) continue;
+    if (providerName === "kiro") {
+      const skip = kiroAutoSelection(account, now).skipReason;
+      if (skip === "suspended") continue;
+      if (skip === "quota_exhausted") {
+        allowances.push({ resetsAt: kiroAccountEvidence(account, now).resetAt ?? null });
+        continue;
+      }
+    }
+    // Reads expired entries out first, so the marks below belong to running cooldowns.
+    const remaining = genericAccountCooldownRemainingMs(providerName, account.id, now, family);
+    const spent = (family ? health.get(healthKey(providerName, account.id, family))?.spent : undefined)
+      ?? health.get(healthKey(providerName, account.id))?.spent;
+    allowances.push(heldAllowance(remaining === undefined ? null : now + remaining, spent, now));
+  }
+  return pooledUsageLimit(evidence, allowances, now);
+}
+
 /** Select a live Antigravity sibling using activation captured before the refused send. */
 export function rotateAntigravityAccountOnAuthRefusal(
   poolActivated: boolean,
@@ -614,9 +649,10 @@ export function rotateGenericOAuthAccountOn429(
   now = Date.now(),
   requestedModelId?: string | null,
   commit = true,
+  usageLimit?: UsageLimitEvidence,
 ): string | null {
   return rotateGenericOAuthAccountOnRefusal(config, providerName, failedAccountId, "rate",
-    retryAfterHeader, now, requestedModelId, undefined, commit);
+    retryAfterHeader, now, requestedModelId, undefined, commit, usageLimit);
 }
 
 /** Kiro adds account-scoped refusal classes; all other providers retain their 429 policy. */
@@ -630,6 +666,7 @@ export function rotateGenericOAuthAccountOnRefusal(
   requestedModelId?: string | null,
   monthlyCooldownMs?: number,
   commit = true,
+  usageLimit?: UsageLimitEvidence,
 ): string | null {
   if (kind === "other" || (providerName !== "kiro" && kind !== "rate")) return null;
   if (!isGenericOAuthFailoverEnabled(config, providerName)) return null;
@@ -655,10 +692,16 @@ export function rotateGenericOAuthAccountOnRefusal(
   const family = classifyModelFamilyForQuota(providerName, requestedModelId);
   // Suspension is recorded by the caller with the sent generation before the quorum check.
   // Rewriting it here would lose its login-identity fence.
-  if (kind !== "suspended") health.set(healthKey(providerName, failedAccountId, providerName === "kiro" ? undefined : family), {
-    cooldownUntil: now + cooldownMs,
-    cooldownSource: parsed ? "retry-after" : "default",
-  });
+  if (kind !== "suspended") {
+    const key = healthKey(providerName, failedAccountId, providerName === "kiro" ? undefined : family);
+    const old = health.get(key);
+    const spent = usageLimit ?? (old && old.cooldownUntil > now ? old.spent : undefined);
+    health.set(key, {
+      cooldownUntil: now + cooldownMs,
+      cooldownSource: parsed ? "retry-after" : "default",
+      ...(spent ? { spent } : {}),
+    });
+  }
   sweepExpiredOnWrite(now);
 
   const eligible = eligibleFailoverAccounts(providerName, now, family).filter(id => id !== failedAccountId);

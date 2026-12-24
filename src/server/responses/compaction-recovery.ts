@@ -19,7 +19,8 @@ import { collectReasoningTexts } from "../../responses/reasoning-retention";
 import { finishRequestAttempt, usageFromResponsesPayload, type RequestLogContext } from "../request-log";
 import { ServerShutdownError } from "../../lib/abort";
 import { linkTurnCancellation } from "../lifecycle";
-import { turnCutResponse } from "./core-errors";
+import { turnCutResponse, usageLimitResponse } from "./core-errors";
+import { isUsageLimited, modelHoldsOf } from "../../lib/usage-limit";
 import { linkRequestSessionLane } from "../request-log-conversation";
 import { isNativePassthroughSseResponse, markNativePassthroughSseResponse, isEagerRelaySseResponse, markEagerRelaySseResponse } from "../relay";
 import type { HandleResponsesOptions } from "./core-options";
@@ -223,9 +224,14 @@ export async function runWithCompactionRecovery(
       return keep(response);
     }
     const failure = await consumeComboFailure(response, signal);
-    response = failure.response;
-    const code = token(adapterError?.code) ?? token(failure.upstreamCode);
-    const errorType = token(adapterError?.errorType) ?? token(failure.upstreamType);
+    // The rebuild words every 429 as a rate limit; a spent allowance keeps its own answer.
+    const holds = modelHoldsOf(failure.response);
+    response = isUsageLimited(holds) && !failure.nonReplayable ? usageLimitResponse(holds) : failure.response;
+    // Recovery judges the upstream's failure. A usage-limit answer's status and code are this proxy's own.
+    const sourceStatus = adapterError?.status ?? failure.response.status;
+    const reworded = adapterError !== undefined && isUsageLimited(holds);
+    const code = token(adapterError?.code) ?? (reworded ? undefined : token(failure.upstreamCode));
+    const errorType = token(adapterError?.errorType) ?? (reworded ? undefined : token(failure.upstreamType));
     const budget = options.sendBudget;
     // Reset-only fetch legs report their physical receipt but historically leave used alone.
     // Reconcile only a failed, eligible compaction; successful/disabled requests stay unchanged.
@@ -237,8 +243,8 @@ export async function runWithCompactionRecovery(
       partialOutput, toolEffects: replayUnsafe,
       remainingSends: budget && isRequestExecutionBudget(budget) ? budget.remainingBaseSends(TRANSIENT_RETRY_MAX_ATTEMPTS) : 0,
       originalModel: identity(sourceRoute), fallbackModel: identity(target), provider: sourceRoute.provider.adapter,
-      httpStatus: adapterError?.status ?? response.status, responseStatus: "failed", errorCode: code, errorType,
-      authenticationDenied: response.status === 401 || response.status === 403,
+      httpStatus: sourceStatus, responseStatus: "failed", errorCode: code, errorType,
+      authenticationDenied: sourceStatus === 401 || sourceStatus === 403,
       policyDenied: isCyberPolicyCode(code), budgetDenied: code === "translation_buffer_limit",
       refusal: isTerminalRefusalCode(code), upstreamFailure: sourceSends > 0,
     });
@@ -251,7 +257,7 @@ export async function runWithCompactionRecovery(
     sourceFailure = response;
     gate.discard();
     // Finish the first physical attempt while retaining its receipt in attempts[].
-    if (logCtx.activeAttempt) finishRequestAttempt(logCtx.activeAttempt, response.status,
+    if (logCtx.activeAttempt) finishRequestAttempt(logCtx.activeAttempt, sourceStatus,
       Math.max(0, Date.now() - (logCtx.activeAttemptStartedAt ?? Date.now())), logCtx.activeAttempt.usage ?? logCtx.usage);
     // Snapshot the original log fields before the fallback rewrites them: a failed fallback
     // returns the original failure, so the log must keep describing that failure, not the

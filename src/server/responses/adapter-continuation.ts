@@ -28,6 +28,7 @@ import {
   transientRetryPolicyFor,
   rateLimitRetryDelayMs,
   hasKeyPoolFailover,
+  peekUsageLimit,
   rotateProviderTransportOn429,
 } from "../../providers/key-failover";
 import {
@@ -416,6 +417,7 @@ export function createAdapterContinuations(
       if (response.status === 429 && !isNonReplayableResponse(response) && hasKeyPoolFailover(route.provider)) {
         const rotated = rotateProviderTransportOn429(config, route.providerName, route.provider, {
           retryAfter: response.headers.get("retry-after"),
+          usageLimit: await peekUsageLimit(response),
           now: Date.now(),
           attemptedKey: route.provider.apiKey,
           promptCacheKey: nextParsed.options.promptCacheKey,
@@ -630,6 +632,8 @@ export function createAdapterContinuations(
             response.headers.get("retry-after"),
             Date.now(),
             route.modelId,
+            true,
+            await peekUsageLimit(response),
           )
           : null;
         // A roster quorum ignores cooldowns, so only attribute a budget refusal when the

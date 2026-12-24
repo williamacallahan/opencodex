@@ -577,6 +577,13 @@ export type AdapterEvent =
       /** Proxy-internal permission to consider API-key recovery; never serialized. */
       apiKeyRecovery?: true;
       retryable?: boolean;
+      /** When a spent usage allowance returns, epoch milliseconds; `response.failed` states it as `resets_at`. */
+      resetsAt?: number;
+      /**
+       * Proxy-internal, never serialized: the verdict this failure had before it was recognised as a
+       * usage limit. A combo cools on it, so the recognition changes no cooldown duration.
+       */
+      reportedAs?: { status: number | undefined; errorType: string | undefined; code: string | undefined };
       /**
        * Proxy-internal, never serialized: the upstream failed the turn before producing text or a
        * tool call, so the opt-in empty-completion guard may replay the identical request once.

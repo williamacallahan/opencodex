@@ -395,7 +395,8 @@ test.each([429, 503])("caller-owned Responses main quota refusal %s releases onl
     expect(getThreadAffinity(first.affinityKey!, "shared")?.accountId).toBe(MAIN_CODEX_ACCOUNT_ID);
     status = 429;
     const failure = await handleResponses(makeRequest(), config, { model: "", provider: "" }, { turnAdmissionLease: turn! });
-    expect(failure.status).toBe(refusalStatus); await failure.text();
+    // A usage code is the caller's limit whatever status carried it.
+    expect(failure.status).toBe(429); await failure.text();
     expect(getThreadAffinity(first.affinityKey!, "shared")).toBeUndefined();
     expect(getCodexQuotaHealthSnapshot(MAIN_CODEX_ACCOUNT_ID, "shared")).toBeNull();
     const next = await resolveCodexAuthContext(headers, config, "pool", options);

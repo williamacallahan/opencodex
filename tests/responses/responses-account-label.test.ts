@@ -448,7 +448,9 @@ describe("Responses account usage attribution", () => {
 
       const response = await handleResponses(request(), config, { model: "", provider: "" }, {});
 
-      expect(response.status).toBe(502);
+      // The prose names a spent window, so the client hears a usage limit rather than a server fault.
+      expect(response.status).toBe(429);
+      expect((await response.json() as { error: { code: string } }).error.code).toBe("usage_limit_reached");
       expect(sends).toBe(3);
       expect(getCodexUpstreamHealth("pool-a")).toMatchObject({
         cooldownSource: "default",

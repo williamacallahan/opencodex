@@ -319,6 +319,8 @@ Claude replay 只会以当前 turn 已取得所有权的内存 snapshot 保留 m
 | --- | --- | --- |
 | 401 | `authentication_error` | 所需的代理准入凭证缺失或无效 |
 | 403 | `origin_rejected` | 一条 Responses/OpenAI 数据平面请求或 WebSocket 升级来自不允许的 origin |
+| 429 | `usage_limit_reached` | 该模型的所有提供方都用完了用量。消息会列出每个提供方及其下次恢复日期，`resets_at` 是其中最早的一个（epoch 秒）。Claude Code 会将其视为 402 `billing_error`，因为它把每个 429 都标记为 "not your usage limit" |
+| 429 | `rate_limit_exceeded` | 短时间内请求过多；请在 `Retry-After` 后重试 |
 | 503 | `combo_unavailable` | 所选 combo 中的所有目标都不可用、处于冷却、已禁用或以其他方式不具备资格 |
 | 400 | `unreadable_encrypted_agent_task` | 一个加密的 v2 worker task 没有任何可处理它的合格规范 ChatGPT 目标或明确信任的 Responses 目标 |
 | 426 | `upgrade_required` | Responses WebSocket 传输被禁用，或升级失败；请改用 HTTP |

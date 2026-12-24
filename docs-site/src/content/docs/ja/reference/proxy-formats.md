@@ -294,6 +294,8 @@ Claude replay は、その turn が所有権を確保した main 認証だけを
 | --- | --- | --- |
 | 401 | `authentication_error` |必要なプロキシ アドミッション資格情報が見つからないか無効です。
 | 403 | `origin_rejected` | Responses/OpenAI データプレーン リクエストまたは WebSocket アップグレードが、許可されていないオリジンから送信されました。
+| 429 | `usage_limit_reached` | モデルのすべてのプロバイダーが使用量を使い切っています。メッセージには各プロバイダーとその次の復帰日時が含まれ、`resets_at` はそのうち最初のものをエポック秒で表します。Claude Code はすべての 429 を "not your usage limit" として扱うため、これを 402 `billing_error` として受け取ります
+| 429 | `rate_limit_exceeded` | 短時間にリクエストが多すぎます。`Retry-After` 後に再試行してください
 | 503 | `combo_unavailable` |選択したコンボ内のすべてのターゲットは使用不可、クールダウン中、無効、またはその他の理由で不適格です。
 | 400 | `unreadable_encrypted_agent_task` | 暗号化された v2 ワーカー タスクには、それを処理できる正規の ChatGPT ターゲットも明示的に信頼された Responses ターゲットもありません。 |
 | 426 | `upgrade_required` |応答 WebSocket トランスポートが無効になっているか、アップグレードが失敗しました。 HTTP を使用する |

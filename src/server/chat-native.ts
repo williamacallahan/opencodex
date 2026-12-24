@@ -1,10 +1,14 @@
+import { accountUsageLimitPayload } from "../lib/messages-error-body";
 import { recordUpstreamProviderErrorDetail } from "./request-log-failure-detail";
 import { normalizeNativeChatContent } from "../adapters/openai-chat/native-content";
 import { NativeHarnessRefusal, nativeHarnessOnly, nativeHarnessVendorForName } from "../lib/native-harness";
 import { attachCredentialMask, responseCredentialMask, type CredentialMask } from "../lib/outbound-credential-registry";
+import { comboStreamHolds, providerUsageHolds } from "./responses/provider-usage-limit";
+import { usageLimitResponse } from "./responses/core-errors";
+import { attachModelHolds, isUsageLimited, usageLimitEvidenceFromBody, type UsageLimitEvidence } from "../lib/usage-limit";
 import { attachComboFailureEvidence, markProxyError, ownedChatErrorPayload, type ClientErrorContract } from "../lib/client-error-body";
 import type { FailureVerdictSink } from "../chat/failure-verdict";
-import { normalizeChatChoiceErrors } from "./chat-native-sse";
+import { nativeChatUsageLimit, normalizeChatChoiceErrors } from "./chat-native-sse";
 import { captureAccountAutoPauseAttempt, wasAccountAutoPaused } from "../oauth/account-auto-pause";
 import { createPhysicalSendReporter } from "../lib/request-execution-budget";
 import { createInferenceSendBudget } from "./inference/context";
@@ -16,6 +20,7 @@ import {
   chatCompletionsErrorBody,
   ChatCompletionsCollectorSource,
   chatCompletionsErrorResponse,
+  chatUsageLimitFailure,
   collectChatCompletion,
   isChatCompletionsStreamError,
 } from "../chat/outbound";
@@ -322,6 +327,11 @@ export async function runNativeChatAttempt(
     const safeMessage = redactSecretString(message);
     finishLog(status, safeMessage);
     return chatCompletionsErrorResponse(status, safeMessage, type, code);
+  };
+
+  const usageHolds = (evidence: UsageLimitEvidence) => {
+    const holds = providerUsageHolds(config, route.providerName, route.modelId, evidence);
+    return sendBudget ? comboStreamHolds(holds) : holds;
   };
 
   let dispatchMask: CredentialMask | undefined;
@@ -697,15 +707,18 @@ export async function runNativeChatAttempt(
       && responseOwnsDistributedKey && !isNonReplayableResponse(response) && hasKeyPoolFailover(activeProvider)) {
       const failureStatus = response.status;
       let quotaResetAt: number | undefined;
+      let usageLimit: Awaited<ReturnType<typeof readQuotaResetAt>>["usageLimit"];
       if (failureStatus === 429) {
         const peeked = await readQuotaResetAt(response, { signal: upstream.signal });
         response = peeked.response;
         quotaResetAt = peeked.at;
+        usageLimit = peeked.usageLimit;
       }
       const rotate = failureStatus === 401 ? rotateProviderTransportOn401 : rotateProviderTransportOn429;
       const rotated = rotate(config, route.providerName, activeProvider, {
         retryAfter: response.headers.get("retry-after"),
         ...(quotaResetAt !== undefined ? { quotaResetAt } : {}),
+        usageLimit,
         now: Date.now(),
         attemptedKey: activeProvider.apiKey,
         attemptedSelection: activeProvider._apiKeyAttempt,
@@ -823,6 +836,13 @@ export async function runNativeChatAttempt(
           : response.status >= 500 ? "server_error" : "invalid_request_error"),
       message,
     );
+    const heldUsage = isReplayRefusalResponse(response) ? undefined
+      : providerUsageHolds(config, route.providerName, route.modelId, usageLimitEvidenceFromBody(response.status, bodyText, response.headers.get("retry-after")));
+    // A combo child keeps the upstream wait, which sets its cooldown; the combo words the answer.
+    if (isUsageLimited(heldUsage) && !sendBudget) {
+      finishLog(response.status, message);
+      return usageLimitResponse(heldUsage);
+    }
     // The verdict is read once, from the response that carries it and from the code a
     // re-wrapped body kept -- never from the status, which a real rate limit shares.
     const replayRefusal = isReplayRefusalResponse(response) || isReplayRefusalCode(upstreamCode);
@@ -855,9 +875,10 @@ export async function runNativeChatAttempt(
         status: response.status,
         message: classified.message,
         upstreamRetryAfter: response.headers.get("retry-after"),
+        usageLimitDefault: sendBudget !== undefined || heldUsage?.length === 0,
       });
     finishLog(status, classified.message);
-    const rewritten = new Response(JSON.stringify(ownedChatErrorPayload({ status, type: classified.type, code: classified.code,
+    const rewritten = new Response(JSON.stringify(heldUsage?.length === 0 && !replayRefusal ? accountUsageLimitPayload() : ownedChatErrorPayload({ status, type: classified.type, code: classified.code,
       evidence: { status: response.status, type: upstreamType, code: upstreamCode ?? undefined, message: upstreamMessage ?? detail },
       localReason: wasAccountAutoPaused(response) ? "credentials_paused" : undefined })), {
       status,
@@ -867,6 +888,7 @@ export async function runNativeChatAttempt(
         ...(replayRefusal || upstreamCode === REASONING_LOOP_ERROR_CODE ? REPLAY_REFUSAL_CLIENT_HEADERS : {}),
       },
     });
+    attachModelHolds(rewritten, heldUsage);
     attachCredentialMask(rewritten, dispatchMask);
     attachComboFailureEvidence(rewritten, JSON.stringify(chatCompletionsErrorBody(status, classified.message, classified.type, classified.code)));
     return replayRefusal ? retainReplayRefusal(rewritten) : rewritten;
@@ -910,6 +932,7 @@ export async function runNativeChatAttempt(
     const collectorSource = requestedStream ? undefined : new ChatCompletionsCollectorSource(translatorBudget);
     const stream = nativeChatSse(resilientBody, {
       provider: activeProvider,
+      usageHolds,
       failureVerdictSink,
       collectorSource,
       requestedModel,
@@ -992,6 +1015,10 @@ export async function runNativeChatAttempt(
         return failLocal(499, "Client cancelled request", "client_cancelled");
       }
       if (isChatCompletionsStreamError(error)) {
+        if (error.usageHolds) {
+          finishLog(429, error.message);
+          return isUsageLimited(error.usageHolds) && !sendBudget ? usageLimitResponse(error.usageHolds) : error.toResponse(failureVerdictSink);
+        }
         return failUpstream(error.status, error.message, error.type, error.code);
       }
       return failUpstream(502, error instanceof Error ? error.message : String(error), "upstream_error", undefined, "transport_failed");
@@ -1038,9 +1065,21 @@ export async function runNativeChatAttempt(
   }
   if (isRec(parsedJson)) parsedJson = normalizeNativeChatContent(parsedJson, activeProvider);
   const error = structuredError(parsedJson);
-  if (error) return failUpstream(error.status ?? 502, error.message, error.type, error.code);
+  if (error) {
+    const answer = () => failUpstream(error.status ?? 502, error.message, error.type, error.code);
+    const record = isRec(parsedJson) && isRec(parsedJson.error) ? parsedJson.error : parsedJson as Rec;
+    const spent = chatUsageLimitFailure(record, requestedModel, usageHolds);
+    if (!spent) return answer();
+    const holds = spent.details.usageHolds;
+    // A combo child keeps its status, which sets its cooldown; the combo words the answer.
+    if (sendBudget) return attachModelHolds(answer(), holds);
+    finishLog(429, spent.message);
+    return isUsageLimited(holds) ? usageLimitResponse(holds)
+      : attachModelHolds(markProxyError(Response.json(accountUsageLimitPayload(), { status: 429 })), holds);
+  }
   const originalCompletion = chatCompletionJson(parsedJson);
-  const completion = originalCompletion ? normalizeChatChoiceErrors(originalCompletion) : null;
+  const completion = originalCompletion
+    ? normalizeChatChoiceErrors(originalCompletion, nativeChatUsageLimit(requestedModel, usageHolds)) : null;
   if (!completion) return failUpstream(502, "upstream response contained no choices", "upstream_error");
   reasoningCapture.json(completion);
   if (clientDeclaredEmptyToolCatalog && chatResponseHasUndeclaredToolCalls(completion, declaredLegacyFunctionNames)) {

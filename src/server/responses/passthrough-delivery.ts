@@ -69,9 +69,11 @@ import { codexProbeLeaseId, codexProbeQuotaScope, codexTransientProbeGrant, rele
 import { isOwnerCapacityRefusal } from "./owner-capacity-refusal";
 import { upstreamEnvelopeRootCode } from "../../combos/failover";
 import { consumeComboFailure } from "./core-combo-failure";
-import { clientCancelledResponse, turnCutResponse, normalizeUpstreamErrorText, readDisplaySafeErrorBody } from "./core-errors";
+import { accountUsageLimitResponse, clientCancelledResponse, turnCutResponse, normalizeUpstreamErrorText, readDisplaySafeErrorBody, usageLimitResponse } from "./core-errors";
 import { streamingContextOverflowResponse, jsonContextOverflowResponse } from "./context-overflow";
 import { formatPassthroughUpstreamError } from "./passthrough-error";
+import { refusalUsageHolds } from "./provider-usage-limit";
+import { attachModelHolds, isUsageLimited, type ModelHold } from "../../lib/usage-limit";
 import { rewriteUpstreamPolicyRefusal } from "./policy-refusal";
 import { stampMetaMusePlanRefusal } from "../../providers/meta-muse-plan-refusal";
 import {
@@ -404,6 +406,22 @@ async function classifyPlaintextV2SseResponse(
   return unrecognized();
 }
 
+/**
+ * The usage-limit answer for a relayed refusal. It keeps the sanitized relayed headers (quota
+ * meters, request id) and the upstream `plan_type`, which Codex words its own advice from.
+ */
+async function relayedUsageLimit(holds: readonly ModelHold[], relayed: Headers, errorText: string, mask: (text: string) => string): Promise<Response> {
+  const refusal = usageLimitResponse(holds);
+  const headers = new Headers(relayed);
+  for (const name of ["content-length", "content-encoding", "retry-after"]) headers.delete(name);
+  refusal.headers.forEach((value, name) => headers.set(name, value));
+  let planType: unknown;
+  try { planType = (JSON.parse(errorText) as { error?: { plan_type?: unknown } } | null)?.error?.plan_type; } catch { /* prose names no plan */ }
+  const body = await refusal.json() as { error: Record<string, unknown> };
+  if (typeof planType === "string") body.error.plan_type = mask(planType);
+  return carryProxyError(refusal, new Response(JSON.stringify(body), { status: refusal.status, headers }));
+}
+
 /** One responsibility of the Responses request pipeline; state owners are explicit. */
 export async function deliverPassthroughResponse(
   requestContext: Pick<ResponsesRequestContext, "logCtx" | "config" | "options" | "req">,
@@ -723,7 +741,10 @@ export async function deliverPassthroughResponse(
       if (policyRefusal) return policyRefusal;
       // Meta's Muse Code refusal is a plan restriction, not a rejected credential (#8352).
       stampMetaMusePlanRefusal(logCtx, upstreamResponse.status, errorText);
-      return carryPolicyCandidateRefusal(upstreamResponse, carryProxyError(upstreamResponse, formatPassthroughUpstreamError(upstreamResponse.status, sentHeaders ? errorText : "", {
+      // A hard refusal (`origin_rejected`) is terminal for its own reason, even beside a usage code.
+      const usageHolds = verdict === "hard-stop" ? undefined
+        : refusalUsageHolds(config, route, upstreamResponse, errorText);
+      const relayed = formatPassthroughUpstreamError(upstreamResponse.status, sentHeaders ? errorText : "", {
         statusText: maskCredential(upstreamResponse.statusText),
         headers,
         // Provenance, not inference: `errorText` is empty when the bounded read finds nothing
@@ -731,7 +752,12 @@ export async function deliverPassthroughResponse(
         replayRefusal: isReplayRefusalResponse(upstreamResponse),
         policyRefusal: sentHeaders ? inspectedPolicyRefusal(upstreamResponse) : undefined,
         maskCredential,
-      })));
+      });
+      // A spent allowance is answered in the proxy's words, with its date. A replay refusal is not one.
+      const answer = !usageHolds || isNonReplayableResponse(upstreamResponse) ? attachModelHolds(relayed, usageHolds)
+        : isUsageLimited(usageHolds) ? await relayedUsageLimit(usageHolds, relayed.headers, errorText, maskCredential)
+        : accountUsageLimitResponse(relayed.headers);
+      return carryPolicyCandidateRefusal(upstreamResponse, carryProxyError(upstreamResponse, answer));
     }
 
     if (options.nativeControl && isNativeControlResponse(upstreamResponse) && upstreamResponse.body) {

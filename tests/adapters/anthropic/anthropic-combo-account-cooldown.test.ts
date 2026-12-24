@@ -231,7 +231,9 @@ test("every pool account spent still cools the combo target", async () => {
   expect(isComboTargetInCooldown("pooled", TARGET)).toBe(true);
   const sendsBefore = sentTokens.length;
   // Cooled target, single-target combo: the next request is refused without an upstream send.
-  expect((await post(config)).status).toBe(503);
+  const refused = await post(config);
+  expect(refused.status).toBe(429);
+  expect(refused.headers.get("x-should-retry")).toBe("false");
   expect(sentTokens.length).toBe(sendsBefore);
 }, 20_000);
 

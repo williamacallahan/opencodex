@@ -391,6 +391,8 @@ Les erreurs utilisent l'enveloppe du dialecte client lorsque cela est nécessair
 | --- | --- | --- |
 | 401 | `authentication_error` | Un identifiant requis pour l’admission au proxy est manquant ou invalide |
 | 403 | `origin_rejected` | Une demande de plan de données Réponses/OpenAI ou une mise à niveau WebSocket provient d'une origine non autorisée |
+| 429 | `usage_limit_reached` | Chaque fournisseur du modèle a épuisé son quota d'usage. Le message nomme chaque fournisseur et sa prochaine date de retour, et `resets_at` correspond à la première d'entre elles en secondes epoch. Claude Code le reçoit comme un 402 `billing_error`, car il étiquette chaque 429 "not your usage limit" |
+| 429 | `rate_limit_exceeded` | Trop de requêtes en peu de temps ; réessayez après `Retry-After` |
 | 503 | `combo_unavailable` | Chaque cible du combo sélectionné est indisponible, en temps de recharge, désactivée ou autrement inéligible |
 | 400 | `unreadable_encrypted_agent_task` | Une tâche de travail v2 chiffrée n’a ni cible ChatGPT canonique éligible ni cible Responses directe à authentification par clé explicitement approuvée avec `allowEncryptedV2AgentTasks: true` pouvant la consommer |
 | 426 | `upgrade_required` | Le transport Réponses WebSocket est désactivé ou la mise à niveau a échoué ; utiliser HTTP |

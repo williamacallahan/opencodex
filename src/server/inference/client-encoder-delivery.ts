@@ -1,3 +1,4 @@
+import { attachModelHolds, type ModelHold, type UsageLimitEvidence } from "../../lib/usage-limit";
 import type { MessagesFailureVerdictSink } from "../../claude/failure-verdict";
 import type { FailureVerdictSink } from "../../chat/failure-verdict";
 /**
@@ -222,8 +223,10 @@ export async function deliverClientEncodedResponse(input: ClientEncodedDelivery)
   };
   const failureVerdictSink: FailureVerdictSink = {};
   const messagesFailureVerdictSink: MessagesFailureVerdictSink = {};
+  let streamHolds: readonly ModelHold[] | undefined;
   const encodeOptions = {
     model: encoder.model,
+    usageHolds: (evidence: UsageLimitEvidence) => streamHolds = encoder.usageHolds?.(evidence),
     translatorBudget,
     ...input.fold,
     ...(input.stallTimeoutSec !== undefined ? { stallTimeoutSec: input.stallTimeoutSec } : {}),
@@ -255,6 +258,10 @@ export async function deliverClientEncodedResponse(input: ClientEncodedDelivery)
     const restartCut = response.ok ? undefined : restartCutAnswer({ cutSignal: trackedCut.signal,
       receipt: dispatchReceiptOf(input.turnAdmissionLease), envelope: encoder.protocol === "chat" ? "openai" : "anthropic" });
     if (restartCut) return markClientWire(restartCut, encoder.protocol);
+    // Collected Messages turns leave like a refusal received before the stream; Chat did this in its collector.
+    if (encoder.protocol === "messages" && streamHolds && !response.ok) {
+      response = attachModelHolds(new Response(response.body, { status: 429, headers: response.headers }), streamHolds);
+    }
   }
   return attachClientWireLog(markClientWire(response, encoder.protocol), log);
 }

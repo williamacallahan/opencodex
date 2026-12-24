@@ -2,14 +2,17 @@ import type { OcxConfig, OcxProviderConfig } from "../types";
 import { isEgressTransparentExecutor, markEgressTransparentExecutor } from "../lib/provider-egress";
 import { isNonReplayableResponse } from "../lib/upstream-retry";
 import { providerApiKeySelectionOwnsFailure } from "./api-key-selection";
-import { recordDistributedKeyFailure, responseHeaderQuotaResetAt } from "./key-failover";
+import { peekUsageLimit, recordDistributedKeyFailure, responseHeaderQuotaResetAt } from "./key-failover";
 import { registerProviderResponseProvenance } from "./request-pacing";
+import type { UsageLimitEvidence } from "../lib/usage-limit";
 
 interface KeyResponseOwner {
   readonly providerName: string;
   readonly provider: OcxProviderConfig;
 }
 const owners = new WeakMap<Response, KeyResponseOwner | null>();
+/** A refusal is settled later and synchronously, so what its body states is read at the send. */
+const spentAllowances = new WeakMap<Response, UsageLimitEvidence>();
 registerProviderResponseProvenance(owners);
 
 /** Capture the credential after connection-policy rewrites, immediately before fetch. */
@@ -31,6 +34,8 @@ export function distributedKeyPhysicalFetch(
     const response = await physicalFetch(input, init);
     // Reused response identities cannot safely describe two physical sends.
     owners.set(response, owners.has(response) ? null : owner);
+    const usageLimit = owner ? await peekUsageLimit(response) : undefined;
+    if (usageLimit) spentAllowances.set(response, usageLimit);
     return response;
   }) as typeof globalThis.fetch;
   return isEgressTransparentExecutor(physicalFetch) ? markEgressTransparentExecutor(wrapped) : wrapped;
@@ -53,5 +58,6 @@ export function recordDistributedResponseFailure(
   const owner = distributedKeyResponseOwner(response, config, providerName);
   if (!owner) return;
   recordDistributedKeyFailure(config, providerName, owner._apiKeyAttempt,
-    response.status, Date.now(), response.headers.get("retry-after"), responseHeaderQuotaResetAt(response.headers));
+    response.status, Date.now(), response.headers.get("retry-after"), responseHeaderQuotaResetAt(response.headers),
+    spentAllowances.get(response));
 }

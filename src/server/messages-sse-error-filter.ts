@@ -1,18 +1,19 @@
 import {
   MESSAGES_SSE_ERROR_HOLD_BYTES, MessagesSseFrameContext, messagesSseErrorPayload, messagesSseOversizePayload,
+  type MessagesSseUsageLimit,
 } from "../lib/messages-sse-error-presentation";
 import { sseFieldValue } from "../lib/sse-decoder";
 
 const encoder = new TextEncoder();
 type Newline = "\n" | "\r" | "\r\n";
 /** Final errors emit only data fields after the already-public, closed error declaration. */
-function ownedSuffix(bytes: Uint8Array, space: boolean, newline: Newline): Uint8Array {
+function ownedSuffix(bytes: Uint8Array, space: boolean, newline: Newline, usageLimit?: MessagesSseUsageLimit): Uint8Array {
   const text = new TextDecoder().decode(bytes);
   const lines = [...text.matchAll(/([^\r\n]*)(\r\n|\r|\n|$)/g)].filter(match => match[0] !== "");
   const data = lines.map(line => sseFieldValue(line[1]!, "data")).filter(value => value !== null).join("\n");
   // An empty named error still dispatches the SDK's generic APIError; add no parseable data.
   if (data === "") return encoder.encode(lines.filter(line => sseFieldValue(line[1]!, "data") !== null).map(line => line[0]).join(""));
-  const payload = messagesSseErrorPayload(data);
+  const payload = messagesSseErrorPayload(data, usageLimit);
   let replaced = false;
   return encoder.encode(lines.map(line => {
     if (sseFieldValue(line[1]!, "data") === null) return "";
@@ -28,7 +29,7 @@ export interface MessagesSseErrorFilter {
   dispose(): void;
 }
 /** Final client-only delivery on the existing enqueue turn; no new queue, pump or admission. */
-export function createMessagesSseErrorFilter(context = new MessagesSseFrameContext()): MessagesSseErrorFilter {
+export function createMessagesSseErrorFilter(context = new MessagesSseFrameContext(), usageLimit?: MessagesSseUsageLimit): MessagesSseErrorFilter {
   let disposed = false;
   let hold: Uint8Array | undefined, held = 0, oversize = false;
   let eligibility: "unseen" | "first" | "pass" | "error" = "unseen";
@@ -83,7 +84,7 @@ export function createMessagesSseErrorFilter(context = new MessagesSseFrameConte
       emit(encoder.encode(`data:${headerSpace ? " " : ""}${messagesSseOversizePayload()}${delimiter ? newline + newline : ""}`));
     } else {
       const suffix = hold?.subarray(0, held) ?? new Uint8Array();
-      emit(lastError ? ownedSuffix(suffix, headerSpace, newline) : suffix);
+      emit(lastError ? ownedSuffix(suffix, headerSpace, newline, usageLimit) : suffix);
       if (delimiter) emit(lastError ? encoder.encode(newline) : new Uint8Array([ending!]));
     }
     const suppressContinuation = delimiter && (forced || lastError);
@@ -155,7 +156,7 @@ export function createMessagesSseErrorFilter(context = new MessagesSseFrameConte
             || value.at(-1) !== 10 || value.at(-2) !== 10) throw new Error("The proxy could not reach or read the provider.");
           emit(value.subarray(0, header.length));
           const suffix = value.subarray(header.length, value.length - 1);
-          emit(suffix.length > MESSAGES_SSE_ERROR_HOLD_BYTES ? encoder.encode(`data: ${messagesSseOversizePayload()}\n`) : ownedSuffix(suffix, true, "\n"));
+          emit(suffix.length > MESSAGES_SSE_ERROR_HOLD_BYTES ? encoder.encode(`data: ${messagesSseOversizePayload()}\n`) : ownedSuffix(suffix, true, "\n", usageLimit));
           emit(encoder.encode("\n"));
           resetBlock(); resetLine(); skipLf = false;
         } else scan(value, emit);
