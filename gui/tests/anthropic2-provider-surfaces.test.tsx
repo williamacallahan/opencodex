@@ -111,6 +111,8 @@ function poolSettings(provider: string, enabled: boolean, threshold: number) {
 function idOf(value: unknown): unknown {
   return typeof value === "object" && value !== null && "id" in value ? (value as { id: unknown }).id : value;
 }
+/** The reset-check state is one read for every Claude account, so it names no pool. */
+const namesAPool = (request: { path: string }) => request.path !== "/api/harness-jobs";
 function recordingHandlers(calls: Call[]): ProviderAuthHandlers {
   const record = (name: string) => (provider: string, ...args: unknown[]) => { calls.push([name, provider, ...args.map(idOf)]); };
   return {
@@ -149,7 +151,7 @@ test("UX-04: Pool 2 onboarding and sign-in start browser OAuth for anthropic2 an
   expect(host.querySelector('input[type="file"]')).toBeNull();
   expect(buttonsByText(en["pws.cockpitImportChooseFile"])).toEqual([]);
   expect(requests.length).toBeGreaterThan(0);
-  expect(requests.every(request => request.provider === "anthropic2")).toBe(true);
+  expect(requests.filter(namesAPool).every(request => request.provider === "anthropic2")).toBe(true);
 });
 
 type AccountSet = { activeAccountId: string | null; accounts: OAuthAccount[] };
@@ -240,7 +242,7 @@ test("UX-05: every Pool 2 account and pool-settings mutation names anthropic2", 
   const sent = requests.map(request => request.method + " " + request.path);
   expect(sent).toContain("PUT /api/pool/settings");
   // No request reached an endpoint without naming Pool 2.
-  expect(requests.every(request => request.provider === "anthropic2")).toBe(true);
+  expect(requests.filter(namesAPool).every(request => request.provider === "anthropic2")).toBe(true);
 });
 
 test("UX-05: late Pool 2 settings reads never render in the primary pool after a switch", async () => {

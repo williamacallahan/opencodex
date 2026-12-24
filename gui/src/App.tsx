@@ -45,6 +45,7 @@ const Dashboard = lazy(() => withAssetDeadline(import("./pages/Dashboard")));
 const Integrations = lazy(() => withAssetDeadline(import("./pages/Integrations")));
 const Logs = lazy(() => withAssetDeadline(import("./pages/Logs")));
 const Models = lazy(() => withAssetDeadline(import("./pages/Models")));
+const Prices = lazy(() => withAssetDeadline(import("./pages/Prices")));
 const Providers = lazy(() => withAssetDeadline(import("./pages/Providers")));
 const RemoteLink = lazy(() => withAssetDeadline(import("./pages/RemoteLink")));
 const RemoteWorkspace = lazy(() => withAssetDeadline(import("./pages/RemoteWorkspace")));
@@ -67,6 +68,7 @@ const PAGE_TKEY: Record<Page, TKey> = {
   advisor: "nav.advisor",
   logs: "nav.logs",
   usage: "nav.usage",
+  prices: "nav.prices",
   storage: "nav.storage",
   remote: "nav.remote",
   "remote-workspace": "nav.remoteWorkspace",
@@ -391,6 +393,7 @@ export default function App() {
                     {page === "advisor" && <Advisor key={sharedBase} apiBase={sharedBase} />}
                     {page === "logs" && <Logs apiBase={sharedBase} />}
                     {page === "usage" && <Usage apiBase={sharedBase} connected={targets.connected || isConnectedRuntime()} apiKeyId={targets.apiKeyId} topology={targetError || (isConnectedRuntime() && !targets.connected) ? "unknown" : targets.usageTopology} />}
+                    {page === "prices" && <Prices key={sharedBase} apiBase={sharedBase} />}
                     {page === "storage" && <Storage apiBase={sharedBase} />}
                     {page === "remote" && !remotePairingFormOpen && <RemoteLink key={`${sharedBase}:${sharedSessionEpoch}`} apiBase={sharedBase} diagnosticsApiBase={targets.link ? machineBase : sharedBase} sessionReady={sharedSessionReady} pairingRecoveryAvailable={hubPairingAvailable} onRequestPairing={() => setHubPairingOpen(true)} workspaceAvailable={remoteWorkspaceAvailable} onOpenWorkspace={() => navigateToPage("remote-workspace")} />}
                     {page === "remote-workspace" && <RemoteWorkspaceRoute available={remoteWorkspaceAvailable} apiBase={sharedBase} hubOrigin={targets.shared.serverOrigin} onOpenRemoteLink={() => navigateToPage("remote")} />}

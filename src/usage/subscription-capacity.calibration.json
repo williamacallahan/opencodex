@@ -1,0 +1,64 @@
+{
+  "asOf": "2026-12-23",
+  "standardMix": { "newInput": 0.022, "cachedInput": 0.9755, "output": 0.0025 },
+  "providers": {
+    "openai": {
+      "apiPriceSource": "https://developers.openai.com/api/docs/pricing, short-context standard rates, read 2026-12-23",
+      "classRates": { "input": 1, "cacheRead": 0.05, "cacheWrite5m": 1, "cacheWrite1h": 1, "output": 5 },
+      "newInputClass": "input",
+      "plans": {
+        "pro": { "label": "ChatGPT Pro ($200/month)", "monthlyPriceUsd": 200, "weeklyUnits": { "value": 17390, "stderr": 30 } },
+        "promax": { "label": "ChatGPT Pro ($500/month)", "monthlyPriceUsd": 500, "weeklyUnits": { "value": 43340, "stderr": 80 } }
+      },
+      "models": [
+        { "models": ["gpt-6.3-astra"], "label": "GPT-6.3 Astra", "basis": "measured", "input": { "value": 61.87, "stderr": 0.24 }, "apiPrice": { "newInput": 8, "cachedInput": 0.4, "output": 40 } },
+        { "models": ["gpt-6.2-sol"], "label": "GPT-6.2 Sol", "basis": "reference", "method": "GPT-6.2 Sol is charged about 28% less than the subscription rate OpenAI publishes (likely 24% to 32%), measured against GPT-6.1 Terra's published rate.", "input": { "value": 36, "stderr": 0.95 }, "apiPrice": { "newInput": 2, "cachedInput": 0.1, "output": 10 } },
+        { "models": ["gpt-6.1-sol"], "label": "GPT-6.1 Sol", "basis": "published", "untested": true, "note": "GPT-6.1 Sol has had too little use to measure, so its row uses the subscription rate OpenAI publishes. If the subscription discounts it like GPT-6.2 Sol, a week buys 39% more.", "input": { "value": 50, "stderr": 0 }, "apiPrice": { "newInput": 2, "cachedInput": 0.1, "output": 10 } },
+        { "models": ["gpt-6.1-terra"], "label": "GPT-6.1 Terra", "basis": "published", "method": "GPT-6.1 Terra is set to twice the tokens of GPT-6.1 Sol, as OpenAI states for the API and subscriptions (Oct 26, 2026). Measured against the discounted GPT-6.2 Sol, it gets 1.44 times.", "input": { "value": 25, "stderr": 0 }, "apiPrice": { "newInput": 1, "cachedInput": 0.05, "output": 5 } },
+        { "models": ["gpt-6-luna"], "label": "GPT-6 Luna", "basis": "published", "note": "GPT-6 Luna also gets Luna Reserve, an undisclosed amount on top of the tokens shown.", "method": "GPT-6 Luna uses the subscription rate OpenAI publishes; measured use agrees within about 15%.", "input": { "value": 2.5, "stderr": 0.37 }, "classRates": { "cacheRead": 0.1 }, "apiPrice": { "newInput": 0.1, "cachedInput": 0.01, "output": 0.5 } },
+        { "models": ["gpt-6.2-astra"], "label": "GPT-6.2 Astra", "basis": "measured", "superseded": true, "input": { "value": 184, "stderr": 4 }, "apiPrice": { "newInput": 8, "cachedInput": 0.4, "output": 40 } }
+      ],
+      "promotions": []
+    },
+    "anthropic": {
+      "apiPriceSource": "https://platform.claude.com/docs/en/about-claude/pricing, read 2026-12-23; new input at the recorded split of 5-minute and 1-hour cache writes",
+      "method": "Claude output is charged at 5 times the input rate, as on the API. Measured use points to about 4.6 times, so output may be about 7% cheaper than shown.",
+      "classRates": { "input": 1, "cacheRead": 0.025, "cacheWrite5m": 1.25, "cacheWrite1h": 1.25, "output": 5 },
+      "newInputClass": "cacheWrite5m",
+      "headlessRate": { "value": 1.31, "stderr": 0.02 },
+      "unloggedUnitsPerHour": { "value": 0.13, "stderr": 0.03 },
+      "plans": {
+        "max_20x": { "label": "Claude Max 20x ($200/month)", "monthlyPriceUsd": 200, "weeklyUnits": { "value": 1136, "stderr": 5 } }
+      },
+      "models": [
+        { "models": ["claude-fable-5-2"], "label": "Claude Fable 5.2", "basis": "reference", "weeklyShareCap": 0.5, "note": "Claude Fable 5.2 can use at most half of a week's allowance, so its tokens per week are that half only. Its price assumes other models use the other half; a subscription that runs only Fable pays double.", "input": { "value": 8, "stderr": 0 }, "apiPrice": { "newInput": 12.6, "cachedInput": 0.2, "output": 40 } },
+        { "models": ["claude-opus-5-6", "claude-opus-5-5"], "label": "Claude Opus 5.6", "basis": "measured", "method": "Claude Opus 5.6 was measured mostly on Opus 5.5. Its first two days are charged within about 2% of that.", "input": { "value": 2.245, "stderr": 0.01 }, "apiPrice": { "newInput": 6.65, "cachedInput": 0.2, "output": 20 } },
+        { "models": ["claude-sonnet-5-6", "claude-sonnet-5-5"], "label": "Claude Sonnet 5.6", "basis": "measured", "method": "Claude Sonnet 5.6 was measured on Sonnet 5.5 and is assumed to be charged the same.", "input": { "value": 1.553, "stderr": 0.01 }, "apiPrice": { "newInput": 2.55, "cachedInput": 0.1, "output": 10 } },
+        { "models": ["claude-haiku-5-5"], "label": "Claude Haiku 5.5", "basis": "published", "superseded": true, "input": { "value": 0.1, "stderr": 0 }, "apiPrice": { "newInput": 0.125, "cachedInput": 0.01, "output": 0.5 } }
+      ],
+      "promotions": [
+        { "name": "Holiday 2026", "source": "https://support.claude.com/en/articles/19096155-holiday-2026-usage-promotion", "from": "2026-12-21T19:00:00Z", "to": "2027-01-04T00:00:00Z", "usageMultiplier": 0.5 }
+      ]
+    },
+    "antigravity": {
+      "apiPriceSource": "https://aistudio.google.com/docs/pricing, standard paid tier, read 2026-12-23; Claude models at https://platform.claude.com/docs/en/about-claude/pricing",
+      "method": "Google says Antigravity uses quota in proportion to the API price of the tokens. Measured use agrees within about 5% for every Gemini model except Carbon. Thinking tokens count as output, and Google reports no separate count of cache writes.",
+      "classRates": { "input": 1, "cacheRead": 0.05, "cacheWrite5m": 1, "cacheWrite1h": 1, "output": 5 },
+      "newInputClass": "input",
+      "meterStep": 0.001,
+      "plans": {
+        "ultra_20x": { "label": "Google AI Ultra in Antigravity ($200/month)", "monthlyPriceUsd": 200, "weeklyUnits": { "value": 2365, "stderr": 10 } }
+      },
+      "models": [
+        { "models": ["gemini-4-carbon"], "label": "Gemini 4 Carbon", "basis": "measured", "note": "Gemini 4 Carbon uses up the week about 2.9 times as fast as its API price suggests. That rate is an average: its output may cost up to 70% more than shown, and its input about 14% less.", "input": { "value": 11.87, "stderr": 0.1 }, "apiPrice": { "newInput": 4, "cachedInput": 0.2, "output": 20 } },
+        { "models": ["gemini-4-neon"], "label": "Gemini 4 Neon", "basis": "reference", "input": { "value": 3, "stderr": 0 }, "apiPrice": { "newInput": 3, "cachedInput": 0.15, "output": 15 } },
+        { "models": ["gemini-4-hydrogen"], "label": "Gemini 4 Hydrogen", "basis": "published", "input": { "value": 1.5, "stderr": 0.08 }, "apiPrice": { "newInput": 1.5, "cachedInput": 0.075, "output": 7.5 } },
+        { "models": ["gemini-helium"], "label": "Gemini Helium", "basis": "published", "input": { "value": 1.5, "stderr": 0.04 }, "apiPrice": { "newInput": 1.5, "cachedInput": 0.075, "output": 7.5 } },
+        { "models": ["claude-opus-5-5"], "label": "Claude Opus 5.5", "basis": "published", "note": "Claude models have their own weekly allowance in Antigravity, about 2% the size of the Gemini one. It was measured once, in December 2026, so daily updates do not change it. Their prices assume the subscription is used for Claude alone.", "method": "The Claude allowance was measured on 14 lightly used account weeks in December 2026. All new Claude input is charged as a cache write, 1.25 times the API input price.", "ownWeeklyUnits": { "value": 50.4, "stderr": 1 }, "input": { "value": 4, "stderr": 0 }, "classRates": { "input": 1.25, "cacheWrite5m": 1.25 }, "apiPrice": { "newInput": 5, "cachedInput": 0.2, "output": 20 } },
+        { "models": ["claude-sonnet-5-5"], "label": "Claude Sonnet 5.5", "basis": "published", "ownWeeklyUnits": { "value": 50.4, "stderr": 1 }, "input": { "value": 2, "stderr": 0 }, "classRates": { "input": 1.25, "cacheWrite5m": 1.25 }, "apiPrice": { "newInput": 2.5, "cachedInput": 0.1, "output": 10 } },
+        { "models": ["gemini-3.5-flash-lite"], "label": "Gemini 3.5 Flash-Lite", "basis": "published", "superseded": true, "input": { "value": 0.3, "stderr": 0 }, "classRates": { "cacheRead": 0.1, "output": 8.333 }, "apiPrice": { "newInput": 0.3, "cachedInput": 0.03, "output": 2.5 } }
+      ],
+      "promotions": []
+    }
+  }
+}

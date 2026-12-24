@@ -1155,6 +1155,19 @@
       ]
     },
     {
+      "path": "subscription-capacity.md",
+      "tier": 5,
+      "title": "Subscription prices and harness jobs",
+      "scope": "Effective subscription prices, posted refits, Claude reset checks and the long-polled harness jobs that produce them.",
+      "documents": [
+        "src/server/harness-jobs.ts",
+        "src/server/management/harness-job-routes.ts",
+        "src/usage/subscription-capacity-store.ts",
+        "src/usage/subscription-capacity.calibration.json",
+        "src/usage/subscription-capacity.ts"
+      ]
+    },
+    {
       "path": "quota-pool.md",
       "tier": 5,
       "title": "Quota Pool Producer",

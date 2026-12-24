@@ -6,7 +6,7 @@ import { anthropicInstanceRowShapeMatches, isAnthropicInstanceId } from "../../.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useT } from "../../i18n/shared";
-import { IconLock, IconRefresh } from "../../icons";
+import { IconLock, IconRefresh, IconTicket } from "../../icons";
 import type { WorkspaceItem } from "../../provider-workspace/catalog";
 import { oauthAccountDisplayLabel, providerAuthSurface } from "../../provider-workspace/auth";
 import CodexAccountPool from "../CodexAccountPool";
@@ -18,9 +18,11 @@ import CockpitImportControl from "./CockpitImportControl";
 import ProviderApiKeyList from "./ProviderApiKeyList";
 import ProviderLoginWait from "./ProviderLoginWait";
 import ProviderOAuthAccountRow from "./ProviderOAuthAccountRow";
+import { ResetCheckSummary } from "./ResetCheckSummary";
 import { accountShowsReauth } from "./account-reauth";
 import type { CodexAccountPoolController } from "../../hooks/useCodexAccountPool";
 import { useGrokResetCoupons } from "../../hooks/useGrokResetCoupons";
+import { useHarnessJob } from "../../hooks/useHarnessJob";
 import { Switch } from "../../ui";
 import type { ApiTargetCapture } from "../../api";
 import KiroDeviceLoginDialog from "../KiroDeviceLoginDialog";
@@ -160,6 +162,14 @@ export default function ProviderAuthPanel({
   // pop back open when a later poll restores a grant.
   if (anthropicResetAccountId !== null && !anthropicResetTarget?.quota?.resetGrant) setAnthropicResetAccountId(null);
   const isAnthropicPool = isAnthropicInstanceId(item.name) && anthropicInstanceRowShapeMatches(item.name, item);
+  // Claude Code itself looks for resets, on the runner; a finished check can add the grant badge,
+  // which arrives with the account list.
+  const resetCheck = useHarnessJob({
+    apiBase,
+    kind: "check-resets",
+    readOnOpen: isAnthropicPool,
+    onEnded: job => { if (job?.state === "done") void authHandlers?.onRetryAccounts?.(item.name); },
+  });
   const refreshQuota = async () => {
     if (!onRefreshQuota || refreshingQuota) return;
     const generation = ++quotaRefreshGeneration.current;
@@ -214,27 +224,42 @@ export default function ProviderAuthPanel({
       */}
       <div className="pwi-auth-head">
         <h3 className="pwi-section-title">{isOauth ? t("pws.availableAccounts") : t("pws.apiKeys")}</h3>
-        {((isOauth && loggedIn) || isKeyAuth) && canRefreshQuota && (
+        {((isOauth && loggedIn) || isKeyAuth) && (canRefreshQuota || isAnthropicPool) && (
           <div className="pwi-auth-head-actions">
             {quotaRefreshResult && (
               <span role="status" className={quotaRefreshResult.ok ? "pws-status-ok" : "pws-status-warn"}>
                 {quotaRefreshResult.text}
               </span>
             )}
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              disabled={refreshingQuota || busy || Boolean(switchingAccountId)}
-              onClick={() => { void refreshQuota(); }}
-            >
-              <IconRefresh width={14} height={14} aria-hidden="true" />
-              {" "}
-              {refreshingQuota ? t("codexAuth.refreshingQuota") : t("codexAuth.refreshQuota")}
-            </button>
+            {canRefreshQuota && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={refreshingQuota || busy || Boolean(switchingAccountId)}
+                onClick={() => { void refreshQuota(); }}
+              >
+                <IconRefresh width={14} height={14} aria-hidden="true" />
+                {" "}
+                {refreshingQuota ? t("codexAuth.refreshingQuota") : t("codexAuth.refreshQuota")}
+              </button>
+            )}
+            {isAnthropicPool && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={resetCheck.phase === "working"}
+                onClick={() => { void resetCheck.start(); }}
+              >
+                <IconTicket width={14} height={14} aria-hidden="true" />
+                {" "}
+                {t("anthropicReset.check")}
+              </button>
+            )}
           </div>
         )}
       </div>
       <div className="pwi-auth-body">
+        {isAnthropicPool && <ResetCheckSummary accounts={accounts} resets={resetCheck.resets} phase={resetCheck.phase} />}
         {item.nativeHarness === "agy" && <p className="muted">{t("pws.agyAccountPolicy")}</p>}
         {item.name === "xai" && (
           <XaiChatOptInControl
@@ -326,6 +351,7 @@ export default function ProviderAuthPanel({
                     grokEntry={grokCoupons.entries[account.id]}
                     onOpenGrokCoupons={setCouponAccount}
                     onOpenAnthropicReset={setAnthropicResetAccountId}
+                    resetStatus={isAnthropicPool ? resetCheck.resets[account.id]?.status : undefined}
                   />
                 ))}
               </ul>

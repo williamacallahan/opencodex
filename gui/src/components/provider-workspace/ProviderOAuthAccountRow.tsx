@@ -16,14 +16,22 @@ import AccountAutoSwitchControl from "../AccountAutoSwitchControl";
 import ProviderAccountQuota from "./ProviderAccountQuota";
 import { AnthropicResetGrantBadge } from "./AnthropicResetGrantBadge";
 import type { GrokCouponEntry } from "../../hooks/useGrokResetCoupons";
+import type { HarnessReset } from "../../hooks/useHarnessJob";
 import { GrokCouponBadge } from "./GrokResetCoupons";
 import { accountShowsReauth } from "./account-reauth";
 import type { OAuthAccountRow, ProviderAuthHandlers } from "./types";
 
+const RESET_STATUS_LINE = {
+  available: "anthropicReset.badge",
+  none: "anthropicReset.none",
+  sign_in_needed: "anthropicReset.signInNeeded",
+  unknown: "anthropicReset.unknown",
+} as const satisfies Record<HarnessReset["status"], string>;
+
 /** One OAuth account in the provider's account list: switch, pause, re-authenticate, alias, remove, quota. */
 export default function ProviderOAuthAccountRow({
   account, accounts, providerName, isAnthropicPool, busy, switchingAccountId, pausingAccountId, handlers,
-  grokCouponsEnabled, grokEntry, onOpenGrokCoupons, onOpenAnthropicReset,
+  grokCouponsEnabled, grokEntry, onOpenGrokCoupons, onOpenAnthropicReset, resetStatus,
 }: {
   account: OAuthAccountRow;
   /** The whole roster: display labels disambiguate against sibling accounts. */
@@ -38,6 +46,8 @@ export default function ProviderOAuthAccountRow({
   grokEntry: GrokCouponEntry | undefined;
   onOpenGrokCoupons: (account: OAuthAccountRow) => void;
   onOpenAnthropicReset: (accountId: string) => void;
+  /** What the last reset check found; absent when this account was never checked. */
+  resetStatus?: HarnessReset["status"];
 }) {
   const t = useT();
   const { locale } = useI18n();
@@ -51,6 +61,9 @@ export default function ProviderOAuthAccountRow({
     const maskedId = displayAccountId(account.id);
     const healthLabel = formatOAuthHealthLabel(t, account.health);
     const healthSummary = isAnthropicPool ? null : formatOAuthHealthSummary(t, providerName, account.id, account.health);
+    // The grant badge already says "1" or "0", so the line is only for an answer it does not carry.
+    const badgeSaysIt = Boolean(account.quota?.resetGrant) && (resetStatus === "available" || resetStatus === "none");
+    const resetLine = !resetStatus || badgeSaysIt ? null : RESET_STATUS_LINE[resetStatus];
 
   return (
     <li className={`pwi-auth-acct${account.active ? " pwi-auth-acct--active" : ""}`}>
@@ -139,6 +152,7 @@ export default function ProviderOAuthAccountRow({
       </button>
       </div>
       <div className="pwi-auth-acct-quota">
+        {resetLine && <p className="pwi-auth-row-secondary pwi-auth-reset-line faint">{t(resetLine, { count: "1" })}</p>}
         {isAnthropicPool && account.autoSwitchThresholdOverride !== undefined
           && account.autoSwitchThreshold !== undefined && handlers.onAccountThreshold && (
           <AccountAutoSwitchControl

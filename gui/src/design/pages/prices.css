@@ -1,0 +1,50 @@
+/* ---- prices page: one table for every plan; a narrow page shows its token half or its price half ---- */
+.prices-panel { container-type: inline-size; }
+.prices-figures { display: none; }
+.prices-tbl.tbl { table-layout: fixed; width: 100%; min-width: 0; font-size: 13px; }
+.prices-tbl .prices-model-col { width: 20%; }
+.prices-tbl.tbl :is(th, td) { padding: 8px; vertical-align: middle; border-bottom: 1px solid var(--ocx-line); color: var(--ocx-fg); }
+.prices-tbl.tbl :is(th, td):first-child:not(.num) { padding-left: 0; }
+.prices-tbl.tbl :is(th, td):last-child { padding-right: 0; }
+.prices-tbl.tbl thead { position: sticky; top: 0; z-index: 1; background: var(--ocx-surface); box-shadow: 0 1px 0 var(--ocx-line); }
+.prices-tbl.tbl thead th { color: var(--ocx-fg-subtle); font-size: 12px; font-weight: 500; vertical-align: bottom; white-space: normal; background: transparent; border-bottom: 0; }
+.prices-tbl.tbl thead th.prices-group { padding: 6px 0 0 24px; border-bottom: 0; text-align: center; color: var(--ocx-fg); }
+.prices-group > span { display: block; padding-bottom: 6px; border-bottom: 1px solid var(--ocx-line); }
+.prices-tbl.tbl th.num { font-family: inherit; }
+.prices-tbl.tbl .prices-split { padding-left: 24px; }
+.prices-tbl.tbl tbody td.num { font-family: var(--font-ui); font-size: 13px; font-variant-numeric: tabular-nums; }
+.prices-tbl.tbl tbody td.prices-total { font-weight: 500; }
+.prices-tbl.tbl tbody td.prices-unused { color: var(--ocx-fg-subtle); }
+.prices-tbl.tbl tbody tr:hover :is(th, td) { background: transparent; }
+.prices-tbl.tbl .prices-plan th { padding-top: 24px; font-size: 13px; font-weight: 600; text-align: left; white-space: normal; }
+.prices-tbl.tbl tbody .prices-model { text-align: left; font-weight: 400; }
+.prices-tbl.tbl .prices-noted :is(th, td) { border-bottom: 0; }
+.prices-tbl.tbl .prices-note-row td { padding: 0 0 10px; white-space: normal; }
+.prices-tbl.tbl tbody:last-child tr:last-child :is(th, td) { border-bottom: 0; }
+.prices-qualifier { display: block; font-size: 12px; color: var(--ocx-fg-subtle); }
+.prices-note { margin: 0; max-width: 90ch; font-size: 12px; font-weight: 400; line-height: 1.5; color: var(--ocx-fg-muted); text-wrap: pretty; }
+.prices-plan .prices-note { margin-top: 2px; }
+.prices-note.prices-old { color: var(--ocx-warning); }
+.prices-methods summary { width: fit-content; padding: 4px 0; font-size: 12px; color: var(--ocx-fg-muted); cursor: pointer; }
+.prices-methods .prices-note { margin-top: 4px; }
+@container (max-width: 760px) {
+  .prices-figures { display: block; margin-bottom: 12px; }
+  .prices-figures .prices-note { margin-top: 6px; }
+  .prices-tbl.tbl, .prices-tbl.tbl :is(thead, tbody) { display: block; }
+  .prices-tbl.tbl thead .prices-groups { display: none; }
+  .prices-tbl.tbl tr { display: grid; grid-template-columns: minmax(0, 1.7fr) repeat(4, minmax(0, 1fr)); column-gap: 6px; align-items: center; border-bottom: 1px solid var(--ocx-line); }
+  .prices-tbl.tbl thead tr { align-items: end; border-bottom: 0; }
+  .prices-tbl.tbl :is(th, td), .prices-tbl.tbl .prices-split { display: block; padding: 8px 0; border: 0; white-space: normal; }
+  .prices-tbl.tbl tbody td.num { font-size: 12px; }
+  .prices-tbl[data-figures="tokens"] .prices-price, .prices-tbl[data-figures="prices"] .prices-token { display: none; }
+  .prices-tbl.tbl thead :is(.prices-token:first-child, .prices-split) { grid-column-start: 2; }
+  .prices-tbl.tbl .prices-plan th, .prices-tbl.tbl .prices-note-row td { grid-column: 1 / -1; }
+  .prices-tbl.tbl .prices-plan th { padding-top: 20px; }
+  .prices-tbl.tbl .prices-note-row td { padding: 0 0 10px; }
+  .prices-tbl.tbl .prices-noted { border-bottom: 0; }
+  .prices-tbl.tbl tbody:last-child tr:last-child { border-bottom: 0; }
+}
+@media (pointer: coarse) {
+  .prices-page { --ocx-control-h: 44px; --ocx-control-h-sm: 44px; }
+  .prices-methods summary { padding: 14px 0; }
+}

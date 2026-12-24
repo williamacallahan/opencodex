@@ -141,6 +141,7 @@ The dashboard, the management API, and third-party client config ownership.
 | [`dashboard-and-usage.md`](dashboard-and-usage.md) | Dashboard page contracts, usage accounting and request metrics, and per-surface management settings. |
 | [`usage-archive.md`](usage-archive.md) | Hourly totals built for usage archive segments and the management reads answered from them. |
 | [`usage-client-attribution.md`](usage-client-attribution.md) | Privacy-bounded client labels carried from request ingress into usage records. |
+| [`subscription-capacity.md`](subscription-capacity.md) | Effective subscription prices, posted refits, Claude reset checks and the long-polled harness jobs that produce them. |
 | [`quota-pool.md`](quota-pool.md) | The passive GET /api/quota-pool read GOAT consumes (ocx.quota-pool/1): sources, window mapping, absent-not-zero, and the install identity behind homeId and accountRef. |
 | [`pricing.md`](pricing.md) | User price policies, prompt-length rate selection, persistence and estimate cache invalidation. |
 | [`clients/export-model-names.md`](clients/export-model-names.md) | Per-connection naming policy, router-proven aliases and passive export previews. |
@@ -474,6 +475,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/server/context-history.ts` | [`providers/codex-installation-identity.md`](providers/codex-installation-identity.md) |
 | `src/server/devin-passthrough.ts` | [`transports/devin-passthrough.md`](transports/devin-passthrough.md) |
 | `src/server/gui-pair-delivery.ts` | [`remote-link.md`](remote-link.md) |
+| `src/server/harness-jobs.ts` | [`subscription-capacity.md`](subscription-capacity.md) |
 | `src/server/hub-usage.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |
 | `src/server/images.ts` | [`providers/codex-installation-identity.md`](providers/codex-installation-identity.md) |
 | `src/server/index.ts` | [`adapters/compatibility-lab.md`](adapters/compatibility-lab.md) |
@@ -491,6 +493,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/server/management/anthropic-pool-settings.ts` | [`providers/anthropic-account-pool.md`](providers/anthropic-account-pool.md) |
 | `src/server/management/codex-cli-update-routes.ts` | [`codex-cli-update.md`](codex-cli-update.md) |
 | `src/server/management/companion-routes.ts` | [`desktop-shell.md`](desktop-shell.md) |
+| `src/server/management/harness-job-routes.ts` | [`subscription-capacity.md`](subscription-capacity.md) |
 | `src/server/management/link-child-ops-routes.ts` | [`remote-link.md`](remote-link.md) |
 | `src/server/management/link-enrollment.ts` | [`remote-link.md`](remote-link.md) |
 | `src/server/management/link-routes.ts` | [`remote-link.md`](remote-link.md) |
@@ -653,6 +656,9 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/usage/ledger-retention.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/ledger-scanner.ts` | [`usage-archive.md`](usage-archive.md) |
 | `src/usage/source-filter.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |
+| `src/usage/subscription-capacity-store.ts` | [`subscription-capacity.md`](subscription-capacity.md) |
+| `src/usage/subscription-capacity.calibration.json` | [`subscription-capacity.md`](subscription-capacity.md) |
+| `src/usage/subscription-capacity.ts` | [`subscription-capacity.md`](subscription-capacity.md) |
 | `src/usage/summary.ts` | [`usage-client-attribution.md`](usage-client-attribution.md) |
 | `src/usage/timeline.ts` | [`gui-and-management-api.md`](gui-and-management-api.md) |
 | `src/usage/user-cost-overlays.ts` | [`pricing.md`](pricing.md) |

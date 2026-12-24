@@ -592,6 +592,33 @@ If an account change is still in progress, wait for it to finish before retrying
 The bookmarks `#claude` and `#claude/code` open this page, and the former `#claude/settings` redirects to `#claude/code`; `#claude/desktop` selects the separate Claude Desktop tab. The old `#claude/account` bookmark redirects to `#providers?provider=anthropic&tab=accounts`. Legacy `#integrations/claude` and `#integrations/claude/desktop` bookmarks still redirect to `#claude/code` and `#claude/desktop`, respectively. Arrow keys move between tabs; Home and End select the first and last tab.
 
 
+## Subscription prices and reset checks
+
+**Prices** (`#prices`) shows, for each model on a ChatGPT, Claude or Google AI Ultra (Antigravity) subscription,
+how many tokens one week buys when that model uses the whole weekly allowance, split into new input, cache reads
+and output, and what a million tokens of each kind then costs. **Cached requests** uses the mix stated on the page;
+**Uncached requests** reads nothing from the cache. While a provider runs a usage promotion, **With promotion**
+prices the week and month starting now.
+
+The figures come from a calibration shipped with opencodex until a runner recalculates them. A runner is a
+separate program that holds the admin token and waits for work; the proxy itself calls no provider for prices or
+for reset checks. While one is connected the proxy asks it for new prices once a day, and again an hour after a
+failed attempt. **Recalculate** asks at once. If no runner picks a request up within two minutes it expires as
+`runner_offline`; a job that runs for ten minutes expires as `timed_out`. A recalculation that succeeded in
+the last ten minutes is shown again instead of starting another.
+
+Each provider's result is accepted on its own. It replaces the measured values only when it covers at least two
+accounts, predicts accounts left out of it within 5%, and stays within half to twice the shipped calibration;
+otherwise that provider keeps its previous prices, and the page says how old they are. A job in which no provider
+was accepted reports `fit_rejected`.
+
+The reset check asks Claude Code itself and shows under **Providers**,
+for each Claude account it knows, whether a reset is available, there is none, the account needs signing
+in, or the answer is unknown. An answer is shown for at most three days.
+
+The same data is available from `GET /api/subscription-capacity?period=ordinary|now` and
+`GET /api/harness-jobs`.
+
 ## Test one provider model
 
 In **Providers**, **Test connection** checks discovery connectivity. Use the

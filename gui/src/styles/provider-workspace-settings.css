@@ -10,6 +10,9 @@
   gap: 12px; flex-wrap: wrap;
 }
 .pwi-auth-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pwi-auth-reset-summary { display: flex; flex-wrap: wrap; gap: 2px 12px; margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.pwi-auth-reset-summary strong { font-weight: 500; }
+.pwi-auth-reset-summary:empty { display: none; }
 .pwi-auth-body { display: flex; flex-direction: column; gap: 10px; }
 
 .pwi-auth-status-row { display: flex; align-items: center; gap: 8px; }
@@ -67,6 +70,7 @@
 .pwi-auth-acct--active .pwi-auth-row--active { background: none; }
 .pwi-auth-acct-quota { padding: 0 8px 8px 26px; }
 .pwi-auth-acct-quota-stale { margin: 4px 0 0; font-size: 0.85em; }
+.pwi-auth-reset-line { margin: 0 0 4px; }
 /* Observation age for a passively reported quota (meta-muse). Sits above the bars. */
 .quota-observed { margin: 0 0 4px; font-size: 0.85em; }
 .pwi-auth-row-main  {

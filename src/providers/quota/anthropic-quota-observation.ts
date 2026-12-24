@@ -90,6 +90,16 @@ function parseObservation(raw: unknown, now: number): ParsedObservation | null {
     : { email, quota, open, spent, ...(fable ? { fable } : {}), ...(resetGrant ? { resetGrant } : {}) };
 }
 
+/** Looks up the one account of a pool instance that holds an email; undefined when none or several do. */
+export function anthropicAccountByEmail(instance: AnthropicInstanceId): (email: string) => string | undefined {
+  const accounts = getAccountSet(instance)?.accounts ?? [];
+  return email => {
+    const wanted = email.trim().toLowerCase();
+    const holders = accounts.filter(account => account.credential.email?.trim().toLowerCase() === wanted);
+    return wanted && holders.length === 1 ? holders[0]!.id : undefined;
+  };
+}
+
 /**
  * Record each relayed reading on the pool account that holds its email and lift a quota cooldown
  * the reading disproves (`clearAnthropicAccountCooldownForReading`).
@@ -100,13 +110,12 @@ export function recordAnthropicQuotaObservations(
   now = Date.now(),
 ): AnthropicQuotaObservationStatus[] {
   const writerGeneration = captureConfigGeneration();
-  const accounts = getAccountSet(instance)?.accounts ?? [];
+  const accountByEmail = anthropicAccountByEmail(instance);
   return observations.map(raw => {
     const parsed = parseObservation(raw, now);
     if (!parsed) return "invalid";
-    const holders = accounts.filter(account => account.credential.email?.trim().toLowerCase() === parsed.email);
-    if (holders.length !== 1) return "unknown_account";
-    const accountId = holders[0]!.id;
+    const accountId = accountByEmail(parsed.email);
+    if (accountId === undefined) return "unknown_account";
     const hasShared = parsed.quota.weeklyPercent !== undefined || parsed.quota.fiveHourPercent !== undefined;
     const shared = hasShared && recordAnthropicAccountQuotaObservation(instance, accountId, parsed.quota, writerGeneration);
     // The family window has its own clock: an account serving other models keeps advancing the shared row.

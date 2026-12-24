@@ -8,6 +8,8 @@
   "usage-client-attribution.test.ts": "usage",
   "token-breakdown.test.ts": "usage",
   "subscription-capacity.test.ts": "usage",
+  "subscription-capacity-store.test.ts": "usage",
+  "harness-jobs.test.ts": "server",
   "usage-filter-index.test.ts": "usage",
   "usage-filter-index-reclaim.test.ts": "usage",
   "usage-filter-index-trust.test.ts": "usage",

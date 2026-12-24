@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { repoPath } from "../helpers/repo-root";
-import calibrationFile from "../../scripts/subscription-capacity.calibration.json";
+import calibrationFile from "../../src/usage/subscription-capacity.calibration.json";
 import {
   estimateCapacity, fitCapacity, TOKEN_CLASSES, WEEKS_PER_MONTH,
   type Calibration, type CapacityProvider, type ProviderCalibration, type Reading, type TokenClass, type TokenMix, type UsageRow,
-} from "../../scripts/lib/subscription-capacity";
+} from "../../src/usage/subscription-capacity";
 
 const calibration = calibrationFile as Calibration;
 const MIXES: TokenMix[] = [
@@ -27,7 +27,7 @@ const source: ProviderCalibration = {
   ],
   promotions: [{ name: "Half", source: "test", from: "2026-06-10T00:00:00Z", to: "2026-06-20T00:00:00Z", usageMultiplier: 0.5 }],
 };
-const small: Calibration = { asOf: "2026-06-01", standardMix: { newInput: 0.1, cachedInput: 0.8, output: 0.1 }, providers: { openai: source, anthropic: source } };
+const small: Calibration = { asOf: "2026-06-01", standardMix: { newInput: 0.1, cachedInput: 0.8, output: 0.1 }, providers: { openai: source, anthropic: source, antigravity: source } };
 
 const HOUR = 3_600_000, START = Date.parse("2026-06-01T00:00:00Z");
 const iso = (hour: number, start = START) => new Date(start + hour * HOUR).toISOString();
@@ -79,8 +79,9 @@ describe("subscription capacity estimates", () => {
     expect(estimate.week.output).toBeCloseTo(100 / 2.82 * 1e6, 0);
     expect(estimate.monthTotal).toBeCloseTo(estimate.week.total * WEEKS_PER_MONTH, 0);
     const perUnit = 100 / (1_000 * WEEKS_PER_MONTH);
-    expect(estimate.effectivePrice.newInput).toBeCloseTo(5 * perUnit, 9);
-    expect(estimate.effectivePrice.cachedInput).toBeCloseTo(0.4 * perUnit, 9);
+    expect(estimate.effectivePrice.uncachedInput).toBeCloseTo(4 * perUnit, 9);
+    expect(estimate.effectivePrice.cacheWrite).toBeCloseTo(5 * perUnit, 9);
+    expect(estimate.effectivePrice.cacheRead).toBeCloseTo(0.4 * perUnit, 9);
     expect(estimate.effectivePrice.output).toBeCloseTo(20 * perUnit, 9);
     // Buying the month's tokens at the effective price costs exactly the subscription.
     expect(estimate.effectivePrice.blended * estimate.monthTotal / 1e6).toBeCloseTo(100, 6);
@@ -109,6 +110,23 @@ describe("subscription capacity estimates", () => {
     expect(estimateCapacity(small, "openai", "seat", "small").week.total / estimateCapacity(small, "openai", "seat", "small", { headless: true }).week.total).toBeCloseTo(1.5, 9);
     expect(() => estimateCapacity(small, "openai", "seat", "absent")).toThrow("absent");
     expect(() => estimateCapacity(small, "openai", "absent", "small")).toThrow("absent");
+  });
+
+  test("a week without caching pays the uncached rate for the whole prompt", () => {
+    // 90% prompt at 4 units and 10% output at 20 units per million.
+    expect(estimateCapacity(small, "openai", "seat", "small").uncachedWeekTotal).toBeCloseTo(1_000 / 5.6 * 1e6, 0);
+    const during = estimateCapacity(small, "openai", "seat", "small", { atMs: Date.parse("2026-06-11T00:00:00Z") });
+    expect(during.uncachedWeekTotal).toBeCloseTo(2_000 / 5.6 * 1e6, 0);
+  });
+
+  test("a model with an allowance of its own is sized and priced by that one", () => {
+    const apart = structuredClone(small);
+    apart.providers.openai.models[1]!.ownWeeklyUnits = { value: 100, stderr: 5 };
+    const own = estimateCapacity(apart, "openai", "seat", "small"), shared = estimateCapacity(small, "openai", "seat", "small");
+    expect(own.week.total / shared.week.total).toBeCloseTo(0.1, 9);
+    expect(own.effectivePrice.cacheRead / shared.effectivePrice.cacheRead).toBeCloseTo(10, 9);
+    expect(estimateCapacity(apart, "openai", "seat", "big").week.total).toBe(estimateCapacity(small, "openai", "seat", "big").week.total);
+    expect(own.relativeError).toBeCloseTo(Math.hypot(0.05, 0.04), 9);
   });
 
   test("a promotion counts only for the hours it runs", () => {
@@ -234,6 +252,24 @@ describe("subscription capacity fit", () => {
     const result = fitCapacity(small, "openai", [...twoSeats.readings, ...capped], usage);
     expect(result.steps).toBe(7);
     expect(result.medianError).toBeLessThan(1e-6);
+  });
+
+  test("spend from an allowance of its own does not move the plan's meter", () => {
+    const apart = structuredClone(small);
+    apart.providers.openai.models.push({ ...source.models[1]!, models: ["apart"], label: "Apart", basis: "published", ownWeeklyUnits: { value: 50, stderr: 1 } });
+    const result = fitCapacity(apart, "openai", twoSeats.readings, [...twoSeats.usage, row("a", iso(3), "apart", { input: 9e9 })]);
+    expect(result.factors["plan:seat"]!.value).toBeCloseTo(1_000, 4);
+  });
+
+  test("a finer meter lets small steps count for more", () => {
+    // Seat a's small steps say the week is 10% bigger than its one large step does.
+    const mixed = [...[1, 2, 3, 4, 5].map(hour => reading("a", hour, hour * 10 / 1.1)), reading("a", 10, 50 / 1.1 + 50), reading("b", 10, 100)];
+    const weekWith = (meterStep: number) => {
+      const metered = structuredClone(small);
+      metered.providers.openai.meterStep = meterStep;
+      return fitCapacity(metered, "openai", mixed, twoSeats.usage).factors["plan:seat"]!.value;
+    };
+    expect(weekWith(0.001)).toBeGreaterThan(weekWith(1));
   });
 
   test("the fit reports what it could not check and which steps it cannot explain", () => {

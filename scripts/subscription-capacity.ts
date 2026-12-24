@@ -1,16 +1,16 @@
 /**
- * Show what a ChatGPT or Claude subscription really costs per million tokens, and how many a week buys.
+ * Show what a ChatGPT, Claude or Google AI subscription really costs per million tokens, and how many a week buys.
  *
  *   bun scripts/subscription-capacity.ts [--cached <0..1>] [--output <0..1>] [--headless] [--at now|<ISO time>] [--json]
- *   bun scripts/subscription-capacity.ts fit --provider openai|anthropic --readings <file> --usage <file> [--min-step 5]
+ *   bun scripts/subscription-capacity.ts fit --provider openai|anthropic|antigravity --readings <file> --usage <file> [--min-step 5]
  *
  * Every model is shown at one token mix, so rows compare. `--cached` is the cached share of prompt tokens
  * and `--output` the output share of all tokens; both default to the mix observed in agent traffic.
  * Without `--at`, estimates describe an ordinary week and month; with it, the week and the month that start
  * then, counting each promotion only while it runs. `--headless` prices `claude -p` and SDK runs.
  *
- * `fit` reads two JSON Lines files (the `Reading` and `UsageRow` types in lib/subscription-capacity.ts)
- * and prints new values for subscription-capacity.calibration.json. Usage must hold every token each seat
+ * `fit` reads two JSON Lines files (the `Reading` and `UsageRow` types in src/usage/subscription-capacity.ts)
+ * and prints new values for src/usage/subscription-capacity.calibration.json. Usage must hold every token each seat
  * spent from any client, or the week looks smaller than it is. In its output, a `checks` value far from 1
  * means a fixed rate no longer holds, `stepsWithoutSpend` above a few means usage is missing, and `errorByDay`
  * staying on one side of 0 means the allowance changed: refit on readings from after that day.
@@ -18,14 +18,14 @@
  */
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import calibrationFile from "./subscription-capacity.calibration.json";
+import calibrationFile from "../src/usage/subscription-capacity.calibration.json";
 import {
   estimateCapacity, fitCapacity, WEEKS_PER_MONTH,
   type Calibration, type CapacityEstimate, type CapacityProvider, type Reading, type TokenMix, type UsageRow,
-} from "./lib/subscription-capacity";
+} from "../src/usage/subscription-capacity";
 
 const calibration = calibrationFile as Calibration;
-const PROVIDERS: readonly CapacityProvider[] = ["anthropic", "openai"];
+const PROVIDERS: readonly CapacityProvider[] = ["anthropic", "openai", "antigravity"];
 const FIT_FLAGS: ReadonlySet<string> = new Set(["provider", "readings", "usage", "min-step"]);
 
 function jsonLines<Row>(path: string): Row[] {
@@ -81,18 +81,21 @@ function report(rows: readonly CapacityEstimate[], mix: TokenMix, notes: readonl
   for (const note of notes) console.log(note);
   console.log(`\nEffective price per million tokens when the whole allowance is used${dated ? ", averaged over the month that starts then" : ""}`);
   console.table(rows.map(row => ({
-    plan: planOf(row), model: row.label, "new input": dollars(row.effectivePrice.newInput), "cached input": dollars(row.effectivePrice.cachedInput),
+    plan: planOf(row), model: row.label, "uncached input": dollars(row.effectivePrice.uncachedInput), "cache write": dollars(row.effectivePrice.cacheWrite), "cache read": dollars(row.effectivePrice.cacheRead),
     output: dollars(row.effectivePrice.output), "at this mix": dollars(row.effectivePrice.blended), "API price": `${row.apiMultiple.toFixed(0)}x as much`,
   })));
   console.log("\nTokens if the seat ran only that model at this mix");
   console.table(rows.map(row => ({
     plan: planOf(row), model: row.label, "week total": tokens(row.week.total), "new input": tokens(row.week.newInput), "cached input": tokens(row.week.cachedInput),
-    output: tokens(row.week.output), "month total": tokens(row.monthTotal), "measured within": row.relativeError === undefined ? "untested" : `±${(row.relativeError * 100).toFixed(1)}%`,
+    output: tokens(row.week.output), "week, no caching": tokens(row.uncachedWeekTotal), "month total": tokens(row.monthTotal), "measured within": row.relativeError === undefined ? "untested" : `±${(row.relativeError * 100).toFixed(1)}%`,
   })));
   for (const provider of PROVIDERS) {
-    const { note, models } = calibration.providers[provider];
-    if (note) console.log(note);
-    for (const entry of models) if (entry.note && !entry.superseded) console.log(`${entry.label}: ${entry.note}`);
+    const { method, models } = calibration.providers[provider];
+    if (method) console.log(method);
+    for (const entry of models) {
+      if (entry.superseded) continue;
+      for (const text of [entry.note, entry.method]) if (text) console.log(text);
+    }
   }
 }
 
@@ -110,7 +113,7 @@ function main(): void {
   if (misplaced) throw new Error(`--${misplaced} does not apply to ${command === "fit" ? "fit" : "an estimate"}`);
   if (command === "fit") {
     const provider = PROVIDERS.find(candidate => candidate === values.provider);
-    if (!provider) throw new Error("fit needs --provider openai or anthropic");
+    if (!provider) throw new Error(`fit needs --provider ${PROVIDERS.join(", ")}`);
     const minStep = numberFlag(values["min-step"], "min-step", 100);
     const result = fitCapacity(calibration, provider, jsonLines<Reading>(required(values.readings, "readings")),
       jsonLines<UsageRow>(required(values.usage, "usage")), minStep === undefined ? {} : { minStep });

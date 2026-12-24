@@ -1,5 +1,5 @@
 /**
- * What a ChatGPT or Claude subscription charges against its weekly allowance, per token class and model.
+ * What a ChatGPT, Claude or Google AI subscription charges against its weekly allowance, per token class and model.
  *
  * A provider shows only the percent of a week used. Matching the tokens a seat spent between two readings
  * to the percent that passed gives the charge of each token class, in allowance units per million tokens:
@@ -10,7 +10,7 @@
  * Classes must stay apart. New input, cached input and output differ by up to 200x, and a model's traffic
  * has its own mix of them, so one average per model measures the mix as much as the model.
  */
-export type CapacityProvider = "openai" | "anthropic";
+export type CapacityProvider = "openai" | "anthropic" | "antigravity";
 export const TOKEN_CLASSES = ["input", "cacheRead", "cacheWrite5m", "cacheWrite1h", "output"] as const;
 export type TokenClass = typeof TOKEN_CLASSES[number];
 export type TokenCounts = Record<TokenClass, number>;
@@ -38,7 +38,11 @@ export interface ModelCalibration {
   apiPrice: TokenMix;
   /** Largest share of the week this model may use. */
   weeklyShareCap?: number;
+  /** Units of a weekly allowance apart from the plan's own; a fit of the plan's meter leaves this model out. */
+  ownWeeklyUnits?: Measured;
   note?: string;
+  /** How the charge was measured, for a reader who asks. */
+  method?: string;
   /** A published charge with too little use behind it to test; reports show no error for it. */
   untested?: boolean;
   /** Needed to fit other models, but left out of reports. */
@@ -48,14 +52,16 @@ export interface PlanCalibration { label: string; monthlyPriceUsd: number; weekl
 export interface Promotion { name: string; source: string; from: string; to: string; usageMultiplier: number }
 export interface ProviderCalibration {
   apiPriceSource: string;
-  /** What a reader must know about every row of this provider, printed with them. */
-  note?: string;
+  /** How this provider's charges were measured, for a reader who asks. */
+  method?: string;
   /** Charge of each class relative to uncached input. */
   classRates: TokenCounts;
   /** The class the provider's coding client puts new prompt text in. */
   newInputClass: TokenClass;
   /** Extra charge of runs started without a terminal (`claude -p`, SDK). */
   headlessRate?: Measured;
+  /** Smallest step of the provider's percent meter, in points; 1 when it shows whole percents. */
+  meterStep?: number;
   /** Units an hour spent on each seat that no ledger recorded, charged as the capped model. */
   unloggedUnitsPerHour?: Measured;
   plans: Record<string, PlanCalibration>;
@@ -68,9 +74,11 @@ export interface CapacityEstimate {
   provider: CapacityProvider; plan: string; model: string; label: string;
   /** Tokens of one full week, or of the model's weekly cap, spent on this model alone. */
   week: TokenMix & { total: number };
+  /** The same week when no prompt token comes from the cache or is written to it. */
+  uncachedWeekTotal: number;
   monthTotal: number;
   /** Subscription dollars per million tokens when the allowance is fully used. */
-  effectivePrice: TokenMix & { blended: number };
+  effectivePrice: { uncachedInput: number; cacheWrite: number; cacheRead: number; output: number; blended: number };
   /** API list dollars for the same tokens, divided by the effective price. */
   apiMultiple: number;
   /** One standard error of the token count from the measured charges, or undefined for an untested one. */
@@ -150,21 +158,27 @@ export function estimateCapacity(
   const launch = options.headless ? source.headlessRate?.value ?? 1 : 1;
   const charge = (tokenClass: TokenClass) => entry.input.value * classRate(source, entry, tokenClass) * launch;
   const units: TokenMix = { newInput: charge(source.newInputClass), cachedInput: charge("cacheRead"), output: charge("output") };
+  const weeklyUnits = entry.ownWeeklyUnits ?? seat.weeklyUnits;
   const perMillion = (rates: TokenMix) => mix.newInput * rates.newInput + mix.cachedInput * rates.cachedInput + mix.output * rates.output;
-  const ordinaryWeek = seat.weeklyUnits.value * (entry.weeklyShareCap ?? 1) / perMillion(units) * 1e6;
+  const weekAt = (unitsPerMillion: number) => weeklyUnits.value * (entry.weeklyShareCap ?? 1) / unitsPerMillion * 1e6;
+  const ordinaryWeek = weekAt(perMillion(units));
   /** How much further the allowance goes over the span that starts at `atMs`, promotions included. */
   const boostOver = (spanMs: number) => atMs === undefined ? 1 : overPromotions(source, atMs, atMs + spanMs, multiplier => 1 / multiplier) / spanMs;
-  const total = ordinaryWeek * boostOver(WEEK_MS), monthBoost = boostOver(WEEKS_PER_MONTH * WEEK_MS);
-  const dollarsPerUnit = seat.monthlyPriceUsd / (seat.weeklyUnits.value * WEEKS_PER_MONTH * monthBoost);
+  const weekBoost = boostOver(WEEK_MS), total = ordinaryWeek * weekBoost, monthBoost = boostOver(WEEKS_PER_MONTH * WEEK_MS);
+  const dollarsPerUnit = seat.monthlyPriceUsd / (weeklyUnits.value * WEEKS_PER_MONTH * monthBoost);
   const blended = perMillion(units) * dollarsPerUnit;
   return {
     provider, plan, model, label: entry.label,
     week: { total, newInput: total * mix.newInput, cachedInput: total * mix.cachedInput, output: total * mix.output },
+    uncachedWeekTotal: weekAt((1 - mix.output) * charge("input") + mix.output * units.output) * weekBoost,
     monthTotal: ordinaryWeek * WEEKS_PER_MONTH * monthBoost,
-    effectivePrice: { newInput: units.newInput * dollarsPerUnit, cachedInput: units.cachedInput * dollarsPerUnit, output: units.output * dollarsPerUnit, blended },
+    effectivePrice: {
+      uncachedInput: charge("input") * dollarsPerUnit, cacheWrite: charge("cacheWrite5m") * dollarsPerUnit,
+      cacheRead: units.cachedInput * dollarsPerUnit, output: units.output * dollarsPerUnit, blended,
+    },
     apiMultiple: perMillion(entry.apiPrice) / blended,
     ...(entry.untested ? {} : {
-      relativeError: Math.hypot(relative(seat.weeklyUnits), entry === reference ? 0 : relative(entry.input), entry.basis === "published" ? relative(reference.input) : 0),
+      relativeError: Math.hypot(relative(weeklyUnits), entry === reference ? 0 : relative(entry.input), entry.basis === "published" && !entry.ownWeeklyUnits ? relative(reference.input) : 0),
     }),
   };
 }
@@ -208,7 +222,7 @@ function spendOver(provider: CapacityProvider, source: ProviderCalibration, usag
     const before = totalsAt.get(`${seat}\0${from}`)!, after = totalsAt.get(`${seat}\0${to}`)!;
     return kinds.flatMap(({ entry, headless, tokenClass }, i) => {
       const tokens = after[i]! - before[i]!;
-      if (tokens <= 0 || (cappedOnly && entry.weeklyShareCap === undefined)) return [];
+      if (tokens <= 0 || entry.ownWeeklyUnits || (cappedOnly && entry.weeklyShareCap === undefined)) return [];
       const factors = [`model:${entry.label}`, ...(headless && source.headlessRate ? ["headless"] : []), ...(tokenClass === "input" ? [] : [`class:${tokenClass}`])];
       return [{ units: tokens * entry.input.value * classRate(source, entry, tokenClass) * (headless ? source.headlessRate?.value ?? 1 : 1), factors }];
     });
@@ -249,7 +263,7 @@ function stepsOf(provider: CapacityProvider, source: ProviderCalibration, readin
     const hours = overPromotions(source, cut.from, cut.to, multiplier => multiplier) / HOUR_MS;
     return {
       seat: cut.seat, plan: cut.plan, day: new Date(cut.from).toISOString().slice(0, 10), share: cut.gained * (cut.cappedOnly ? cap! : 1),
-      sigma: Math.hypot(0.01, (cut.crossed ? 0.0025 : 0.005) / cut.gained),
+      sigma: Math.hypot(0.01, (cut.crossed ? 0.0025 : 0.005) * (source.meterStep ?? 1) / cut.gained),
       spend: source.unloggedUnitsPerHour ? [...spend, { units: source.unloggedUnitsPerHour.value * hours, factors: ["unlogged"] }] : spend,
     };
   });

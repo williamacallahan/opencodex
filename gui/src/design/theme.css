@@ -34,6 +34,7 @@
 @import "./pages/accounts.css" layer(bridge);
 @import "./pages/subagents.css" layer(bridge);
 @import "./pages/usage.css" layer(bridge);
+@import "./pages/prices.css" layer(bridge);
 @import "./pages/logs.css" layer(bridge);
 @import "./pages/connect.css" layer(bridge);
 @import "./pages/startup.css" layer(bridge);

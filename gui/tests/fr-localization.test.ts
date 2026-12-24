@@ -205,6 +205,7 @@ const INTENTIONAL_ENGLISH = new Set<TKey>([
   "dash.workspace.sections",
   "dash.version",
   "dash.mem.storeTotal",
+  "prices.total",
   "dash.maintenance",
   "prov.port",
   "prov.openaiModeDirect",

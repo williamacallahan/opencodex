@@ -160,6 +160,14 @@ async function handleQuotaResetRoutesOnDemand(ctx: ManagementContext): Promise<R
   return handleQuotaResetRoutes(ctx);
 }
 
+/** Lazy: the job store, the capacity library and its calibration stay off every other dashboard request. */
+async function handleHarnessJobRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
+  if (!pathInManagementNamespace(ctx.url.pathname, "/api/harness-jobs")
+    && !pathInManagementNamespace(ctx.url.pathname, "/api/subscription-capacity", false)) return null;
+  const { handleHarnessJobRoutes } = await import("./management/harness-job-routes");
+  return handleHarnessJobRoutes(ctx);
+}
+
 async function handleLowQuotaRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
   if (!pathInManagementNamespace(ctx.url.pathname, "/api/codex-auth/low-quota-events", false)) return null;
   const { handleLowQuotaRoutes } = await import("./management/low-quota-routes");
@@ -376,6 +384,7 @@ export async function handleManagementAPI(
     ??     (await handleLogsUsageRoutes(ctx))
     ??     (await handleRequestHistoryRoutes(ctx))
     ??     (await handleQuotaResetRoutesOnDemand(ctx))
+    ??     (await handleHarnessJobRoutesOnDemand(ctx))
     ??     (await handleLowQuotaRoutesOnDemand(ctx))
     ??     (await handleQuotaPoolRoutesOnDemand(ctx))
     ??     (await handleFallbackRoutesOnDemand(ctx))

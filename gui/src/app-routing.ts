@@ -14,6 +14,7 @@ export type Page =
   | "advisor"
   | "logs"
   | "usage"
+  | "prices"
   | "storage"
   | "remote"
   | "remote-workspace"
@@ -33,6 +34,7 @@ export const VALID_PAGES = new Set<Page>([
   "advisor",
   "logs",
   "usage",
+  "prices",
   "storage",
   "remote",
   "remote-workspace",

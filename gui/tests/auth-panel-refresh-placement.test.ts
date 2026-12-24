@@ -39,7 +39,8 @@ test("the refresh result is announced exactly once", () => {
 });
 
 test("the head control supports logged-in OAuth and API-key rosters behind quota capability", () => {
-  expect(head).toContain("((isOauth && loggedIn) || isKeyAuth) && canRefreshQuota");
+  expect(head).toContain("((isOauth && loggedIn) || isKeyAuth) && (canRefreshQuota || isAnthropicPool)");
+  expect(head).toContain("{canRefreshQuota && (");
 });
 
 test("the head lays title and control on one wrapping row", () => {

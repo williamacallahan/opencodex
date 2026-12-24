@@ -614,6 +614,10 @@ describe("headless GUI parity CLI", () => {
       // The registry records read-only status as an owed CLI verb; trust, launch,
       // settings and the account-wide trial intentionally require local GUI consent.
       ["/api/codex/desktop-compatibility", "(none — local GUI confirmation; status CLI deferred in clients/codex-desktop.md)"],
+      // Dashboard buttons for work a separate runner does: the refit and the reset check have no
+      // verb of their own yet (route registry). `scripts/subscription-capacity.ts` prints the same table.
+      ["/api/harness-jobs", "(none — dedicated live CLI deferred; subscription-capacity.md)"],
+      ["/api/subscription-capacity", "(none — dedicated live CLI deferred; subscription-capacity.md)"],
       ["/api/protocols", "ocx api protocols/explain/policy"],
       ["/api/settings", "ocx system"],
       ["/api/native-reasoning-retention", "(none — dedicated live CLI deferred; local policy via ocx config)"],

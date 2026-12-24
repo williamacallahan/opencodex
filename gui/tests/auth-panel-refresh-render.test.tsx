@@ -142,7 +142,9 @@ test("a provider-wide reset retry remains actionable after the last account is d
 
 test("it is hidden when the page cannot drive a refresh", async () => {
   const host = await mountPanel();
-  expect(host.querySelector(".pwi-auth-head-actions button")).toBeNull();
+  // A Claude account list still offers its reset check there.
+  const head = [...host.querySelectorAll(".pwi-auth-head-actions button")].map(button => button.textContent?.trim());
+  expect(head).toEqual(["Check for unused resets"]);
 });
 
 test("it disables while in flight and reports the settled result once", async () => {

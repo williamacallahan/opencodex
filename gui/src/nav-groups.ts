@@ -15,7 +15,7 @@
  */
 import type { Page } from "./app-routing";
 import type { TKey } from "./i18n/shared";
-import { IconActivity, IconBot, IconBoxes, IconCodex, IconGrid, IconList, IconMonitor, IconPlug, IconRoute, IconServer, IconStar } from "./icons";
+import { IconActivity, IconBot, IconBoxes, IconCodex, IconGrid, IconList, IconMonitor, IconPlug, IconRoute, IconServer, IconStar, IconTag } from "./icons";
 
 export type NavGroupId =
   | "home"
@@ -24,6 +24,7 @@ export type NavGroupId =
   | "accounts"
   | "subagents"
   | "usage-logs"
+  | "prices"
   | "connect"
   | "remote"
   | "proxy"
@@ -67,6 +68,8 @@ export const NAV_GROUPS: readonly NavGroup[] = [
   // Which model a helper agent runs on is changed as often as the main model.
   { id: "subagents", tier: "daily", tkey: "nav.subagents", Icon: IconBot, pages: ["subagents"] },
   { id: "usage-logs", tier: "daily", tkey: "nav.usageLogs", Icon: IconActivity, pages: ["usage", "logs", "storage"] },
+  // What a week of each subscription buys. Its own row: it answers which plan and model to use, not what was used.
+  { id: "prices", tier: "daily", tkey: "nav.prices", Icon: IconTag, pages: ["prices"] },
   // Remote Link follows Usage & Logs: other machines' traffic shows up in that report.
   { id: "remote", tier: "daily", tkey: "nav.remote", Icon: IconMonitor, pages: ["remote", "remote-workspace"] },
   // Fine-tuning keeps its surfaces visible too; the All settings hub is the searchable index

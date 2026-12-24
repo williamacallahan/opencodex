@@ -398,6 +398,12 @@ export const MANAGEMENT_ROUTES: readonly ManagementRoute[] = [
   { method: "POST", path: "/api/providers/test", module: "server/management/provider-routes", mutates: true },
   { method: "PUT", path: "/api/providers", module: "server/management/provider-routes", mutates: true },
   { method: "PUT", path: "/api/provider-context-caps", module: "server/management/provider-routes", mutates: true },
+  // server/management/harness-job-routes
+  { method: "GET", path: "/api/subscription-capacity", module: "server/management/harness-job-routes", mutates: false, exempt: { reason: "deferred-verb", why: "The dashboard price table has no CLI verb yet; scripts/subscription-capacity.ts prints the bundled calibration.", owner: "harness jobs", ownerDoc: "structure/subscription-capacity.md" } },
+  { method: "GET", path: "/api/harness-jobs", module: "server/management/harness-job-routes", mutates: false, exempt: { reason: "deferred-verb", why: "Runner, job and reset-check state has no CLI verb yet.", owner: "harness jobs", ownerDoc: "structure/subscription-capacity.md" } },
+  { method: "POST", path: "/api/harness-jobs", module: "server/management/harness-job-routes", mutates: true, exempt: { reason: "deferred-verb", why: "Asking the runner for a refit or a reset check is a dashboard button with no CLI verb yet.", owner: "harness jobs", ownerDoc: "structure/subscription-capacity.md" } },
+  { method: "POST", path: "/api/harness-jobs/claim", module: "server/management/harness-job-routes", mutates: true, exempt: { reason: "machine-feed", why: "The runner program long-polls here for its next job; an operator has nothing to claim." } },
+  { method: "POST", path: "/api/harness-jobs/result", module: "server/management/harness-job-routes", mutates: true, exempt: { reason: "machine-feed", why: "The runner program posts what a job measured; an operator has no measurement to type." } },
   // server/management/quota-reset-routes
   { method: "GET", path: "/api/quota-resets", module: "server/management/quota-reset-routes", mutates: false, mechanism: "negated-guard" },
   // server/management/workflow-budget-routes
