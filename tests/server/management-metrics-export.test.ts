@@ -886,6 +886,7 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       expect(row.failureCause).toBe("server-restart");
       expect(row.spend).toMatchObject({ sends: 1, settled: 1, unresolved: 0 });
       expect(rows).toHaveLength(1);
+      await flushUsageLedgerAppends();
       expect(readUsageEntries().filter(entry => entry.requestId === row.requestId)).toHaveLength(1);
       expect(sends).toBe(1);
       expect(getActiveTurnCount()).toBe(0);
@@ -1051,6 +1052,7 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
       expect(row.usage).toMatchObject({ inputTokens: 3, outputTokens: 2 });
       expect(row.spend).toMatchObject({ sends: 1, settled: 1, unresolved: 0 });
       expect(rows).toHaveLength(1);
+      await flushUsageLedgerAppends();
       expect(readUsageEntries().filter(entry => entry.requestId === row.requestId)).toHaveLength(1);
       expect(sends).toBe(1);
       expect(getActiveTurnCount()).toBe(0);
@@ -1930,6 +1932,7 @@ describe("metrics through live HTTP and WebSocket server flows", () => {
         expect(res.status).toBe(200);
         expect(await res.json()).toEqual({ input_tokens: 42 });
       }
+      await flushUsageLedgerAppends();
       expect(readUsageEntries().filter(entry => entry.status === 200)).toHaveLength(2);
       const metrics = await scrapeServer(server);
       expect(sampleValue(metrics, 'opencodex_logical_requests_total{protocol="messages",result="completed"}')).toBe(2);

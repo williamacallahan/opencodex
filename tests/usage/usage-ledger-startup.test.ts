@@ -180,8 +180,8 @@ describe("usage ledger startup", () => {
 
     expect((await retention(server)).phase).toBe("idle");
     expect((await chat(server)).status).toBe(200);
+    await until(() => rowsIn(ledgerBytes()) === rowsIn(LEDGER) + 1, "usage row written by worker");
     expect(ledgerBytes().startsWith(LEDGER)).toBe(true);
-    expect(rowsIn(ledgerBytes())).toBe(rowsIn(LEDGER) + 1);
   });
 
   test("an invalid marker fences the ledger: turns and history readers are refused and no plain writer appends", async () => {
@@ -288,8 +288,8 @@ describe("usage ledger startup", () => {
 
     expect(readdirSync(join(home, "usage-archive"))).toEqual([]);
     expect(existsSync(join(home, "usage-store.json"))).toBe(false);
+    await until(() => rowsIn(ledgerBytes()) === rowsIn(LEDGER) + 1, "usage row written by worker");
     expect(ledgerBytes().startsWith(LEDGER)).toBe(true);
-    expect(rowsIn(ledgerBytes())).toBe(rowsIn(LEDGER) + 1);
   });
 
   test("a transient refusal keeps the ledger pending and retries until startup succeeds, without a restart", async () => {
@@ -363,7 +363,7 @@ describe("usage ledger startup", () => {
     openGate();
     await until(async () => (await retention(first)).phase === "idle", "the first server's startup to finish");
     expect((await chat(first)).status).toBe(200);
-    expect(rowsIn(ledgerBytes())).toBe(rowsIn(LEDGER) + 1);
+    await until(() => rowsIn(ledgerBytes()) === rowsIn(LEDGER) + 1, "usage row written by worker");
   });
 
   test("a restart whose retention worker has not exited takes the parent-exit handoff", async () => {

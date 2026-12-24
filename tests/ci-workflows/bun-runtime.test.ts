@@ -89,8 +89,8 @@ describe("bundledBunPath / durableBunPath", () => {
     delete env.OPENCODEX_BUN_PATH;
     delete env.OCX_PATH_DOTENV_LOADED;
     const pkg = JSON.parse(readFileSync(repoPath("package.json"), "utf8"));
-    // A copied bun.exe on a loaded win32 runner missed this 2s probe at 2.4s.
-    const selected = findPathBun({ env, pinnedVersion: pkg.dependencies.bun, deadlineMs: process.platform === "win32" ? INTERNAL_DEADLINE_MS : 2000 });
+    // The OS checks a freshly copied Bun on its first launch: 2.4s on a loaded win32 runner, 1.3s on an idle Mac.
+    const selected = findPathBun({ env, pinnedVersion: pkg.dependencies.bun, deadlineMs: INTERNAL_DEADLINE_MS });
     expect(selected).not.toBeNull();
     const lateOverride = join(root, "dotenv-bun.exe");
     writeFileSync(lateOverride, Buffer.alloc(1_000_000));
