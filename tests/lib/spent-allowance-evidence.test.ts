@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { anthropicFailedStatus } from "../../src/claude/outbound";
+import { httpStatusFromTerminalError } from "../../src/lib/errors";
 import {
   formatReturnDate, isFinalUsageLimit, modelHoldMessage, usageLimitEvidence, usageLimitEvidenceFromBody, type ModelHold,
 } from "../../src/lib/usage-limit";
@@ -89,4 +90,7 @@ describe("the client sentence", () => {
 
 test("a usage limit streamed after HTTP 200 is a refusal, not a server fault", () => {
   expect(anthropicFailedStatus({ type: "usage_limit_reached", code: "usage_limit_reached" }, "spent")).toBe(429);
+  expect(httpStatusFromTerminalError({ type: "usage_limit_reached", code: "usage_limit_reached", message: "spent" })).toBe(429);
+  expect(httpStatusFromTerminalError({ type: "usage_limit_reached", message: "The usage limit has been reached" })).toBe(429);
+  expect(httpStatusFromTerminalError({ code: "usage_limit_exceeded", message: "spent" })).toBe(429);
 });

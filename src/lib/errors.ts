@@ -1,5 +1,6 @@
 import { formatRetryAfterAdvice, parseRetryAfterFromMessage } from "./retry-delay";
 import { isMetaMusePlanFailure, META_MUSE_PLAN_REFUSAL_MESSAGE } from "../providers/meta-muse-plan-refusal";
+import { isUsageLimitCode } from "./usage-limit";
 
 export interface OcxErrorPayload {
   message: string;
@@ -847,7 +848,8 @@ export function httpStatusFromTerminalError(error: {
   if (recognized && !(recognized.httpStatus === 400 && message && isClientClosedMessage(message))) {
     return recognized.httpStatus;
   }
-  if (error.type === "rate_limit_error" || error.code === "rate_limit_exceeded") return 429;
+  if (error.type === "rate_limit_error" || error.code === "rate_limit_exceeded"
+    || isUsageLimitCode(error.type) || isUsageLimitCode(error.code)) return 429;
   if (error.type === "authentication_error" || error.code === "invalid_api_key") return 401;
   if (
     error.type === "permission_error" ||

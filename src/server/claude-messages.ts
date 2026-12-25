@@ -1520,7 +1520,7 @@ async function handleClaudeMessagesWithBudget(
     const foldedRestartCut = isError ? restartCutOf() : undefined;
     if (foldedRestartCut) return foldedRestartCut;
     const translatedError = isError && typeof legacy.error === "object"
-      ? (legacy as { error: { code?: unknown; message?: unknown } }).error
+      ? (legacy as { error: { type?: unknown; code?: unknown; message?: unknown } }).error
       : undefined;
     if (translatedError?.code === "translation_buffer_limit") {
       const originalMessage = typeof translatedError.message === "string" ? translatedError.message : "upstream translation buffer exceeded the safe limit";
@@ -1539,6 +1539,7 @@ async function handleClaudeMessagesWithBudget(
     return new Response(JSON.stringify(message), {
       status: isError
         ? translatedError?.code === "context_length_exceeded" ? 400
+          : isUsageLimitCode(translatedError?.code) || isUsageLimitCode(translatedError?.type) ? 429
           : refusalStatus !== undefined && refusalStatus < 429
             ? refusalStatus === 400 && isClientClosedMessage(String(translatedError?.message ?? "")) ? 499 : refusalStatus
             : 502
