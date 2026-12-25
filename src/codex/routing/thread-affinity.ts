@@ -260,13 +260,15 @@ export function clearConversationStateIssuerMap(): void {
 export function clearThreadAccountMapForAccount(
   accountId: string,
   reason: CodexAffinityReason = "unusable",
+  unusableReason?: CodexAccountUnusableReason,
 ): void {
   recordAccountPinsCleared(accountId);
+  const release: CodexAffinityRelease = unusableReason !== undefined ? { reason, unusableReason } : { reason };
   for (const [threadId, affinities] of threadAccountMap) {
     for (const [scope, entry] of affinities) {
       if (entry.accountId === accountId && affinities.delete(scope)) {
         threadAffinityEntryTotal = Math.max(0, threadAffinityEntryTotal - 1);
-        notePendingReleaseReason(threadId, { reason });
+        notePendingReleaseReason(threadId, release);
       }
     }
     if (affinities.size === 0) threadAccountMap.delete(threadId);

@@ -108,7 +108,7 @@ export function captureAccountAutoPauseAttempt(name: string, provider: OcxProvid
       if (outcome.status !== "committed" || !outcome.value) return false;
       config.pausedCodexAccountIds = [...new Set([...(config.pausedCodexAccountIds ?? []), accountId])];
       config.codexAccountPauseState = pauseState;
-      clearThreadAccountMapForAccount(accountId);
+      clearThreadAccountMapForAccount(accountId, "paused");
       reconcileCodexActiveAfterExclusion(config, accountId);
       return true;
     };

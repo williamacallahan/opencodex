@@ -457,8 +457,14 @@ test("manual selection keeps affinity and carried-state issuers until a full res
   } finally { clearThreadAccountMap(); resetCodexRoutingForClearedSelection(); }
 });
 
-test.each([[401, "unusable"], [403, "unusable"], [402, "quota_refusal"], [429, "quota_refusal"], [503, "transient"]] as const)(
-  "caller-owned main refusal %s releases namespaced bindings with %s", async (status, reason) => {
+test.each([
+  [401, "unusable", "main_credential_unavailable"],
+  [403, "unusable", "main_credential_unavailable"],
+  [402, "quota_refusal", undefined],
+  [429, "quota_refusal", undefined],
+  [503, "transient", undefined],
+] as const)(
+  "caller-owned main refusal %s releases namespaced bindings with %s", async (status, reason, unusableReason) => {
     const { requestOwnedAffinityKey, releaseRequestOwnedMainOnOutcome, captureRequestOwnedAffinityBindings } = await import("../../src/codex/request-owned-affinity");
     const { bindModelDetourAffinity, getModelDetourAffinity, getThreadAffinity, peekPendingReleaseReason, affinityAfterRelease, rememberConversationStateIssuer, peekConversationStateIssuer } = await import("../../src/codex/routing/thread-affinity");
     const key = requestOwnedAffinityKey(new Headers({ authorization: "Bearer outcome-test", "session-id": "s", "thread-id": "t" }))!;
@@ -469,9 +475,10 @@ test.each([[401, "unusable"], [403, "unusable"], [402, "quota_refusal"], [429, "
     releaseRequestOwnedMainOnOutcome({ kind: "main", accountId: null, affinityKey: key, affinityBindingSnapshot: captureRequestOwnedAffinityBindings(key, "shared", "gpt-5.5") }, status, "gpt-5.5");
     expect(getThreadAffinity(key, "shared")).toBeUndefined();
     expect(getModelDetourAffinity(key, "gpt-5.5", "shared")).toBeUndefined();
-    expect(peekPendingReleaseReason(key)).toEqual({ reason });
+    const expected = unusableReason !== undefined ? { reason, unusableReason } : { reason };
+    expect(peekPendingReleaseReason(key)).toEqual(expected);
     expect(peekConversationStateIssuer(key)).toBe("__main__");
-    affinityAfterRelease(key, { reason });
+    affinityAfterRelease(key, expected);
     clearThreadAccountMap();
   },
 );

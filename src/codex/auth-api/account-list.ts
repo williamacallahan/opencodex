@@ -629,7 +629,7 @@ export async function pauseExhaustedCodexAccounts(
 
       for (const id of exhaustedIds) {
         setCodexAccountPaused(config, id, true);
-        clearThreadAccountMapForAccount(id);
+        clearThreadAccountMapForAccount(id, "paused");
       }
       for (const id of exhaustedIds) selectFallbackAfterPause(config, id);
       const result = {

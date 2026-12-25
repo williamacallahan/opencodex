@@ -1,12 +1,12 @@
 import type { OcxConfig } from "../types";
 import type { OcxRuntimeProviderConfig } from "./auth-context-provider";
-import type { CodexAccountUsabilityOptions } from "./account-usability";
+import type { CodexAccountUnusableReason, CodexAccountUsabilityOptions } from "./account-usability";
 import { codexUsageLimitResetAt } from "./account-credit-use";
 import { NATIVE_RESERVE_MODEL } from "./catalog/native-models";
 import { getAccountQuota } from "./quota";
 import { POOL_RESERVE_LABEL as LABEL, resetAtToMs, type StoredAccountQuota, type WhamUsageResponse } from "./quota-types";
 import { grantsReserve, reserveLimits } from "./reserve-availability";
-import { codexAccountBlockReason, getEligiblePoolAccounts, isCodexAccountSelectable, shouldFailover } from "./routing/selection";
+import { codexAccountSelectionBlock, getEligiblePoolAccounts, isCodexAccountSelectable, shouldFailover } from "./routing/selection";
 import { peekConversationStateIssuer, peekConversationStateStoredIssuerAccount, CODEX_UNKNOWN_CONVERSATION_STATE_ISSUER, deleteThreadAffinity, getThreadAffinity, isThreadAffinityExpired, isThreadAffinityGenerationLive, poolMoveCauseForRelease, type CodexAffinityDecision, type CodexAffinityReason, type CodexPoolMove } from "./routing/thread-affinity";
 import { isCodexAccountGenerationLive } from "./account-store";
 import { hasUnrecoveredCodexQuotaRefusal, scopedHealthFor, type CodexQuotaScope } from "./routing/health-store";
@@ -187,16 +187,22 @@ export function poolLunaReserveSelection(
       return { options: ownerOptions, quotaScope: "reserve", reserve: true, discovery, servingAccountId: id };
     }
     const refusalHeld = poolReserveRefusalHeld(id, now);
-    const blockReason = codexAccountBlockReason(config, id, now, "reserve", ownerOptions);
+    const block = codexAccountSelectionBlock(config, id, now, "reserve", ownerOptions);
     const callerFiltered = verifiedOnly
       || id === excludeId
       || (remainingReserveSeats !== undefined && !remainingReserveSeats.has(id))
       || (options.modelEligibleAccountIds !== undefined && !options.modelEligibleAccountIds.has(id));
     const probeLeased = scopedHealthFor(id, "reserve")?.probeLeaseId !== undefined;
-    if (quotaRefused || refusalHeld || blockReason !== undefined || failoverReady || (!callerFiltered && !probeLeased)) {
-      const reason: CodexAffinityReason = quotaRefused || refusalHeld ? "quota_refusal" : blockReason ?? "quota_headroom";
+    if (quotaRefused || refusalHeld || block !== undefined || failoverReady || (!callerFiltered && !probeLeased)) {
+      const reason: CodexAffinityReason = quotaRefused || refusalHeld ? "quota_refusal" : block?.reason ?? "quota_headroom";
+      const unusableReason = reason === "unusable" ? block?.unusableReason : undefined;
       const cause = poolMoveCauseForRelease(reason, failoverReady);
-      releasedAffinity = { fromAccountId: id, reason, ...(cause ? { poolMove: { fromAccountId: id, cause } } : {}) };
+      releasedAffinity = {
+        fromAccountId: id,
+        reason,
+        ...(unusableReason ? { unusableReason } : {}),
+        ...(cause ? { poolMove: { fromAccountId: id, cause } } : {}),
+      };
       deleteThreadAffinity(affinityKey!, "reserve");
     }
   }
@@ -207,9 +213,17 @@ export function poolLunaReserveSelection(
       || affinityKey === undefined || excludeId || quotaScope === undefined || quotaScope === "reserve") return releasedAffinity;
     const prior = getThreadAffinity(affinityKey, quotaScope);
     if (!prior || isThreadAffinityExpired(prior, now) || !isThreadAffinityGenerationLive(prior)) return undefined;
-    const reason: CodexAffinityReason = codexAccountBlockReason(config, prior.accountId, now, quotaScope, options) ?? "quota_headroom";
+    const block = codexAccountSelectionBlock(config, prior.accountId, now, quotaScope, options);
+    const reason: CodexAffinityReason = block?.reason ?? "quota_headroom";
+    const unusableReason = reason === "unusable" ? block?.unusableReason : undefined;
     const cause = poolMoveCauseForRelease(reason, shouldFailover(config, prior.accountId, now));
-    return cause ? { fromAccountId: prior.accountId, reason, poolMove: { fromAccountId: prior.accountId, cause }, kept: true } : undefined;
+    return cause ? {
+      fromAccountId: prior.accountId,
+      reason,
+      ...(unusableReason ? { unusableReason } : {}),
+      poolMove: { fromAccountId: prior.accountId, cause },
+      kept: true,
+    } : undefined;
   };
   const withReservePromotion = <T extends { options: CodexAccountUsabilityOptions; quotaScope: CodexQuotaScope | undefined; reserve: boolean; discovery?: boolean }>(result: T) => {
     const promotion = reservePromotion();
@@ -228,7 +242,13 @@ export function poolLunaReserveSelection(
     ? { ...unchanged, options: includedOnly } : unchanged);
 }
 
-interface ReleasedReserveAffinity { fromAccountId: string; reason: CodexAffinityReason; poolMove?: CodexPoolMove; kept?: true }
+interface ReleasedReserveAffinity {
+  fromAccountId: string;
+  reason: CodexAffinityReason;
+  unusableReason?: CodexAccountUnusableReason;
+  poolMove?: CodexPoolMove;
+  kept?: true;
+}
 
 /** Carry a released Reserve binding (or kept non-Reserve binding promoted to Reserve) onto the decision. */
 export function withReleasedReserveAffinity(
@@ -240,6 +260,7 @@ export function withReleasedReserveAffinity(
   return {
     move: released.kept ? "detour" : decision?.move === "new_bind" || decision?.move === "rebound" ? "rebound" : "cleared",
     reason: released.reason,
+    ...(released.unusableReason ? { unusableReason: released.unusableReason } : {}),
     ...(released.poolMove ? { poolMove: released.poolMove } : {}),
   };
 }

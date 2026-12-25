@@ -120,7 +120,10 @@ export function releaseRequestOwnedMainOnOutcome(ctx: CodexAuthContext, outcome:
     released = true;
   }
   if (released) {
-    notePendingReleaseReason(key, { reason });
+    notePendingReleaseReason(
+      key,
+      reason === "unusable" ? { reason, unusableReason: "main_credential_unavailable" } : { reason },
+    );
     const poolCause = poolMoveCauseForRelease(reason, false);
     if (poolCause) notePendingPoolMove(key, { fromAccountId: releasedOrdinaryFrom ?? MAIN_CODEX_ACCOUNT_ID, cause: poolCause });
   }

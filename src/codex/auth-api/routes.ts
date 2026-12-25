@@ -188,7 +188,7 @@ export async function handleCodexAuthAPI(
       // Publish every exclusion before reconciling: a duplicate must never become the fallback.
       for (const accountId of accountIds) setCodexAccountPaused(runtimeConfig, accountId, paused);
       if (paused) {
-        for (const accountId of accountIds) clearThreadAccountMapForAccount(accountId);
+        for (const accountId of accountIds) clearThreadAccountMapForAccount(accountId, "paused");
         for (const accountId of accountIds) selectFallbackAfterPause(runtimeConfig, accountId);
       }
       saveRuntimeConfig(config, runtimeConfig);

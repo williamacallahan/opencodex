@@ -1456,7 +1456,7 @@ export function recordCodexUpstreamOutcome(
     // The reauth flag carries the same provenance, so a replacement landing after this call cannot
     // inherit a quarantine that was never about it.
     markAccountNeedsReauth(accountId, writerGeneration, meta.credentialGeneration);
-    clearThreadAccountMapForAccount(accountId, "quota_refusal");
+    clearThreadAccountMapForAccount(accountId, "unusable", "needs_reauth");
     return;
   }
 
@@ -1591,6 +1591,7 @@ export function recordCodexUpstreamOutcome(
     && meta.threadId
     && isTransientHoldSpentForAccount(meta.threadId, accountId, now)
   ) {
+    notePendingReleaseReason(meta.threadId, { reason: "transient_hold_expired" });
     deleteThreadAffinitiesForAccount(meta.threadId, accountId);
   }
   // No account-wide clear for a transient streak. Every pinned thread reaches the same detour

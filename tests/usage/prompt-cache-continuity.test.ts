@@ -580,6 +580,33 @@ describe("Codex pool routing account_move_cause attribution", () => {
     expect(field(reauthMoved, "account_move_cause")).toBe("credential_changed");
   });
 
+  test("401 reauth, pause, and deletion forward explicit affinity release causes", () => {
+    bindThreadAffinity("thread-reauth-detail", "acct-a", T0);
+    recordCodexUpstreamOutcome(poolConfig, "acct-a", 401, { threadId: "thread-reauth-detail", now: T0 + 1_000 });
+    const afterReauth = resolveCodexAccountForThreadDetailed("thread-reauth-detail", poolConfig, T0 + 2_000);
+    expect(afterReauth).toMatchObject({
+      status: "selected",
+      accountId: "acct-b",
+      affinity: { move: "rebound", reason: "unusable", unusableReason: "needs_reauth" },
+    });
+
+    bindThreadAffinity("thread-paused-detail", "acct-b", T0 + 3_000);
+    clearThreadAccountMapForAccount("acct-b", "paused");
+    const afterPause = resolveCodexAccountForThreadDetailed("thread-paused-detail", { ...poolConfig, pausedCodexAccountIds: ["acct-b"] }, T0 + 4_000);
+    expect(afterPause).toMatchObject({
+      status: "none",
+      affinity: { move: "cleared", reason: "paused" },
+    });
+
+    bindThreadAffinity("thread-deleted-detail", "acct-b", T0 + 5_000);
+    clearThreadAccountMapForAccount("acct-b", "unusable", "deleted");
+    const afterDelete = resolveCodexAccountForThreadDetailed("thread-deleted-detail", { ...poolConfig, codexAccounts: poolConfig.codexAccounts?.filter(a => a.id !== "acct-b") }, T0 + 6_000);
+    expect(afterDelete).toMatchObject({
+      status: "none",
+      affinity: { move: "cleared", reason: "unusable", unusableReason: "deleted" },
+    });
+  });
+
   test("transient hold detour, return home, transient_hold_expired, and single-502 retry report pool_transient_detour", () => {
     // 1) Transient hold outbound detour -> return home.
     const bind = resolveCodexAccountForThreadDetailed("thread-t", poolConfig, T0);

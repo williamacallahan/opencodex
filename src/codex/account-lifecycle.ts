@@ -50,7 +50,7 @@ export class CodexAccountDeleteRollbackError extends Error {
 export function purgeCodexAccountRuntimeState(accountId: string): void {
   clearAccountNeedsReauth(accountId);
   clearAccountQuota(accountId);
-  clearThreadAccountMapForAccount(accountId);
+  clearThreadAccountMapForAccount(accountId, "unusable", "deleted");
   // Deliberately not via `./routing`: the account-delete path only needs the health rows
   // and their sibling routing state gone, and importing the router barrel here closed a
   // cycle through routing/health-store and routing/active-account. The leaf imports below
