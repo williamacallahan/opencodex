@@ -323,6 +323,34 @@ describe("anthropicToResponsesTranslation cache-stabilize wire-in", () => {
     expect(send(TASKCREATE_NUDGE_CC_2_1_263)).toEqual({ items: 2, verdict: "changed", inbound: "match" });
   });
 
+  test("reports only field locations on changed translated input, separating a moved cache marker from edited text", () => {
+    const transcript = outboundTranscript("synthetic-principal", crypto.randomUUID(), "anthropic");
+    const send = (marker: boolean, text: string, append: boolean, extra = {}) => {
+      const raw = { model: "m", messages: [
+        { role: "user", content: [{ type: "text", text: "synthetic opening",
+          ...extra, ...(marker ? { cache_control: { type: "ephemeral" } } : {}) }] },
+        { role: "assistant", content: [{ type: "text", text }] },
+        ...(append ? [{ role: "user", content: "synthetic tail" }] : []),
+      ] };
+      const { body } = anthropicToResponsesTranslation(raw, { stabilizePromptCache: true });
+      const inbound = captureClaudeInboundPrefix(transcript, raw.messages);
+      const attempt = {};
+      bindOutboundPrefix(attempt, captureOutboundPrefix(transcript, JSON.stringify(body), "input", undefined, inbound));
+      upstreamPrefixTerminal(attempt)?.();
+      return settleOutboundPrefix(attempt, undefined, inbound);
+    };
+    expect(send(true, "synthetic original", false)).toEqual({ items: 2, verdict: "first" });
+    expect(send(false, "synthetic original", true)).toEqual({ items: 3, verdict: "match" });
+    expect(send(true, "synthetic edit", true)).toEqual({
+      items: 3, verdict: "changed", inbound: "changed", inboundChange: "0.content[0].cache_control",
+      inboundNonMarkerChange: "1.content[0].text", outboundChange: "1.content[0].text",
+    });
+    expect(send(true, "synthetic second edit", true, { private_fixture_key: "synthetic field contents" })).toEqual({
+      items: 3, verdict: "changed", inbound: "changed", inboundChange: "0.content[0].other",
+      outboundChange: "1.content[0].text",
+    });
+  });
+
   test("opted-in peel does not require metadata.user_id", () => {
     const latest = footer(14_980_071);
     const { body } = translateHarness(["You are Claude Code.", latest].join("\n\n"));

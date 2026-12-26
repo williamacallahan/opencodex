@@ -26,13 +26,11 @@ import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+import { PROMPT_CACHE_PREFIX_LINE } from "../helpers/operator-log-families";
 
-// Each served request prints one prompt-cache line; any other warning or error fails the test.
+// Reject unexpected console output while allowing the cache outcome and deferred prefix verdict.
 const captured = captureConsoleEachTest(["debug", "log", "info", "warn", "error"]);
-const OPERATOR_LINES = [
-  /^\[opencodex\] level=info event=prompt_cache\.outcome /,
-  /^\[opencodex\] level=info event=prompt_cache\.prefix request_id=ocx-[a-f0-9]+ (?:outbound_items=\d+ )?outbound_prefix=(?:first|match|shorter|truncated|uncomparable|changed(?: inbound_prefix=(?:match|changed|shorter|uncomparable))?)$/,
-];
+const OPERATOR_LINES = [/^\[opencodex\] level=info event=prompt_cache\.outcome /, PROMPT_CACHE_PREFIX_LINE];
 const expectedFailedTurns: RegExp[] = [];
 afterEach(() => {
   const printed = (["debug", "log", "info", "warn", "error"] as const).flatMap(level => captured.lines(level));
@@ -272,12 +270,32 @@ describe("cache diagnostic authenticated caller isolation", () => {
     const cfg = config(provide), session = crypto.randomUUID();
     cfg.combos = { prefix: { strategy: "failover", targets: [{ provider: "fixture", model: "model" }] } };
     const fetch = publicHttp(cfg);
-    return (stream = true) => fetch(new Request(`http://localhost/v1/${protocol === "chat" ? "chat/completions" : "messages"}`, {
+    return (stream = true, content = "same input") => fetch(new Request(`http://localhost/v1/${protocol === "chat" ? "chat/completions" : "messages"}`, {
       method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${CALLER_A}`,
         "anthropic-version": "2023-06-01", "thread-id": session, session_id: session, "x-claude-code-agent-id": "worker-a" },
-      body: JSON.stringify({ model: "combo/prefix", stream, max_tokens: 32, messages: [{ role: "user", content: "same input" }] }),
+      body: JSON.stringify({ model: "combo/prefix", stream, max_tokens: 32, messages: [{ role: "user", content }] }),
     }));
   }
+
+  test("translated Messages log changed field positions only after delivery without duplicating usage", async () => {
+    const request = translatedCombo("messages", () => Response.json(completed.response));
+    const first = await request(false, "synthetic original prompt");
+    expect(first.status).toBe(200);
+    await first.text();
+    expect(latestPrefix()).toBe("first");
+
+    const response = await request(false, "synthetic changed prompt");
+    expect(response.status).toBe(200);
+    const id = response.headers.get("x-opencodex-request-id");
+    const records = () => captured.lines("info").filter(line => line.includes(`request_id=${id}`));
+    expect(records()).toEqual([expect.stringContaining("event=prompt_cache.outcome ")]);
+    expect((await response.json()).stop_reason).toBe("end_turn");
+    expect(wireBodies.at(-1)).toMatchObject({ input: [{ role: "user", content: [{ type: "input_text", text: "synthetic changed prompt" }] }] });
+    expect(records()).toEqual([expect.stringContaining("event=prompt_cache.outcome "),
+      `[opencodex] level=info event=prompt_cache.prefix request_id=${id} outbound_items=1 outbound_prefix=changed inbound_prefix=changed inbound_change=0.content outbound_change=0.content[0].text`]);
+    expect(records().join("\n")).not.toMatch(/synthetic (original|changed) prompt/);
+    expect(rowsFor(response)).toHaveLength(1);
+  });
 
   for (const [protocol, mediaType] of [["messages", "application/json"], ["messages", "Application/JSON; charset=utf-8"], ["chat", "application/json"]] as const) test.each([false, true])(
     `${protocol}: ${mediaType} confirms only after the client takes the successful projection (stream=%s)`, async stream => {

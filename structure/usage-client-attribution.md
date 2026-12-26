@@ -436,11 +436,24 @@ fields; `shorter` means the client sent fewer messages. An unavailable source, a
 predecessor between capture and settlement, or a source exceeding any inspection limit reports
 `uncomparable`. The limits are 4 MiB of serialized message items, 4,096 messages, 64 nesting levels,
 and 65,536 JSON fragments (including punctuation), so a dense array of tiny values cannot consume
-unbounded traversal work. Small fragments are hashed in batches of at most 16 KiB. Only hashes and
-counts remain in memory; the log emits only the verdict. `match` does not prove the full prompt matched. The
-comparison excludes top-level tools and system fields; for example, a changed system notice can
-become a different outbound input item even when the incoming messages match. The verdict does
-not attribute a loss to translation or a provider, or change usage estimates or alerts.
+unbounded traversal work. Small fragments are hashed in batches of at most 16 KiB. `match` does not
+prove the full prompt matched. The comparison excludes top-level tools and system fields; for
+example, a changed system notice can become a different outbound input item even when the incoming
+messages match. The verdict does not change usage estimates or alerts.
+
+When the comparison identifies a field on a translated Messages request sent as Responses `input`,
+the prefix verdict also includes `inbound_change` or `outbound_change`. Each path is local to its
+side: `1.content[0].text` names the second message or input item and its first content block. The
+observer inspects item fields and direct `content` and `summary` blocks in order. It reports `other`
+for names outside the protocol allowlist, `item` for a whole item, and `field_order` when fields move.
+Deeper values are compared as a unit. If `cache_control` differs first on ingress,
+`inbound_non_marker_change` reports the first remaining difference, or `none` if the entire
+established prefix matches after excluding the observed marker fields. An unavailable, evicted, or
+incomplete capture omits a location it cannot determine; omission does not mean the input matched.
+At most 128 snapshots of up to 2,048 tags each retain field labels and digests in process memory.
+The log contains only positions and fixed labels, never field values, caller-defined names, or digests.
+The paths identify the first observed differences, not the program that caused them or the state of
+an upstream provider's cache.
 
 `src/server/prompt-cache-outcome.ts` emits `reuse_schema=1` with a process epoch, expectation,
 reason and coverage alongside the usage fields. `succeeded` reports the finalized request outcome;

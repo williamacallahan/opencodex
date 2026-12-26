@@ -1,4 +1,4 @@
-import { captureInboundPrefix, type InboundPrefix } from "../usage/outbound-prefix";
+import { captureInboundPrefix, PrefixFieldCapture, type InboundPrefix } from "../usage/outbound-prefix";
 import { LOG_CONVERSATION_ID_LEN, normalizeLogConversationId } from "./request-log-conversation";
 
 /**
@@ -160,7 +160,14 @@ export function captureClaudeInboundPrefix(transcript: string | undefined, messa
       throw error;
     }
     flush();
-    return { current: { items: messages.length, digest: hasher.digest("hex") }, checkpoint };
+    const fieldCapture = new PrefixFieldCapture();
+    // Only inspect messages after the streaming pass verifies the request fits the work and byte limits.
+    for (let i = 0; i < messages.length && !fieldCapture.full; i++) {
+      const serialized = JSON.stringify(messages[i]);
+      if (serialized === undefined) break;
+      fieldCapture.add(serialized, 0, serialized.length);
+    }
+    return { current: { items: messages.length, digest: hasher.digest("hex"), fields: fieldCapture.retain() }, checkpoint };
   });
 }
 

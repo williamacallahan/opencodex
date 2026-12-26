@@ -830,7 +830,7 @@ describe("outbound wire prefix", () => {
     const appended = [...messages, { role: "assistant", content: "append" }];
     expect(send(appended, ["after", "append"])).toEqual({ items: 2, verdict: "changed", inbound: "match" });
     const edited = appended.map((message, i) => i === 3 ? { ...message, content: "edited four" } : message);
-    expect(send(edited, ["new", "append"])).toEqual({ items: 2, verdict: "changed", inbound: "changed" });
+    expect(send(edited, ["new", "append"])).toEqual({ items: 2, verdict: "changed", inbound: "changed", inboundChange: "3.content" });
     expect(send(edited, ["new", "append", "tail"])).toEqual({ items: 3, verdict: "match" });
     expect(send(edited.slice(0, -1), ["different", "append", "tail"])).toEqual({ items: 3, verdict: "changed", inbound: "shorter" });
   });

@@ -69,6 +69,8 @@ const DELIBERATE_RECORD = /^\[test-phase\] /;
  */
 export const EVENT_LOOP_STALL =
   /^\[opencodex\] level=(?:warn event=event_loop\.stall stall_ms=\d+ |info event=event_loop\.late_tick pid=\d+ )/;
+export const PROMPT_CACHE_PREFIX_LINE =
+  /^\[opencodex\] level=info event=prompt_cache\.prefix request_id=ocx-[a-f0-9]{32} (?:outbound_items=\d+ )?outbound_prefix=(?:first|match|shorter|truncated|uncomparable|changed(?: inbound_prefix=(?:match|changed|shorter|uncomparable))?(?: inbound_change=\d+\.[a-z_0-9.\[\]]+)?(?: inbound_non_marker_change=(?:none|\d+\.[a-z_0-9.\[\]]+))?(?: outbound_change=\d+\.[a-z_0-9.\[\]]+)?)$/;
 
 /** Decide whether a console line stays out of the run output (`quiet`) or prints, and whether it fails the case. */
 export function judgeOperatorLine(firstLine: string, running: RunningCase, callerPath?: string): OperatorLineVerdict {

@@ -1,13 +1,17 @@
 /** Compare only the ordered input of the physical attempt chosen by the outer request finalizer. */
+
 const MAX_ITEMS = 4096;
 const MAX_TRANSCRIPTS = 4096;
 const MAX_PENDING = 4096;
 const MAX_WIRE_BYTES = 4 * 1024 * 1024;
 const RESERVATION_MS = 30 * 60_000;
 type PrefixMatch = "match" | "changed" | "shorter" | "uncomparable";
-export type OutboundPrefixResult = { items?: number; verdict: PrefixMatch | "first" | "truncated"; inbound?: PrefixMatch };
-export interface OutboundPrefixContext { activeAttempt?: { adapter: string }; outboundPrefixTranscript?: string; outboundPrefixSignal?: AbortSignal }
-interface InputDigest { items: number; digest: string }
+export type OutboundPrefixResult = {
+  items?: number; verdict: PrefixMatch | "first" | "truncated"; inbound?: PrefixMatch;
+  inboundChange?: string; inboundNonMarkerChange?: string; outboundChange?: string;
+};
+export interface OutboundPrefixContext { activeAttempt?: { adapter: string }; outboundPrefixTranscript?: string; outboundPrefixSignal?: AbortSignal; inboundPrefix?: InboundPrefix }
+interface InputDigest { items: number; digest: string; fields?: symbol }
 export interface InboundPrefix { transcript: string; prior?: InputDigest; current?: InputDigest; checkpoint?: string }
 interface Prior extends InputDigest { shape: string; truncated: boolean; inbound?: InputDigest }
 interface Fingerprint extends Prior { checkpoints: ReadonlyMap<number, string> }
@@ -120,8 +124,6 @@ export function captureInboundPrefix(transcript: string, fingerprint: (priorItem
   return { transcript, prior, ...fingerprint(prior?.items, { items: MAX_ITEMS, bytes: MAX_WIRE_BYTES }) };
 }
 
-// Called on serialized JSON, not on untrusted inbound JSON. Jump over strings natively: a tool result
-// can be megabytes, and quotes, brackets and nested fields inside it are not item boundaries.
 function stringEnd(text: string, start: number): number {
   for (let i = start + 1; ; ) {
     const quote = text.indexOf('"', i);
@@ -132,10 +134,12 @@ function stringEnd(text: string, start: number): number {
     i = quote + 1;
   }
 }
+
 function skipSpace(text: string, pos: number): number {
   while (text.charCodeAt(pos) <= 32) pos++;
   return pos;
 }
+
 function valueEnd(text: string, start: number): number {
   let depth = 0;
   for (let i = start; i < text.length; i++) {
@@ -152,6 +156,7 @@ function valueEnd(text: string, start: number): number {
   }
   return -1;
 }
+
 function memberStart(text: string, name: string, start = 0): number | undefined {
   let pos = skipSpace(text, start);
   if (text[pos++] !== "{") return undefined;
@@ -172,6 +177,120 @@ function memberStart(text: string, name: string, start = 0): number | undefined 
   }
 }
 
+const PROTOCOL_FIELDS = new Set([
+  "arguments", "cache_control", "call_id", "content", "data", "encrypted_content", "id", "image_url", "input",
+  "is_error", "media_type", "name", "output", "refusal", "role", "signature", "source", "status", "summary", "text",
+  "thinking", "tool_use_id", "type",
+]);
+const MAX_FIELDS = 2048;
+const MAX_SNAPSHOTS = 128;
+const snapshots = new Map<symbol, string[]>();
+
+/** Capture diagnostic fields from individual, already byte-bounded JSON items. Unknown names and
+ * nested payloads contribute to the digest, but never become field paths. */
+export class PrefixFieldCapture {
+  #rows: string[] = [];
+  #remaining = MAX_FIELDS;
+  #row: string[] = [];
+
+  get full(): boolean { return this.#remaining <= 0; }
+
+  #field(path: string, tag: string): void {
+    this.#remaining--;
+    this.#row.push(`${path}=${tag}`);
+  }
+
+  #opaque(path: string, text: string, start: number, end: number): void {
+    this.#field(path, Bun.SHA256.hash(text.slice(start, end), "hex").slice(0, 24));
+  }
+
+  #object(text: string, start: number, end: number, parent: string): boolean {
+    let pos = skipSpace(text, start + 1);
+    while (text[pos] !== "}") {
+      if (this.full || text[pos] !== '"') return false;
+      const keyEnd = stringEnd(text, pos);
+      if (keyEnd < 0) return false;
+      const key = text.slice(pos + 1, keyEnd - 1);
+      const colon = skipSpace(text, keyEnd);
+      if (text[colon] !== ":") return false;
+      const at = skipSpace(text, colon + 1);
+      const after = valueEnd(text, at);
+      if (after <= at || after >= end) return false;
+      const path = parent + (PROTOCOL_FIELDS.has(key) ? key : "other");
+      if (!parent && (key === "content" || key === "summary") && text[at] === "[") {
+        // An array boundary distinguishes an empty list from an absent field or scalar.
+        this.#field(path, "[");
+        let block = skipSpace(text, at + 1);
+        for (let index = 0; text[block] !== "]"; index++) {
+          if (this.full) return false;
+          const next = valueEnd(text, block);
+          if (next <= block || next >= after) return false;
+          const blockPath = `${path}[${index}]`;
+          if (text[block] === "{") {
+            this.#field(blockPath, "{");
+            if (!this.#object(text, block, next, `${blockPath}.`)) return false;
+          } else this.#opaque(blockPath, text, block, next);
+          block = skipSpace(text, next);
+          if (text[block] === "]") break;
+          if (text[block] !== ",") return false;
+          block = skipSpace(text, block + 1);
+        }
+      } else this.#opaque(path, text, pos, after);
+      pos = skipSpace(text, after);
+      if (text[pos] === "}") break;
+      if (text[pos] !== ",") return false;
+      pos = skipSpace(text, pos + 1);
+    }
+    return pos === end - 1;
+  }
+
+  add(text: string, start: number, end: number): void {
+    if (this.full) return;
+    this.#row = [];
+    if (text[start] === "{") {
+      this.#field("item", "{");
+      if (!this.#object(text, start, end, "")) { this.#remaining = 0; return; }
+    } else this.#opaque("item", text, start, end);
+    // One string per complete item keeps the capture compact and lets equal rows skip field parsing.
+    this.#rows.push(this.#row.join("\n"));
+  }
+
+  retain(): symbol | undefined {
+    if (!this.#rows.length) return undefined;
+    if (snapshots.size >= MAX_SNAPSHOTS) snapshots.delete(snapshots.keys().next().value!);
+    const ref = Symbol();
+    snapshots.set(ref, this.#rows);
+    return ref;
+  }
+}
+
+const pathOf = (tag: string): string => tag.slice(0, tag.indexOf("="));
+const isNotCacheMarker = (tag: string): boolean => !/(^|\.)cache_control=/.test(tag);
+
+/** `none` requires both captures to cover the entire established prefix. */
+function firstPrefixField(before: symbol | undefined, after: symbol | undefined, items: number,
+  ignoreCacheMarkers = false): string | undefined {
+  const prior = before && snapshots.get(before), sent = after && snapshots.get(after);
+  if (!prior || !sent) return undefined;
+  const count = Math.min(prior.length, sent.length, items);
+  for (let index = 0; index < count; index++) {
+    if (prior[index] === sent[index]) continue;
+    const previous = prior[index]!.split("\n"), current = sent[index]!.split("\n");
+    const left = ignoreCacheMarkers ? previous.filter(isNotCacheMarker) : previous;
+    const right = ignoreCacheMarkers ? current.filter(isNotCacheMarker) : current;
+    for (let field = 0; field < Math.max(left.length, right.length); field++) {
+      const a = left[field], b = right[field];
+      if (a === b) continue;
+      const oldPath = a && pathOf(a), newPath = b && pathOf(b);
+      const path = !oldPath ? newPath : !newPath || oldPath === newPath ? oldPath
+        : !right.some(tag => tag.startsWith(`${oldPath}=`)) ? oldPath
+        : !left.some(tag => tag.startsWith(`${newPath}=`)) ? newPath : "field_order";
+      return `${index}.${path}`;
+    }
+  }
+  return count === items ? "none" : undefined;
+}
+
 /** Feed the already serialized span through one SHA-256 state. Flush only at possible predecessor
  * ends and at the final item, never per object property. No serialized bytes escape this call. */
 function orderedStart(body: string, field: OrderedField): number | undefined {
@@ -179,7 +298,8 @@ function orderedStart(body: string, field: OrderedField): number | undefined {
   return root === undefined ? undefined : memberStart(body, field === "request.contents" ? "contents" : field, root);
 }
 function fingerprintInput(body: string, field: OrderedField, priorItems: number | undefined, inFlight: ReadonlySet<number> | undefined,
-  start: number | undefined = orderedStart(body, field)): Fingerprint | undefined {
+  start: number | undefined, fieldCapture?: PrefixFieldCapture): Fingerprint | undefined {
+  start ??= orderedStart(body, field);
   if (start === undefined) return undefined;
   let pos = start;
   const array = body[pos] === "[";
@@ -192,6 +312,7 @@ function fingerprintInput(body: string, field: OrderedField, priorItems: number 
     if (items === MAX_ITEMS) break;
     end = valueEnd(body, pos);
     if (end <= pos) return undefined;
+    fieldCapture?.add(body, pos, end);
     items++;
     if (!array) break;
     pos = skipSpace(body, end);
@@ -206,10 +327,12 @@ function fingerprintInput(body: string, field: OrderedField, priorItems: number 
   }
   const truncated = array && items === MAX_ITEMS && body[pos] !== "]";
   state.update(body.slice(from, end));
-  return { shape: `${field}:${array ? "array" : "string"}`, items, digest: state.digest("hex"), checkpoints, truncated };
+  return { shape: `${field}:${array ? "array" : "string"}`, items, digest: state.digest("hex"), checkpoints, truncated,
+    fields: truncated ? undefined : fieldCapture?.retain() };
 }
 
-export function captureOutboundPrefix(transcript: string | undefined, body: BodyInit | null | undefined, field: OrderedField | undefined, signal?: AbortSignal | null): Receipt {
+export function captureOutboundPrefix(transcript: string | undefined, body: BodyInit | null | undefined, field: OrderedField | undefined,
+  signal?: AbortSignal | null, inbound?: InboundPrefix): Receipt {
   const order = ++sequence;
   if (!transcript || signal?.aborted) return { sequence: order, released: signal?.aborted };
   if (!field || typeof body !== "string") return { sequence: order };
@@ -230,7 +353,9 @@ export function captureOutboundPrefix(transcript: string | undefined, body: Body
   const now = performance.now();
   expire(now);
   const generation: Generation = history.get(transcript) ?? active.get(transcript) ?? { live: 0, confirmed: 0, possible: new Map() };
-  const fingerprint = fingerprintInput(body, field, generation.prior?.items, generation.possible.size ? new Set(generation.possible.values()) : undefined, start);
+  const fieldCapture = field === "input" && inbound?.transcript === transcript ? new PrefixFieldCapture() : undefined;
+  const fingerprint = fingerprintInput(body, field, generation.prior?.items,
+    generation.possible.size ? new Set(generation.possible.values()) : undefined, start, fieldCapture);
   if (!fingerprint || fingerprint.truncated) return { sequence: order, truncated: fingerprint?.truncated, inspectedItems: fingerprint?.items };
   if (leases.size >= MAX_PENDING) releaseOutboundPrefix(leases.values().next().value!);
   generation.live++;
@@ -444,7 +569,7 @@ function settleReceipt(sent: Receipt, delivered: boolean, inbound?: InboundPrefi
     return fingerprint ? { items: fingerprint.items, verdict: "uncomparable" } : { verdict: "uncomparable" };
   }
   const prior = generation.prior;
-  const { shape, items, digest, truncated } = fingerprint;
+  const { shape, items, digest, truncated, fields } = fingerprint;
   const verdict = compare(fingerprint, prior);
   if (verdict === "uncomparable") return { items, verdict };
   const source = inbound?.transcript === transcript ? inbound.current : undefined;
@@ -452,8 +577,16 @@ function settleReceipt(sent: Receipt, delivered: boolean, inbound?: InboundPrefi
     ? source && inbound.prior && inbound.prior === prior?.inbound
       ? compareInput(source, inbound.prior, inbound.checkpoint) : "uncomparable"
     : undefined;
+  const matchedSource = inboundVerdict === "changed" ? inbound?.prior : undefined;
+  const inboundChange = matchedSource ? firstPrefixField(matchedSource.fields, source?.fields, matchedSource.items) : undefined;
+  const inboundNonMarkerChange = matchedSource && inboundChange?.endsWith(".cache_control")
+    ? firstPrefixField(matchedSource.fields, source?.fields, matchedSource.items, true) : undefined;
+  const outboundChange = verdict === "changed" && prior?.shape === shape
+    ? firstPrefixField(prior.fields, fields, prior.items) : undefined;
+  if (prior?.fields) snapshots.delete(prior.fields);
+  if (prior?.inbound?.fields) snapshots.delete(prior.inbound.fields);
   generation.confirmed = sent.sequence;
-  generation.prior = { shape, items, digest, truncated, inbound: source };
+  generation.prior = { shape, items, digest, truncated, inbound: source, fields };
   history.delete(transcript); history.set(transcript, generation);
   if (history.size > MAX_TRANSCRIPTS) {
     const [key, retired] = history.entries().next().value!;
@@ -465,7 +598,10 @@ function settleReceipt(sent: Receipt, delivered: boolean, inbound?: InboundPrefi
     if (order > sent.sequence) break;
     const lease = leases.get(order); if (lease) releaseOutboundPrefix(lease);
   }
-  return { items, verdict, ...(inboundVerdict === undefined ? {} : { inbound: inboundVerdict }) };
+  return { items, verdict, ...(inboundVerdict === undefined ? {} : { inbound: inboundVerdict }),
+    ...(inboundChange && inboundChange !== "none" ? { inboundChange } : {}),
+    ...(inboundNonMarkerChange ? { inboundNonMarkerChange } : {}),
+    ...(outboundChange && outboundChange !== "none" ? { outboundChange } : {}) };
 }
 
 /** One transport invocation can bind only its own admitted send and successful response. */
@@ -477,7 +613,8 @@ export class OutboundPrefixExchange {
     const attempt = this.context.activeAttempt;
     if (!attempt || signal?.aborted || this.sent) return;
     const field = wire ?? orderedWireField(attempt.adapter, target);
-    const receipt = captureOutboundPrefix(this.context.outboundPrefixTranscript, body, field, this.context.outboundPrefixSignal ?? signal);
+    const receipt = captureOutboundPrefix(this.context.outboundPrefixTranscript, body, field,
+      this.context.outboundPrefixSignal ?? signal, this.context.inboundPrefix);
     this.sent = { attempt, receipt };
     return observation(receipt);
   }

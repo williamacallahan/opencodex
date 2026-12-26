@@ -1231,6 +1231,7 @@ export async function executeComboResponses(
       provider: pick.target.provider,
       ...(logCtx.conversationId ? { conversationId: logCtx.conversationId } : {}),
       ...(logCtx.surface ? { surface: logCtx.surface } : {}),
+      ...(logCtx.inboundPrefix ? { inboundPrefix: logCtx.inboundPrefix } : {}),
     };
     const hopDecision = comboSendScope?.reserveDispatch({
       sendClass: firstComboTarget ? "initial" : "combo-failover",

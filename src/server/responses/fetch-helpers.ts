@@ -624,7 +624,8 @@ export function providerFetch(
             return exchange?.dispatched(text, String(url), (wsInit ?? init)?.signal, "input");
           }
           if (!ctx?.activeAttempt) return undefined;
-          bindOutboundPrefix(ctx.activeAttempt, captureOutboundPrefix(ctx.outboundPrefixTranscript, text, "input", ctx.outboundPrefixSignal));
+          bindOutboundPrefix(ctx.activeAttempt, captureOutboundPrefix(ctx.outboundPrefixTranscript, text, "input",
+            ctx.outboundPrefixSignal, ctx.inboundPrefix));
           return upstreamPrefixTerminal(ctx.activeAttempt);
         });
         return exchange ? exchange.response(send, isCodexWsUpstreamResponse) : send();

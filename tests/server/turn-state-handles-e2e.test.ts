@@ -26,6 +26,7 @@ import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { ownedServiceHomeInspection } from "../helpers/owned-service-home-inspection";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+import { PROMPT_CACHE_PREFIX_LINE } from "../helpers/operator-log-families";
 import { registerUpstreamRewriter } from "../../src/plugins/upstream-hooks";
 
 const { startServer, stopLeftoverServers } = createServerTracker();
@@ -131,9 +132,7 @@ const EXPECTED_LOGS = [
 ];
 // These cases check handles, not cache-event counts. The unread-eager HTTP test correlates
 // the exact origin and verdict with the request ID returned to the client.
-const TRACKED_TURN_INFO = [...EXPECTED_LOGS,
-  /^\[opencodex\] level=info event=prompt_cache\.prefix request_id=ocx-[0-9a-f]{32} (?:outbound_items=\d+ )?outbound_prefix=(?:first|match|shorter|truncated|uncomparable|changed(?: inbound_prefix=(?:match|changed|shorter|uncomparable))?)$/,
-];
+const TRACKED_TURN_INFO = [...EXPECTED_LOGS, PROMPT_CACHE_PREFIX_LINE];
 let expectedInfo = EXPECTED_LOGS;
 let expectedWarnings = EXPECTED_LOGS;
 afterEach(() => {
