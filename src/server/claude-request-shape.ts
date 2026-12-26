@@ -56,6 +56,11 @@ export function isClaudeRequestShapeHash(value: unknown): value is string {
   return typeof value === "string" && DIGEST.test(value);
 }
 
+/** True for placeholder markers (`absent`, `empty`, `invalid`) rather than a real digest. */
+export function isClaudeRequestShapeMarker(value: string): boolean {
+  return MARKERS.has(value);
+}
+
 function resolveToJson(value: unknown, key: string): unknown {
   if (value !== null && typeof value === "object") {
     const toJson = (value as { toJSON?: (k?: string) => unknown }).toJSON;

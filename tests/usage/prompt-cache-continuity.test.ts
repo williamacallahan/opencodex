@@ -481,6 +481,67 @@ describe("prompt-cache reuse estimate for turns the prefix ledger cannot judge",
     expect(expired).not.toContain("lost_cached_tokens=");
     expect(promptCacheBreakSnapshot(T0 + 14 * MINUTE).breaks).toEqual([]);
   });
+
+  test("break_streak tracks the conversation thread across served models while keeping subagent transcripts isolated", () => {
+    resetPromptCacheBreaks();
+    const agyCtx = (servedModel: string, opts?: { withShape?: boolean; agentId?: string }) => ({
+      model: "streamGenerateContent",
+      provider: "google-antigravity",
+      accountLogLabel: "o7f1365",
+      cacheHistoryModel: servedModel,
+      ...(opts?.withShape
+        ? {
+          claudeRequestShape: {
+            ...shape("a".repeat(16)),
+            ...(opts.agentId ? { agentId: opts.agentId } : {}),
+          },
+          observeCacheBeforeJudge: true as const,
+        }
+        : {}),
+    });
+    const agyTurn = (servedModel: string, prompt: number, cached: number, startMinute: number, conversationId = "agy-multi-model") => turn({
+      provider: "google-antigravity", requestedModel: "streamGenerateContent", servedModel,
+      prompt, cached, conversationId, startMinute, tookMinutes: 0,
+    });
+
+    // Warm hydrogen, then hit one miss (streak=1).
+    expect(outcome(promptCacheOutcomeLine(agyTurn("gemini-4-hydrogen", 200_000, 0, 0), agyCtx("gemini-4-hydrogen", { withShape: true })))).toBe("fill/no_observed_predecessor");
+    expect(outcome(promptCacheOutcomeLine(agyTurn("gemini-4-hydrogen", 250_000, 200_000, 1), agyCtx("gemini-4-hydrogen", { withShape: true })))).toBe("reuse/token_continuity");
+    const missBeforeSwitch = promptCacheOutcomeLine(agyTurn("gemini-4-hydrogen", 257_000, 39_000, 2), agyCtx("gemini-4-hydrogen", { withShape: true }));
+    expect(field(missBeforeSwitch, "break_streak")).toBe("1");
+
+    // Healthy turns on another served model reset the thread's streak to 0.
+    const neonFill = promptCacheOutcomeLine(agyTurn("gemini-4-neon", 268_000, 0, 3), agyCtx("gemini-4-neon", { withShape: true }));
+    expect(outcome(neonFill)).toBe("fill/no_observed_predecessor");
+    expect(field(neonFill, "break_streak")).toBe("0");
+    const neonHeld = promptCacheOutcomeLine(agyTurn("gemini-4-neon", 280_000, 268_000, 4), agyCtx("gemini-4-neon", { withShape: true }));
+    expect(outcome(neonHeld)).toBe("reuse/token_continuity");
+    expect(field(neonHeld, "break_streak")).toBe("0");
+
+    // Returning to hydrogen inside the 5-minute horizon starts fresh at streak 1 and 2, not 2 and 3.
+    const missAfterReturn1 = promptCacheOutcomeLine(agyTurn("gemini-4-hydrogen", 405_000, 0, 6.5), agyCtx("gemini-4-hydrogen", { withShape: true }));
+    expect(field(missAfterReturn1, "break_streak")).toBe("1");
+    const missAfterReturn2 = promptCacheOutcomeLine(agyTurn("gemini-4-hydrogen", 421_000, 257_000, 6.7), agyCtx("gemini-4-hydrogen", { withShape: true }));
+    expect(field(missAfterReturn2, "break_streak")).toBe("2");
+    expect(promptCacheBreakSnapshot(T0 + 7 * MINUTE).breaks).toEqual([]);
+
+    // A healthy subagent turn sharing the same conversation id does not reset the parent thread's streak.
+    const childCtx = agyCtx("gemini-4-neon", { withShape: true, agentId: "9".repeat(16) });
+    expect(field(promptCacheOutcomeLine(agyTurn("gemini-4-neon", 60_000, 0, 6.75), childCtx), "break_streak")).toBe("0");
+    expect(field(promptCacheOutcomeLine(agyTurn("gemini-4-neon", 65_000, 60_000, 6.8), childCtx), "break_streak")).toBe("0");
+
+    // A third consecutive parent miss still reaches streak 3 and records the dashboard break.
+    const missAfterReturn3 = promptCacheOutcomeLine(agyTurn("gemini-4-hydrogen", 430_000, 42_000, 6.9), agyCtx("gemini-4-hydrogen", { withShape: true }));
+    expect(field(missAfterReturn3, "break_streak")).toBe("3");
+    expect(promptCacheBreakSnapshot(T0 + 7 * MINUTE).breaks).toHaveLength(1);
+
+    // A non-break parent turn without an extracted shape (`agentId` absent) shares the parent thread key and resets the streak.
+    const unshapedFill = promptCacheOutcomeLine(agyTurn("gemini-4-helium", 432_000, 0, 7.1), agyCtx("gemini-4-helium"));
+    expect(outcome(unshapedFill)).toBe("fill/no_observed_predecessor");
+    expect(field(unshapedFill, "break_streak")).toBe("0");
+    const missAfterUnshapedReset = promptCacheOutcomeLine(agyTurn("gemini-4-hydrogen", 435_000, 42_000, 7.2), agyCtx("gemini-4-hydrogen", { withShape: true }));
+    expect(field(missAfterUnshapedReset, "break_streak")).toBe("1");
+  });
 });
 
 describe("Codex pool routing account_move_cause attribution", () => {

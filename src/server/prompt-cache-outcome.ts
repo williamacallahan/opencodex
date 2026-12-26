@@ -2,6 +2,7 @@ import type { OutboundPrefixResult } from "../usage/outbound-prefix";
 import { createHash } from "node:crypto";
 import { poolSeatReleaseAt } from "../lib/pool-seat-release";
 import { poolMoveCauseForRelease } from "../codex/routing/thread-affinity";
+import { isClaudeRequestShapeMarker } from "./claude-request-shape";
 import { estimatePromptCacheContinuity, nativePromptCacheOutcome } from "./prompt-cache-observer";
 import type { PoolMoveCause } from "./prompt-cache-reuse";
 import {
@@ -234,8 +235,13 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     && lostTokens !== undefined
     && lostTokens >= PROMPT_CACHE_BREAK_MIN_LOST_TOKENS
     && expectedTokens !== undefined;
+  // Track consecutive breaks per conversation thread (and subagent transcript), not per served model,
+  // so healthy turns on another model lane reset an earlier model's streak.
+  const streakAgent = shape?.agentId && !isClaudeRequestShapeMarker(shape.agentId)
+    ? shape.agentId
+    : (logCtx?.harnessAgentId ?? "");
   const streakKey = eligible && keyHash !== undefined && historyModel !== null
-    ? `${family}\0${keyHash}\0${historyModel}\0${shape?.agentId ?? logCtx?.harnessAgentId ?? ""}`
+    ? `${family}\0${keyHash}\0${streakAgent}`
     : undefined;
   const streakOutcome = isBreak ? "break" : reuse.reuse_expectation !== "unknown" ? "reset" : "unknown";
   const breakStreak = streakKey !== undefined && streakOutcome !== "unknown"
