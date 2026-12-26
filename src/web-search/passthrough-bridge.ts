@@ -655,7 +655,8 @@ class BridgeStreamState {
    * the whole leg has been read.
    */
   consume(block: string, isFirstLeg: boolean, onOriginCompleted?: PrefixObservation): string[] {
-    const data = sseDataPayload(block);
+    const named: { event?: string } | undefined = onOriginCompleted ? {} : undefined;
+    const data = sseDataPayload(block, named);
     if (data === null) return [block];
     if (data === "[DONE]") return [];
     let payload: unknown;
@@ -674,7 +675,7 @@ class BridgeStreamState {
       || payload.type === "response.incomplete"
       || payload.type === "response.failed") {
       if (onOriginCompleted && payload.type === "response.completed") {
-        if (confirmedResponsesEvent(payload)) onOriginCompleted();
+        if (confirmedResponsesEvent(payload)) onOriginCompleted(payload, named?.event);
         else onOriginCompleted.veto?.();
       }
       this.terminalPayload = payload;

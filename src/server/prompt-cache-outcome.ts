@@ -312,14 +312,16 @@ function prefixFields(result?: OutboundPrefixResult): string {
     + (result.inbound === undefined ? "" : ` inbound_prefix=${result.inbound}`)
     + (result.inboundChange === undefined ? "" : ` inbound_change=${result.inboundChange}`)
     + (result.inboundNonMarkerChange === undefined ? "" : ` inbound_non_marker_change=${result.inboundNonMarkerChange}`)
-    + (result.outboundChange === undefined ? "" : ` outbound_change=${result.outboundChange}`);
+    + (result.outboundChange === undefined ? "" : ` outbound_change=${result.outboundChange}`)
+    + (result.predecessorRequestId === undefined ? "" : ` outbound_predecessor_request_id=${logfmtValue(result.predecessorRequestId)}`)
+    + (result.codexLbSendId === undefined ? "" : ` codex_lb_send_id=${result.codexLbSendId}`);
 }
 
 export function logPromptCacheOutcome(input: PromptCacheOutcomeInput, logCtx: RequestLogContext,
   prefix: OutboundPrefixResult | Promise<OutboundPrefixResult> | undefined, requestId: string): void {
   const line = promptCacheOutcomeLine(input, logCtx);
-  if (!(prefix instanceof Promise)) { console.info(line + prefixFields(prefix)); return; }
-  const correlation = ` request_id=${logfmtValue(requestId)}`;
+  const correlation = prefix ? ` request_id=${logfmtValue(requestId)}` : "";
+  if (!(prefix instanceof Promise)) { console.info(line + correlation + prefixFields(prefix)); return; }
   console.info(line + correlation);
   // No second outcome or usage sample. Retain only the request correlation until delivery or expiry.
   void prefix.then(result => console.info(`[opencodex] level=info event=prompt_cache.prefix${correlation}${prefixFields(result)}`));

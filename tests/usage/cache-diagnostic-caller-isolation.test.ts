@@ -20,6 +20,7 @@ import { getRequestLogEntries, beginRequestAttempt, nextRequestLogId, type Reque
 import { closeRequestHistoryIndex } from "../../src/routing/history/indexer";
 import { clearResponseStateForTests, flushResponseState } from "../../src/responses/state";
 import { cacheDiagnosticPath, observeInbound, tagCacheDiagnosticValue, type PrefixComparison } from "../../src/usage/cache-diagnostic";
+import { USAGE_DEBUG_ENV, usageDebugPath } from "../../src/usage/debug";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { responsesSuccess } from "../helpers/combo-failover-upstream";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
@@ -57,6 +58,7 @@ let codex: IsolatedCodexHome;
 let releaseSpend: () => void;
 let previousHome: string | undefined;
 let previousDebug: string | undefined;
+let previousUsageDebug: string | undefined;
 let originalFetch: typeof fetch;
 let networkCalls: number;
 let inboundHeaders: Headers[];
@@ -68,6 +70,7 @@ let serializedContexts: string[];
 beforeEach(() => {
   previousHome = process.env.OPENCODEX_HOME;
   previousDebug = process.env.OPENCODEX_CACHE_DEBUG;
+  previousUsageDebug = process.env[USAGE_DEBUG_ENV];
   home = mkdtempSync(join(tmpdir(), "ocx-cache-caller-"));
   process.env.OPENCODEX_HOME = home;
   process.env.OPENCODEX_CACHE_DEBUG = "1";
@@ -104,6 +107,8 @@ afterEach(async () => {
   else process.env.OPENCODEX_HOME = previousHome;
   if (previousDebug === undefined) delete process.env.OPENCODEX_CACHE_DEBUG;
   else process.env.OPENCODEX_CACHE_DEBUG = previousDebug;
+  if (previousUsageDebug === undefined) delete process.env[USAGE_DEBUG_ENV];
+  else process.env[USAGE_DEBUG_ENV] = previousUsageDebug;
   codex.restore();
   removeTreeWithRetry(home);
 });
@@ -203,7 +208,8 @@ describe("cache diagnostic authenticated caller isolation", () => {
     const lines = captured.lines("info");
     return lines.filter(line => line.includes("event=prompt_cache.outcome ")).map(origin => {
       const id = origin.match(/ request_id=(ocx-[0-9a-f]{32})(?: |$)/)?.[1];
-      const verdicts = id ? lines.filter(line => line.includes(`event=prompt_cache.prefix request_id=${id} `)) : [origin];
+      const deferred = id ? lines.filter(line => line.includes(`event=prompt_cache.prefix request_id=${id} `)) : [];
+      const verdicts = origin.includes(" outbound_prefix=") ? [origin, ...deferred] : deferred;
       expect(verdicts.length).toBeLessThanOrEqual(1);
       return verdicts[0]?.match(/\boutbound_prefix=(\w+)/)?.[1];
     });
@@ -266,8 +272,9 @@ describe("cache diagnostic authenticated caller isolation", () => {
   const streamHeaders = { "content-type": "text/event-stream" };
   const rowsFor = (response: Response) => getRequestLogEntries().filter(row => row.requestId === response.headers.get("x-opencodex-request-id"));
 
-  function translatedCombo(protocol: "chat" | "messages", provide: () => Response) {
+  function translatedCombo(protocol: "chat" | "messages", provide: () => Response, relay = false) {
     const cfg = config(provide), session = crypto.randomUUID();
+    if (relay) cfg.providers.fixture!.baseUrl = "https://cache-fixture.invalid/backend-api/codex";
     cfg.combos = { prefix: { strategy: "failover", targets: [{ provider: "fixture", model: "model" }] } };
     const fetch = publicHttp(cfg);
     return (stream = true, content = "same input") => fetch(new Request(`http://localhost/v1/${protocol === "chat" ? "chat/completions" : "messages"}`, {
@@ -283,18 +290,59 @@ describe("cache diagnostic authenticated caller isolation", () => {
     expect(first.status).toBe(200);
     await first.text();
     expect(latestPrefix()).toBe("first");
+    const cancelled = await request(false, "synthetic unread prompt");
+    await cancelled.body!.cancel();
+    expect(latestPrefix()).toBe("uncomparable");
 
     const response = await request(false, "synthetic changed prompt");
     expect(response.status).toBe(200);
     const id = response.headers.get("x-opencodex-request-id");
-    const records = () => captured.lines("info").filter(line => line.includes(`request_id=${id}`));
+    const records = () => captured.lines("info").filter(line => (` ${line} `).includes(` request_id=${id} `));
     expect(records()).toEqual([expect.stringContaining("event=prompt_cache.outcome ")]);
     expect((await response.json()).stop_reason).toBe("end_turn");
     expect(wireBodies.at(-1)).toMatchObject({ input: [{ role: "user", content: [{ type: "input_text", text: "synthetic changed prompt" }] }] });
     expect(records()).toEqual([expect.stringContaining("event=prompt_cache.outcome "),
-      `[opencodex] level=info event=prompt_cache.prefix request_id=${id} outbound_items=1 outbound_prefix=changed inbound_prefix=changed inbound_change=0.content outbound_change=0.content[0].text`]);
-    expect(records().join("\n")).not.toMatch(/synthetic (original|changed) prompt/);
+      `[opencodex] level=info event=prompt_cache.prefix request_id=${id} outbound_items=1 outbound_prefix=changed inbound_prefix=changed inbound_change=0.content outbound_change=0.content[0].text outbound_predecessor_request_id=${first.headers.get("x-opencodex-request-id")}`]);
+    expect(records().join("\n")).not.toMatch(/synthetic (original|unread|changed) prompt/);
     expect(rowsFor(response)).toHaveLength(1);
+  });
+
+  test("translated Messages join only the answering relay send without exposing its receipt", async () => {
+    process.env[USAGE_DEBUG_ENV] = "1";
+    const sendId = "abc12345".repeat(4);
+    const nonces = new Set<string>();
+    let mode: "live" | "stale" | "old-peer" = "live";
+    const request = translatedCombo("messages", () => {
+      const nonce = wireHeaders.at(-1)?.get("x-ocx-bridge-send-nonce");
+      const earlier = nonces.values().next().value;
+      return new Response(event(mode === "old-peer" ? completed : {
+        ...completed, codex_lb_send_receipt: `${mode === "stale" ? earlier : nonce}.${sendId}`,
+      }), { headers: streamHeaders });
+    }, true);
+    for (mode of ["live", "stale", "old-peer"] as const) {
+      const response = await request();
+      expect(response.status).toBe(200);
+      const text = await response.text();
+      const nonce = wireHeaders.at(-1)?.get("x-ocx-bridge-send-nonce");
+      expect(nonce).toMatch(/^[0-9a-f]{32}$/);
+      expect(nonces.has(nonce!)).toBe(false);
+      nonces.add(nonce!);
+      expect(text).toContain("message_stop");
+      expect(text).not.toContain(sendId);
+      expect(rowsFor(response)).toHaveLength(1);
+      const id = response.headers.get("x-opencodex-request-id");
+      const records = captured.lines("info").filter(line => (` ${line} `).includes(` request_id=${id} `)).join("\n");
+      expect(records).toContain(`outbound_prefix=${mode === "live" ? "first" : "match"}`);
+      if (mode === "live") expect(records).toContain(`codex_lb_send_id=${sendId}`);
+      else expect(records).not.toContain("codex_lb_send_id=");
+      for (const nonce of nonces) expect(records).not.toContain(nonce);
+    }
+    const debug = readFileSync(usageDebugPath(), "utf8");
+    const debugRows = debug.trim().split("\n").map(line => JSON.parse(line));
+    expect(debugRows.map(row => row.extractedUsage?.inputTokens)).toEqual([89, 89, 89]);
+    expect(debug).not.toContain("codex_lb_send_receipt");
+    expect(debug).not.toContain(sendId);
+    for (const nonce of nonces) expect(debug).not.toContain(nonce);
   });
 
   for (const [protocol, mediaType] of [["messages", "application/json"], ["messages", "Application/JSON; charset=utf-8"], ["chat", "application/json"]] as const) test.each([false, true])(
@@ -306,7 +354,7 @@ describe("cache diagnostic authenticated caller isolation", () => {
         invalid = mode === "invalid";
         const response = await request(stream), id = response.headers.get("x-opencodex-request-id");
         expect(id).toMatch(/^ocx-/);
-        const entries = () => captured.lines("info").filter(line => line.includes(`request_id=${id}`));
+        const entries = () => captured.lines("info").filter(line => (` ${line} `).includes(` request_id=${id} `));
         const settled = [expect.stringContaining("event=prompt_cache.outcome "),
           expect.stringContaining(`outbound_prefix=${invalid || mode === "unread" ? "uncomparable" : mode}`)];
         expect(rowsFor(response)).toHaveLength(1);
@@ -350,7 +398,7 @@ describe("cache diagnostic authenticated caller isolation", () => {
       broken = mode === "invalid";
       const response = await request(), id = response.headers.get("x-opencodex-request-id");
       expect(id).toMatch(/^ocx-/);
-      const records = () => captured.lines("info").filter(line => line.includes(`request_id=${id}`));
+      const records = () => captured.lines("info").filter(line => (` ${line} `).includes(` request_id=${id} `));
       expect(rowsFor(response)).toHaveLength(1);
       expect(rowsFor(response)[0]).toMatchObject({ status: 200, terminalStatus: "completed", usage: { inputTokens: 89, outputTokens: 13 } });
       if (mode === "unread" || mode === "partial") {
@@ -718,7 +766,7 @@ describe("cache diagnostic authenticated caller isolation", () => {
       for (let i = 0; i < 100 && rowsFor(unread).length === 0; i++) await Bun.sleep(1);
       expect(rowsFor(unread)).toHaveLength(1);
       expect(rowsFor(unread)[0]).toMatchObject({ status: 200, usage: { inputTokens: 89, outputTokens: 13 } });
-      const correlated = () => captured.lines("info").filter(line => line.includes(`request_id=${id}`));
+      const correlated = () => captured.lines("info").filter(line => (` ${line} `).includes(` request_id=${id} `));
       expect(correlated()).toHaveLength(1);
       expect(correlated()[0]).toContain("event=prompt_cache.outcome ");
       expect(correlated()[0]).toContain("prompt_tokens=89 ");
@@ -739,7 +787,7 @@ describe("cache diagnostic authenticated caller isolation", () => {
     const request = nativeHttp(() => new Response(event(completed), { headers: streamHeaders }), true);
     try {
       const replay = await request(true), id = replay.headers.get("x-opencodex-request-id");
-      const events = () => captured.lines("info").filter(line => line.includes(`request_id=${id}`));
+      const events = () => captured.lines("info").filter(line => (` ${line} `).includes(` request_id=${id} `));
       expect(rowsFor(replay)).toHaveLength(1);
       expect(rowsFor(replay)[0]).toMatchObject({ status: 200, usage: { inputTokens: 89, outputTokens: 13 } });
       expect(events()).toHaveLength(1);

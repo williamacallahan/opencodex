@@ -38,6 +38,7 @@ import {
 } from "../../lib/provider-egress";
 import { redactSecretString } from "../../lib/redact";
 import { clearApiKeyProbeLease, observeProviderResponseQuotaHeaders } from "../../providers/api-key-cooldowns";
+import { isCodexLbResponsesEndpoint } from "../../providers/quota/codex-lb-url";
 import { attachCredentialMask, outboundCredentials, physicalCredentialMasks } from "../../lib/outbound-credential-registry";
 import { compressUpstreamRequestBody, isCanonicalCodexResponsesUrl } from "./request-compression";
 import {
@@ -117,7 +118,8 @@ export function physicalSendGuardInit(guard: (destination: string, headers: Head
   return { [PHYSICAL_SEND_GUARD]: guard };
 }
 const PREFIX_CONTEXT = Symbol("outbound-prefix-context");
-type PhysicalAttemptContext = OutboundPrefixContext & { activeAttemptStartedAt?: number };
+const BRIDGE_SEND_NONCE = "x-ocx-bridge-send-nonce";
+type PhysicalAttemptContext = OutboundPrefixContext & { activeAttemptStartedAt?: number; surface?: string };
 type PrefixRequestInit = RequestInit & { [PREFIX_CONTEXT]?: PhysicalAttemptContext; [PHYSICAL_DISPATCH_OBSERVATION]?: () => void };
 
 /** Chain after credential and budget admission. A transport-owned queue calls this same commit after pacing. */
@@ -244,7 +246,7 @@ export function sendWithConnectionPolicy(
   physicalFetch: typeof globalThis.fetch,
   rawInput: Parameters<typeof globalThis.fetch>[0],
   init?: RequestInit & TurnStateConstrained,
-  egress?: ProviderEgressBinding,
+  egress?: ProviderEgressBinding & { provider: OcxProviderConfig },
   deferDispatchReceipt = false,
 ): Promise<Response> {
   let input = rawInput;
@@ -315,7 +317,14 @@ export function sendWithConnectionPolicy(
   const largeCodexBody = !compressed && typeof body === "string" && canonicalCodex
     && Buffer.byteLength(body, "utf8") >= 1024 * 1024;
   const prefix = (init as PrefixRequestInit | undefined)?.[PREFIX_CONTEXT];
-  const exchange = !rewriteDone && prefix ? new OutboundPrefixExchange(prefix) : undefined;
+  const relay = !rewriteDone && prefix?.outboundPrefixTranscript
+    && (prefix.surface === "claude" || prefix.surface === "claude-desktop")
+    && init?.method === "POST" && typeof body === "string" && egress?.provider.apiKey
+    && isCodexLbResponsesEndpoint(egress.provider, egress.provider.adapter, target);
+  if (!rewriteDone) headers.delete(BRIDGE_SEND_NONCE);
+  const nonce = relay ? crypto.randomUUID().replaceAll("-", "") : undefined;
+  if (nonce) headers.set(BRIDGE_SEND_NONCE, nonce);
+  const exchange = !rewriteDone && prefix ? new OutboundPrefixExchange(prefix, nonce) : undefined;
   const messagesTiming = exchange ? translatedMessagesTiming.getStore() : undefined;
   const physicalInit: PrefixRequestInit = {
     ...init,
@@ -456,7 +465,7 @@ export function providerFetch(
   const customExecutor = (provider as OcxProviderConfig & { fetch?: typeof globalThis.fetch }).fetch;
   // The route is applied at the physical send (see `sendWithConnectionPolicy`). This binding is
   // only what that boundary needs to decide it.
-  const egressBinding: ProviderEgressBinding = { providerName, provider };
+  const egressBinding = { providerName, provider };
   // Resolved per request, not once per wrapper: `providers.<name>.noProxy` is evaluated against
   // the destination, so two requests through the same executor can legitimately take different
   // routes. A malformed value throws and rejects the request rather than degrading to the

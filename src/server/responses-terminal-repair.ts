@@ -256,7 +256,7 @@ export function relayResponsesSseWithTerminalRepair(
     }
     const type = parsed.type;
     if (type === "response.completed" || type === "response.failed" || type === "response.incomplete") {
-      if (onOriginCompleted && confirmedResponsesEvent(parsed)) onOriginCompleted();
+      if (onOriginCompleted && confirmedResponsesEvent(parsed)) onOriginCompleted(parsed, eventName);
       realTerminalSeen = true;
       cancelTimer();
       releaseRetainedState();

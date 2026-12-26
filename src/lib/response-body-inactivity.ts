@@ -141,7 +141,9 @@ export function guardResponseBodyInactivity(
   if (observation) {
     // The read above already renewed the physical receipt; consumers of this response may replay
     // bytes or insert local keepalives. Carry completion/veto without another progress callback.
-    outboundPrefixResponses.set(guarded, Object.assign(() => observation(), { veto: observation.veto }));
+    outboundPrefixResponses.set(guarded, Object.assign(
+      (terminal?: unknown, eventName?: string) => observation(terminal, eventName), { veto: observation.veto },
+    ));
   }
   return {
     response: guarded,

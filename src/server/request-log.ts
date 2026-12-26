@@ -1205,21 +1205,19 @@ export function inspectResponseLogSsePayloadParsed(
 ): void {
   if (!payload || payload.trim() === "[DONE]") return;
   const debugEnabled = isUsageDebugEnabled();
-  const sseAlreadyMarked = logCtx.usageDebugBodyKind === "sse";
   if (parsed !== undefined) recordGenerationEvent(logCtx, (parsed as { type?: unknown } | null)?.type);
   if (parsed !== undefined) applyResponseLogMetadata(logCtx, parsed);
   else logCtx.activeTierMetadata?.markResponseUnparseable();
   captureUpstreamErrorParsed(logCtx, payload, parsed);
-  if (debugEnabled) {
-    if (!sseAlreadyMarked) {
-      logCtx.usageDebugBodyKind = "sse";
-      logCtx.usageDebugBodySample = truncateForDebug(payload);
-    } else if (typeof logCtx.usageDebugBodySample === "string"
-      && logCtx.usageDebugBodySample.length < USAGE_DEBUG_BODY_SAMPLE_BYTES) {
-      const combined = `${logCtx.usageDebugBodySample}\n${payload}`;
-      logCtx.usageDebugBodySample = truncateForDebug(combined);
-    }
+  if (!debugEnabled) return;
+  const priorSample = logCtx.usageDebugBodyKind === "sse" ? logCtx.usageDebugBodySample : undefined;
+  if (priorSample !== undefined && priorSample.length >= USAGE_DEBUG_BODY_SAMPLE_BYTES) return;
+  if (typeof parsed === "object" && parsed !== null && "codex_lb_send_receipt" in parsed) {
+    const { codex_lb_send_receipt: _receipt, ...sample } = parsed;
+    payload = JSON.stringify(sample);
   }
+  logCtx.usageDebugBodyKind = "sse";
+  logCtx.usageDebugBodySample = truncateForDebug(priorSample === undefined ? payload : `${priorSample}\n${payload}`);
 }
 
 /**
@@ -1781,7 +1779,7 @@ function writeFinalRequestLog(
   const terminalForPrefix = meta?.terminalStatus === "completed" && meta.closeReason !== "client_cancel"
     && (logCtx.terminalSource !== "synthetic" || logCtx.outboundPrefixDelivery?.rejected === true);
   const outboundPrefix = succeeded && terminalForPrefix && logCtx.localTerminalReason === undefined && prefixOwner
-    ? settleOutboundPrefix(prefixOwner, logCtx.outboundPrefixDelivery, logCtx.inboundPrefix) : undefined;
+    ? settleOutboundPrefix(prefixOwner, logCtx.outboundPrefixDelivery, logCtx.inboundPrefix, requestId) : undefined;
   for (const attempt of logCtx.attempts ?? []) discardOutboundPrefix(attempt);
   if (logCtx.activeAttempt) discardOutboundPrefix(logCtx.activeAttempt);
   if (logCtx.metricsProtocol !== "agy_rpc") logPromptCacheOutcome({

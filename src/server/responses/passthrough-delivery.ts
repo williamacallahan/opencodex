@@ -945,7 +945,7 @@ export async function deliverPassthroughResponse(
       const inspected = inspectsRaw && (originCompleted || observeOriginEvent) ? (payload: unknown, eventName?: string, afterReadFailure?: true) => {
         if (!streamOnlyBufferedJson) observeUpstreamEvent?.(payload, eventName);
         if (!afterReadFailure) observeAdvisory?.(payload, eventName);
-        if (originCompleted && confirmedResponsesEvent(payload)) originCompleted();
+        if (originCompleted && confirmedResponsesEvent(payload)) originCompleted(afterReadFailure ? undefined : payload, eventName);
         noteInspectedPayload(payload);
       } : noteInspectedPayload;
       // A rendered bridge heartbeat is not physical activity. Repair/search renew at their own raw reader.
