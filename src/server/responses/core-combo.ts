@@ -176,7 +176,9 @@ export const COMBO_TARGET_BASE_SENDS = CODEX_TEXT_GUARDED_BUDGET_POLICY.baseSend
  * outcome would credit the wrong provider's counter to the answering one.
  */
 function dropStaleSendIdentity(logCtx: RequestLogContext, childLog: RequestLogContext): void {
-  if (childLog.sentProvider === undefined) delete logCtx.sentProvider; if (childLog.nativeCacheProvider === undefined) delete logCtx.nativeCacheProvider;
+  if (childLog.sentProvider === undefined) delete logCtx.sentProvider;
+  if (childLog.nativeCacheProvider === undefined) delete logCtx.nativeCacheProvider;
+  if (childLog.upstreamSeatPoolProvider === undefined) delete logCtx.upstreamSeatPoolProvider;
   transferUpstreamResponseContext(childLog, logCtx);
 }
 

@@ -72,8 +72,8 @@ export interface ContinuityTurn {
   provider: string;
   /** The Anthropic account-pool instance that served this turn; unset for every other provider, whatever its name. */
   anthropicInstance?: AnthropicInstanceId;
-  /** What the provider scopes its cache to as far as the hub can see: the serving account, else the provider. */
-  account: string;
+  /** Verified upstream serving account for cache scoping; undefined when only a relay credential or provider name is known. */
+  account: string | undefined;
   /** Agent or subagent transcript this turn belongs to when the lane names one outside a Claude request shape. */
   harnessAgentId?: string;
   model: string;
@@ -103,7 +103,7 @@ export type ContinuityEstimate = Pick<ReuseClassification, "reuse_expectation" |
 
 interface PreviousTurn {
   provider: string;
-  account: string;
+  account?: string;
   promptTokens: number;
   /** What this turn left cached at the provider. */
   warmTokens: number;
@@ -136,7 +136,7 @@ function estimateEntryBytes(key: string, previous: PreviousTurn): number {
   return 512 + 2 * (
     key.length
     + previous.provider.length
-    + previous.account.length
+    + (previous.account?.length ?? 0)
     + (previous.tools?.length ?? 0)
     + (previous.system?.length ?? 0)
     + (previous.firstMessage?.length ?? 0)
@@ -209,7 +209,8 @@ export class PromptCacheContinuity {
     const key = `${turn.conversation}\0${turn.model}\0${turn.shape?.agentId ?? turn.harnessAgentId ?? ""}`;
     const previous = this.#previous.get(key);
     const sameProvider = previous?.provider === turn.provider;
-    const sameSeat = sameProvider && previous?.account === turn.account;
+    const accountKnown = previous?.account !== undefined && turn.account !== undefined;
+    const sameSeat = sameProvider && accountKnown && previous.account === turn.account;
     const horizon = previous !== undefined && CHATGPT_PROVIDERS.has(previous.provider) ? CHATGPT_REUSE_HORIZON_MS : DEFAULT_REUSE_HORIZON_MS;
     const overlapped = previous !== undefined && turn.startedAt < previous.finishedAt;
     const expired = previous !== undefined && turn.startedAt - previous.finishedAt > horizon;
@@ -222,7 +223,9 @@ export class PromptCacheContinuity {
     if (!previous || turn.startedAt >= previous.startedAt) {
       // Re-inserting keeps the map in recency order, so the first key is always the oldest.
       this.#setEntry(key, {
-        provider: turn.provider, account: turn.account, promptTokens: turn.promptTokens,
+        provider: turn.provider,
+        ...(turn.account !== undefined ? { account: turn.account } : {}),
+        promptTokens: turn.promptTokens,
         // Both Anthropic pools cache only up to the client's breakpoints and report what they wrote,
         // so a turn leaves its reads plus its writes cached. Every other provider caches the whole prompt.
         warmTokens: turn.anthropicInstance !== undefined ? turn.cachedTokens + turn.cacheWriteTokens : turn.promptTokens,
@@ -242,12 +245,13 @@ export class PromptCacheContinuity {
     // expired cache and a rewritten prompt win the race below, and both still moved the conversation
     // onto another account. The outcome line labels the move the pool itself caused. A change of
     // provider family is not an account move; its own verdict (`cache_domain_changed`) reports it.
-    const move = sameProvider && !sameSeat ? { account_move_from: previous.account, account_move_since: previous.startedAt } : {};
+    const move = sameProvider && accountKnown && !sameSeat ? { account_move_from: previous.account, account_move_since: previous.startedAt } : {};
     const expectedBeforeEviction = Math.floor(Math.min(previous.warmTokens, turn.promptTokens) / CACHE_STEP_TOKENS) * CACHE_STEP_TOKENS;
     const evictedTokens = expectedBeforeEviction > 0 ? Math.max(0, expectedBeforeEviction - turn.cachedTokens) : 0;
     const evicted = evictedTokens > 0 ? { evicted_cached_tokens: evictedTokens } : {};
     if (expired) return { reuse_expectation: "expired", reuse_reason: "ttl_elapsed", ...move, ...evicted };
     if (!sameProvider) return { reuse_expectation: "moved", reuse_reason: "cache_domain_changed", ...evicted };
+    if (!accountKnown) return { reuse_expectation: "unknown", reuse_reason: "serving_account_unknown" };
     if (!sameSeat) return { reuse_expectation: "moved", reuse_reason: "credential_changed", ...move, ...evicted };
     if (rewritten) return { reuse_expectation: "fill", reuse_reason: "prefix_changed" };
 
@@ -301,7 +305,7 @@ export class PromptCacheContinuity {
       const p = item.previous as Partial<PreviousTurn> | undefined;
       if (!p || typeof p !== "object") continue;
       if (typeof p.provider !== "string" || p.provider.length === 0 || p.provider.length > 128) continue;
-      if (typeof p.account !== "string" || p.account.length === 0 || p.account.length > 128) continue;
+      if (p.account !== undefined && (typeof p.account !== "string" || p.account.length === 0 || p.account.length > 128)) continue;
       if (typeof p.promptTokens !== "number" || !Number.isSafeInteger(p.promptTokens) || p.promptTokens < 0) continue;
       if (typeof p.warmTokens !== "number" || !Number.isSafeInteger(p.warmTokens) || p.warmTokens < 0) continue;
       if (typeof p.hasHeldCache !== "boolean") continue;
@@ -310,7 +314,7 @@ export class PromptCacheContinuity {
       if (now - p.finishedAt > CONTINUITY_PERSIST_MAX_AGE_MS) continue;
       const prev: PreviousTurn = {
         provider: p.provider,
-        account: p.account,
+        ...(p.account !== undefined ? { account: p.account } : {}),
         promptTokens: p.promptTokens,
         warmTokens: p.warmTokens,
         hasHeldCache: p.hasHeldCache,

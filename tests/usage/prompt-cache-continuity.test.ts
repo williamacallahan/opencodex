@@ -18,9 +18,9 @@ import { promptCacheBreakSnapshot, resetPromptCacheBreaks } from "../../src/serv
 import { PromptCacheContinuity } from "../../src/server/prompt-cache-continuity";
 import { setContinuityPersistencePathForTests, stopNativePromptCacheObservations } from "../../src/server/prompt-cache-observer";
 import { promptCacheOutcomeLine, type PromptCacheOutcomeInput } from "../../src/server/prompt-cache-outcome";
-import { noteAffinityMove, noteCodexSelectionAffinity, type RequestLogContext } from "../../src/server/request-log";
+import { noteAffinityMove, noteCodexSelectionAffinity, noteProviderAttemptSend, type RequestLogContext } from "../../src/server/request-log";
 import type { ClaudeRequestShape } from "../../src/server/claude-request-shape";
-import type { OcxConfig } from "../../src/types";
+import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 /**
@@ -973,5 +973,110 @@ describe("Codex pool routing account_move_cause attribution", () => {
       Date.now = realNow;
       removeTreeWithRetry(dir);
     }
+  });
+
+  test("relay credentials never prove same serving account while verified accounts keep move and alert attribution (infra#2759)", () => {
+    resetPromptCacheBreaks();
+    // (a) Different verified serving accounts are never treated as the same account.
+    const continuity = new PromptCacheContinuity();
+    expect(continuity.observe({
+      provider: "codex-lb", account: "acct-a", model: "gpt-6.3-astra", conversation: "conv-diff",
+      startedAt: T0, finishedAt: T0 + 100, promptTokens: 200_000, cachedTokens: 0, cacheWriteTokens: 0,
+      shape: shape("tools-1"),
+    })).toEqual({ reuse_expectation: "fill", reuse_reason: "no_observed_predecessor" });
+    expect(continuity.observe({
+      provider: "codex-lb", account: "acct-b", model: "gpt-6.3-astra", conversation: "conv-diff",
+      startedAt: T0 + MINUTE, finishedAt: T0 + MINUTE + 100, promptTokens: 201_000, cachedTokens: 0, cacheWriteTokens: 0,
+      shape: shape("tools-1"),
+    })).toMatchObject({
+      reuse_expectation: "moved",
+      reuse_reason: "credential_changed",
+      account_move_from: "acct-a",
+      evicted_cached_tokens: 199_936,
+    });
+
+    // (b) Absent serving-account evidence (stable relay key or absent label on pooling relay) reports unknown
+    // and preserves token counts and cache eligibility without incrementing break_streak.
+    const relayKey = `k${"c".repeat(32)}`;
+    const relayCtx = (accountLogLabel?: string): RequestLogContext => ({
+      model: "ocx-claude-combo--gpt-6.3-astra",
+      provider: "codex-lb",
+      upstreamSeatPoolProvider: "codex-lb",
+      claudeRequestShape: shape("tools-relay"),
+      ...(accountLogLabel !== undefined ? { accountLogLabel } : {}),
+    });
+    const relayTurn = (prompt: number, cached: number, startMinute: number, conversationId: string) => turn({
+      provider: "codex-lb",
+      requestedModel: "ocx-claude-combo--gpt-6.3-astra",
+      servedModel: "gpt-6.3-astra",
+      prompt,
+      cached,
+      startMinute,
+      conversationId,
+      usage: { inputTokens: prompt, outputTokens: 40, cachedInputTokens: cached, cacheCreationInputTokens: 256 },
+    });
+    const relayFirst = promptCacheOutcomeLine(relayTurn(200_000, 0, 0, "relay-key"), relayCtx(relayKey));
+    expect(outcome(relayFirst)).toBe("fill/no_observed_predecessor");
+    const relaySecond = promptCacheOutcomeLine(relayTurn(201_000, 128, 1, "relay-key"), relayCtx(relayKey));
+    expect(outcome(relaySecond)).toBe("unknown/serving_account_unknown");
+    expect(field(relaySecond, "telemetry")).toBe("reported");
+    expect(field(relaySecond, "cache_eligible")).toBe("true");
+    expect(field(relaySecond, "prompt_tokens")).toBe("201000");
+    expect(field(relaySecond, "cached_tokens")).toBe("128");
+    expect(field(relaySecond, "cache_write_tokens")).toBe("256");
+    expect(relaySecond).not.toContain("lost_cached_tokens=");
+    expect(relaySecond).not.toContain("account_move_from=");
+    expect(relaySecond).not.toContain("break_streak=1");
+
+    // Provider fallback without accountLogLabel is also marked unknown rather than reusing "codex-lb".
+    promptCacheOutcomeLine(relayTurn(200_000, 0, 0, "relay-no-label"), relayCtx(undefined));
+    const relayNoLabel = promptCacheOutcomeLine(relayTurn(201_000, 0, 1, "relay-no-label"), relayCtx(undefined));
+    expect(outcome(relayNoLabel)).toBe("unknown/serving_account_unknown");
+    expect(relayNoLabel).not.toContain("lost_cached_tokens=");
+
+    // Snapshot round-trip keeps entries with unknown account.
+    const unknownSnap = new PromptCacheContinuity();
+    unknownSnap.observe({
+      provider: "codex-lb", account: undefined, model: "gpt-6.3-astra", conversation: "conv-snap",
+      startedAt: T0, finishedAt: T0, promptTokens: 100_000, cachedTokens: 0, cacheWriteTokens: 0,
+    });
+    const restored = new PromptCacheContinuity();
+    expect(restored.importSnapshot(unknownSnap.exportSnapshot(T0 + MINUTE), T0 + MINUTE)).toBe(1);
+    expect(restored.observe({
+      provider: "codex-lb", account: undefined, model: "gpt-6.3-astra", conversation: "conv-snap",
+      startedAt: T0 + 2 * MINUTE, finishedAt: T0 + 2 * MINUTE, promptTokens: 101_000, cachedTokens: 0, cacheWriteTokens: 0,
+    })).toEqual({ reuse_expectation: "unknown", reuse_reason: "serving_account_unknown" });
+
+    // (b2) Custom relay configured via modelCapabilities.upstreamSeatPool marks upstreamSeatPoolProvider even
+    // when noteProviderAttemptSend omits resolved.model (falling back to logCtx.model), and clears it on a non-relay send.
+    const capRelay: OcxProviderConfig = {
+      adapter: "openai-responses",
+      baseUrl: "https://relay.example.test/v1",
+      modelCapabilities: { "gpt-6.3-astra": { upstreamSeatPool: true } },
+    };
+    const plainProvider: OcxProviderConfig = {
+      adapter: "openai-responses",
+      baseUrl: "https://plain.example.test/v1",
+    };
+    const sendCtx: RequestLogContext = { model: "myrelay/gpt-6.3-astra", provider: "myrelay" };
+    noteProviderAttemptSend(sendCtx, "myrelay", capRelay, 128);
+    expect(sendCtx.upstreamSeatPoolProvider).toBe("myrelay");
+    expect(sendCtx.sentProvider).toBe("myrelay");
+    noteProviderAttemptSend(sendCtx, "plain", plainProvider, 128);
+    expect(sendCtx.upstreamSeatPoolProvider).toBeUndefined();
+    expect(sendCtx.sentProvider).toBe("plain");
+
+    // (c) Actual cache misses on a verified same account still reach existing alerts with unchanged token counts.
+    promptCacheOutcomeLine(turn({ prompt: 200_000, cached: 0, startMinute: 0, conversationId: "verified-same" }), context(shape("s-1"), "pabc123"));
+    const m1 = promptCacheOutcomeLine(turn({ prompt: 201_000, cached: 0, startMinute: 1, conversationId: "verified-same" }), context(shape("s-2"), "pabc123"));
+    const m2 = promptCacheOutcomeLine(turn({ prompt: 202_000, cached: 0, startMinute: 2, conversationId: "verified-same" }), context(shape("s-3"), "pabc123"));
+    const m3 = promptCacheOutcomeLine(turn({ prompt: 203_000, cached: 0, startMinute: 3, conversationId: "verified-same" }), context(shape("s-4"), "pabc123"));
+    expect(outcome(m1)).toBe("reuse/token_continuity");
+    expect(field(m1, "expected_cached_tokens")).toBe("199936");
+    expect(field(m1, "lost_cached_tokens")).toBe("199936");
+    expect(field(m2, "break_streak")).toBe("2");
+    expect(field(m3, "break_streak")).toBe("3");
+    expect(promptCacheBreakSnapshot(T0 + 4 * MINUTE).breaks).toHaveLength(1);
+    expect(promptCacheBreakSnapshot(T0 + 4 * MINUTE).breaks[0]?.lostTokens).toBe(201_984);
   });
 });

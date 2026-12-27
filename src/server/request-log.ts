@@ -4,7 +4,7 @@ import { isOutputLimitOrFilter } from "../responses/truncated-stop-reason";
 import { discardOutboundPrefix, type InboundPrefix, type OutboundPrefixDelivery, settleOutboundPrefix, transferOutboundPrefix } from "../usage/outbound-prefix";
 import { existsSync, readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { logPromptCacheOutcome, providerReportsNativeCache } from "./prompt-cache-outcome";
+import { logPromptCacheOutcome, notePromptCacheSendProvider, providerReportsNativeCache } from "./prompt-cache-outcome";
 import { requestAttributionLogFields, type RequestAttribution } from "./request-attribution";
 import { normalizeRecordedClient, type UsageClient } from "../usage/client";
 import { anthropicAccountTagField, stampApiKeyAccountLabel, usesApiKeyAccount } from "../providers/label";
@@ -183,6 +183,7 @@ export interface RequestLogContext extends UpstreamErrorDiagnostics, RequestAttr
    * (`noteProviderAttemptSend`), so a retry or fallback binding follows the provider that answered.
    */
   nativeCacheProvider?: string;
+  upstreamSeatPoolProvider?: string;
   /** Configured name of the provider on the latest physical send; the registry is read by it, not by the account label. */
   sentProvider?: string;
   /**
@@ -1895,9 +1896,7 @@ export function noteProviderAttemptSend(
 ): void {
   const attempt = logCtx.activeAttempt;
   const previous = attempt?.accountLogLabel;
-  logCtx.sentProvider = providerName;
-  if (provider.reportsNativeCache === true) logCtx.nativeCacheProvider = providerName;
-  else delete logCtx.nativeCacheProvider;
+  notePromptCacheSendProvider(logCtx, providerName, provider, [resolved?.model, resolved?.wireModel, logCtx.resolvedModel, logCtx.model]);
   stampApiKeyAccountLabel(logCtx, providerName, provider);
   const next = logCtx.accountLogLabel;
   if (attempt && usesApiKeyAccount(provider)) keyUsageOwners.add(attempt);

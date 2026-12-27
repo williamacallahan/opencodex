@@ -15,7 +15,7 @@ const turn = (prompt: number, cached: number): PromptCacheOutcomeInput => ({
   wireParsed: true, nativeCacheWire: true, succeeded: true, locallyAnswered: false, comboParent: false,
   conversationId: "conversation-a", usage: { inputTokens: prompt, outputTokens: 40, cachedInputTokens: cached },
 });
-const context = (tools: string) => ({ model: "example-model", provider: "openai-seat", claudeRequestShape: shape(tools) });
+const context = (tools: string) => ({ model: "example-model", provider: "openai-seat", accountLogLabel: "pabc123", claudeRequestShape: shape(tools) });
 
 describe("recent prompt cache breaks", () => {
   beforeEach(() => stopNativePromptCacheObservations());

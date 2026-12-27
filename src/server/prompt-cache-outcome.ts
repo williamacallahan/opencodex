@@ -10,10 +10,11 @@ import {
 } from "./prompt-cache-breaks";
 import type { RequestLogContext } from "./request-log";
 import { ACCOUNT_LOG_LABEL_RE, KEY_ACCOUNT_LOG_LABEL_RE } from "../codex/account-label";
-import { baseProviderLabel } from "../providers/label";
+import { baseProviderLabel, poolAccountProviderLabel } from "../providers/label";
+import { isCodexLbProvider } from "../providers/quota/codex-lb-url";
 import { getProviderRegistryEntry } from "../providers/registry";
 import { classifyCacheTelemetryProvenance, type CacheTelemetryProvenance, type UsageStatus } from "../usage/log";
-import type { OcxUsage } from "../types";
+import type { OcxProviderConfig, OcxUsage } from "../types";
 
 /**
  * One `prompt_cache.outcome` line per finished request, with the field names and meanings of the
@@ -128,6 +129,25 @@ function logfmtValue(value: string | number | boolean): string {
  */
 const LEDGER_OWNED_UNKNOWN: ReadonlySet<string> = new Set(["worker_failed", "credential_changed", "cache_domain_changed"]);
 
+export function notePromptCacheSendProvider(
+  logCtx: RequestLogContext,
+  providerName: string,
+  provider: OcxProviderConfig,
+  modelCandidates?: readonly (string | undefined)[],
+): void {
+  logCtx.sentProvider = providerName;
+  if (provider.reportsNativeCache === true) logCtx.nativeCacheProvider = providerName;
+  else delete logCtx.nativeCacheProvider;
+  const isCapabilityPool = provider.modelCapabilities !== undefined && (modelCandidates ?? []).some(candidate => {
+    if (!candidate) return false;
+    const bare = candidate.startsWith(`${providerName}/`) ? candidate.slice(providerName.length + 1) : candidate;
+    return provider.modelCapabilities?.[candidate]?.upstreamSeatPool === true
+      || provider.modelCapabilities?.[bare]?.upstreamSeatPool === true;
+  });
+  if (isCodexLbProvider(provider) || isCapabilityPool) logCtx.upstreamSeatPoolProvider = providerName;
+  else delete logCtx.upstreamSeatPoolProvider;
+}
+
 export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: RequestLogContext): string {
   const { reuse: ledgerReuse, physical } = nativePromptCacheOutcome(logCtx, input);
   if (physical) input = { ...input, ...physical };
@@ -144,6 +164,17 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
     && input.usageStatus === "reported" && telemetry === "reported"
     && prompt >= minimumCacheablePromptTokens(input.servedModel);
   const accountLabel = input.accountLogLabel ?? logCtx?.accountLogLabel;
+  // A pooling relay credential (such as codex-lb's API key) identifies access to the relay, not
+  // which upstream account served the turn. Leave account undefined unless verified account
+  // evidence is present so continuity never assumes an unchanged relay credential is the same seat.
+  const isRelayPool = logCtx?.upstreamSeatPoolProvider !== undefined
+    && answeredBy(input.provider, logCtx.upstreamSeatPoolProvider);
+  // Active-account (pooling-off) Anthropic OAuth uses the bare instance name (`anthropic` / `anthropic2`);
+  // credential rotation on that lane is already caught by the prefix ledger via `oauth:<provider>:<accountId>:<generation>`.
+  const singleAnthropicOAuth = logCtx?.anthropicInstance === family && input.provider === family;
+  const servingAccount = !isRelayPool
+    ? (accountLabel ?? poolAccountProviderLabel(input.provider, family) ?? (singleAnthropicOAuth ? input.provider : undefined))
+    : undefined;
   const keyHash = conversation ? createHash("sha256").update(conversation).digest("hex").slice(0, 16) : undefined;
   // An eligible turn printed with no read counter reported writes only; that is a measured zero read.
   const read = cached ?? 0;
@@ -163,7 +194,7 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
       conversation: keyHash, provider: family,
       // The pool is the instance the request path resolved, not a provider that merely carries its name.
       ...(logCtx?.anthropicInstance === family ? { anthropicInstance: logCtx.anthropicInstance } : {}),
-      account: accountLabel ?? input.provider, model: historyModel,
+      account: servingAccount, model: historyModel,
       ...(logCtx?.harnessAgentId ? { harnessAgentId: logCtx.harnessAgentId } : {}),
       promptTokens: prompt, cachedTokens: read, cacheWriteTokens: Math.max(0, input.usage?.cacheCreationInputTokens ?? 0),
       startedAt: input.startedAt ?? finishedAt, finishedAt,
@@ -185,13 +216,12 @@ export function promptCacheOutcomeLine(input: PromptCacheOutcomeInput, logCtx?: 
   const transientDetourMove = (logCtx?.affinity === "detour" && logCtx.affinityReason === "transient")
     || (logCtx?.affinity === "rebound" && logCtx.affinityReason === "transient_hold_expired")
     || logCtx?.returnedFromTransientDetourAccount === moveFrom;
-  const servingAccount = accountLabel ?? input.provider;
   // Round-robin key selection hands each request of a provider the next API key, so a conversation
   // changes key without anyone replacing a credential. Only the serving key's own allocation
   // says so; a saved active key that was replaced is allocated by no rotation and stays a credential change.
-  const keyRotationMove = logCtx?.apiKeyDistributed === true && KEY_ACCOUNT_LOG_LABEL_RE.test(servingAccount);
+  const keyRotationMove = servingAccount !== undefined && logCtx?.apiKeyDistributed === true && KEY_ACCOUNT_LOG_LABEL_RE.test(servingAccount);
   // A pool decision counts only when the resolve that made it moved this conversation off the same seat onto the serving one.
-  const poolMove = logCtx?.poolMove !== undefined && logCtx.poolMove.from === moveFrom && logCtx.poolMove.to === servingAccount
+  const poolMove = servingAccount !== undefined && logCtx?.poolMove !== undefined && logCtx.poolMove.from === moveFrom && logCtx.poolMove.to === servingAccount
     ? logCtx.poolMove.cause : undefined;
   // A rebound reports the release reason even when the resolve could not carry the moved seat
   // (a mass clear on a cooled account leaves no per-thread label). The reason is the same

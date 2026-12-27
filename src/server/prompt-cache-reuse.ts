@@ -14,7 +14,9 @@ export type ReuseReason = CoverageReason | PrefixUnsupportedReason | PoolMoveCau
   /** Estimated from token counts by prompt-cache-continuity.ts, not anchored on a hashed prefix. */
   | "token_continuity"
   /** No Claude request shape and no cached read yet on this history, so reuse is not expected. */
-  | "no_observed_cache_read";
+  | "no_observed_cache_read"
+  /** Serving account is absent on at least one turn (e.g. a pooling relay credential), so continuity is unknown. */
+  | "serving_account_unknown";
 export interface ReuseClassification {
   readonly reuse_expectation: "reuse" | "moved" | "expired" | "overlap" | "fill" | "unknown";
   readonly reuse_reason: ReuseReason;
