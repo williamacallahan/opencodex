@@ -1012,6 +1012,8 @@ Errors use the client dialect's envelope where needed, but these status/code mea
 | 400 | `unreadable_encrypted_agent_task` | An encrypted v2 worker task has no eligible canonical ChatGPT target or direct key-auth Responses target explicitly trusted with `allowEncryptedV2AgentTasks: true` that can consume it |
 | 426 | `upgrade_required` | The Responses WebSocket transport is disabled or the upgrade failed; use HTTP |
 
+For a server failure, Chat and Messages can show the response status before translation and a recognized error code. For example, a Messages client can receive HTTP 529 with `Response status: 502. Error: bridge_previous_response_not_found.` in the message. A stream error can name the code without implying that the stream opened with HTTP 502. Unknown codes and provider text are omitted from these diagnostics. Use the proxy request ID to check the request history; a failed request does not establish that the prompt caused the failure.
+
 A translated Messages refusal with `cyber_policy` names the provider's cybersecurity policy without quoting the provider's message. A stream that already opened with HTTP 200 reports the refusal in an `error` event. Use the response's `request-id` header to find the request in the proxy's history. This ID belongs to the proxy, not the provider.
 
 Anthropic-origin failures are rendered in Anthropic's error envelope, so the origin rejection is a

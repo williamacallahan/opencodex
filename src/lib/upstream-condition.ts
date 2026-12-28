@@ -142,6 +142,18 @@ const MESSAGES: Readonly<Record<UpstreamCondition, string>> = {
   request_rejected: "The provider rejected the request.",
 };
 
+// Only these diagnostic tokens may cross the client boundary. Never copy a message or an arbitrary code.
+const SERVER_REASONS = [
+  "bridge_continuity_persistence_failed", "bridge_previous_response_not_found", "previous_response_not_found",
+  "stream_incomplete", "server_is_overloaded", "overloaded_error", "service_unavailable", "server_busy",
+  "permission_denied", "request_timeout", "timeout_error", "gateway_timeout", "internal_server_error",
+  "DEADLINE_EXCEEDED", "INTERNAL", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "DATA_LOSS",
+] as const;
+
+export function serverErrorReason(code: string | undefined): typeof SERVER_REASONS[number] | undefined {
+  return code ? SERVER_REASONS.find(reason => reason === code) : undefined;
+}
+
 const PROVIDER_ID = /^[A-Za-z0-9._-]{1,64}$/;
 
 /** Proxy-written text for a condition; the provider id comes from configuration, never from an error. */

@@ -1,6 +1,6 @@
 import { CYBER_POLICY_FALLBACK_MESSAGE, classifyError } from "./errors";
 import { carryModelHolds } from "./usage-limit";
-import { classifyUpstreamCondition, upstreamConditionMessage, type UpstreamConditionEvidence } from "./upstream-condition";
+import { classifyUpstreamCondition, serverErrorReason, upstreamConditionMessage, type UpstreamConditionEvidence } from "./upstream-condition";
 
 const openaiTypes = ["invalid_request_error", "authentication_error", "permission_error", "not_found_error", "rate_limit_error", "usage_limit_reached", "server_error", "upstream_error", "insufficient_quota", "client_cancelled", "cyber_policy", "model_not_allowed_for_key", "api_error", "overloaded_error"] as const;
 const openaiCodes = [
@@ -160,8 +160,29 @@ export const LOCAL_CHAT_ERROR_MESSAGES: ReadonlyMap<string, string> = new Map([
   ["workflow_pool_history_unresolved", "Provider pool spending history must be resolved before sending."],
   ["workflow_spend_undurable", "The proxy cannot record the token reservation. Restore spend-ledger storage before retrying."],
 ]);
+// A combo can select an earlier response. Never take the reason from a request-wide last attempt.
+const serverReasons = new WeakMap<Response, { origin: "http" | "stream"; reason: ReturnType<typeof serverErrorReason> }>();
+export function recordServerResponse(response: Response, code?: string, type?: string, origin: "http" | "stream" = "http"): Response {
+  if (response.status >= 500 && response.status <= 599 && !isProxyError(response) && !serverReasons.has(response)) {
+    // An uncoded 503 must stay uncoded, even if a later formatter derives an overload code.
+    serverReasons.set(response, { origin, reason: serverErrorReason(code) ?? serverErrorReason(type) });
+  }
+  return response;
+}
+
+export function clientFailureMessage(evidence: UpstreamConditionEvidence, response?: Response, providerId?: string): string {
+  const base = upstreamConditionMessage(classifyUpstreamCondition(evidence) ?? "upstream_failed", providerId);
+  if (!Number.isInteger(evidence.status) || evidence.status < 500 || evidence.status > 599) return base;
+  const selected = response && serverReasons.get(response);
+  if (response && (response.status !== evidence.status || !selected)) return base;
+  const reason = selected ? selected.reason : serverErrorReason(evidence.code) ?? serverErrorReason(evidence.type);
+  // A stream error can carry a typed reason without an HTTP error response.
+  const status = selected?.origin === "http" ? ` Response status: ${evidence.status}.` : "";
+  return base + status + (reason ? ` Error: ${reason}.` : "");
+}
+
 export interface OwnedChatErrorOptions {
-  status: number; type?: string; code?: string | null; evidence: UpstreamConditionEvidence;
+  status: number; type?: string; code?: string | null; evidence: UpstreamConditionEvidence; response?: Response;
   contract?: ClientErrorContract; providerId?: string; localReason?: string;
 }
 export function ownedChatErrorPayload(options: OwnedChatErrorOptions) {
@@ -174,7 +195,7 @@ export function ownedChatErrorPayload(options: OwnedChatErrorOptions) {
     ?? (options.contract ? CLIENT_ERROR_CONTRACTS[options.contract] : undefined) ?? fixedMessage
     ?? LOCAL_CHAT_ERROR_MESSAGES.get(options.localReason ?? "") ?? CODE_MESSAGES.get(code ?? "")
     ?? (options.localReason === undefined ? upstreamContinuationMessage(evidence) : undefined)
-    ?? upstreamConditionMessage(classifyUpstreamCondition(evidence) ?? "upstream_failed", options.providerId);
+    ?? clientFailureMessage(evidence, options.response, options.providerId);
   return { error: { message, type, param: null, code } };
 }
 /**
@@ -233,6 +254,10 @@ export function isProxyError(value: object): boolean { return proxyErrors.has(va
 export function carryProxyError<T extends object>(source: object, target: T): T {
   // Why the model cannot serve is a fact about the refusal, whoever wrote it.
   carryModelHolds(source, target);
+  if (source instanceof Response && target instanceof Response && source.status === target.status) {
+    const facts = serverReasons.get(source);
+    if (facts) serverReasons.set(target, facts);
+  }
   return isProxyError(source) ? carryProxyErrorPresentation(source, markProxyError(target)) : target;
 }
 /** The tool guard records only messages it constructs for this response's request context. */

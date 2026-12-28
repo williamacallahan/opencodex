@@ -1441,7 +1441,7 @@ async function handleClaudeMessagesWithBudget(
     const out = new Response(JSON.stringify(ownedAnthropicErrorPayload({
       status: outStatus,
       ...(holds?.length === 0 ? { usageLimitMessage: ACCOUNT_USAGE_LIMIT_MESSAGE } : {}),
-      evidence: { status: response.status, type: originalType, code: originalCode, message },
+      response: upstream, evidence: { status: response.status, type: originalType, code: originalCode, message },
       code: decidedCode,
       overflow: messagesOverflowPresentation((legacy.error as Rec).message),
       ...(contextError && isThroughputLimitText(message) ? { condition: "rate_limited" as const } : {}),

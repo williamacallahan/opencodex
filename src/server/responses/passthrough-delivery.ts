@@ -8,7 +8,7 @@ import { resolveAdmissionModelScope } from "../admission-model-scope";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";
 import { captureUpstreamTerminalDiagnostics, noteAttemptRelayFailure } from "../request-log-terminal-status";
 import { carryPolicyCandidateRefusal } from "./policy-request-scope";
-import { markProxyError, rememberProxyErrorMessage, rememberRestartRefusalDelivered, rememberProviderTerminalObserved, carryProxyError, OPENAI_ERROR_TYPES, OPENAI_ERROR_CODES } from "../../lib/client-error-body";
+import { markProxyError, isProxyError, recordServerResponse, rememberProxyErrorMessage, rememberRestartRefusalDelivered, rememberProviderTerminalObserved, carryProxyError, OPENAI_ERROR_TYPES, OPENAI_ERROR_CODES } from "../../lib/client-error-body";
 import { releaseRequestOwnedMainOnOutcome, isKeyedRequestOwnedMain } from "../../codex/request-owned-affinity";
 import { wasPermanentAccountRefusal } from "../../oauth/account-auto-pause";
 import { hasResponseMediaType } from "../../lib/http-response-semantics";
@@ -700,9 +700,10 @@ export async function deliverPassthroughResponse(
     }
     if (!upstreamResponse.ok) {
       const sentHeaders = nativeExchange.request?.headers;
+      const serverResponse = upstreamResponse.status >= 500 && !wsResponse && !isCodexWsPreludeProjection(upstreamResponse) && !isProxyError(upstreamResponse);
       if (options.comboAttempt) {
         const comboCause: Pick<typeof logCtx, "causeHint"> = {};
-        const failure = await consumeComboFailure(upstreamResponse, options.abortSignal, undefined, comboCause, false, maskCredential);
+        const failure = await consumeComboFailure(upstreamResponse, options.abortSignal, undefined, comboCause, serverResponse, maskCredential);
         if (comboCause.causeHint) logCtx.causeHint = comboCause.causeHint;
         if (confirmCapacity && !failure.nonReplayable && isOwnerCapacityRefusal(failure.response.status, failure)) confirmCapacity();
         options.onConsumedComboFailure?.(failure);
@@ -757,6 +758,10 @@ export async function deliverPassthroughResponse(
       const answer = !usageHolds || isNonReplayableResponse(upstreamResponse) ? attachModelHolds(relayed, usageHolds)
         : isUsageLimited(usageHolds) ? await relayedUsageLimit(usageHolds, relayed.headers, errorText, maskCredential)
         : accountUsageLimitResponse(relayed.headers);
+      if (serverResponse && answer === relayed && answer.status === upstreamResponse.status) {
+        const { code, type } = normalizeUpstreamErrorText(sentHeaders ? errorText : "", "", maskCredential);
+        recordServerResponse(answer, code, type);
+      }
       return carryPolicyCandidateRefusal(upstreamResponse, carryProxyError(upstreamResponse, answer));
     }
 

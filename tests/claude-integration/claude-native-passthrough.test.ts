@@ -1156,7 +1156,7 @@ test.each([
   const upstream = Bun.serve({ port: 0, fetch: () => Response.json(errorBody, { status: 502 }) });
   try {
     const { text, row } = await nativeFailureRow(upstream.url.origin);
-    expect(JSON.parse(text)).toEqual({ type: "error", error: { type: "api_error", message: "The provider failed to complete the request." } });
+    expect(JSON.parse(text)).toEqual({ type: "error", error: { type: "api_error", message: "The provider failed to complete the request. Response status: 502." } });
     expect(row.failureDetail).toEqual({ code: "provider_error" });
     expect(readRecentUsageEntries(1)[0]?.failureDetail).toEqual({ code: "provider_error" });
   } finally {

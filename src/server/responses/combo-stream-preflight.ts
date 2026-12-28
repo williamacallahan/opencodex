@@ -27,7 +27,7 @@ import { sseDataPayload } from "../sse-payload-rewrite";
 import { MAX_CLIENT_SSE_FRAME_BYTES } from "../sse-frame-buffer";
 import { REQUIRED_TOOL_CONTRACT_CODE } from "../../lib/errors";
 import {
-  attachComboFailureEvidence, hasProxySynthesizedTerminal, isPausedTurn,
+  attachComboFailureEvidence, hasProxySynthesizedTerminal, isPausedTurn, recordServerResponse,
 } from "../../lib/client-error-body";
 import { recordUpstreamProviderErrorDetail } from "../request-log-failure-detail";
 import { requiredToolReasoningPrelude } from "./combo-required-tool-stream";
@@ -492,7 +492,7 @@ function failedTerminalResponse(
     typeof terminalPayload.code === "string" || typeof terminalPayload.code === "number"
       ? terminalPayload.code
       : undefined;
-  return new Response(JSON.stringify({
+  const failed = new Response(JSON.stringify({
     ...(rootCode !== undefined ? { code: rootCode } : {}),
     error,
     ...(typeof terminalPayload.detail === "string" ? { detail: terminalPayload.detail } : {}),
@@ -517,6 +517,8 @@ function failedTerminalResponse(
         : logCtx.terminalHttpStatus ?? 502,
     headers,
   });
+  return recordServerResponse(failed, typeof error.code === "string" ? error.code : undefined,
+    "type" in error && typeof error.type === "string" ? error.type : undefined, "stream");
 }
 
 export function preflightReserveFirstResponse(

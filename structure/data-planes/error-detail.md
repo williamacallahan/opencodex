@@ -210,6 +210,8 @@ fresh envelopes with a fixed proxy message, a closed type and code, and `param: 
 The local `chatCompletionsErrorBody` API retains its message semantics for identified local callers.
 Messages body normalization follows the separate contract below; Responses formatting retains its existing contract.
 
+For generic Chat and Messages server failures, `clientFailureMessage` adds the selected response's 500–599 status before client remapping and the exact diagnostic token recognized by `serverErrorReason` in `src/lib/upstream-condition.ts`. The formatter uses only the response being delivered: a rewritten adapter response carries its recognized reason by object identity, not a request-wide last error. An in-band failure can name its recognized reason but never labels a synthesized status as a response. Explicit retry, local error, quota and overflow wording still wins. Operator warnings label additional recognized codes `first_upstream_code` after credential checks: the first diagnostic can differ from the final event. No extra response fields, provider prose or prompt text are added.
+
 `reasoning_loop_detected` is a closed terminal code with a proxy-owned sentence; it is not an overload or a signal to replay the turn. Buffered Messages and Chat failures carry `x-should-retry: false`, and an empty-completion replacement preserves this terminal. Request and attempt records retain the code; `src/routing/health.ts` excludes those records from health evidence.
 
 `ownedChatErrorPayload` selects literal messages through `classifyUpstreamCondition` and closed

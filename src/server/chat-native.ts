@@ -1,12 +1,13 @@
 import { accountUsageLimitPayload } from "../lib/messages-error-body";
 import { recordUpstreamProviderErrorDetail } from "./request-log-failure-detail";
+import { captureUpstreamErrorClass } from "./request-log-terminal-status";
 import { normalizeNativeChatContent } from "../adapters/openai-chat/native-content";
 import { NativeHarnessRefusal, nativeHarnessOnly, nativeHarnessVendorForName } from "../lib/native-harness";
 import { attachCredentialMask, responseCredentialMask, type CredentialMask } from "../lib/outbound-credential-registry";
 import { comboStreamHolds, providerUsageHolds } from "./responses/provider-usage-limit";
 import { usageLimitResponse } from "./responses/core-errors";
 import { attachModelHolds, isUsageLimited, usageLimitEvidenceFromBody, type UsageLimitEvidence } from "../lib/usage-limit";
-import { attachComboFailureEvidence, markProxyError, ownedChatErrorPayload, type ClientErrorContract } from "../lib/client-error-body";
+import { attachComboFailureEvidence, markProxyError, ownedChatErrorPayload, recordServerResponse, type ClientErrorContract } from "../lib/client-error-body";
 import type { FailureVerdictSink } from "../chat/failure-verdict";
 import { nativeChatUsageLimit, normalizeChatChoiceErrors } from "./chat-native-sse";
 import { captureAccountAutoPauseAttempt, wasAccountAutoPaused } from "../oauth/account-auto-pause";
@@ -818,6 +819,7 @@ export async function runNativeChatAttempt(
       const details = nested ?? parsedError;
       if (typeof details.type === "string") upstreamType = details.type;
       if (details.code === null || typeof details.code === "string") upstreamCode = details.code;
+      if (response.status >= 500) captureUpstreamErrorClass(logCtx, { error: { code: upstreamCode, type: upstreamType } });
       const rawMessage = typeof details.message === "string"
         ? details.message
         : typeof parsedError.error === "string" ? parsedError.error : undefined;
@@ -879,6 +881,7 @@ export async function runNativeChatAttempt(
       });
     finishLog(status, classified.message);
     const rewritten = new Response(JSON.stringify(heldUsage?.length === 0 && !replayRefusal ? accountUsageLimitPayload() : ownedChatErrorPayload({ status, type: classified.type, code: classified.code,
+      response: recordServerResponse(response, upstreamCode ?? undefined, upstreamType),
       evidence: { status: response.status, type: upstreamType, code: upstreamCode ?? undefined, message: upstreamMessage ?? detail },
       localReason: wasAccountAutoPaused(response) ? "credentials_paused" : undefined })), {
       status,

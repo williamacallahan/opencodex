@@ -5,9 +5,9 @@ import { appendClientRetryIn, formatClientRetryAfter } from "./client-retry-afte
 import { isFinalUsageLimit, isUsageLimited, modelHoldMessage, modelHoldsOf, nextAvailableAt, type ModelHold } from "./usage-limit";
 import {
   ANTHROPIC_ERROR_CODES, ANTHROPIC_ERROR_TYPES, CLAUDE_CONTEXT_OVERFLOW_MESSAGE,
-  CLIENT_ERROR_CONTRACTS, clientErrorCodeMessage, upstreamContinuationMessage, actionableRefusalMessage, isProxyError, attachComboFailureEvidence, carryProxyError, proxyErrorPresentation, comboFailureEvidence, markProxyError, type ProxyErrorPresentation, type ClientErrorContract,
+  CLIENT_ERROR_CONTRACTS, clientErrorCodeMessage, clientFailureMessage, upstreamContinuationMessage, actionableRefusalMessage, isProxyError, attachComboFailureEvidence, carryProxyError, proxyErrorPresentation, comboFailureEvidence, markProxyError, type ProxyErrorPresentation, type ClientErrorContract,
 } from "./client-error-body";
-import { classifyUpstreamCondition, upstreamConditionMessage, type UpstreamCondition, type UpstreamConditionEvidence } from "./upstream-condition";
+import { upstreamConditionMessage, type UpstreamCondition, type UpstreamConditionEvidence } from "./upstream-condition";
 import { redactSecretString } from "./redact";
 import { CYBER_POLICY_ERROR_CODE } from "./errors";
 
@@ -74,6 +74,7 @@ export interface OwnedAnthropicErrorOptions {
   type?: string;
   code?: string;
   evidence: UpstreamConditionEvidence;
+  response?: Response;
   overflow?: boolean;
   contract?: ClientErrorContract;
   condition?: UpstreamCondition;
@@ -97,7 +98,7 @@ export function ownedAnthropicErrorPayload(options: OwnedAnthropicErrorOptions):
       ?? clientErrorCodeMessage(code)
       ?? upstreamContinuationMessage(options.evidence)
       ?? options.usageLimitMessage
-      ?? upstreamConditionMessage(classifyUpstreamCondition(options.evidence) ?? "upstream_failed");
+      ?? clientFailureMessage(options.evidence, options.response);
   return { type: "error", error: { type, message, ...(code ? { code } : {}) } };
 }
 export function ownedAnthropicErrorResponse(options: OwnedAnthropicErrorOptions, legacy?: Rec): Response {

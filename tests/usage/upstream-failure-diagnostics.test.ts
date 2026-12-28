@@ -336,6 +336,18 @@ test("final request rows expose original upstream error type, code, request id a
   expect(logs.lines("warn").filter(line => /level=warn upstream failure .*status=503 type=overloaded_error code=overloaded_error cause=upstream-declined .*upstream_request_id=req_diagnostic_fixture/.test(line))).toHaveLength(1);
 });
 
+test("server warnings retain recognized upstream codes without provider text", () => {
+  const log = context();
+  inspectResponseLogJson(log, JSON.stringify({ type: "response.failed", response: {
+    error: { type: "server_error", code: "bridge_previous_response_not_found", message: "private fixture detail" },
+  } }));
+  addFinalRequestLog("bridge-fixture", Date.now(), log, 502, { terminalStatus: "failed", closeReason: "terminal" }, () => {});
+  const warnings = logs.lines("warn").filter(line => line.includes("request=bridge-fixture "));
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain(" first_upstream_code=bridge_previous_response_not_found ");
+  expect(warnings[0]).not.toContain("private fixture detail");
+});
+
 // #6740: the Codex WebSocket wraps a backend failure as {type:"error", status|status_code, error}.
 // The native client maps that status; the canonical log path used to drop it and write 502.
 const wrappedError = (fields: Record<string, unknown>, error: Record<string, unknown> = {

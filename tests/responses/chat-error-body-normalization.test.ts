@@ -93,6 +93,30 @@ for (const adapter of ["openai-chat", "openai-responses"]) {
     });
   }
 }
+test("native Chat reports a closed server reason to the caller and warning, never the error body", async () => {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({
+    error: { type: "server_error", message: KEY, code: "bridge_previous_response_not_found" },
+  }, { status: 502 }) });
+  try {
+    const config: OcxConfig = { port: 0, defaultProvider: "fixture", providers: { fixture: {
+      adapter: "openai-chat", baseUrl: `${server.url}v1`, allowPrivateNetwork: true, authMode: "key", apiKey: KEY,
+      transientRetryOn5xx: { attempts: 1 },
+    } } };
+    const response = await handleChatCompletions(new Request("http://localhost/v1/chat/completions", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "fixture/model", messages: [{ role: "user", content: "hi" }] }),
+    }), config, { model: "", provider: "" }, { requestId: "native-bridge", start: Date.now() });
+    expect(response.status).toBe(502);
+    const text = await response.text();
+    expect(text).toContain("Response status: 502. Error: bridge_previous_response_not_found.");
+    expect(text).not.toContain(KEY);
+    const warning = logs.lines("warn").filter(line => line.includes("request=native-bridge "));
+    expect(warning).toHaveLength(1);
+    expect(warning[0]).toContain(" first_upstream_code=bridge_previous_response_not_found ");
+    expect(warning[0]).not.toContain(KEY);
+  } finally { await server.stop(true); }
+});
+
 test("Responses translated error envelope remains unchanged", async () => {
   const response = formatErrorResponse(401, "authentication_error", `invalid api key ${KEY}`);
   expect(response.status).toBe(401);
@@ -277,7 +301,7 @@ test("translated errors select condition wording despite an upstream local-refus
     const body = await response.json();
     expect(body.error).toBeDefined();
     expect(body.error.type).toBe("server_error"); expect(body.error.code).toBe("upstream_server_error");
-    expect(body.error.message).toBe("The provider failed to complete the request.");
+    expect(body.error.message).toBe("The provider failed to complete the request. Response status: 500.");
     expect(JSON.stringify(body)).not.toContain(KEY);
   } finally { await upstream.stop(true); }
 });

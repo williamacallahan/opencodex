@@ -4,7 +4,7 @@ import { recordUpstreamProviderErrorDetail, recordUpstreamValidationDetail, type
 import { carryProxyErrorPresentation } from "../../lib/client-error-body";
 import { carryPolicyCandidateRefusal } from "./policy-request-scope";
 import { responseCredentialMask } from "../../lib/outbound-credential-registry";
-import { comboFailureEvidence, carryProxyError } from "../../lib/client-error-body";
+import { comboFailureEvidence, carryProxyError, recordServerResponse } from "../../lib/client-error-body";
 import { carryWorkflowRefusal } from "../workflow-refusal";
 import {
   codexAccountModelRefusal,
@@ -217,6 +217,7 @@ export async function consumeComboFailure(
   );
   if (nonReplayable) markResponseNonReplayable(failureResponse);
   carryProxyError(response, failureResponse);
+  if (rawUpstream) recordServerResponse(failureResponse, upstreamCode, upstreamType);
   carryWorkflowRefusal(response, failureResponse);
   carryReplayRefusal(response, failureResponse);
   // The upstream's own do-not-retry verdict survives the rebuild; the response is not made non-replayable.

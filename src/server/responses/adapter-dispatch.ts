@@ -2,7 +2,7 @@ import { recordUpstreamProviderErrorDetail } from "../request-log-failure-detail
 import { clientFacingModelText } from "../../lib/error-destination";
 import { responsesSpendTarget } from "./request-spend-target";
 import { projectLocalModelRefusalLog } from "../request-log-failure-detail";
-import { markProxyError, carryProxyError, isProxyError } from "../../lib/client-error-body";
+import { markProxyError, carryProxyError, isProxyError, recordServerResponse } from "../../lib/client-error-body";
 import { NativeHarnessRefusal } from "../../lib/native-harness";
 import { codexAdapterBuildRefusal } from "./passthrough-build-error";
 import { createAutoPauseRefreshErrorMapper, recoverAutoPausedAccount } from "./account-auto-pause-recovery";
@@ -1936,7 +1936,7 @@ export async function prepareAdapterExchange(
           overloadedDefault: true,
           includeDefault: !(transportState.anthropicPoolAccountId && classifyAnthropic429(upstreamResponse.headers) === "request-scoped-unknown"),
         });
-      return carryPolicyCandidateRefusal(upstreamResponse, formatUpstreamFailureResponse(upstreamResponse, normalized.code,
+      const failure = formatUpstreamFailureResponse(upstreamResponse, normalized.code,
         upstreamResponse.status,
         normalized.cyberPolicy ? (normalized.type ?? CYBER_POLICY_ERROR_CODE) : "upstream_error",
         message,
@@ -1945,7 +1945,9 @@ export async function prepareAdapterExchange(
           ...(normalized.cyberPolicy ? { code: CYBER_POLICY_ERROR_CODE } : {}),
           ...(retryAfter !== undefined ? { retryAfter } : {}),
         },
-      ));
+      );
+      if (!isProxyError(upstreamResponse)) recordServerResponse(failure, normalized.code, normalized.type);
+      return carryPolicyCandidateRefusal(upstreamResponse, failure);
     }
   }
   bindAnthropicRejectionResponse(transportState.sameTargetRequest, upstreamResponse);

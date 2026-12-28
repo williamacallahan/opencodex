@@ -841,7 +841,7 @@ async function handleChatCompletionsWithBudget(
     const localReason = logCtx.errorCode ?? (wasAccountAutoPaused(upstream) ? "credentials_paused" : undefined);
     const proxyAuthored = isProxyError(upstream) || LOCAL_CHAT_ERROR_MESSAGES.has(logCtx.errorCode ?? "");
     const rewritten = new Response(accountSpent && !replayRefusal ? JSON.stringify(accountUsageLimitPayload()) : proxyAuthored ? legacyEnvelope : JSON.stringify(ownedChatErrorPayload({ status, type: classified.type, code: classified.code,
-      evidence: { status: upstream.status, type: upstreamType, code: upstreamCode ?? undefined, message },
+      response: upstream, evidence: { status: upstream.status, type: upstreamType, code: upstreamCode ?? undefined, message },
       localReason,
       ...(isShutdownInterrupted(upstream) ? { contract: "shutdown_interrupted" as const } : {}),
     })), {

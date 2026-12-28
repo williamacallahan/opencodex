@@ -10,7 +10,7 @@ import { upstreamErrorIsLocal } from "./request-log-failure-detail";
 import { captureUpstreamErrorClass } from "./request-log-terminal-status";
 import { boundedMessagesDisplayCount, ownedDisabledModelResponse, ownedAnthropicErrorPayload, ownedAnthropicErrorResponse, messagesOverflowPresentation, messagesRelayedOverflowPresentation } from "../lib/messages-error-body";
 import { attachCredentialMask, responseCredentialMask, type CredentialMask } from "../lib/outbound-credential-registry";
-import { attachComboFailureEvidence, isProxyError, markProxyError } from "../lib/client-error-body";
+import { attachComboFailureEvidence, isProxyError, markProxyError, recordServerResponse } from "../lib/client-error-body";
 import { captureAccountAutoPauseAttempt, wasAccountAutoPaused } from "../oauth/account-auto-pause";
 import { createPhysicalSendReporter, reportDispatchSends, type RequestExecutionBudget, type SingleUseDispatchPermit } from "../lib/request-execution-budget";
 import { createInferenceSendBudget } from "./inference/context";
@@ -1774,6 +1774,7 @@ function nativeMessagesErrorResponse(response: Response, bodyText: string, logCt
   const out = new Response(JSON.stringify(ownedAnthropicErrorPayload({
     status, type: transient ? "overloaded_error" : upstreamType,
     code: replayRefusal ? UPSTREAM_RESET_REPLAY_REFUSED_CODE : undefined,
+    response: recordServerResponse(response, upstreamCode, upstreamType),
     evidence: { status: response.status, type: upstreamType, code: upstreamCode, message: safeMessage }, overflow,
     ...(replayRefusal ? { contract: "replay_refused" as const } : {}),
     ...(clientZenMessage === undefined ? {} : { localError: markProxyError({ message: clientZenMessage }) }),

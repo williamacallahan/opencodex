@@ -2,7 +2,7 @@
 import { MessagesSseFrameContext } from "../lib/messages-sse-error-presentation";
 import { createMessagesSseErrorFilter } from "./messages-sse-error-filter";
 import { ownedAnthropicErrorPayload, ownedAnthropicErrorResponse, boundedMessagesDisplayCount, messagesRelayedOverflowPresentation } from "../lib/messages-error-body";
-import { markProxyError, attachComboFailureEvidence } from "../lib/client-error-body";
+import { markProxyError, attachComboFailureEvidence, recordServerResponse } from "../lib/client-error-body";
 import { isGatewayAttributionHeader } from "../lib/provider-client-headers";
 import { classifyUpstreamCondition } from "../lib/upstream-condition";
 import { recordLocalFailureDetail, type FailureDetail } from "./request-log-failure-detail";
@@ -258,6 +258,8 @@ export async function anthropicNativePassthrough(
   const throughput = isThroughputLimitText(originalMessage);
   const overflow = messagesRelayedOverflowPresentation(text, parsed);
   const clientBody = isError ? JSON.stringify(ownedAnthropicErrorPayload({ status: upstream.status,
+    response: recordServerResponse(upstream, typeof error.code === "string" ? error.code : undefined,
+      typeof error.type === "string" ? error.type : undefined),
     overflow, ...(throughput ? { condition: "rate_limited" as const } : {}),
     type: typeof error.type === "string" ? error.type : undefined,
     code: typeof error.code === "string" ? error.code : undefined,

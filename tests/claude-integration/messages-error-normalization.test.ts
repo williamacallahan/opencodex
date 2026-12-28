@@ -53,6 +53,7 @@ const failures = [
   { message: `too many tokens per minute ${sentinel}`, type: "rate_limit_error", code: "rate_limit_exceeded", status: 429 },
   { message: sentinel, type: "rate_limit_error" },
   { message: `Your input exceeds the context window of this model ${sentinel}`, code: "upstream_server_error" },
+  { message: sentinel, code: "bridge_previous_response_not_found", type: "server_error", status: 502 },
 ];
 for (const [index, error] of failures.entries()) {
   for (const direct of [false, true]) test(`${direct ? "direct" : "converter"} failed ${index} owns message and preserves decided type`, async () => {
@@ -67,6 +68,10 @@ for (const [index, error] of failures.entries()) {
     const payload = JSON.parse(text.split("data: ").at(-1)!);
     if (index === 2 || index === 3 || index === 6) expect(payload.error).toMatchObject({ type: "invalid_request_error", code: "context_length_exceeded", message: "prompt is too long: The request exceeds the model's context window." });
     if (index === 4 || index === 5) expect(payload.error.type).toBe("rate_limit_error");
+    if (error.code === "bridge_previous_response_not_found") {
+      expect(payload.error.message).toBe("The provider failed to complete the request. Error: bridge_previous_response_not_found.");
+      expect(payload.error.code).toBeUndefined();
+    }
     const foldBudget = createTestTranslatorBudget();
     const fold = direct ? await foldAnthropicMessage((async function* () { yield { ...error, type: "error", errorType: error.type } as AdapterEvent; })(), { model: "fixture", translatorBudget: foldBudget }) : null;
     if (fold) {

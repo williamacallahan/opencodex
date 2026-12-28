@@ -7,6 +7,7 @@ import {
   recognizedUpstreamError,
 } from "../lib/errors";
 import { isDefiniteContextOverflow } from "../lib/context-overflow-verdict";
+import { serverErrorReason } from "../lib/upstream-condition";
 import { redactSecretString } from "../lib/redact";
 import { STRUCTURED_QUOTA_CODES } from "../bridge/errors";
 import { outboundCredentials, type OutboundCredentialRegistry } from "../lib/outbound-credential-registry";
@@ -382,6 +383,8 @@ export function warnUpstreamFailures(input: {
     // operator that the account is spent rather than briefly throttled.
     const code = rawCode !== undefined && (KNOWN_BARE_ERROR_CODES.has(rawCode) || STRUCTURED_QUOTA_CODES.has(rawCode) || ACCOUNT_REFUSAL_CODES.has(rawCode))
       ? rawCode : index === lastIndex && (input.errorCode === "account_quota_retry" || input.errorCode === "account_refusal_retry") ? input.errorCode : undefined;
+    // Request history retains the first diagnostic, which can precede a different terminal error.
+    const firstCode = !code && attempt.status >= 500 && attempt.status < 600 ? serverErrorReason(rawCode) : undefined;
     const upstreamRequestId = safeUpstreamRequestId(input.attemptUpstreamRequestId?.(index))
       ?? (!hasAttempts && index === lastIndex ? terminalUpstreamRequestId : undefined);
     const refusal = input.localRefusals?.[index];
@@ -392,7 +395,7 @@ export function warnUpstreamFailures(input: {
     }
     const syntheticLocal = !hasAttempts && !refusal && input.localTerminalReason && isSafeDiagnosticToken(input.localTerminalReason)
       ? input.localTerminalReason : undefined;
-    console.warn(`[opencodex] level=warn upstream failure request=${attributionLabel(input.requestId, snapshot)} caller=${caller} route=${route} attempt=${attempt.ordinal} provider=${attributionLabel(refusal?.provider ?? attempt.provider, snapshot)} model=${attributionLabel(attempt.model, snapshot)} status=${attempt.status >= 100 ? attempt.status : "unknown"} type=${type ?? "unknown"} code=${code ?? "unknown"} cause=${validCause ?? "unknown"}${refusal ? ` local=${refusal.code}` : syntheticLocal ? ` local=${syntheticLocal}` : ""} final=${input.finalStatus}${upstreamRequestId ? ` upstream_request_id=${upstreamRequestId}` : ""}${comboAttemptWarningSuffix(attempt)}${index === lastIndex ? oauthLoginField(input.diagnostics.oauthLoginProvider) : ""}${wsCommit}${relayFailure ? ` relay_failure=${relayFailure}` : ""}${index === lastIndex ? " terminal=true" : ""}`);
+    console.warn(`[opencodex] level=warn upstream failure request=${attributionLabel(input.requestId, snapshot)} caller=${caller} route=${route} attempt=${attempt.ordinal} provider=${attributionLabel(refusal?.provider ?? attempt.provider, snapshot)} model=${attributionLabel(attempt.model, snapshot)} status=${attempt.status >= 100 ? attempt.status : "unknown"} type=${type ?? "unknown"} code=${code ?? "unknown"} cause=${validCause ?? "unknown"}${refusal ? ` local=${refusal.code}` : syntheticLocal ? ` local=${syntheticLocal}` : ""} final=${input.finalStatus}${firstCode ? ` first_upstream_code=${firstCode}` : ""}${upstreamRequestId ? ` upstream_request_id=${upstreamRequestId}` : ""}${comboAttemptWarningSuffix(attempt)}${index === lastIndex ? oauthLoginField(input.diagnostics.oauthLoginProvider) : ""}${wsCommit}${relayFailure ? ` relay_failure=${relayFailure}` : ""}${index === lastIndex ? " terminal=true" : ""}`);
   });
 }
 

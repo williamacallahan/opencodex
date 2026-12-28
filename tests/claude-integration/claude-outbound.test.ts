@@ -962,7 +962,7 @@ describe("claude outbound SSE", () => {
     const events = await collectEvents(responsesSseToAnthropicSse(streamFrom(upstream), "m"));
     expect(events.at(-1)!.data).toEqual({
       type: "error",
-      error: { type: "overloaded_error", message: "The provider is temporarily unavailable; retry later." },
+      error: { type: "overloaded_error", message: "The provider is temporarily unavailable; retry later. Error: server_is_overloaded." },
     });
   });
 
