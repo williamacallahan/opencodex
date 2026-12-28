@@ -29,7 +29,7 @@ The Add Child sheet explains that the Child uses this Home's providers over SSH 
 
 Host discovery also follows top-level `Include` directives. Parentheses and braces in an included filename stay literal when combined with wildcards: for example, `Include conf.d/*(1).conf` finds `backup(1).conf`, and `Include conf.d/shard-{1..3}-*.conf` looks for filenames containing `{1..3}`. An `Include` inside a `Host` or `Match` block is conditional and is not used for discovery.
 
-```sshconfig
+```ssh-config
 Host devbox
   HostName devbox.example.com
   User you

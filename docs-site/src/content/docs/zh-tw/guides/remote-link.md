@@ -27,7 +27,7 @@ description: 透過 SSH 連接 OpenCodex Home 電腦與 Child 電腦。
 
 新增 Child 視窗會說明 Child 透過 SSH 使用此 Home 的供應商，並列出上述必要條件。別名來自執行 OpenCodex 的 Home 上的 `~/.ssh/config`，不一定是顯示瀏覽器的電腦。如果探索成功但沒有主機，請新增如下 `Host` 項目後重新掃描。也可以手動輸入現有別名；選取或輸入別名後即可啟用連線測試。視窗還提供本指南的連結。
 
-```sshconfig
+```ssh-config
 Host devbox
   HostName devbox.example.com
   User you

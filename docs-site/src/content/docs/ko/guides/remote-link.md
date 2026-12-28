@@ -27,7 +27,7 @@ description: SSH로 OpenCodex Home 컴퓨터와 Child 컴퓨터를 연결합니�
 
 Child 추가 창은 Child가 SSH를 통해 이 Home의 공급자를 사용한다는 점과 위의 사전 요구 사항을 안내합니다. 별칭은 브라우저를 표시하는 컴퓨터가 아니라 OpenCodex를 실행하는 Home의 `~/.ssh/config`에서 가져옵니다. 검색은 성공했지만 호스트가 없다면 아래와 같은 `Host` 항목을 추가하고 다시 검색하세요. 기존 별칭을 직접 입력할 수도 있으며, 별칭을 선택하거나 입력하면 연결 테스트가 활성화됩니다. 창에서 이 가이드도 열 수 있습니다.
 
-```sshconfig
+```ssh-config
 Host devbox
   HostName devbox.example.com
   User you

@@ -27,7 +27,7 @@ Le tableau de bord ne demande pas de saisir un jeton. Il sonde d’abord l’hô
 
 La fenêtre d’ajout Child rappelle que Child utilise les fournisseurs de ce Home via SSH et affiche les prérequis ci-dessus. Les alias viennent de `~/.ssh/config` sur le Home exécutant OpenCodex, pas forcément de l’ordinateur du navigateur. Si la recherche réussit sans hôte, ajoutez une entrée `Host` comme ci-dessous puis relancez la recherche. La saisie manuelle d’un alias existant reste possible ; sélectionner ou saisir un alias active le test de connexion. La fenêtre propose un lien vers ce guide.
 
-```sshconfig
+```ssh-config
 Host devbox
   HostName devbox.example.com
   User you

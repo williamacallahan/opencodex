@@ -27,7 +27,7 @@ description: SSH で OpenCodex の Home コンピューターと Child コンピ
 
 Child 追加画面には、Child が SSH 経由でこの Home のプロバイダーを使用することと、上記の前提条件が表示されます。別名は OpenCodex を実行する Home の `~/.ssh/config` から取得し、ブラウザーを表示するコンピューターとは限りません。検索が成功してもホストがない場合は、次のような `Host` エントリを追加して再検索してください。既存の別名の手入力も可能です。別名を選択または入力すると接続テストが有効になります。このガイドへのリンクもあります。
 
-```sshconfig
+```ssh-config
 Host devbox
   HostName devbox.example.com
   User you

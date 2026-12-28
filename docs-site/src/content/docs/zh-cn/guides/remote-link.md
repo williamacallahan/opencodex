@@ -27,7 +27,7 @@ description: 通过 SSH 将 OpenCodex 主机与子机连接起来。
 
 添加子机窗口会说明子机通过 SSH 使用此主机的提供商，并列出上述前提条件。别名来自运行 OpenCodex 的主机上的 `~/.ssh/config`，不一定是显示浏览器的电脑。如果发现成功但没有主机，请添加如下 `Host` 条目后重新扫描。也可以手动输入已有别名；选择或输入别名后即可启用连接测试。窗口还提供本指南的链接。
 
-```sshconfig
+```ssh-config
 Host devbox
   HostName devbox.example.com
   User you

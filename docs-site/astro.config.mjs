@@ -65,6 +65,7 @@ export default defineConfig({
         baseUrl: "https://github.com/lidge-jun/opencodex/edit/main/docs-site/",
       },
       lastUpdated: true,
+      disable404Route: true,
       // English at the site root; French under /fr, Korean under /ko, Simplified Chinese under /zh-cn, Traditional Chinese under /zh-tw, Russian under /ru, Japanese under /ja, Turkish under /tr.
       defaultLocale: "root",
       locales: {

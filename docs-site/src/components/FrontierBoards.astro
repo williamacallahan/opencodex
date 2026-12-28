@@ -147,7 +147,12 @@ const boards = data.benchmarks.filter(board => !include || include.has(board.id)
 </style>
 
 <script>
-  import * as echarts from "echarts";
+  import * as echarts from "echarts/core";
+  import { ScatterChart } from "echarts/charts";
+  import { GridComponent, LegendComponent, TooltipComponent } from "echarts/components";
+  import { CanvasRenderer } from "echarts/renderers";
+
+  echarts.use([ScatterChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer]);
 
   const FAMILY_COLORS: Record<string, string> = {
     openai: "#10a37f",
