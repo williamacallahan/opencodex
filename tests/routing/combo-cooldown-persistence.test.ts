@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { PersistedCooldownMap, type PersistableCooldown } from "../../src/combos/cooldown-store";
 import { clearComboTargetCooldowns, isComboTargetInCooldown } from "../../src/combos/failover";
+import { withConfigMutationLockSync } from "../../src/config/mutation-lock";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { repoRoot } from "../helpers/repo-root";
 
@@ -264,4 +265,34 @@ test("repeated prefix clears discard intervening sets but preserve the last repl
   a.set("cleared\0p/a", { cooldownUntil: now + 30_000, revision: nextRevision() });
   a.flushForShutdown();
   expect(stored()).toEqual({ "cleared\0p/a": { cooldownUntil: now + 30_000 } });
+});
+
+test("flushAsyncForShutdown awaits an in-flight async flush and leaves the mutation lock free", async () => {
+  const key = "shutdown\0p/a";
+  const cooldownUntil = Date.now() + 60_000;
+  const a = peer();
+  a.set(key, { cooldownUntil, revision: nextRevision(), status: 429 });
+  const lock = new Database(join(home, "config-mutation.sqlite"), { create: true });
+  lock.exec("BEGIN IMMEDIATE");
+  let released = false;
+  const releaseTimer = setTimeout(() => {
+    released = true;
+    lock.exec("ROLLBACK");
+    lock.close();
+  }, 100);
+  try {
+    const inflight = a.flushAsync();
+    const shutdown = a.flushAsyncForShutdown();
+    await shutdown;
+    expect(released).toBe(true);
+    expect(await inflight).toBe(true);
+    expect(withConfigMutationLockSync(() => "free", home)).toBe("free");
+    expect(stored()[key]).toEqual({ cooldownUntil, status: 429 });
+  } finally {
+    clearTimeout(releaseTimer);
+    if (!released) {
+      lock.exec("ROLLBACK");
+      lock.close();
+    }
+  }
 });

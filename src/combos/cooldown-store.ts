@@ -98,7 +98,7 @@ export class PersistedCooldownMap<V extends PersistableCooldown> extends Map<str
   private failedLoads = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private delayMs = FLUSH_DELAY_MS;
-  private asyncFlushInFlight = false;
+  private asyncFlushPromise: Promise<boolean> | undefined;
   private flushEpoch = 0;
   private clearAllEpoch = 0;
   private scheduledDir: string | undefined;
@@ -170,11 +170,20 @@ export class PersistedCooldownMap<V extends PersistableCooldown> extends Map<str
   /** Async timer flush: avoids blocking the serving thread on config mutation lock or atomic fsync. */
   async flushAsync(): Promise<boolean> {
     if (!this.pending()) return true;
-    if (this.asyncFlushInFlight) {
+    if (this.asyncFlushPromise) {
       if (!this.timer) this.schedule();
       return false;
     }
-    this.asyncFlushInFlight = true;
+    const run = this.runFlushAsync();
+    this.asyncFlushPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (this.asyncFlushPromise === run) this.asyncFlushPromise = undefined;
+    }
+  }
+
+  private async runFlushAsync(): Promise<boolean> {
     const dir = this.scheduledDir ?? getConfigDir();
     const path = join(dir, FILE);
     // Snapshot pending mutations and epochs before awaiting so sync flushes or concurrent writes are never clobbered.
@@ -231,12 +240,10 @@ export class PersistedCooldownMap<V extends PersistableCooldown> extends Map<str
         }
       }, dir);
     } catch {
-      this.asyncFlushInFlight = false;
       this.delayMs = Math.min(this.delayMs * 2, MAX_FLUSH_DELAY_MS);
       if (!this.timer && this.pending()) this.schedule();
       return false;
     }
-    this.asyncFlushInFlight = false;
     if (this.flushEpoch === snapFlushEpoch) {
       for (const key of snapDropped) {
         if (!super.get(key)) this.dirty.delete(key);
@@ -313,6 +320,24 @@ export class PersistedCooldownMap<V extends PersistableCooldown> extends Map<str
     this.scheduledDir = undefined;
     this.delayMs = FLUSH_DELAY_MS;
     return true;
+  }
+
+  /** Bounded async final write for server stop/shutdown; awaits any in-flight flush without blocking. */
+  async flushAsyncForShutdown(): Promise<void> {
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+    for (let attempt = 0; attempt < SHUTDOWN_ATTEMPTS; attempt += 1) {
+      if (this.asyncFlushPromise) await this.asyncFlushPromise.catch(() => {});
+      if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+      if (!this.pending()) break;
+      const ok = await this.flushAsync();
+      if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+      if (ok && !this.pending()) break;
+      if (attempt < SHUTDOWN_ATTEMPTS - 1) {
+        await new Promise<void>(resolve => setTimeout(resolve, SHUTDOWN_RETRY_MS));
+      }
+    }
+    if (this.asyncFlushPromise) await this.asyncFlushPromise.catch(() => {});
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
   }
 
   /** Bounded final write for process shutdown; never blocks for more than about a second. */

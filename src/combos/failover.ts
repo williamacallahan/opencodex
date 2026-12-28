@@ -9,7 +9,7 @@ import type { OcxComboTarget } from "../types";
 import { targetKey } from "./types";
 import { MAX_RELAY_COOLDOWN_MS, PersistedCooldownMap, type PersistableCooldown } from "./cooldown-store";
 import { isUsageLimitCode, isUsageLimitText, RATE_LIMIT_MAX_WAIT_MS, type ModelHold, type UsageLimitEvidence } from "../lib/usage-limit";
-import { registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
+import { boundedSettle, registerOptionalAsyncFlushHook, registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
 import { isDefiniteContextOverflow } from "../lib/context-overflow-verdict";
 
 // The verdict lives in a dependency-free leaf so the presentation classifier can share it.
@@ -54,6 +54,10 @@ const targetCooldowns = new PersistedCooldownMap(() => ++nextCooldownRevision);
 export function bindComboCooldownRelays(isRelay: (selector: string) => boolean): void {
   targetCooldowns.bindRelayTargets(isRelay);
 }
+export function flushComboCooldownsForShutdown(): Promise<void> {
+  return targetCooldowns.flushAsyncForShutdown();
+}
+registerOptionalAsyncFlushHook("combo-target-cooldowns", () => boundedSettle(targetCooldowns.flushAsyncForShutdown(), 2_000));
 registerOptionalShutdownHook("combo-target-cooldowns", () => targetCooldowns.flushForShutdown());
 let lastReconciledGeneration = 0;
 // Track continuous membership only for current targets, not tombstones for every former target.
