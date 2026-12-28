@@ -53,6 +53,7 @@ afterEach(() => {
   ])).toEqual([]);
   expect(unexpectedLines(consoleLogs.lines("warn"), [
     /^\[opencodex\] level=warn upstream failure request=ocx-\S+ caller=\S+ route=\/v1\/messages /,
+    /^\[opencodex\] level=warn upstream failure request=ocx-\S+ caller=\S+ route=\/hybrid\/v1\/messages attempt=1 provider=gpt-pool model=gpt-test status=400 .* cause=payload-rejected final=400 terminal=true$/,
     /^native-main admission is fenced \(reason: manual-recovery\)/,
   ])).toEqual([]);
   expect(consoleLogs.lines("log")).toEqual([]);
@@ -776,58 +777,69 @@ test("each Claude Code subagent reaches the upstream with its own prompt_cache_k
   }
 });
 
-test("native openai-responses Claude route logs cyber terminals as 400 cyber_policy", async () => {
+for (const mode of ["stream", "buffered", "hybrid-http", "hybrid-after-output"] as const) test(`Messages reports cyber_policy without upstream text (${mode})`, async () => {
   clearRequestLogsForTests();
+  const hybrid = mode.startsWith("hybrid-");
+  const error = { type: "invalid_request_error", code: "cyber_policy", message: "private provider detail" };
+  let sends = 0;
   const upstream = serveUpstream({
     port: 0,
     fetch() {
-      return new Response([
-        "event: response.failed",
-        `data: ${JSON.stringify({
-          type: "response.failed",
-          response: {
-            status: "failed",
-            error: { type: "invalid_request_error", code: "cyber_policy", message: "blocked" },
-          },
-        })}`,
-        "",
-        "",
-      ].join("\n"), { headers: { "Content-Type": "text/event-stream" } });
+      sends++;
+      if (mode === "hybrid-http") return Response.json({ error }, { status: 400 });
+      const frame = (type: string, fields: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
+      const prefix = mode === "hybrid-after-output" ? frame("response.output_text.delta", { delta: "partial text", output_index: 0, content_index: 0 }) : "";
+      return new Response(prefix + frame("response.failed", { response: { status: "failed", error } }),
+        { headers: { "Content-Type": "text/event-stream" } });
     },
   });
   saveConfig({
     port: 0,
-    defaultProvider: "native",
+    defaultProvider: "gpt-pool",
     providers: {
-      native: {
+      "gpt-pool": {
         adapter: "openai-responses",
         baseUrl: `${upstream.url.toString().replace(/\/$/, "")}/v1`,
-        authMode: "forward",
+        authMode: hybrid ? "key" : "forward",
+        ...(hybrid ? { apiKey: "fixture", models: ["gpt-test"], liveModels: false } : {}),
         allowPrivateNetwork: true,
       },
     },
   } as OcxConfig);
   const server = startServer(0);
   try {
-    const response = await fetch(new URL("/v1/messages", server.url), {
+    const response = await fetch(new URL(hybrid ? "/hybrid/v1/messages" : "/v1/messages", server.url), {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        model: "native/gpt-test",
+        model: hybrid ? "ocx-claude-gpt-pool--gpt-test" : "gpt-pool/gpt-test",
         max_tokens: 128,
-        stream: true,
+        stream: mode !== "buffered",
         messages: [{ role: "user", content: "hi" }],
       }),
     });
-    expect(response.status).toBe(200);
-    expect(await response.text()).toContain("The provider rejected the request.");
+    expect(response.status).toBe(mode === "buffered" || mode === "hybrid-http" ? 400 : 200);
+    const text = await response.text();
+    expect(text).toContain("The provider declined this request under its cybersecurity policy (cyber_policy).");
+    expect(text).toContain('"type":"invalid_request_error"');
+    expect(text).not.toContain('"code":"cyber_policy"');
+    expect(text).not.toContain("private provider detail");
+    expect(sends).toBe(1);
+    expect(response.headers.get("request-id")).toBeTruthy();
+    expect(response.headers.get("x-opencodex-request-id")).toBe(response.headers.get("request-id"));
+    if (mode === "hybrid-after-output") {
+      expect(text).toContain("partial text");
+      expect(text.match(/event: error\n/g)).toHaveLength(1);
+      expect(text).not.toContain("event: message_stop");
+    }
     const entry = getRequestLogEntries().findLast(e => e.surface === "claude");
     expect(entry).toMatchObject({
+      requestId: response.headers.get("request-id"),
       status: 400,
-      errorCode: "cyber_policy",
-      terminalStatus: "failed",
-      closeReason: "terminal",
       upstreamCondition: "request_rejected",
+      ...(mode === "hybrid-http"
+        ? { upstreamErrorCode: "cyber_policy", closeReason: "non_stream" }
+        : { errorCode: "cyber_policy", terminalStatus: "failed", closeReason: "terminal" }),
     });
   } finally {
     await server.stop(true);

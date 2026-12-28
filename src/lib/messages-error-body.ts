@@ -9,6 +9,7 @@ import {
 } from "./client-error-body";
 import { classifyUpstreamCondition, upstreamConditionMessage, type UpstreamCondition, type UpstreamConditionEvidence } from "./upstream-condition";
 import { redactSecretString } from "./redact";
+import { CYBER_POLICY_ERROR_CODE } from "./errors";
 
 type Rec = Record<string, unknown>;
 const STATUS_TYPES: ReadonlyMap<number, string> = new Map([
@@ -90,6 +91,9 @@ export function ownedAnthropicErrorPayload(options: OwnedAnthropicErrorOptions):
     : actionableRefusalMessage(options.evidence, code ?? null, options.contract)
       ?? (options.contract ? CLIENT_ERROR_CONTRACTS[options.contract] : undefined)
       ?? (options.condition ? upstreamConditionMessage(options.condition) : undefined)
+      ?? (options.status === 400 && options.evidence.code === CYBER_POLICY_ERROR_CODE && !options.usageLimitMessage
+        && (options.code === undefined || options.code === CYBER_POLICY_ERROR_CODE)
+        ? `The provider declined this request under its cybersecurity policy (${CYBER_POLICY_ERROR_CODE}).` : undefined)
       ?? clientErrorCodeMessage(code)
       ?? upstreamContinuationMessage(options.evidence)
       ?? options.usageLimitMessage
