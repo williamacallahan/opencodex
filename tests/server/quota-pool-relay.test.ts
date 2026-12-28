@@ -9,7 +9,7 @@
  * provider-quota read warms the report cache first: the pooled windows come from the held account
  * rows alone.
  */
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import * as childProcess from "node:child_process";
 import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
@@ -29,6 +29,9 @@ import { getProviderQuotaReportCache, setProviderQuotaReportCache } from "../../
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { nullPaths, QuotaPoolSchema } from "../helpers/quota-pool-schema";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { SERVER_BUDGET_MS } from "../helpers/test-budget";
+
+setDefaultTimeout(SERVER_BUDGET_MS);
 
 const LINKED_KEY = "quota-pool-linked-admission";
 const ADMIN_KEY = "quota-pool-admin-admission";

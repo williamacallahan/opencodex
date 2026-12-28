@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig, saveConfig } from "../../src/config";
-import { readRecentUsageEntries } from "../../src/usage/log";
+import { flushUsageLedgerAppends, readRecentUsageEntries } from "../../src/usage/log";
 import { buildDesktop3pRegistry } from "../../src/claude/desktop-3p";
 import type { DesktopProfile } from "../../src/claude/desktop-profile";
 import { createAnthropicAdapter } from "../../src/adapters/anthropic";
@@ -1422,6 +1422,7 @@ test("compatibility unset, shadow persistence and ordinary enforce controls", as
         const response = await postMessages(server.url.toString(), body);
         expect(response.status).toBe(200);
         await response.text();
+        await flushUsageLedgerAppends();
         const expected = compatibility === "shadow" ? {
           decision: "shadow", featureCodes: ["documents"], reason: "shadow: would reject: documents",
         } : undefined;

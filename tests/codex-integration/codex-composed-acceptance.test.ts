@@ -46,7 +46,8 @@ import { watchdogMs } from "../helpers/ci-watchdog";
  * Local runs keep the short watchdog: this is a property of the loaded six-shard Windows leg,
  * not of the code, and waiting two minutes for a hang on a developer machine helps nobody.
  */
-const CHILD_START_WATCHDOG_MS = process.env.CI === "true" ? 120_000 : watchdogMs(10_000);
+const UNDER_LOAD = process.env.CI === "true" || process.env.OCX_TEST_FULL_SUITE === "1";
+const CHILD_START_WATCHDOG_MS = process.env.CI === "true" ? 120_000 : (UNDER_LOAD ? 30_000 : watchdogMs(10_000));
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 /**
@@ -54,7 +55,7 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
  * the watchdogs inside it or the case dies before the watchdog it was meant to bound can
  * report anything useful. On CI those watchdogs take the 30s floor, so this scales with them.
  */
-const CASE_TIMEOUT_MS = process.env.CI === "true" ? 150_000 : 45_000;
+const CASE_TIMEOUT_MS = process.env.CI === "true" ? 150_000 : (UNDER_LOAD ? 90_000 : 45_000);
 
 import {
   canonicalizeCodexHome,
@@ -804,7 +805,7 @@ describe("WP13 composed toggle acceptance", () => {
           timeoutMs: 5_000,
           holdMarker: held,
           releaseMarker: release,
-          holdMs: watchdogMs(3_000),
+          holdMs: UNDER_LOAD ? Math.max(watchdogMs(3_000), 15_000) : watchdogMs(3_000),
         }),
       },
       stdout: "pipe", stderr: "pipe",
