@@ -446,7 +446,7 @@ export function relaySseEagerBounded(
             const serverStatus = terminalBoundary.upstreamServerStatus();
             if (serverStatus !== undefined && upstreamError !== undefined) opts?.onSyntheticServerStatus?.(serverStatus);
             // The frame is the proxy's, not the provider's: record that beside the stream, never in it.
-            rememberProxySynthesizedTerminal(opts?.proxyErrorContext);
+            rememberProxySynthesizedTerminal(opts?.proxyErrorContext, terminalBoundary.upstreamErrorCode());
             queuedBytes += upstreamErrorFrame.byteLength + terminalSentinel.byteLength;
             try {
               controllerRef?.enqueue(upstreamErrorFrame);

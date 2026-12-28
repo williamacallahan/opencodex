@@ -127,27 +127,30 @@ for (const httpFailure of [false, true]) test(`reasoning loop is neutral to reco
   } finally { release(); await upstream.stop(true); }
 });
 
-for (const mode of ["uncoded", "coded", "stream"] as const) test(`selected combo server error preserves ${mode} evidence`, async () => {
+for (const mode of ["uncoded", "coded", "stream", "flat-stream", "native"] as const) test(`selected combo server error preserves ${mode} evidence`, async () => {
   const release = acquireOwnedSpendHome(); clearKeyCooldowns();
   clearComboTargetCooldowns(); clearComboSelectionState();
   const warnings = captureConsole(["warn"], /^\[combo\] combo 1: target 1 \(fixture\) failed with /);
   const code = "bridge_continuity_persistence_failed";
   const error = { type: "server_error", message: sentinel, ...(mode === "uncoded" ? {} : { code }) };
-  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => mode === "stream"
-    ? new Response(`event: response.failed\ndata: ${JSON.stringify({ type: "response.failed", response: { status: "failed", error } })}\n\n`, { headers: { "content-type": "text/event-stream" } })
-    : Response.json({ error }, { status: mode === "uncoded" ? 503 : 502 }) });
+  const terminal = mode === "flat-stream" ? { ...error, type: "error", status: 502 }
+    : { type: "response.failed", response: { status: "failed", error } };
+  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => mode.endsWith("stream")
+    ? new Response(`event: ${terminal.type}\ndata: ${JSON.stringify(terminal)}\n\n`, { headers: { "content-type": "text/event-stream" } })
+    : Response.json({ type: "error", error }, { status: mode === "uncoded" ? 503 : 502 }) });
   try {
     const config: OcxConfig = { port: 0, defaultProvider: "fixture", providers: { fixture: {
-      adapter: "openai-responses", baseUrl: `${upstream.url}v1`, authMode: "key", apiKey: "fixture", allowPrivateNetwork: true,
+      adapter: mode === "native" ? "anthropic" : "openai-responses", baseUrl: `${upstream.url}v1`, authMode: "key", apiKey: "fixture", allowPrivateNetwork: true,
       models: ["wire-model"], transientRetryOn5xx: { attempts: 1 },
-    } }, combos: { fixture: { strategy: "failover", targets: [{ provider: "fixture", model: "wire-model" }] } } };
+    } }, protocols: { rollout: { managedMessagesNative: mode === "native" } },
+    combos: { fixture: { strategy: "failover", targets: [{ provider: "fixture", model: "wire-model" }] } } };
     saveConfig(config);
     const response = await handleClaudeMessages(new Request("http://localhost/v1/messages", { method: "POST",
       body: JSON.stringify({ model: "combo/fixture", stream: true, max_tokens: 16, messages: [{ role: "user", content: "fixture" }] }),
     }), config, { model: "", provider: "" });
     const text = await response.text();
     expect(text).not.toContain(sentinel);
-    if (mode === "stream") expect(text).not.toContain("Response status:");
+    if (mode.endsWith("stream")) expect(text).not.toContain("Response status:");
     else expect(text).toContain(`Response status: ${mode === "uncoded" ? 503 : 502}.`);
     if (mode === "uncoded") expect(text).not.toContain("Error: ");
     else expect(text).toContain(`Error: ${code}.`);

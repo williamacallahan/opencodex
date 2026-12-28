@@ -893,7 +893,7 @@ export async function runNativeChatAttempt(
     });
     attachModelHolds(rewritten, heldUsage);
     attachCredentialMask(rewritten, dispatchMask);
-    attachComboFailureEvidence(rewritten, JSON.stringify(chatCompletionsErrorBody(status, classified.message, classified.type, classified.code)));
+    attachComboFailureEvidence(rewritten, JSON.stringify(chatCompletionsErrorBody(status, classified.message, classified.type, classified.code)), response);
     return replayRefusal ? retainReplayRefusal(rewritten) : rewritten;
   }
 

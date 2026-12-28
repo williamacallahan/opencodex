@@ -2,7 +2,7 @@ import { confirmedResponsesEvent, namedResponsesTerminal } from "../responses/co
 import type { EncodedPrefixBody } from "../usage/outbound-prefix";
 import { boundedServiceTier } from "../lib/response-service-tier";
 import { isLikelyRealAnthropicThinkingSignature } from "../responses/reasoning-envelope";
-import { ownedChatErrorPayload, CLIENT_ERROR_CONTRACTS, hasProxyErrorMessage, hasProxyIncomplete, type ClientErrorContract } from "../lib/client-error-body";
+import { ownedChatErrorPayload, CLIENT_ERROR_CONTRACTS, hasProxyErrorMessage, hasProxyIncomplete, terminalDisplayCode, type ClientErrorContract } from "../lib/client-error-body";
 import { legacyFailureVerdict, legacyStreamErrorStatus as streamErrorStatus, type FailureVerdict, type FailureVerdictSink } from "./failure-verdict";
 import { ACCOUNT_USAGE_LIMIT_MESSAGE } from "../lib/messages-error-body";
 import { attachModelHolds, isUsageLimitCode, modelHoldMessage, nextAvailableAt, unnamedUsageHold, usageLimitEvidence, type ModelHold, type UsageLimitEvidence } from "../lib/usage-limit";
@@ -287,7 +287,7 @@ function legacyChatCompletionsStreamErrorPayload(
   };
 }
 
-export function chatCompletionsStreamErrorPayload(message: string, details?: ChatCompletionsStreamFailure) {
+export function chatCompletionsStreamErrorPayload(message: string, details?: ChatCompletionsStreamFailure, proxyContext?: object) {
   const legacy = legacyChatCompletionsStreamErrorPayload(message, details);
   const verdict: FailureVerdict & { usageHolds?: readonly ModelHold[] } = legacyFailureVerdict(legacy.payload);
   const error = legacy.payload.error as { message: string; type: string; code: string | null };
@@ -298,7 +298,7 @@ export function chatCompletionsStreamErrorPayload(message: string, details?: Cha
   }
   return { bounded: legacy.bounded, verdict, payload: details?.proxyAuthored ? legacy.payload : ownedChatErrorPayload({
     status: verdict.status, type: error.type, code: error.code, contract: details?.contract,
-    evidence: { status: verdict.status, type: error.type, code: error.code ?? undefined, message },
+    evidence: { status: verdict.status, type: error.type, code: terminalDisplayCode(proxyContext, error.code ?? undefined), message },
   }) };
 }
 
@@ -733,7 +733,7 @@ export function responsesSseToChatCompletionsSse(
         // Deliver the error frame then close the stream abnormally (no [DONE]).
         // Do not controller.error() — that can drop already-enqueued bytes from consumers
         // like response.text().
-        const { payload, bounded, verdict } = chatCompletionsStreamErrorPayload(message, details);
+        const { payload, bounded, verdict } = chatCompletionsStreamErrorPayload(message, details, opts.proxyErrorContext);
         const decision = details === INVALID_COMPLETION ? { ...verdict, status: INVALID_COMPLETION.status, retryable: INVALID_COMPLETION.retryable } : verdict;
         let emitted = false;
         try {

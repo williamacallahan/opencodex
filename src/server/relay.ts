@@ -585,7 +585,7 @@ export function relaySseWithFailedTail(
               const serverStatus = terminalBoundary.upstreamServerStatus();
               if (serverStatus !== undefined && upstreamError !== undefined) opts?.onSyntheticServerStatus?.(serverStatus);
               // The frame below is the proxy's, not the provider's: record that beside the stream, never in it.
-              rememberProxySynthesizedTerminal(opts?.proxyErrorContext);
+              rememberProxySynthesizedTerminal(opts?.proxyErrorContext, terminalBoundary.upstreamErrorCode());
               controller.enqueue(upstreamError === undefined
                 ? adapterEofIncompleteFrame(encoder)
                 : upstreamErrorTailFrame(

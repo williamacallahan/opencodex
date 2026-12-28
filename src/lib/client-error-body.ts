@@ -55,15 +55,22 @@ const proxyIncompletes = new WeakMap<object, Set<string>>();
  * identical on the wire and must stay so; this process-local fact is the only distinction, read by a
  * consumer that must not take a proxy-written terminal as evidence of what the provider did.
  */
-interface TerminalProvenance { proxyWritten: boolean; restartRefusalDelivered: boolean; providerTerminalObserved: boolean }
+interface TerminalProvenance { proxyWritten: boolean; restartRefusalDelivered: boolean; providerTerminalObserved: boolean; serverReason?: ReturnType<typeof serverErrorReason> }
 const terminalProvenance = new WeakMap<object, TerminalProvenance>();
 function provenanceOf(context: object): TerminalProvenance {
   let cell = terminalProvenance.get(context);
   if (!cell) { cell = { proxyWritten: false, restartRefusalDelivered: false, providerTerminalObserved: false }; terminalProvenance.set(context, cell); }
   return cell;
 }
-export function rememberProxySynthesizedTerminal(context: object | undefined): void {
-  if (context !== undefined) provenanceOf(context).proxyWritten = true;
+export function rememberProxySynthesizedTerminal(context: object | undefined, originalCode?: string): void {
+  if (!context) return;
+  const cell = provenanceOf(context);
+  cell.proxyWritten = true;
+  cell.serverReason = serverErrorReason(originalCode);
+}
+/** A flat upstream error becomes a generic Responses tail. Keep its reason out of the retry verdict. */
+export function terminalDisplayCode(context: object | undefined, code?: string): string | undefined {
+  return context && code === "upstream_server_error" ? terminalProvenance.get(context)?.serverReason ?? code : code;
 }
 /**
  * The relay handed the caller the restart refusal in place of a terminal it had only parsed. Shared by reference with
@@ -161,11 +168,12 @@ export const LOCAL_CHAT_ERROR_MESSAGES: ReadonlyMap<string, string> = new Map([
   ["workflow_spend_undurable", "The proxy cannot record the token reservation. Restore spend-ledger storage before retrying."],
 ]);
 // A combo can select an earlier response. Never take the reason from a request-wide last attempt.
-const serverReasons = new WeakMap<Response, { origin: "http" | "stream"; reason: ReturnType<typeof serverErrorReason> }>();
+const serverReasons = new WeakMap<Response, { httpStatus?: number; reason: ReturnType<typeof serverErrorReason> }>();
 export function recordServerResponse(response: Response, code?: string, type?: string, origin: "http" | "stream" = "http"): Response {
   if (response.status >= 500 && response.status <= 599 && !isProxyError(response) && !serverReasons.has(response)) {
     // An uncoded 503 must stay uncoded, even if a later formatter derives an overload code.
-    serverReasons.set(response, { origin, reason: serverErrorReason(code) ?? serverErrorReason(type) });
+    serverReasons.set(response, { ...(origin === "http" ? { httpStatus: response.status } : {}),
+      reason: serverErrorReason(code) ?? serverErrorReason(type) });
   }
   return response;
 }
@@ -177,7 +185,7 @@ export function clientFailureMessage(evidence: UpstreamConditionEvidence, respon
   if (response && (response.status !== evidence.status || !selected)) return base;
   const reason = selected ? selected.reason : serverErrorReason(evidence.code) ?? serverErrorReason(evidence.type);
   // A stream error can carry a typed reason without an HTTP error response.
-  const status = selected?.origin === "http" ? ` Response status: ${evidence.status}.` : "";
+  const status = selected?.httpStatus ? ` Response status: ${selected.httpStatus}.` : "";
   return base + status + (reason ? ` Error: ${reason}.` : "");
 }
 
@@ -229,7 +237,9 @@ export function actionableRefusalMessage(
 }
 export function canonicalSseErrorBlock(payload: unknown): string { return `data: ${JSON.stringify(payload)}\n\n`; }
 const comboEvidence = new WeakMap<Response, string>();
-export function attachComboFailureEvidence(response: Response, legacyBodyText: string): Response {
+export function attachComboFailureEvidence(response: Response, legacyBodyText: string, original?: Response): Response {
+  const facts = original && serverReasons.get(original);
+  if (facts && response.status >= 500) serverReasons.set(response, facts);
   comboEvidence.set(response, legacyBodyText); return response;
 }
 export function comboFailureEvidence(response: Response): string | undefined { return comboEvidence.get(response); }

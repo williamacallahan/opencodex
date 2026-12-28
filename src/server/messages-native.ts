@@ -1779,7 +1779,7 @@ function nativeMessagesErrorResponse(response: Response, bodyText: string, logCt
     ...(replayRefusal ? { contract: "replay_refused" as const } : {}),
     ...(clientZenMessage === undefined ? {} : { localError: markProxyError({ message: clientZenMessage }) }),
   })), { status, headers });
-  attachComboFailureEvidence(out, JSON.stringify(legacy));
+  attachComboFailureEvidence(out, JSON.stringify(legacy), response);
   carryAnthropicRefusalCredential(response, out);
   return replayRefusal ? retainReplayRefusal(out) : out;
 }

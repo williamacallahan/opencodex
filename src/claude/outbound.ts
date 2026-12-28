@@ -3,7 +3,7 @@ import type { EncodedPrefixBody } from "../usage/outbound-prefix";
 import type { UpstreamConditionEvidence } from "../lib/upstream-condition";
 import { isUsageLimitCode, modelHoldMessage, unnamedUsageHold, usageLimitEvidence, type ModelHold, type UsageLimitEvidence } from "../lib/usage-limit";
 import { ACCOUNT_USAGE_LIMIT_MESSAGE, ownedAnthropicErrorPayload, messagesOverflowPresentation } from "../lib/messages-error-body";
-import { proxyMessagePresentation, markProxyError, hasProxyErrorMessage, hasProxyIncomplete, hasRestartRefusalDelivered } from "../lib/client-error-body";
+import { proxyMessagePresentation, markProxyError, hasProxyErrorMessage, hasProxyIncomplete, hasRestartRefusalDelivered, terminalDisplayCode } from "../lib/client-error-body";
 import { admitMessagesFailure, collectMessagesFailure, type MessagesFailureVerdictSink } from "./failure-verdict";
 import { anthropicProgressEnvelope, isAnthropicProgressMirror } from "../responses/anthropic-progress";
 import { ADVISOR_SERVER_TOOL_NAME, isAdvisorCallInput, isAdvisorResultContent } from "../adapters/anthropic/advisor-tool";
@@ -1042,7 +1042,7 @@ export function responsesSseToAnthropicSse(
               !deterministic,
               deterministic ? code : isContextOverflowError(error, message) ? "context_length_exceeded" : undefined,
               hasProxyErrorMessage(opts.proxyErrorContext, message, { type: typeof error.type === "string" ? error.type : undefined, code }),
-              undefined, { status: answered, message, type: typeof error.type === "string" ? error.type : undefined, code },
+              undefined, { status: answered, message, type: typeof error.type === "string" ? error.type : undefined, code: terminalDisplayCode(opts.proxyErrorContext, code) },
               usageLimit,
             );
             break;
