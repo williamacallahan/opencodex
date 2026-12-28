@@ -347,6 +347,8 @@ describe("Responses fetch-helper import boundary", () => {
       "../../plugins/upstream-hooks",
       // Import-free in-memory API-key cooldown registry.
       "../../providers/api-key-cooldowns",
+      // Pure URL predicate leaf for pooling-relay destination checks.
+      "../../providers/quota/codex-lb-url",
       "../../providers/request-pacing",
       // Import-free wire-prefix hashing at physical dispatch, after pacing and adapter rewrites.
       "../../usage/outbound-prefix",
@@ -366,7 +368,19 @@ describe("Responses fetch-helper import boundary", () => {
     expect(await expectRuntimeImportBoundary(timing)).toEqual(["node:async_hooks"]);
   });
 
-  test.each(["../../usage/outbound-prefix.ts", "./codex-ws-response-evidence.ts"])("%s has no runtime dependencies", async path => {
+  test.each([
+    ["../../providers/quota/codex-lb-url.ts", ["../openai-tiers-destination"]],
+    ["../../providers/openai-tiers-destination.ts", ["../adapters/openai-responses-url"]],
+    ["../../usage/outbound-prefix.ts", ["../responses/completion"]],
+  ])("%s loads only its pinned runtime leaf dependencies", async (path, expected) => {
+    expect(await expectRuntimeImportBoundary(readFileSync(resolve(dirname(helperPath), path), "utf8"))).toEqual(expected);
+  });
+
+  test.each([
+    "../../adapters/openai-responses-url.ts",
+    "../../responses/completion.ts",
+    "./codex-ws-response-evidence.ts",
+  ])("%s has no runtime dependencies", async path => {
     expect(await expectRuntimeImportBoundary(readFileSync(resolve(dirname(helperPath), path), "utf8"))).toEqual([]);
   });
 

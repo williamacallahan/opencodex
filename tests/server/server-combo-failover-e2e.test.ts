@@ -918,8 +918,8 @@ describe("server combo failover 030 activation matrix", () => {
     },
     {
       // infra#1230: codex-lb streams its spent-pool refusal as a type with no code after the
-      // child committed; the parent row lost the type and read the 502 as an upstream fault.
-      name: "quota refusal", status: "failed", logStatus: 502,
+      // child committed; usage_limit_reached maps to 429 (21ae379750) instead of a 502 fault.
+      name: "quota refusal", status: "failed", logStatus: 429,
       details: { error: { type: "usage_limit_reached", message: "The usage limit has been reached" } },
       message: "The usage limit has been reached",
       upstreamErrorType: "usage_limit_reached", failureCause: "rate-limit",
