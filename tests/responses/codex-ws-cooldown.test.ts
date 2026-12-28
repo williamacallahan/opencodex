@@ -6,6 +6,7 @@ import {
 } from "../../src/server/responses/codex-ws-cooldown";
 import { codexWsUpstreamFetch as rawCodexWsUpstreamFetch } from "../../src/server/responses/ws-upstream";
 import { registerUpstreamRewriter } from "../../src/plugins/upstream-hooks";
+import { captureConsole } from "../helpers/captured-console";
 import { BOUNDED_WS_RUNTIME, codexWsUpstreamFetch, streamingInit } from "../helpers/ws-upstream-fixtures";
 
 /**
@@ -118,13 +119,19 @@ describe("which deaths count", () => {
   });
 
   test("a steering turn keeps its socket during a cooldown", async () => {
-    await drop("a");
-    await drop("a");
-    script = completes;
-    const steering = { kind: "steering" as const, relayActive: false, attached: false, ended: false,
-      attach: () => () => {}, observe: () => false, steer() {}, continue: () => false };
-    await rawCodexWsUpstreamFetch(CODEX_URL, turnInit("a"), overHttp, BOUNDED_WS_RUNTIME, undefined, undefined, steering);
-    expect(dials).toBe(3);
+    const logs = captureConsole(["warn"], /^\[codex-ws\] an account's ChatGPT websockets keep dropping mid-turn; /);
+    try {
+      await drop("a");
+      await drop("a");
+      script = completes;
+      const steering = { kind: "steering" as const, relayActive: false, attached: false, ended: false,
+        attach: () => () => {}, observe: () => false, steer() {}, continue: () => false };
+      await rawCodexWsUpstreamFetch(CODEX_URL, turnInit("a"), overHttp, BOUNDED_WS_RUNTIME, undefined, undefined, steering);
+      expect(dials).toBe(3);
+      expect(logs.lines("warn")).toHaveLength(1);
+    } finally {
+      logs.restore();
+    }
   });
 });
 

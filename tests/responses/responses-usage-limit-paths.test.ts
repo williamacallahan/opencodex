@@ -6,6 +6,7 @@ import { handleResponses } from "../../src/server/responses";
 import { handleChatCompletions } from "../../src/server/chat-completions";
 import type { RequestLogContext } from "../../src/server/request-log";
 import type { OcxConfig } from "../../src/types";
+import { COMBO_TARGET_FAILURE_LINE, guardOperatorLogs, UPSTREAM_RETRY_LINE } from "../helpers/operator-log-guard";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 
 /**
@@ -16,6 +17,7 @@ import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 const originalFetch = globalThis.fetch;
 let releaseSpendHome: (() => void) | undefined;
 const reset = (): void => { clearComboSelectionState(); clearComboTargetCooldowns(); clearKeyCooldowns(); };
+guardOperatorLogs({ warn: [COMBO_TARGET_FAILURE_LINE, UPSTREAM_RETRY_LINE] });
 beforeEach(() => { reset(); releaseSpendHome = acquireOwnedSpendHome(); });
 afterEach(() => { releaseSpendHome?.(); releaseSpendHome = undefined; globalThis.fetch = originalFetch; reset(); });
 

@@ -11,6 +11,7 @@ import { handleManagementAPI } from "../../src/server/management-api";
 import { handleHarnessJobRoutes } from "../../src/server/management/harness-job-routes";
 import type { OcxConfig } from "../../src/types";
 import { BUNDLED_CALIBRATION, SUBSCRIPTION_CAPACITY_FILE } from "../../src/usage/subscription-capacity-store";
+import { captureConsole } from "../helpers/captured-console";
 import { remoteConfig } from "../helpers/management-auth-fixture";
 import { createTempHome, type TempHome } from "../helpers/temp-home";
 
@@ -242,22 +243,28 @@ test("malformed and oversized results are refused", async () => {
 });
 
 test("a price result is applied or fails the job, and the price route reports it", async () => {
-  const plan = BUNDLED_CALIBRATION.providers.openai.plans.pro!.weeklyUnits.value;
-  const fit = (value: number) => ({ steps: 40, seats: 4, medianError: 0.02, heldOutMedianError: 0.03, factors: { "plan:pro": { value, stderr: 1 } } });
-  const run = async (value: number) => {
-    const job = await enqueue("recalculate-prices");
-    await jobs.claim();
-    return call("/api/harness-jobs/result", { id: job.id, ok: true, fits: { openai: fit(value) } });
-  };
-  expect(await run(plan * 3)).toMatchObject({ status: 422, body: { error: { code: "fit_rejected" } } });
-  expect((await call("/api/subscription-capacity")).body).toMatchObject({ updates: { openai: { source: "bundled" } }, job: { state: "failed", error: "fit_rejected" } });
+  const logs = captureConsole(["warn"], /^\[subscription-capacity\] no acceptable new fit for .+; keeping the previous prices$/);
+  try {
+    const plan = BUNDLED_CALIBRATION.providers.openai.plans.pro!.weeklyUnits.value;
+    const fit = (value: number) => ({ steps: 40, seats: 4, medianError: 0.02, heldOutMedianError: 0.03, factors: { "plan:pro": { value, stderr: 1 } } });
+    const run = async (value: number) => {
+      const job = await enqueue("recalculate-prices");
+      await jobs.claim();
+      return call("/api/harness-jobs/result", { id: job.id, ok: true, fits: { openai: fit(value) } });
+    };
+    expect(await run(plan * 3)).toMatchObject({ status: 422, body: { error: { code: "fit_rejected" } } });
+    expect((await call("/api/subscription-capacity")).body).toMatchObject({ updates: { openai: { source: "bundled" } }, job: { state: "failed", error: "fit_rejected" } });
 
-  // A failure is never handed back in place of a new attempt.
-  expect((await run(plan * 1.1)).body).toEqual({ ok: true });
-  const report = (await call("/api/subscription-capacity?period=now")).body;
-  expect(report).toMatchObject({ updates: { openai: { source: "recalculated" }, anthropic: { source: "bundled" } }, period: "now", job: { state: "done" }, runner: { online: true, lastSeenAt: clock } });
-  expect(report.updates.openai.quality).toEqual({ steps: 40, seats: 4, medianError: 0.02, heldOutMedianError: 0.03 });
-  expect((await call("/api/subscription-capacity?period=later")).status).toBe(400);
+    // A failure is never handed back in place of a new attempt.
+    expect((await run(plan * 1.1)).body).toEqual({ ok: true });
+    const report = (await call("/api/subscription-capacity?period=now")).body;
+    expect(report).toMatchObject({ updates: { openai: { source: "recalculated" }, anthropic: { source: "bundled" } }, period: "now", job: { state: "done" }, runner: { online: true, lastSeenAt: clock } });
+    expect(report.updates.openai.quality).toEqual({ steps: 40, seats: 4, medianError: 0.02, heldOutMedianError: 0.03 });
+    expect((await call("/api/subscription-capacity?period=later")).status).toBe(400);
+    expect(logs.lines("warn")).toHaveLength(2);
+  } finally {
+    logs.restore();
+  }
 });
 
 test("a remembered dashboard may ask for a job but not claim one", async () => {

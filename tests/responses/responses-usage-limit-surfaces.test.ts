@@ -20,6 +20,7 @@ import { handleClaudeMessages } from "../../src/server/claude-messages";
 import type { RequestLogContext } from "../../src/server/request-log";
 import { handleResponses } from "../../src/server/responses";
 import type { AdapterEvent, OcxConfig, OcxParsedRequest } from "../../src/types";
+import { COMBO_TARGET_FAILURE_LINE, guardOperatorLogs } from "../helpers/operator-log-guard";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { createTestTranslatorBudget } from "../helpers/translator-budget";
 
@@ -108,6 +109,7 @@ describe("a dated limit stated through an adapter event", () => {
 });
 
 describe("the native Messages lane", () => {
+  guardOperatorLogs({ warn: [COMBO_TARGET_FAILURE_LINE] });
   const cfg = () => hub({ a: provider("a", "anthropic") }, nativeMessages);
 
   test("a collected in-stream limit is answered like one refused before the stream", async () => {
@@ -210,6 +212,7 @@ describe("the native Chat lane", () => {
 });
 
 describe("a web-search turn", () => {
+  guardOperatorLogs({ info: [/^\[web-search-loop\] cancelled — /] });
   const cfg = () => hub({ a: provider("a", "openai-chat") }, { webSearchSidecar: { backend: "exa", exaApiKey: "fixture-only" } });
   const tools = { tools: [{ type: "web_search" }] };
   const search = (): Response => sse(
@@ -231,6 +234,7 @@ describe("a web-search turn", () => {
 });
 
 describe("an image-bridge turn", () => {
+  guardOperatorLogs({ warn: [/^\[images\] prune: could not read .+ENOENT/] });
   const plan = { provider: {} as never, auth: { baseUrl: "https://api.x.ai", token: "test-token" },
     model: "grok-imagine-image-quality", toolNames: new Set(["image_gen"]) } as ImageBridgePlan;
   const parsed = () => ({ modelId: "m", context: { messages: [], tools: [] }, stream: true, options: {} }) as OcxParsedRequest;
@@ -270,6 +274,7 @@ describe("an image-bridge turn", () => {
 });
 
 describe("the Claude CLI", () => {
+  guardOperatorLogs({ warn: [COMBO_TARGET_FAILURE_LINE] });
   const definition = getAdapterDefinition("claude-cli")!;
   const create = definition.create;
   let dir: string | undefined;

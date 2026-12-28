@@ -8,6 +8,7 @@ import { distributedKeyPhysicalFetch, recordDistributedResponseFailure } from ".
 import { apiKeyPoolUsageLimit, clearKeyCooldowns } from "../../src/providers/key-failover";
 import { rotatePassthroughKeyOn429 } from "../../src/server/responses/passthrough-key-rotation";
 import type { OcxConfig, OcxParsedRequest, OcxProviderConfig } from "../../src/types";
+import { guardOperatorLogs, KEY_FAILOVER_LINE } from "../helpers/operator-log-guard";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const originalHome = process.env.OPENCODEX_HOME;
@@ -50,6 +51,7 @@ const verdict = (config: OcxConfig, resetsAt: number, now = Date.now()) =>
   apiKeyPoolUsageLimit("p", config.providers.p!, { resetsAt }, now);
 
 describe("a key pool's usage limit", () => {
+  guardOperatorLogs({ warn: [KEY_FAILOVER_LINE] });
   test("stays retryable while a sibling is only rate limited", async () => {
     const config = pool();
     const at = inDays(3);

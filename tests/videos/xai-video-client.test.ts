@@ -1,4 +1,5 @@
 import { describe, expect, test, afterEach } from "bun:test";
+import { captureConsole } from "../helpers/captured-console";
 import {
   submitVideoJob,
   pollVideoJob,
@@ -86,10 +87,16 @@ test("video submit and poll apply the selected provider route", async () => {
     providerName: "xai",
     egress: { providerName: "xai", provider: { proxy: "http://proxy.test:3128" } },
   };
-  await submitVideoJob({ prompt: "test" }, routedAuth, undefined, publicDns);
-  await pollVideoJob("job", routedAuth, undefined, publicDns);
-  expect(calls.map(init => (init as RequestInit & { proxy?: string }).proxy))
-    .toEqual(["http://proxy.test:3128/", "http://proxy.test:3128/"]);
+  const logs = captureConsole(["warn"], /^\[opencodex\] Provider outbound proxy mode preserves Bun proxy\/NO_PROXY routing /);
+  try {
+    await submitVideoJob({ prompt: "test" }, routedAuth, undefined, publicDns);
+    await pollVideoJob("job", routedAuth, undefined, publicDns);
+    expect(calls.map(init => (init as RequestInit & { proxy?: string }).proxy))
+      .toEqual(["http://proxy.test:3128/", "http://proxy.test:3128/"]);
+    expect(logs.lines("warn")).toHaveLength(1);
+  } finally {
+    logs.restore();
+  }
 });
 
 describe("submitVideoJob", () => {

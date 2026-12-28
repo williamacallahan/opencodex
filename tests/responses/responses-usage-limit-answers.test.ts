@@ -9,6 +9,7 @@ import { handleClaudeMessages } from "../../src/server/claude-messages";
 import { formatReturnDate } from "../../src/lib/usage-limit";
 import type { RequestLogContext } from "../../src/server/request-log";
 import type { OcxConfig } from "../../src/types";
+import { COMBO_TARGET_FAILURE_LINE, guardOperatorLogs } from "../helpers/operator-log-guard";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 
 /**
@@ -19,6 +20,7 @@ import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 const originalFetch = globalThis.fetch;
 let releaseSpendHome: (() => void) | undefined;
 const reset = (): void => { clearComboSelectionState(); clearComboTargetCooldowns(); clearKeyCooldowns(); };
+guardOperatorLogs({ warn: [COMBO_TARGET_FAILURE_LINE] });
 beforeEach(() => { reset(); releaseSpendHome = acquireOwnedSpendHome(); });
 afterEach(() => { releaseSpendHome?.(); releaseSpendHome = undefined; globalThis.fetch = originalFetch; reset(); });
 
