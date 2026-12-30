@@ -76,6 +76,10 @@ RUN cd gui && bun run build
 FROM ${BUN_IMAGE} AS runtime
 WORKDIR /home/bun/app
 
+LABEL org.opencontainers.image.title="opencodex" \
+      org.opencontainers.image.description="Universal provider proxy for OpenAI Codex and Claude Code" \
+      org.opencontainers.image.licenses="MIT"
+
 # Docker supervises this foreground process; retain routed state on stop/recreate.
 # This uses the existing service lifecycle mode and does not install a service manager.
 ENV NODE_ENV=production \
