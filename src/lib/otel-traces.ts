@@ -25,11 +25,27 @@ const SCOPE_NAME = "opencodex.http";
 
 const VALID_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const BLOCKED_EXPORTER_HEADERS = new Set(["content-type", "content-length", "host"]);
+const INVALID_HEADER_VALUE_RE = /[\x00-\x1f\x7f]|[^\x00-\xff]/;
 const TRACEPARENT_V00_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
-const TRACEPARENT_FUTURE_RE = /^(?!00|ff)([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(?:$|-)/;
+const TRACEPARENT_FUTURE_RE = /^(?!00|ff)([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(?:$|-.+)/;
 const ZERO_TRACE_ID = "0".repeat(32);
 const ZERO_SPAN_ID = "0".repeat(16);
-const SAFE_TRACESTATE_RE = /^[\x20-\x7e]+$/;
+const MAX_TRACESTATE_MEMBERS = 32;
+const TRACESTATE_SIMPLE_KEY_RE = /^[a-z][a-z0-9_\-*/]{0,255}$/;
+const TRACESTATE_MULTI_TENANT_KEY_RE = /^[a-z0-9][a-z0-9_\-*/]{0,240}@[a-z][a-z0-9_\-*/]{0,13}$/;
+const TRACESTATE_VALUE_RE = /^(?:[\x20-\x2b\x2d-\x3c\x3e-\x7e]{0,255})[\x21-\x2b\x2d-\x3c\x3e-\x7e]$/;
+const STANDARD_HTTP_METHODS = new Set([
+  "GET",
+  "HEAD",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "OPTIONS",
+  "TRACE",
+  "CONNECT",
+]);
+const PROPAGATION_HOST_RE = /^\.?[a-z0-9.-]+$|^\[?[0-9a-f:]+\]?$/;
 
 const CLOCK_ORIGIN_NS = BigInt(Date.now()) * 1_000_000n;
 const CLOCK_ORIGIN_PERF_MS = performance.now();
@@ -41,6 +57,7 @@ export interface OtlpTracesConfig {
   readonly headers: Readonly<Record<string, string>>;
   readonly serviceName: string;
   readonly serviceVersion?: string;
+  readonly propagationHosts: readonly string[];
 }
 
 export interface ParsedTraceparent {
@@ -56,6 +73,7 @@ export interface TraceContext {
   readonly traceFlags: number;
   readonly tracestate?: string;
   readonly sampled: boolean;
+  readonly propagationHosts?: readonly string[];
 }
 
 export type OtlpAttributeValue =
@@ -129,14 +147,50 @@ function parseHttpUrl(raw: string): URL | null {
   }
 }
 
+function normalizeHostname(raw: string): string {
+  const lower = raw.trim().toLowerCase().replace(/\.+$/, "");
+  return lower.startsWith("[") && lower.endsWith("]") ? lower.slice(1, -1) : lower;
+}
+
+function parsePropagationHosts(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const hosts: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim().toLowerCase().replace(/\.+$/, "");
+    if (!trimmed || trimmed === "." || !PROPAGATION_HOST_RE.test(trimmed)) continue;
+    const normalized = trimmed.startsWith("[") && trimmed.endsWith("]")
+      ? trimmed.slice(1, -1)
+      : trimmed;
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    hosts.push(normalized);
+  }
+  return hosts;
+}
+
+function hostnameMatchesAllowlist(hostname: string, allowlist: readonly string[]): boolean {
+  if (allowlist.length === 0) return false;
+  const target = normalizeHostname(hostname);
+  if (!target) return false;
+  for (const entry of allowlist) {
+    if (entry.startsWith(".")) {
+      if (target.endsWith(entry) && target.length > entry.length) return true;
+    } else if (target === entry) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function parseOtlpHeaders(raw: string | undefined): Record<string, string> {
   const headers: Record<string, string> = {};
   if (!raw) return headers;
   for (const part of raw.split(",")) {
     const eq = part.indexOf("=");
     if (eq <= 0) continue;
-    const key = part.slice(0, eq).trim();
-    if (!key || !VALID_HEADER_NAME.test(key) || BLOCKED_EXPORTER_HEADERS.has(key.toLowerCase())) continue;
+    const key = part.slice(0, eq).trim().toLowerCase();
+    if (!key || !VALID_HEADER_NAME.test(key) || BLOCKED_EXPORTER_HEADERS.has(key)) continue;
     const rawValue = part.slice(eq + 1).trim();
     let decoded = rawValue;
     try {
@@ -144,7 +198,7 @@ function parseOtlpHeaders(raw: string | undefined): Record<string, string> {
     } catch {
       // Keep the raw trimmed value when a header contains an unescaped percent sign.
     }
-    if (!decoded || /[\r\n\0]/.test(decoded)) continue;
+    if (!decoded || INVALID_HEADER_VALUE_RE.test(decoded)) continue;
     headers[key] = decoded;
   }
   return headers;
@@ -166,16 +220,19 @@ export function resolveOtlpTracesConfig(
     if (!parsed) return null;
     const basePath = parsed.pathname.endsWith("/") ? parsed.pathname : `${parsed.pathname}/`;
     parsed.pathname = `${basePath}v1/traces`;
+    parsed.search = "";
+    parsed.hash = "";
     endpoint = parsed.href;
   }
   const headers = parseOtlpHeaders(
     env.OTEL_EXPORTER_OTLP_TRACES_HEADERS?.trim() || env.OTEL_EXPORTER_OTLP_HEADERS?.trim(),
   );
   const serviceName = env.OTEL_SERVICE_NAME?.trim() || DEFAULT_SERVICE_NAME;
+  const propagationHosts = parsePropagationHosts(env.OTEL_EXPORTER_OTLP_PROPAGATION_HOSTS);
   const version = serviceVersion?.trim();
   return version
-    ? { endpoint, headers, serviceName, serviceVersion: version }
-    : { endpoint, headers, serviceName };
+    ? { endpoint, headers, serviceName, serviceVersion: version, propagationHosts }
+    : { endpoint, headers, serviceName, propagationHosts };
 }
 
 function randomNonZeroHex(byteLength: number): string {
@@ -213,18 +270,37 @@ export function formatTraceparent(context: Pick<TraceContext, "traceId" | "spanI
   return `00-${context.traceId}-${context.spanId}-${(context.traceFlags & 0xff).toString(16).padStart(2, "0")}`;
 }
 
+function isValidTracestateKey(key: string): boolean {
+  return TRACESTATE_SIMPLE_KEY_RE.test(key) || TRACESTATE_MULTI_TENANT_KEY_RE.test(key);
+}
+
 function sanitizeTracestate(raw: string | null | undefined): string | undefined {
   if (!raw) return undefined;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > MAX_TRACESTATE_LENGTH || !SAFE_TRACESTATE_RE.test(trimmed)) {
-    return undefined;
+  if (!trimmed || trimmed.length > MAX_TRACESTATE_LENGTH) return undefined;
+  const members: string[] = [];
+  const seenKeys = new Set<string>();
+  for (const rawMember of trimmed.split(",")) {
+    const member = rawMember.replace(/^[ \t]+|[ \t]+$/g, "");
+    if (!member) continue;
+    const eq = member.indexOf("=");
+    if (eq <= 0 || member.indexOf("=", eq + 1) !== -1) return undefined;
+    const key = member.slice(0, eq);
+    const value = member.slice(eq + 1);
+    if (!isValidTracestateKey(key) || !TRACESTATE_VALUE_RE.test(value) || seenKeys.has(key)) {
+      return undefined;
+    }
+    seenKeys.add(key);
+    members.push(`${key}=${value}`);
+    if (members.length > MAX_TRACESTATE_MEMBERS) return undefined;
   }
-  return trimmed;
+  return members.length > 0 ? members.join(",") : undefined;
 }
 
 export function startServerTraceContext(
   traceparentHeader: string | null | undefined,
   tracestateHeader?: string | null,
+  propagationHosts?: readonly string[],
 ): TraceContext {
   const parent = parseTraceparent(traceparentHeader);
   const traceId = parent?.traceId ?? randomNonZeroHex(16);
@@ -237,6 +313,7 @@ export function startServerTraceContext(
     ...(parent ? { parentSpanId: parent.parentSpanId } : {}),
     traceFlags,
     ...(tracestate ? { tracestate } : {}),
+    ...(propagationHosts && propagationHosts.length > 0 ? { propagationHosts } : {}),
     sampled: (traceFlags & 0x01) !== 0,
   };
 }
@@ -264,19 +341,26 @@ function hasHeaderCaseInsensitive(headers: HeadersInit | undefined, name: string
 }
 
 /**
- * Propagate the active W3C trace context onto an outbound fetch init when no explicit
- * `traceparent` header is already present. Leaves inputs untouched when tracing is inactive.
+ * Propagate the active W3C `traceparent` header onto an outbound fetch init only when the target
+ * URL's hostname matches the explicit propagation allowlist and no `traceparent` header is already
+ * present. Never forwards `tracestate` to outbound destinations and leaves inputs untouched when
+ * tracing or the host allowlist is inactive.
  */
-export function injectTraceHeaders(input: RequestInfo | URL, init?: RequestInit): RequestInit | undefined {
+export function injectTraceHeaders(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+  allowedHosts?: readonly string[],
+): RequestInit | undefined {
   const context = activeTraceContext.getStore();
   if (!context) return init;
+  const hosts = allowedHosts ?? context.propagationHosts;
+  if (!hosts || hosts.length === 0) return init;
+  const targetUrl = parseHttpUrl(input instanceof Request ? input.url : String(input));
+  if (!targetUrl || !hostnameMatchesAllowlist(targetUrl.hostname, hosts)) return init;
   const existingHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
   if (hasHeaderCaseInsensitive(existingHeaders, "traceparent")) return init;
   const headers = new Headers(existingHeaders);
   headers.set("traceparent", formatTraceparent(context));
-  if (context.tracestate && !headers.has("tracestate")) {
-    headers.set("tracestate", context.tracestate);
-  }
   return { ...init, headers };
 }
 
@@ -290,9 +374,15 @@ export function unixNanoFromStart(startTimeUnixNano: string, startPerfMs: number
   return (BigInt(startTimeUnixNano) + deltaNs).toString();
 }
 
+function normalizeHttpMethod(raw: string): string {
+  const upper = raw.toUpperCase();
+  return STANDARD_HTTP_METHODS.has(upper) ? upper : "_OTHER";
+}
+
 export function buildServerSpan(input: BuildServerSpanInput): OtlpSpan {
+  const method = normalizeHttpMethod(input.method);
   const attributes: OtlpAttribute[] = [
-    { key: "http.request.method", value: { stringValue: input.method } },
+    { key: "http.request.method", value: { stringValue: method } },
     { key: "http.route", value: { stringValue: input.route } },
     { key: "http.response.status_code", value: { intValue: String(input.status) } },
   ];
@@ -307,7 +397,7 @@ export function buildServerSpan(input: BuildServerSpanInput): OtlpSpan {
     ...(traceContext.parentSpanId ? { parentSpanId: traceContext.parentSpanId } : {}),
     ...(traceContext.tracestate ? { traceState: traceContext.tracestate } : {}),
     flags: traceContext.traceFlags,
-    name: `${input.method} ${input.route}`,
+    name: `${method} ${input.route}`,
     kind: 2,
     startTimeUnixNano: input.startTimeUnixNano,
     endTimeUnixNano: input.endTimeUnixNano,
@@ -376,15 +466,15 @@ export function createOtlpTraceExporter(options: CreateOtlpTraceExporterOptions)
     if (queue.length === 0 || inFlight.size >= maxInFlight) return undefined;
     const batch = queue.splice(0, maxBatchSize);
     const body = JSON.stringify(buildExportPayload(config, batch));
-    const flight = Promise.resolve()
+    const flight = activeTraceContext.exit(() => Promise.resolve()
       .then(async () => {
-        const response = await fetchImpl(config.endpoint, {
+        const response = await activeTraceContext.exit(() => fetchImpl(config.endpoint, {
           method: "POST",
           headers: requestHeaders,
           body,
           redirect: "manual",
           signal: AbortSignal.timeout(exportTimeoutMs),
-        });
+        }));
         await response.body?.cancel().catch(() => {});
         if (!response.ok) {
           exportErrors += 1;
@@ -403,7 +493,7 @@ export function createOtlpTraceExporter(options: CreateOtlpTraceExporterOptions)
           dispatchBatch();
         }
         stopTimerIfIdle();
-      });
+      }));
     inFlight.add(flight);
     return flight;
   };
@@ -551,10 +641,14 @@ export async function traceProxiedRequest<TResponse extends { readonly status: n
 ): Promise<TResponse> {
   const traceRoute = exporter ? normalizeProxiedTraceRoute(pathname, matchers) : null;
   if (!exporter || traceRoute === null) return run();
-  const traceContext = startServerTraceContext(req.headers.get("traceparent"), req.headers.get("tracestate"));
+  const traceContext = startServerTraceContext(
+    req.headers.get("traceparent"),
+    req.headers.get("tracestate"),
+    exporter.config.propagationHosts,
+  );
   const startTimeUnixNano = nowUnixNano();
   const startPerf = performance.now();
-  const method = req.method.toUpperCase();
+  const method = normalizeHttpMethod(req.method);
   return runWithTraceContext(traceContext, async () => {
     try {
       const response = await run();

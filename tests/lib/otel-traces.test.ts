@@ -18,6 +18,7 @@ import {
   runOptionalAsyncFlushHooks,
   runOptionalShutdownHooks,
 } from "../../src/lib/optional-shutdown-hooks";
+import { configuredOutboundFetch } from "../../src/lib/proxy-env";
 import { createServeOptions } from "../../src/server/index/serve-options";
 import { getDefaultConfig } from "../../src/config/proxy-env";
 import { createReadinessGate } from "../../src/server/readiness";
@@ -108,6 +109,7 @@ function savedOtlpEnv() {
     tracesHeaders: process.env.OTEL_EXPORTER_OTLP_TRACES_HEADERS,
     headers: process.env.OTEL_EXPORTER_OTLP_HEADERS,
     serviceName: process.env.OTEL_SERVICE_NAME,
+    propagationHosts: process.env.OTEL_EXPORTER_OTLP_PROPAGATION_HOSTS,
   };
 }
 
@@ -121,6 +123,7 @@ function restoreOtlpEnv(saved: ReturnType<typeof savedOtlpEnv>) {
   assign("OTEL_EXPORTER_OTLP_TRACES_HEADERS", saved.tracesHeaders);
   assign("OTEL_EXPORTER_OTLP_HEADERS", saved.headers);
   assign("OTEL_SERVICE_NAME", saved.serviceName);
+  assign("OTEL_EXPORTER_OTLP_PROPAGATION_HOSTS", saved.propagationHosts);
 }
 
 describe("otel-traces configuration", () => {
@@ -138,13 +141,15 @@ describe("otel-traces configuration", () => {
 
   test("resolves standard endpoints, headers, and default service name", () => {
     expect(resolveOtlpTracesConfig({
-      OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:4318",
-      OTEL_EXPORTER_OTLP_HEADERS: "x-tenant=alpha%20team, content-type=text/plain, bad=a%0Db, =skip",
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:4318?foo=1#frag",
+      OTEL_EXPORTER_OTLP_HEADERS: "X-Tenant=alpha%20team, x-tenant=beta, content-type=text/plain, bad-ctl=a%0Db, bad-del=a%7Fb, bad-uni=%E2%9C%93, =skip",
+      OTEL_EXPORTER_OTLP_PROPAGATION_HOSTS: " Localhost, .internal.example.test., *, invalid/host, localhost ",
     }, "2.100.0")).toEqual({
       endpoint: "http://127.0.0.1:4318/v1/traces",
-      headers: { "x-tenant": "alpha team" },
+      headers: { "x-tenant": "beta" },
       serviceName: "opencodex",
       serviceVersion: "2.100.0",
+      propagationHosts: ["localhost", ".internal.example.test"],
     });
 
     expect(resolveOtlpTracesConfig({
@@ -161,6 +166,7 @@ describe("otel-traces configuration", () => {
       endpoint: "http://127.0.0.1:4318/custom",
       headers: { "x-traces": "2" },
       serviceName: "custom-proxy",
+      propagationHosts: [],
     });
   });
 });
@@ -177,6 +183,7 @@ describe("W3C traceparent parsing and propagation", () => {
       parentSpanId: VALID_SPAN_ID,
       traceFlags: 0,
     });
+    expect(parseTraceparent(`01-${VALID_TRACE_ID}-${VALID_SPAN_ID}-00-`)).toBeNull();
     expect(parseTraceparent(`00-${"0".repeat(32)}-${VALID_SPAN_ID}-01`)).toBeNull();
     expect(parseTraceparent(`00-${VALID_TRACE_ID}-${"0".repeat(16)}-01`)).toBeNull();
     expect(parseTraceparent(`ff-${VALID_TRACE_ID}-${VALID_SPAN_ID}-01`)).toBeNull();
@@ -185,35 +192,68 @@ describe("W3C traceparent parsing and propagation", () => {
     expect(parseTraceparent(null)).toBeNull();
   });
 
-  test("creates child server span context and preserves explicit outbound traceparent", () => {
-    const context = startServerTraceContext(VALID_TRACEPARENT, "vendor=val");
+  test("gates outbound traceparent on allowlist, drops tracestate outbound, and validates tracestate grammar", () => {
+    const context = startServerTraceContext(
+      VALID_TRACEPARENT,
+      "vendor=val, tenant@sys=abc",
+      ["gateway.internal.test", ".mesh.example.test"],
+    );
     expect(context.traceId).toBe(VALID_TRACE_ID);
     expect(context.parentSpanId).toBe(VALID_SPAN_ID);
     expect(context.spanId).not.toBe(VALID_SPAN_ID);
     expect(context.spanId).toMatch(/^[0-9a-f]{16}$/);
     expect(context.sampled).toBe(true);
-    expect(context.tracestate).toBe("vendor=val");
+    expect(context.tracestate).toBe("vendor=val,tenant@sys=abc");
+
+    expect(startServerTraceContext(VALID_TRACEPARENT, "BADKEY=val").tracestate).toBeUndefined();
+    expect(startServerTraceContext(VALID_TRACEPARENT, "vendor=val, vendor=dup").tracestate).toBeUndefined();
+    expect(startServerTraceContext(VALID_TRACEPARENT, "vendor=").tracestate).toBeUndefined();
+    expect(startServerTraceContext(VALID_TRACEPARENT, "vendor=a\tb").tracestate).toBeUndefined();
+    expect(startServerTraceContext(VALID_TRACEPARENT, "vendor=trailing ").tracestate).toBe("vendor=trailing");
+    expect(startServerTraceContext(VALID_TRACEPARENT, "vendor=a=b").tracestate).toBeUndefined();
 
     const unsampled = startServerTraceContext(`00-${VALID_TRACE_ID}-${VALID_SPAN_ID}-00`, "vendor=val");
     expect(unsampled.sampled).toBe(false);
     expect(unsampled.traceFlags).toBe(0);
 
-    expect(injectTraceHeaders("http://example.test/v1/responses", { headers: { accept: "application/json" } }))
+    expect(injectTraceHeaders("http://gateway.internal.test/v1/responses", { headers: { accept: "application/json" } }))
       .toEqual({ headers: { accept: "application/json" } });
 
     runWithTraceContext(context, () => {
       const expected = formatTraceparent(context);
       expect(currentTraceparent()).toBe(expected);
 
-      const injected = injectTraceHeaders("http://example.test/v1/responses", { headers: { accept: "application/json" } });
+      // External SaaS host not in allowlist receives neither traceparent nor tracestate.
+      const external = injectTraceHeaders("https://api.external.test/v1/responses", { headers: { accept: "application/json" } });
+      const externalHeaders = new Headers(external?.headers);
+      expect(externalHeaders.get("traceparent")).toBeNull();
+      expect(externalHeaders.get("tracestate")).toBeNull();
+
+      // Suffix collision must not match `.mesh.example.test`.
+      const suffixSpoof = injectTraceHeaders("https://notmesh.example.test/v1/responses", { headers: { accept: "application/json" } });
+      expect(new Headers(suffixSpoof?.headers).get("traceparent")).toBeNull();
+
+      // Allowlisted exact host and subdomain receive traceparent only (never tracestate).
+      const injected = injectTraceHeaders("http://gateway.internal.test/v1/responses", { headers: { accept: "application/json" } });
       const injectedHeaders = new Headers(injected?.headers);
       expect(injectedHeaders.get("traceparent")).toBe(expected);
-      expect(injectedHeaders.get("tracestate")).toBe("vendor=val");
+      expect(injectedHeaders.get("tracestate")).toBeNull();
 
-      const preserved = injectTraceHeaders("http://example.test/v1/responses", {
+      const subdomain = injectTraceHeaders("http://node.mesh.example.test/v1/responses", { headers: { accept: "application/json" } });
+      expect(new Headers(subdomain?.headers).get("traceparent")).toBe(expected);
+
+      const preserved = injectTraceHeaders("http://gateway.internal.test/v1/responses", {
         headers: { traceparent: VALID_TRACEPARENT },
       });
       expect(new Headers(preserved?.headers).get("traceparent")).toBe(VALID_TRACEPARENT);
+    });
+
+    // Default empty allowlist propagates nowhere.
+    const defaultContext = startServerTraceContext(VALID_TRACEPARENT, "vendor=val");
+    runWithTraceContext(defaultContext, () => {
+      const blocked = injectTraceHeaders("http://127.0.0.1:4318/v1/responses", { headers: { accept: "application/json" } });
+      expect(new Headers(blocked?.headers).get("traceparent")).toBeNull();
+      expect(new Headers(blocked?.headers).get("tracestate")).toBeNull();
     });
   });
 });
@@ -231,6 +271,7 @@ describe("OTLP trace exporter behavior", () => {
         headers: { authorization: "secret-header" },
         serviceName: "opencodex",
         serviceVersion: "2.100.0",
+        propagationHosts: [],
       },
       flushIntervalMs: 0,
       fetchImpl: async (url, init) => {
@@ -289,7 +330,66 @@ describe("OTLP trace exporter behavior", () => {
       droppedSpans: 0,
       exportErrors: 0,
     });
+    const unknownMethodSpan = buildServerSpan({
+      traceContext,
+      method: "CUSTOMVERB",
+      route: "/v1/responses",
+      status: 405,
+      startTimeUnixNano: startNs,
+      endTimeUnixNano: (BigInt(startNs) + 1_000_000n).toString(),
+    });
+    expect(unknownMethodSpan.name).toBe("_OTHER /v1/responses");
+    expect(unknownMethodSpan.attributes[0]).toEqual({
+      key: "http.request.method",
+      value: { stringValue: "_OTHER" },
+    });
+
     expect(exporter.enqueue(span)).toBe(false);
+  });
+
+  test("exporter self-POST exits AsyncLocalStorage even when routed through configuredOutboundFetch", async () => {
+    let seenTraceparent: string | null = "unset";
+    let seenTracestate: string | null = "unset";
+    const collector = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        seenTraceparent = req.headers.get("traceparent");
+        seenTracestate = req.headers.get("tracestate");
+        return new Response(null, { status: 200 });
+      },
+    });
+    try {
+      const exporter = createOtlpTraceExporter({
+        config: {
+          endpoint: `http://127.0.0.1:${collector.port}/v1/traces`,
+          headers: {},
+          serviceName: "opencodex",
+          propagationHosts: ["127.0.0.1"],
+        },
+        maxBatchSize: 1,
+        flushIntervalMs: 0,
+        fetchImpl: (input, init) => configuredOutboundFetch(input, init),
+      });
+      const context = startServerTraceContext(VALID_TRACEPARENT, "vendor=val", ["127.0.0.1"]);
+      runWithTraceContext(context, () => {
+        exporter.enqueue(buildServerSpan({
+          traceContext: context,
+          method: "POST",
+          route: "/v1/responses",
+          status: 200,
+          startTimeUnixNano: nowUnixNano(),
+          endTimeUnixNano: nowUnixNano(),
+        }));
+      });
+      await exporter.flush();
+      exporter.stop();
+      expect(seenTraceparent).toBeNull();
+      expect(seenTracestate).toBeNull();
+      expect(exporter.stats().exportedSpans).toBe(1);
+    } finally {
+      await collector.stop(true);
+    }
   });
 
   test("drops silently on queue overflow, HTTP 500, and network error", async () => {
@@ -300,6 +400,7 @@ describe("OTLP trace exporter behavior", () => {
         endpoint: "http://127.0.0.1:4318/v1/traces",
         headers: {},
         serviceName: "opencodex",
+        propagationHosts: [],
       },
       maxQueueSize: 2,
       maxBatchSize: 2,
