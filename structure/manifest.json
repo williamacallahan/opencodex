@@ -1594,6 +1594,17 @@
       "documents": []
     },
     {
+      "path": "ops/otel-traces.md",
+      "tier": 6,
+      "title": "OTLP Trace Export",
+      "scope": "Opt-in dependency-free OTLP/HTTP JSON trace export, W3C traceparent extraction/propagation, and bounded non-blocking server spans.",
+      "documents": [
+        "src/lib/otel-traces.ts",
+        "src/lib/proxy-env.ts",
+        "src/server/index/serve-options.ts"
+      ]
+    },
+    {
       "path": "ops/test-sandbox-cleanup.md",
       "tier": 6,
       "title": "Test Sandbox Cleanup",

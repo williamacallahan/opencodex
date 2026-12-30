@@ -1,3 +1,4 @@
+import { injectTraceHeaders } from "./otel-traces";
 import { socks5Fetch } from "./socks5-fetch";
 
 export const OUTBOUND_PROXY_ENV_KEYS = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] as const;
@@ -229,6 +230,7 @@ export function configuredOutboundFetch(
   init?: RequestInit,
   fallback?: typeof globalThis.fetch | "responses",
 ): Promise<Response> {
+  init = injectTraceHeaders(input, init);
   const base = typeof fallback === "function" ? fallback : globalThis.fetch === installedFetch ? nativeFetch : globalThis.fetch;
   const explicitProxy = (init as ProxyCapableRequestInit | undefined)?.proxy;
   // An explicit `false` is a decision, so it also has to win over the installed SOCKS wrapper.

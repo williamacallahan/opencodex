@@ -200,6 +200,11 @@ import { reasoningArchiveErrorResponse } from "../responses/reasoning-archive-er
 import { withGrokSessionIdentity } from "../../grok/session-identity";
 import { withCallerSessionIdentity } from "../caller-session-identity";
 import { agentAssertionUnsupportedResponse, hasAgentAssertionAuthorization } from "../../lib/authorization-scheme";
+import {
+  createOtlpTraceExporterFromEnv,
+  registerOtlpTraceExporterHooks,
+  traceProxiedRequest,
+} from "../../lib/otel-traces";
 import { runTurnStateCallerScope } from "../turn-state-handles";
 
 export type ServerIngress = "public" | "unauthenticated-loopback" | "hub-management" | "hub-management-container" | "claude-intercept" | "hub-link" | "local-control";
@@ -293,6 +298,8 @@ export function createServeOptions(ctx: ServeOptionsContext) {
   } = ctx;
   const requestMetrics = metricsExportEnabled(config)
     ? createRequestMetricsOwner(Date.now() / 1000, createRuntimeMetricsCollector(() => config)) : undefined;
+  const otelTraces = createOtlpTraceExporterFromEnv({ serviceVersion: VERSION });
+  if (otelTraces) registerOtlpTraceExporterHooks(otelTraces);
   const requestMetricsLogContext = requestMetrics ? { requestMetricsRecorder: requestMetrics } : {};
   const requestManagementApiDeps: ManagementApiDeps = {
     ...managementApiDeps,
@@ -1975,6 +1982,10 @@ export function createServeOptions(ctx: ServeOptionsContext) {
   const routeFetch = serveOptions.fetch;
   // x-opencodex-served-by on GET /v1/models, whichever branch answered (src/remote/served-by.ts).
   // Each request runs with its own caller slot, which admission fills for turn-state handle binding.
-  return { ...serveOptions, fetch: (req: Request, requestServer: Server<WsData>): Promise<Response> => runTurnStateCallerScope(async () =>
-    stampServedBy(req.method, safeCompatiblePathname(req.url), await routeFetch(req, requestServer))) } as const;
+  return { ...serveOptions, fetch: (req: Request, requestServer: Server<WsData>): Promise<Response> => {
+    const pathname = safeCompatiblePathname(req.url);
+    return traceProxiedRequest(otelTraces, req, pathname, { isOllamaNativePath, contextEndpoint }, () =>
+      runTurnStateCallerScope(async () =>
+        stampServedBy(req.method, pathname, await routeFetch(req, requestServer))));
+  } } as const;
 }

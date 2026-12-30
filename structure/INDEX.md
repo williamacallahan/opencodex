@@ -180,6 +180,7 @@ Background service, docs, release, and design discipline.
 | [`ops/docs-and-release.md`](ops/docs-and-release.md) | Docs site, workflow map, branch policy, release flow, and cross-platform CI. |
 | [`design-methodology.md`](design-methodology.md) | Stage ordering for new GUI, CLI, and user-facing surfaces. |
 | [`ops/cross-platform-ci.md`](ops/cross-platform-ci.md) | Test lanes, platform coverage, aggregate gating, and release CI proof. |
+| [`ops/otel-traces.md`](ops/otel-traces.md) | Opt-in dependency-free OTLP/HTTP JSON trace export, W3C traceparent extraction/propagation, and bounded non-blocking server spans. |
 | [`ops/test-sandbox-cleanup.md`](ops/test-sandbox-cleanup.md) | Test-runner home, case-scoped lifecycle teardown, and Bun test lock generation ownership. |
 
 ## Which doc describes which source
@@ -386,6 +387,8 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/lib/messages-sse-error-presentation.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/lib/model-identity.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/lib/native-harness.ts` | [`transports/agy-passthrough.md`](transports/agy-passthrough.md)<br>[`transports/vibe-passthrough.md`](transports/vibe-passthrough.md)<br>[`transports/muse-passthrough.md`](transports/muse-passthrough.md) |
+| `src/lib/otel-traces.ts` | [`ops/otel-traces.md`](ops/otel-traces.md) |
+| `src/lib/proxy-env.ts` | [`ops/otel-traces.md`](ops/otel-traces.md) |
 | `src/lib/response-service-tier.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/lib/session-affinity-worker-client.ts` | [`transports/responses-spend.md`](transports/responses-spend.md) |
 | `src/lib/session-affinity-worker.ts` | [`transports/responses-spend.md`](transports/responses-spend.md) |
@@ -487,7 +490,7 @@ A source area can be described by more than one doc, because these docs are orga
 | `src/server/index/live-sideband.ts` | [`providers/codex-installation-identity.md`](providers/codex-installation-identity.md) |
 | `src/server/index/local-control-listener.ts` | [`remote-link.md`](remote-link.md) |
 | `src/server/index/ollama-routes.ts` | [`data-planes/ollama-inbound.md`](data-planes/ollama-inbound.md) |
-| `src/server/index/serve-options.ts` | [`providers/codex-installation-identity.md`](providers/codex-installation-identity.md) |
+| `src/server/index/serve-options.ts` | [`providers/codex-installation-identity.md`](providers/codex-installation-identity.md)<br>[`ops/otel-traces.md`](ops/otel-traces.md) |
 | `src/server/index/startup-warnings.ts` | [`data-planes/error-detail.md`](data-planes/error-detail.md) |
 | `src/server/index/websocket-handler.ts` | [`providers/codex-installation-identity.md`](providers/codex-installation-identity.md) |
 | `src/server/inference/advisor-diagnostics.ts` | [`advisor.md`](advisor.md) |
