@@ -84,13 +84,12 @@ describe("loopback listener policy view", () => {
 });
 
 describe("local client inference wires on the loopback listener (#4236)", () => {
-  // src/server/index.ts is a facade now. The allowlist closure stayed in the composition root
-  // while the route branches moved into the serve-options leaf, and the tests below read both:
-  // the allowlist shape from the root, the chat wire's CORS tail from the leaf. Reading only
-  // the facade left indexOf at -1 and sliced an empty branch, so the CORS assertions passed
-  // without checking anything.
+  // src/server/index.ts is a facade now. The allowlist functions live in listener-guards.ts
+  // while the route branches live in the serve-options leaf, so read all three:
+  // the allowlist shape from listener-guards, the chat wire's CORS tail from serve-options.
   const source = [
     readFileSync(repoPath("src/server/index.ts"), "utf8"),
+    readFileSync(repoPath("src/server/index/listener-guards.ts"), "utf8"),
     readFileSync(repoPath("src/server/index/serve-options.ts"), "utf8"),
   ].join("\n");
 

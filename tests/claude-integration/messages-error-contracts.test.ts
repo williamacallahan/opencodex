@@ -199,7 +199,7 @@ test("W1/W3 envelope writers are covered by explicit dispositions", async () => 
   expect(actual).toEqual(Object.fromEntries(envelopeWriterRows.map(([path, count]) => [path, count])));
   const bypassRows = [
     ["src/claude/message-threads.ts", 2], ["src/server/inbound-body-admission.ts", 4],
-    ["src/server/index.ts", 4], ["src/server/admission-model-scope.ts", 0], ["src/server/workflow-refusal.ts", 1],
+    ["src/server/index.ts", 0], ["src/server/index/listener-guards.ts", 4], ["src/server/admission-model-scope.ts", 0], ["src/server/workflow-refusal.ts", 1],
   ] as const;
   for (const [path, count] of bypassRows) {
     const actual = readFileSync(repoPath(path), "utf8").split("\n").filter(line => /type: "error"|error_code|server_busy|server_restarting|package_tree_changed|formatErrorResponse\(/.test(line)).length;
