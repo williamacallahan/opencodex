@@ -1,10 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { createServer } from "node:http";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   addFinalRequestLog, addRequestLog, clearRequestLogsForTests, getRequestLogEntries, requestLogEntryFromPersistedUsage,
-  httpStatusForRequestLogTerminal, inspectResponseLogSsePayload,
+  httpStatusForRequestLogTerminal, inspectResponseLogJson, inspectResponseLogSsePayload,
   type RequestLogContext, type RequestLogEntry,
 } from "../../src/server/request-log";
 import { recordLocalFailureDetail, recordUpstreamValidationDetail } from "../../src/server/request-log-failure-detail";
@@ -18,6 +19,10 @@ import {
 import { museLimitReport } from "../../gui/src/muse-limit-observation";
 import { requestLogDto } from "../../src/server/management/shared";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { handleResponses } from "../../src/server/responses";
+import type { OcxConfig } from "../../src/types";
+import { captureConsoleEachTest, unexpectedLines } from "../helpers/captured-console";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { log } from "../helpers/request-log-entry";
 
 // A provider key with no recognizable prefix, so pattern-based redaction cannot spot it.
@@ -346,4 +351,114 @@ test("validation capture preserves only an allowlisted upstream error type", () 
     expect(ctx.failureDetail?.type).toBe(expected);
     expect(ctx.failureDetail?.validation).toEqual([{ field: "store", type: "extra_forbidden" }]);
   }
+});
+
+describe("bare context_length_exceeded terminal logging", () => {
+  const logs = captureConsoleEachTest(["info", "warn", "error"]);
+  const ALLOWED_LOGS = [
+    /^\[opencodex\] level=info event=prompt_cache\.outcome /,
+    /^\[opencodex\] level=warn upstream failure /,
+  ];
+  afterEach(() => {
+    expect(unexpectedLines([...logs.lines("info"), ...logs.lines("warn"), ...logs.lines("error")], ALLOWED_LOGS)).toEqual([]);
+  });
+
+  test("bare context_length_exceeded logs status=400 and code=context_length_exceeded on warning line", () => {
+    const log: RequestLogContext = { model: "fixture-model", provider: "openai" };
+    log.terminalSource = "synthetic";
+    inspectResponseLogJson(log, JSON.stringify({
+      type: "error",
+      error: {
+        type: "invalid_request_error",
+        code: "context_length_exceeded",
+        message: "Your input exceeds the context window of this model. Please adjust your input and try again.",
+      },
+    }));
+    const rows: RequestLogEntry[] = [];
+    addFinalRequestLog("bare-context-fixture", Date.now(), log, httpStatusForRequestLogTerminal("failed", log),
+      { terminalStatus: "failed", closeReason: "terminal" }, entry => rows.push(entry));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.status).toBe(400);
+    expect(rows[0]!.upstreamErrorType).toBe("invalid_request_error");
+    expect(rows[0]!.upstreamErrorCode).toBe("context_length_exceeded");
+    expect(logs.lines("warn").filter(line =>
+      /request=bare-context-fixture .*status=400 type=invalid_request_error code=context_length_exceeded .*final=400/.test(line),
+    )).toHaveLength(1);
+  });
+
+  test("combo onNativePassthroughTerminal carries bareContextOverflow and clears it on genuine terminal", async () => {
+    const prelude = [
+      "event: response.created",
+      'data: {"type":"response.created","response":{"id":"resp_ctx_1","status":"in_progress"}}',
+      "",
+      "event: response.in_progress",
+      'data: {"type":"response.in_progress","response":{"id":"resp_ctx_1","status":"in_progress"}}',
+      "",
+      "event: response.output_item.added",
+      'data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}',
+      "",
+      "",
+    ].join("\n");
+    const overflowError = [
+      "event: error",
+      'data: {"type":"error","error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Your input exceeds the context window of this model. Please adjust your input and try again."}}',
+      "",
+      "",
+    ].join("\n");
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(prelude);
+      setTimeout(() => res.end(overflowError), 50);
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address() as { port: number };
+    const releaseSpendHome = acquireOwnedSpendHome();
+    try {
+      const config: OcxConfig = {
+        port: 0,
+        defaultProvider: "a",
+        providers: {
+          a: { adapter: "openai-responses", baseUrl: `http://127.0.0.1:${address.port}/v1`, allowPrivateNetwork: true, authMode: "key", apiKey: "test-key" },
+        },
+        combos: {
+          "ctx-combo": { strategy: "failover", targets: [{ provider: "a", model: "m1" }] },
+        },
+      };
+      const logCtx: RequestLogContext = { model: "", provider: "" };
+      const rows: RequestLogEntry[] = [];
+      const response = await handleResponses(new Request("http://localhost/v1/responses", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "combo/ctx-combo", stream: true, input: "hi" }),
+      }), config, logCtx, {
+        onNativePassthroughTerminal: status => {
+          addFinalRequestLog("combo-bare-context", Date.now(), logCtx, httpStatusForRequestLogTerminal(status, logCtx),
+            { terminalStatus: status, closeReason: "terminal" }, entry => rows.push(entry));
+        },
+      });
+      await response.text();
+      expect(logCtx.bareContextOverflow).toBe(true);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.status).toBe(400);
+      expect(rows[0]!.attempts?.[0]?.status).toBe(400);
+      expect(rows[0]!.upstreamErrorCode).toBe("context_length_exceeded");
+      expect(logs.lines("warn").filter(line =>
+        /request=combo-bare-context .*status=400 type=invalid_request_error code=context_length_exceeded .*final=400/.test(line),
+      )).toHaveLength(1);
+      // A subsequent genuine response.failed terminal clears bareContextOverflow and records its own status.
+      const superseded: RequestLogContext = { ...logCtx, terminalSource: "upstream" };
+      inspectResponseLogJson(superseded, JSON.stringify({
+        type: "response.failed",
+        response: { error: { type: "server_error", code: "server_is_overloaded", message: "Server is overloaded" } },
+      }));
+      expect(superseded.bareContextOverflow).toBeUndefined();
+      const supersededRows: RequestLogEntry[] = [];
+      addFinalRequestLog("combo-bare-context-superseded", Date.now(), superseded, httpStatusForRequestLogTerminal("failed", superseded),
+        { terminalStatus: "failed", closeReason: "terminal" }, entry => supersededRows.push(entry));
+      expect(supersededRows[0]!.status).toBe(503);
+    } finally {
+      releaseSpendHome();
+      server.close();
+    }
+  });
 });
