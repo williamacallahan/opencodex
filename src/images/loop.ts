@@ -1173,7 +1173,9 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
           }
           // Prune artifacts once after the entire batch so a tight keepCount
           // cannot delete a video from an earlier call in this same iteration.
-          pruneArtifacts(videoPlan?.artifactsKeepCount ?? plan?.artifactsKeepCount);
+          if (fulfilled.some(f => f.result.ok && f.result.files && f.result.files.length > 0)) {
+            pruneArtifacts(videoPlan?.artifactsKeepCount ?? plan?.artifactsKeepCount);
+          }
           // Drop results whose artifact files were pruned — never hand the model a dead path.
           for (const f of fulfilled) {
             if (!f.result.ok || !f.result.files || f.result.files.length === 0) continue;

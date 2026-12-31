@@ -234,7 +234,6 @@ describe("a web-search turn", () => {
 });
 
 describe("an image-bridge turn", () => {
-  guardOperatorLogs({ warn: [/^\[images\] prune: could not read .+ENOENT/] });
   const plan = { provider: {} as never, auth: { baseUrl: "https://api.x.ai", token: "test-token" },
     model: "grok-imagine-image-quality", toolNames: new Set(["image_gen"]) } as ImageBridgePlan;
   const parsed = () => ({ modelId: "m", context: { messages: [], tools: [] }, stream: true, options: {} }) as OcxParsedRequest;
