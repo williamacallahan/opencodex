@@ -381,7 +381,7 @@ export function warnUpstreamFailures(input: {
     const type = terminalType ?? (attemptType === undefined ? undefined : upstreamDiagnosticLogFields({ upstreamErrorType: attemptType }).upstreamErrorType);
     // Quota codes print too: cause says rate-limit for every 429, and only the code tells an
     // operator that the account is spent rather than briefly throttled.
-    const code = rawCode !== undefined && (KNOWN_BARE_ERROR_CODES.has(rawCode) || STRUCTURED_QUOTA_CODES.has(rawCode) || ACCOUNT_REFUSAL_CODES.has(rawCode))
+    const code = rawCode !== undefined && (KNOWN_BARE_ERROR_CODES.has(rawCode) || STRUCTURED_QUOTA_CODES.has(rawCode) || ACCOUNT_REFUSAL_CODES.has(rawCode) || rawCode === "context_length_exceeded")
       ? rawCode : index === lastIndex && (input.errorCode === "account_quota_retry" || input.errorCode === "account_refusal_retry") ? input.errorCode : undefined;
     // Request history retains the first diagnostic, which can precede a different terminal error.
     const firstCode = !code && attempt.status >= 500 && attempt.status < 600 ? serverErrorReason(rawCode) : undefined;

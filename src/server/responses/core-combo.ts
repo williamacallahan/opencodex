@@ -1407,6 +1407,8 @@ export async function executeComboResponses(
         if (childLog.transportPhase !== undefined) logCtx.transportPhase = childLog.transportPhase;
         if (childLog.terminalSource !== undefined) logCtx.terminalSource = childLog.terminalSource;
         if (childLog.causeHint !== undefined) logCtx.causeHint = childLog.causeHint;
+        if (childLog.bareContextOverflow) logCtx.bareContextOverflow = true;
+        else delete logCtx.bareContextOverflow;
         // A committed stream that ends failed is a target failure too; incomplete is an answer.
         if (status === "failed") jevPin?.forget();
         options.onNativePassthroughTerminal?.(status, syntheticServerStatus);
