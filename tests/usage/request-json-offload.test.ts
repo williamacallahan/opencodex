@@ -268,13 +268,16 @@ describe("large JSON request bodies parse off the serving thread", () => {
   });
 
   test("concurrent large bodies are posted one at a time when capped and run in parallel across workers by default", async () => {
+    stopWorkerNow();
     setOffThreadWorkerLimitForTests(1);
     try {
       const before = offThreadParseStats();
-      const a = readWithSignal(large, new AbortController().signal);
-      await until(() => offThreadParseStats().inFlight === 1);
-      const b = readWithSignal(bytes, new AbortController().signal);
-      await until(() => offThreadParseStats().queued === 1);
+      // Submit both jobs in one event-loop turn so the worker cannot finish `a`
+      // before `b` enters the queue under parallel test-suite load.
+      const a = parseJsonBodyOffThread(large, parseOptions);
+      const b = parseJsonBodyOffThread(bytes, parseOptions);
+      expect(offThreadParseStats().inFlight).toBe(1);
+      expect(offThreadParseStats().queued).toBe(1);
       expect(offThreadParseStats().posted).toBe(before.posted + 1);
       await Promise.all([a, b]);
       expect(offThreadParseStats().posted).toBe(before.posted + 2);
