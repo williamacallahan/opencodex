@@ -25,6 +25,7 @@ import {
   inspectChangedRun,
   resolveBunTestArgs,
   resolveBunTestPlan,
+  resolveDefaultTestParallelism,
   runTestLane,
   selectChangedComparisonRef,
   SERIAL_FULL_SUITE_FILES,
@@ -697,15 +698,29 @@ describe("Windows test TEMP recovery", () => {
  * These pin the argv so the bound cannot be dropped again silently.
  */
 describe("bun test argv", () => {
+  const defaultParallel = `--parallel=${resolveDefaultTestParallelism()}`;
+
+  test("default parallelism scales gently on high-core hosts and stays 4 on small hosts", () => {
+    expect(resolveDefaultTestParallelism(4)).toBe(4);
+    expect(resolveDefaultTestParallelism(10)).toBe(4);
+    expect(resolveDefaultTestParallelism(16)).toBe(4);
+    expect(resolveDefaultTestParallelism(19)).toBe(4);
+    expect(resolveDefaultTestParallelism(20)).toBe(5);
+    expect(resolveDefaultTestParallelism(24)).toBe(6);
+    expect(resolveDefaultTestParallelism(32)).toBe(8);
+    expect(resolveDefaultTestParallelism(64)).toBe(8);
+  });
+
   test("a filter-less run gets isolate, bounded parallelism and the suite path", () => {
-    expect(resolveBunTestArgs([])).toEqual(["--isolate", "--parallel=4", "./tests/"]);
+    expect(resolveBunTestArgs([])).toEqual(["--isolate", defaultParallel, "./tests/"]);
+    expect(resolveBunTestArgs([], undefined, 4)).toEqual(["--isolate", "--parallel=4", "./tests/"]);
   });
 
   test("the default full suite quarantines load-sensitive files into one-worker lanes", () => {
     const plan = resolveBunTestPlan([]);
     expect(plan).toHaveLength(SERIAL_FULL_SUITE_FILES.length + 1);
     expect(plan[0]?.label).toBe("parallel suite");
-    expect(plan[0]?.args).toContain("--parallel=4");
+    expect(plan[0]?.args).toContain(defaultParallel);
     expect(plan[0]?.args).toContain("./tests/");
     for (const file of SERIAL_FULL_SUITE_FILES) {
       // The ignore glob and the lane label use the basename; only the lane argv carries the
@@ -758,9 +773,9 @@ describe("bun test argv", () => {
 
   test("a file filter keeps isolate and bounded parallelism but no suite path", () => {
     expect(resolveBunTestArgs(["tests/foo.test.ts"]))
-      .toEqual(["--isolate", "--parallel=4", "tests/foo.test.ts"]);
+      .toEqual(["--isolate", defaultParallel, "tests/foo.test.ts"]);
     expect(resolveBunTestArgs(["-"]))
-      .toEqual(["--isolate", "--parallel=4", "-"]);
+      .toEqual(["--isolate", defaultParallel, "-"]);
   });
 
   test("a caller-supplied concurrency is left alone", () => {
@@ -776,26 +791,26 @@ describe("bun test argv", () => {
 
   test("option-only arguments still count as a full suite run", () => {
     expect(resolveBunTestArgs(["--timeout=30000"]))
-      .toEqual(["--isolate", "--parallel=4", "--timeout=30000", "./tests/"]);
+      .toEqual(["--isolate", defaultParallel, "--timeout=30000", "./tests/"]);
     expect(resolveBunTestArgs(["--timeout", "30000"]))
-      .toEqual(["--isolate", "--parallel=4", "--timeout", "30000", "./tests/"]);
+      .toEqual(["--isolate", defaultParallel, "--timeout", "30000", "./tests/"]);
     expect(resolveBunTestArgs(["--timeout", "30000", "tests/foo.test.ts"]))
-      .toEqual(["--isolate", "--parallel=4", "--timeout", "30000", "tests/foo.test.ts"]);
+      .toEqual(["--isolate", defaultParallel, "--timeout", "30000", "tests/foo.test.ts"]);
     expect(resolveBunTestArgs(["--timings", ".bun-test-timings/current.json"]))
       .toEqual([
         "--isolate",
-        "--parallel=4",
+        defaultParallel,
         "--timings",
         ".bun-test-timings/current.json",
         "./tests/",
       ]);
     for (const configFlag of ["-c", "--config"]) {
       expect(resolveBunTestArgs([configFlag, "ci.bunfig.toml"]))
-        .toEqual(["--isolate", "--parallel=4", configFlag, "ci.bunfig.toml", "./tests/"]);
+        .toEqual(["--isolate", defaultParallel, configFlag, "ci.bunfig.toml", "./tests/"]);
     }
     expect(resolveBunTestArgs(["-t", "serial test"])).toEqual([
       "--isolate",
-      "--parallel=4",
+      defaultParallel,
       "-t",
       "serial test",
       "./tests/",
@@ -804,19 +819,19 @@ describe("bun test argv", () => {
 
   test("arguments after the delimiter are passed through instead of parsed as wrapper flags", () => {
     expect(resolveBunTestArgs(["--", "--parallel=2"]))
-      .toEqual(["--isolate", "--parallel=4", "--", "--parallel=2"]);
+      .toEqual(["--isolate", defaultParallel, "--", "--parallel=2"]);
     const mergeBase = "0123456789abcdef0123456789abcdef01234567";
     expect(resolveBunTestArgs(["--", "--changed=fixture"], mergeBase))
-      .toEqual(["--isolate", "--parallel=4", "--", "--changed=fixture"]);
+      .toEqual(["--isolate", defaultParallel, "--", "--changed=fixture"]);
     expect(inspectChangedRun(["--", "--changed=fixture"])).toBeNull();
   });
 
   test("changed-mode stays explicitly filtered without redundant arguments", () => {
     expect(resolveBunTestArgs(["--changed=dev"]))
-      .toEqual(["--isolate", "--parallel=4", "--changed=dev"]);
+      .toEqual(["--isolate", defaultParallel, "--changed=dev"]);
     const mergeBase = "0123456789abcdef0123456789abcdef01234567";
     expect(resolveBunTestArgs(["--changed=dev"], mergeBase))
-      .toEqual(["--isolate", "--parallel=4", "--changed=" + mergeBase]);
+      .toEqual(["--isolate", defaultParallel, "--changed=" + mergeBase]);
     expect(resolveBunTestPlan(["--changed=dev"])).toHaveLength(1);
   });
 

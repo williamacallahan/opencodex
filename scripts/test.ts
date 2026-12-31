@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { availableParallelism, cpus, homedir, tmpdir } from "node:os";
 import { dirname, basename, join } from "node:path";
 import { getTestRunnerBun } from "./lib/test-runner-bun";
 import { CHANGED_COMPARISON_REFS, resolveChangedBaseRef } from "./lib/changed-base";
@@ -169,6 +169,17 @@ function hasCliFlag(requested: string[], name: string): boolean {
 }
 
 const DEFAULT_TEST_PARALLELISM = 4;
+const MAX_DEFAULT_TEST_PARALLELISM = 8;
+
+/**
+ * Scale default test workers gently on high-core hosts (at most 25% of cores, clamped to [4, 8]).
+ * Small hosts (<= 19 cores, including CI runners and 8-16 core laptops) remain at 4.
+ */
+export function resolveDefaultTestParallelism(hostCores?: number): number {
+  const detected = hostCores ?? (typeof availableParallelism === "function" ? availableParallelism() : cpus().length);
+  const normalized = Number.isFinite(detected) && detected > 0 ? detected : DEFAULT_TEST_PARALLELISM;
+  return Math.min(MAX_DEFAULT_TEST_PARALLELISM, Math.max(DEFAULT_TEST_PARALLELISM, Math.floor(normalized / 4)));
+}
 
 // Bun 1.4.0 builds `bun test` options from its test, runtime, transpiler, and base tables.
 // Only required values consume the next argument. Optional values such as `--parallel=2`
@@ -398,6 +409,7 @@ function isFullSuiteRun(requested: string[]): boolean {
 export function resolveBunTestArgs(
   requested: string[],
   comparisonCommit?: string,
+  defaultParallelism: number = resolveDefaultTestParallelism(),
 ): string[] {
   const delimiterIndex = requested.indexOf("--");
   const effectiveRequested = comparisonCommit
@@ -410,7 +422,7 @@ export function resolveBunTestArgs(
     : requested;
   const args = ["--isolate"];
   if (!hasCliFlag(effectiveRequested, "--parallel")) {
-    args.push(`--parallel=${DEFAULT_TEST_PARALLELISM}`);
+    args.push(`--parallel=${defaultParallelism}`);
   }
   args.push(...effectiveRequested);
   if (isFullSuiteRun(effectiveRequested)) args.push("./tests/");
@@ -519,6 +531,7 @@ function canUseSerialLanes(requested: string[]): boolean {
 export function resolveBunTestPlan(
   requested: string[], comparisonCommit?: string,
   env: Record<string, string | undefined> = process.env,
+  defaultParallelism: number = resolveDefaultTestParallelism(),
 ): BunTestLane[] {
   const { forwarded, alsoTargets } = extractWrapperAlsoTargets(requested);
   const rawTimeout = env.OCX_TEST_MAIN_TIMEOUT_MS;
@@ -534,10 +547,10 @@ export function resolveBunTestPlan(
     isAlso: true,
   }));
   if (!canUseSerialLanes(forwarded)) {
-    return [{ label: "suite", args: resolveBunTestArgs(forwarded, comparisonCommit), timeoutMs: mainTimeout }, ...alsoLanes];
+    return [{ label: "suite", args: resolveBunTestArgs(forwarded, comparisonCommit, defaultParallelism), timeoutMs: mainTimeout }, ...alsoLanes];
   }
 
-  const mainArgs = resolveBunTestArgs(forwarded, comparisonCommit);
+  const mainArgs = resolveBunTestArgs(forwarded, comparisonCommit, defaultParallelism);
   const rootIndex = mainArgs.lastIndexOf("./tests/");
   const ignores = SERIAL_FULL_SUITE_FILES.flatMap(file => ["--path-ignore-patterns", `**/${basename(file)}`]);
   mainArgs.splice(rootIndex === -1 ? mainArgs.length : rootIndex, 0, ...ignores);
@@ -886,8 +899,9 @@ if (import.meta.main) {
       }
       const elapsedSeconds = Math.round((Date.now() - startedAt) / 1000);
       if (isFullSuiteRun(requestedTests) && elapsedSeconds > 600) {
+        const resolvedParallelism = resolveDefaultTestParallelism();
         console.warn(
-          `[test] the suite took ${elapsedSeconds}s; with --parallel=${DEFAULT_TEST_PARALLELISM} it should finish in a few minutes on an idle machine. `
+          `[test] the suite took ${elapsedSeconds}s; with --parallel=${resolvedParallelism} it should finish in a few minutes on an idle machine. `
           + "Check for another test runner, a busy CPU, or a test that started polling something real.",
         );
       }
