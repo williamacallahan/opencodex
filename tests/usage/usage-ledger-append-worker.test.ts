@@ -117,7 +117,7 @@ describe("usage-ledger append worker", () => {
     expect(heldLedgerAppends().rows).toBe(3);
 
     // Let the micro-batch timer dispatch all 3 rows as one batch to the held worker.
-    await Bun.sleep(130);
+    await Bun.sleep(550);
     expect(landedOffsets).toHaveLength(0);
     expect(heldLedgerAppends().rows).toBe(3);
 

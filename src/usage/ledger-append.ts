@@ -68,7 +68,7 @@ export type LedgerAppendFence = Readonly<{ ownerGeneration: number; epoch: numbe
 
 const DRAIN_SLICE_ROWS = 32;
 const DRAIN_SLICE_BYTES = 256 * 1024;
-const USAGE_APPEND_BATCH_DELAY_MS = 100;
+const USAGE_APPEND_BATCH_DELAY_MS = 500;
 /** Where a row ended up: the byte offset in the live file just past its LF. */
 export interface LandedUsageRow { readonly endOffset: number }
 
