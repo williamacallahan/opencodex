@@ -139,8 +139,9 @@ export class SpendJournalFileWriter {
   private appendFd: number | undefined;
   private appendDev: bigint | undefined;
   private appendIno: bigint | undefined;
+  private appendCheckedAt: number | undefined;
 
-  constructor(readonly path: string) {
+  constructor(readonly path: string, private readonly statRecheckMs = 0) {
     this.dir = dirname(path);
   }
 
@@ -150,6 +151,7 @@ export class SpendJournalFileWriter {
     this.appendFd = undefined;
     this.appendDev = undefined;
     this.appendIno = undefined;
+    this.appendCheckedAt = undefined;
     try { closeSync(fd); } catch { /* best effort */ }
   }
 
@@ -170,8 +172,27 @@ export class SpendJournalFileWriter {
   appendLines(lines: readonly string[], beforeWrite?: () => void): void {
     if (lines.length === 0) return;
     this.ensureDir();
-    const before = inspectSafeLedgerFile(this.path, "journal");
     const text = `${lines.join("\n")}\n`;
+    const now = process.platform !== "win32" && this.statRecheckMs > 0 ? Date.now() : 0;
+    const payload = process.platform !== "win32" ? Buffer.from(text, "utf8") : undefined;
+    if (
+      payload !== undefined
+      && this.appendFd !== undefined
+      && this.statRecheckMs > 0
+      && this.appendCheckedAt !== undefined
+      && now >= this.appendCheckedAt
+      && now - this.appendCheckedAt < this.statRecheckMs
+    ) {
+      try {
+        beforeWrite?.();
+        writeBufferAll(this.appendFd, payload);
+        return;
+      } catch {
+        this.close();
+        // Fall through to inspect and reopen on a stale handle; real I/O errors rethrow below.
+      }
+    }
+    const before = inspectSafeLedgerFile(this.path, "journal");
     if (process.platform === "win32") {
       const created = before === null;
       beforeWrite?.();
@@ -180,14 +201,14 @@ export class SpendJournalFileWriter {
       hardenLedgerFile(this.path, { force: created });
       return;
     }
-    const payload = Buffer.from(text, "utf8");
     if (before !== null && this.appendFd !== undefined && before.dev === this.appendDev && before.ino === this.appendIno) {
       if ((Number(before.mode) & 0o777) !== 0o600) {
         try { chmodSync(this.path, 0o600); } catch { /* best-effort: a non-owner cannot chmod */ }
       }
       try {
         beforeWrite?.();
-        writeBufferAll(this.appendFd, payload);
+        writeBufferAll(this.appendFd, payload!);
+        this.appendCheckedAt = this.statRecheckMs > 0 ? now : undefined;
         return;
       } catch {
         this.close();
@@ -216,10 +237,11 @@ export class SpendJournalFileWriter {
         try { chmodSync(this.path, 0o600); } catch { /* best-effort: a non-owner cannot chmod */ }
       }
       beforeWrite?.();
-      writeBufferAll(fd, payload);
+      writeBufferAll(fd, payload!);
       this.appendFd = fd;
       this.appendDev = opened.dev;
       this.appendIno = opened.ino;
+      this.appendCheckedAt = this.statRecheckMs > 0 ? now : undefined;
     } catch (error) {
       try { closeSync(fd); } catch { /* best effort */ }
       throw error;

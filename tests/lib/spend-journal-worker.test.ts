@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, realpathSync } from "node:fs";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { linkSync, mkdtempSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,9 +10,11 @@ import {
   parseSpendJournalRecord,
   resetSharedSpendLedgerForTest,
   setSharedSpendJournalAsyncWorkerEnabled,
+  setSpendJournalFaultForTests,
   sharedSpendLedger,
   SPEND_LEDGER_JOURNAL_FILENAME,
 } from "../../src/lib/spend-reservation-ledger";
+import { SpendJournalFileWriter } from "../../src/lib/spend-journal-io";
 import {
   hasPendingSpendJournalWorkerOps,
   setSpendJournalWorkerBackoffForTests,
@@ -62,6 +64,7 @@ async function until(condition: () => boolean, what: string, timeoutMs = 10_000)
 }
 
 afterEach(async () => {
+  setSpendJournalFaultForTests(undefined);
   if (holdBuffer) {
     releaseHold(holdBuffer);
     holdBuffer = null;
@@ -278,6 +281,167 @@ describe("spend-journal worker", () => {
       expect(admitted).toBe(true);
     } finally {
       setSpendJournalWorkerBackoffForTests(true);
+    }
+  });
+
+  test("observe-mode reserves at compactAfterRecords (8,192) batch and compact to a single checkpoint", async () => {
+    const dir = ownedHome("ocx-spend-worker-compact-8192-");
+    setSharedSpendJournalAsyncWorkerEnabled(true);
+    const ledger = sharedSpendLedger();
+    const totalReserves = 8_192;
+    for (let i = 0; i < totalReserves; i += 1) {
+      expect(ledger.reserve({
+        sendId: `cmp-${i}`,
+        scopes: { poolId: "openai" },
+        inputTokens: 1,
+        outputCeilingTokens: 0,
+      }).reserved).toBe(true);
+    }
+
+    const journalPath = join(dir, SPEND_LEDGER_JOURNAL_FILENAME);
+    await until(() => {
+      try {
+        const lines = readFileSync(journalPath, "utf8").trim().split("\n").filter(Boolean);
+        return lines.length === 1 && parseSpendJournalRecord(lines[0]!)?.kind === "checkpoint";
+      } catch {
+        return false;
+      }
+    }, "spend-ledger.jsonl compacted to single checkpoint");
+
+    await flushSharedSpendJournal(5_000);
+
+    const lines = readFileSync(journalPath, "utf8").trim().split("\n").filter(Boolean);
+    expect(lines).toHaveLength(1);
+    expect(parseSpendJournalRecord(lines[0]!)?.kind).toBe("checkpoint");
+
+    // Batched at 64 lines per append plus 1 compaction rewrite (129 writes vs 8,192+).
+    const stats = snapshotRuntimeTelemetryCounters().storageWriteDuration.spend_journal;
+    expect(stats.count).toBeLessThan(200);
+
+    const replayed = createSpendReservationLedger({
+      journal: createOwnedFileSpendJournal(mintSpendLedgerStorage(SPEND_LEDGER_JOURNAL_FILENAME)),
+      salt: readFileSync(join(dir, "spend-ledger.salt"), "utf8").trim(),
+    });
+    expect(replayed.snapshot("pool", "openai")).toMatchObject({ settled: 0, reserved: 0, unresolved: totalReserves });
+  });
+
+  test("observe-mode compaction waits for in-flight appends in FIFO order and preserves settled state", async () => {
+    const dir = ownedHome("ocx-spend-worker-compact-fifo-");
+    setSharedSpendJournalAsyncWorkerEnabled(true);
+    const ledger = sharedSpendLedger();
+    ledger.reconfigure({
+      ...DEFAULT_SPEND_RESERVATION_POLICY,
+      compactAfterRecords: 6,
+    });
+
+    holdBuffer = new SharedArrayBuffer(4);
+    Atomics.store(new Int32Array(holdBuffer), 0, 1);
+    await setSpendJournalWorkerHoldForTests(holdBuffer);
+
+    for (let i = 0; i < 3; i += 1) {
+      expect(ledger.reserve({
+        sendId: `fifo-${i}`,
+        scopes: { poolId: "openai" },
+        inputTokens: 10,
+        outputCeilingTokens: 5,
+      }).reserved).toBe(true);
+      expect(ledger.markDispatched(`fifo-${i}`)).toBe(true);
+      expect(ledger.settle(`fifo-${i}`, { inputTokens: 8, outputTokens: 2 })).toBe(true);
+    }
+
+    const journalPath = join(dir, SPEND_LEDGER_JOURNAL_FILENAME);
+    const realJournalPath = join(realpathSync.native(dir), SPEND_LEDGER_JOURNAL_FILENAME);
+    await until(() => hasPendingSpendJournalWorkerOps(realJournalPath), "FIFO append batch posted");
+    // While the append batch is still blocked in the worker, compaction must not have written a checkpoint.
+    expect(readFileSync(journalPath, "utf8")).toBe("");
+
+    releaseHold(holdBuffer);
+    holdBuffer = null;
+
+    await until(() => {
+      try {
+        const lines = readFileSync(journalPath, "utf8").trim().split("\n").filter(Boolean);
+        return lines.length === 1 && parseSpendJournalRecord(lines[0]!)?.kind === "checkpoint";
+      } catch {
+        return false;
+      }
+    }, "deferred checkpoint rewrite after FIFO appends drained");
+
+    await flushSharedSpendJournal(5_000);
+    const replayed = createSpendReservationLedger({
+      journal: createOwnedFileSpendJournal(mintSpendLedgerStorage(SPEND_LEDGER_JOURNAL_FILENAME)),
+      salt: readFileSync(join(dir, "spend-ledger.salt"), "utf8").trim(),
+    });
+    expect(replayed.snapshot("pool", "openai")).toMatchObject({ settled: 30, reserved: 0, unresolved: 0 });
+    expect(snapshotRuntimeTelemetryCounters().storageWriteDuration.spend_journal.count).toBe(2);
+  });
+
+  test("observe-mode compaction never overtakes a failed append batch", async () => {
+    const dir = ownedHome("ocx-spend-worker-compact-fail-");
+    setSharedSpendJournalAsyncWorkerEnabled(true);
+    const ledger = sharedSpendLedger();
+    ledger.reconfigure({
+      ...DEFAULT_SPEND_RESERVATION_POLICY,
+      compactAfterRecords: 2,
+    });
+
+    // Write one initial record synchronously before adding an extra hard link so the worker's
+    // appendLines call fails with extra-hard-link without touching the original file.
+    const journalPath = join(dir, SPEND_LEDGER_JOURNAL_FILENAME);
+    const originalJournal = createOwnedFileSpendJournal(mintSpendLedgerStorage(SPEND_LEDGER_JOURNAL_FILENAME));
+    originalJournal.append(JSON.stringify({ v: 1, kind: "lost", send: "seed-line", at: 1 }));
+    const before = readFileSync(journalPath, "utf8");
+    const alias = join(dir, "spend-extra-link");
+    linkSync(journalPath, alias);
+
+    try {
+      expect(ledger.reserve({
+        sendId: "fail-1",
+        scopes: { poolId: "openai" },
+        inputTokens: 10,
+        outputCeilingTokens: 5,
+      }).reserved).toBe(true);
+      expect(ledger.reserve({
+        sendId: "fail-2",
+        scopes: { poolId: "openai" },
+        inputTokens: 10,
+        outputCeilingTokens: 5,
+      }).reserved).toBe(true);
+
+      await until(() => ledger.persistFailures >= 1, "failed observe-only append recorded");
+      // Give any erroneous follow-up rewrite time to land.
+      await Bun.sleep(100);
+      expect(readFileSync(journalPath, "utf8")).toBe(before);
+    } finally {
+      unlinkSync(alias);
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("SpendJournalFileWriter rate-limits lstat rechecks when configured with statRecheckMs", () => {
+    const dir = ownedHome("ocx-spend-stat-recheck-");
+    const journalPath = join(dir, SPEND_LEDGER_JOURNAL_FILENAME);
+    let clock = 10_000;
+    const nowSpy = spyOn(Date, "now").mockImplementation(() => clock);
+    let statCalls = 0;
+    setSpendJournalFaultForTests((step) => {
+      if (step === "stat") statCalls += 1;
+    });
+    const writer = new SpendJournalFileWriter(journalPath, 1_000);
+    try {
+      writer.appendLines([JSON.stringify({ v: 1, kind: "lost", send: "s1", at: 1 })]);
+      expect(statCalls).toBe(1);
+
+      clock = 10_999;
+      writer.appendLines([JSON.stringify({ v: 1, kind: "lost", send: "s2", at: 2 })]);
+      expect(statCalls).toBe(1);
+
+      clock = 11_000;
+      writer.appendLines([JSON.stringify({ v: 1, kind: "lost", send: "s3", at: 3 })]);
+      expect(statCalls).toBe(2);
+    } finally {
+      writer.close();
+      setSpendJournalFaultForTests(undefined);
+      nowSpy.mockRestore();
     }
   });
 });

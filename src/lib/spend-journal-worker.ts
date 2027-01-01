@@ -15,6 +15,7 @@ export type SpendJournalWorkerReply =
 
 declare const self: Worker;
 
+const SPEND_JOURNAL_STAT_RECHECK_MS = 1_000;
 const TEST_HOLD_TIMEOUT_MS = 15_000;
 
 let activeWriter: SpendJournalFileWriter | null = null;
@@ -30,7 +31,7 @@ function maybeWaitTestHold(): void {
 function writerFor(path: string): SpendJournalFileWriter {
   if (activeWriter?.path === path) return activeWriter;
   activeWriter?.close();
-  activeWriter = new SpendJournalFileWriter(path);
+  activeWriter = new SpendJournalFileWriter(path, SPEND_JOURNAL_STAT_RECHECK_MS);
   return activeWriter;
 }
 
