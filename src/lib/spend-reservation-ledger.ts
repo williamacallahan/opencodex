@@ -55,10 +55,7 @@
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { dirname, join } from "node:path";
-// Definition-site import, not the ../config barrel -- same reasoning as
-// src/quota/reset-seen-store.ts: the barrel pulls ~154 modules into a hot path.
-import { getConfigDir } from "../config/paths";
+import { dirname } from "node:path";
 // Type-only, so it is erased before this module has a runtime import graph at all. The
 // config SHAPE is what this file needs; the config loader is what the note above keeps out.
 import type { OcxSpendConfig, OcxSpendScopeConfig } from "../types/config";
@@ -70,7 +67,6 @@ import { registerOptionalAsyncFlushHook } from "./optional-shutdown-hooks";
 import {
   assertSafeLedgerFile,
   hardenLedgerFile,
-  inspectSafeLedgerFile,
   ledgerEntryExists,
   setSpendJournalFaultForTests,
   SpendJournalFileWriter,

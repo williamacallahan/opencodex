@@ -48,7 +48,6 @@ import {
   reverifyLedger,
   settleLedgerTail,
   writeAll,
-  type LedgerFileIdentity,
   type LedgerHandle,
   type LedgerHome,
   type LedgerSuccessorHandle,

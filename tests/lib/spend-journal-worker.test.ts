@@ -212,7 +212,7 @@ describe("spend-journal worker", () => {
     const ledger = sharedSpendLedger();
     let stopped = false;
     const tracked = lifecycle.track({
-      async stop() { stopped = true; },
+      async stop(_closeActiveConnections?: boolean) { stopped = true; },
     });
 
     holdBuffer = new SharedArrayBuffer(4);
