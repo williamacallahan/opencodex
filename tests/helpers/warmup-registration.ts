@@ -1,5 +1,5 @@
 import { dirname, isAbsolute, resolve } from "node:path";
-import { SyntaxKind } from "typescript/unstable/ast";
+import { SyntaxKind } from "typescript/ast";
 import { helperPath } from "./repo-root";
 import { argumentEnd, at, CLOSERS, lineOf, OPENERS, tokenize, type Token } from "./warmup-tokens";
 
@@ -49,7 +49,7 @@ import { argumentEnd, at, CLOSERS, lineOf, OPENERS, tokenize, type Token } from 
  *     describe.each;
 *   fire-and-forget, void, and a call that is one operand of a larger expression.
  *
- * That list is the design rather than a backlog. TypeScript 7.0.2 publishes no in-process parser
+ * That list is the design rather than a backlog. This check uses in-process tokens
  * (see tests/helpers/warmup-tokens.ts), so the alternative to an exact accept-set is reconstructing
  * scoping and expression grammar from tokens, where every wrong guess is a FALSE PASS - the one
  * failure this file exists to remove. A refusal is the opposite: loud, located, and cheap to answer.

@@ -1,7 +1,7 @@
 // Scanner/inventory cases are best-effort known-pattern lint, not a security
 // boundary or completeness proof. The runtime cases exercise the authority guard.
-import { afterAll, expect, test } from "bun:test";
-import { lintTest, openUpdateLintParser } from "../helpers/update-lint-parser";
+import { expect, test } from "bun:test";
+import { openUpdateLintParser } from "../helpers/update-lint-parser";
 import { repoPath } from "../helpers/repo-root";
 import { createUpdateServiceHomePolicy } from "../../src/update/service-home-policy.mjs";
 import { files, rawMutationViolations, updateModuleFiles } from "../helpers/update-mutation-scanner";
@@ -9,16 +9,14 @@ import { helperControlInventory } from "../helpers/update-helper-inventory";
 import { helperControlContracts } from "../helpers/update-helper-control-contracts";
 
 const api = openUpdateLintParser();
-const lint = lintTest(api);
-afterAll(() => api?.close());
-lint("known-pattern lint finds no unclassified update primitive references", () => {
+
+test("known-pattern lint finds no unclassified update primitive references", async () => {
   const scanFiles = ["bin/ocx.mjs", ...updateModuleFiles()];
-  const snapshot = api!.updateSnapshot({openFiles:scanFiles.map(f=>repoPath(f))});
-  const failures: string[]=[];
-  try { for (const file of scanFiles) {
-    const source=snapshot.getDefaultProjectForFile(repoPath(file))!.program.getSourceFile(repoPath(file))!;
-    failures.push(...rawMutationViolations(source,file).map(f=>file+": "+f));
-  }} finally {snapshot.dispose();}
+  const failures: string[] = [];
+  for (const file of scanFiles) {
+    await using parsed = await api.createSourceFileFromFile(repoPath(file));
+    failures.push(...rawMutationViolations(parsed.sourceFile, file).map(reason => file + ": " + reason));
+  }
   expect(scanFiles.length).toBeGreaterThan(35); expect(failures).toEqual([]);
 });
 
@@ -46,8 +44,8 @@ test("confirmed service disappearance skips service control while retaining fore
   expect(restricted.authorizeMutation("runtime")).toBe(false); expect(restricted.authorizeMutation("package-publish")).toBe(false);
 });
 
-lint("known-pattern helper inventory has explicit control-site contracts", () => {
-  const { helpers, sites, policyViolations } = helperControlInventory(api!);
+test("known-pattern helper inventory has explicit control-site contracts", async () => {
+  const { helpers, sites, policyViolations } = await helperControlInventory(api);
   expect(policyViolations).toEqual([]);
   const matched = new Set<number>();
   for (const [file, context, prefix, count, contract] of helperControlContracts) {

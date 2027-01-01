@@ -1,4 +1,4 @@
-import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, LanguageVariant, SyntaxKind } from "typescript/ast";
 
 /**
  * A balanced token stream for one TypeScript file, and the positional helpers a structural check
@@ -6,13 +6,8 @@ import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/
  *
  * ## Why tokens and not a parsed tree
  *
- * TypeScript here is 7.0.2, the native port, and it publishes no in-process parser. The
- * "typescript/unstable/ast" entry point is a node factory, type guards, a visitor, navigation and
- * this scanner: the createSourceFile it exports is the FACTORY, whose first parameter is an array
- * of already-parsed statements. Parsed trees come from Program.getSourceFile on the
- * "typescript/unstable/sync" client, which spawns the Go tsgo executable and loads a whole project
- * over JSON-RPC. Reading one test file that way would start a compiler process on every shard of
- * every platform.
+ * The scanner runs in-process. Getting a parsed tree from the native TypeScript API would start
+ * a compiler process on every shard of every platform.
  *
  * So the judge built on this module recognises an exact, small set of shapes and refuses everything
  * else, rather than reconstructing the grammar by hand. Tokens are enough for that, and being

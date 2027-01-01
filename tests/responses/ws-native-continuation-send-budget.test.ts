@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, LanguageVariant, SyntaxKind } from "typescript/ast";
 import { repoPath } from "../helpers/repo-root";
 import { bindWorkflowBudgetConfig } from "../../src/lib/workflow-budget-config";
 import { resetWorkflowBudgetsForTest, workflowBudgetSnapshot, listWorkflowBudgetEvents, WORKFLOW_LOCAL_REFUSAL_HEADER } from "../../src/lib/workflow-budget";

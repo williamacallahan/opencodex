@@ -259,6 +259,8 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     'import { probeProcessAlive } from "./mutation-guard.mjs";',
     // Refuses the real home under test.
     'import { assertNotRealHomeUnderTest } from "./test-home-guard.mjs";',
+    // Read-only observation of the prior supervisor and identity of the new one.
+    'import { observeRecordedHolder, startIdentityOf } from "../lib/process-holder.mjs";',
   ],
   // Supervisor entry: its reviewed caller launches it through the package-guarded spawn; it runs only what its stdin caller supplies.
   "src/update/posix-install-supervisor-entry.mjs": [
@@ -276,6 +278,8 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     'import { fileURLToPath } from "node:url";',
     // Read-only construction of the supervisor entry path.
     'import { dirname, join } from "node:path";',
+    // Read-only identity of the installer group leader.
+    'import { startIdentityOf } from "../lib/process-holder.mjs";',
   ],
   // Admission mutex and home checks precede update mutation.
   "src/update/sync-update-mutex.mjs": [
@@ -289,6 +293,8 @@ const baseStaticImports: Readonly<Record<string, readonly string[]>> = {
     'import { serviceStateFilesFor } from "../service/install-state-contract.mjs";',
     // Pre-mutation test-home assertion and read-only test detection.
     'import { assertNotRealHomeUnderTest, isTestHomeGuardArmed } from "./test-home-guard.mjs";',
+    // Read-only liveness and identity check for marker holders.
+    'import { observeRecordedHolder } from "../lib/process-holder.mjs";',
   ],
   // Pre-mutation admission mutex and read-only inspection re-export.
   "src/update/sync-update-mutex.ts": ['export * from "./sync-update-mutex.mjs";'],

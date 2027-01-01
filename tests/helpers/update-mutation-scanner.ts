@@ -1,6 +1,6 @@
 // Best-effort regression lint over known syntax patterns, not a security boundary
 // or completeness proof. Runtime mutation guards enforce update authority.
-import * as ts from "typescript/unstable/ast";
+import * as ts from "typescript/ast";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { repoPath } from "./repo-root";
@@ -87,7 +87,7 @@ export function rawMutationViolations(source: ts.SourceFile, file: string): stri
     if (allowed(node)) return;
     const capability = policy.reason(node);
     if (capability) failures.push(capability + ": " + compact(node));
-    if (ts.isImportDeclaration(node) && node.importClause && !node.importClause.isTypeOnly) {
+    if (ts.isImportDeclaration(node) && node.importClause && node.importClause.phaseModifier !== ts.SyntaxKind.TypeKeyword) {
       const module = node.moduleSpecifier.getText().slice(1,-1);
       if (/^(?:node:)?(?:child_process|process)$/.test(module)) failures.push("raw process import: " + compact(node));
       const bindings = node.importClause.namedBindings;

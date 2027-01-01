@@ -40,6 +40,8 @@ export const orchestratedChildReview: UpdateReviewTable = {
       'import { basename, dirname, isAbsolute, join } from "node:path";',
       'import { inspectUpdateMarker, tryAcquireUpdateSyncMutex } from "./sync-update-mutex.mjs";',
       'import { assertNotRealHomeUnderTest } from "./test-home-guard.mjs";',
+      // Read-only worker identity for the update marker.
+      'import { selfHolderIdentity } from "../lib/process-holder.mjs";',
     ],
     "src/update/orchestrated-token.ts": [
       // Read-only plan token implementation re-export.

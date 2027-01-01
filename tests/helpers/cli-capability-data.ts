@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, LanguageVariant, SyntaxKind } from "typescript/ast";
 import { tokenize, type Token } from "./warmup-tokens";
 
 export const CAPABILITY_DATA_FILES = [

@@ -263,9 +263,9 @@ static imports may be reviewed in only one table. These snapshots confer no runt
 The helper inventory scans update modules and the launcher's direct source imports using known
 function/call/count patterns; detected unclassified sites fail the regression check. The launcher
 resolver-body snapshot and `tests/update/update-capability-policy.test.ts` are likewise auxiliary.
-These lint cases parse through TypeScript 7's sync client, which cannot start under Bun on POSIX
-(`tests/helpers/update-lint-parser.ts`); there they are skipped, while every runtime guard case runs.
-Thus the lint executes only on Windows. In the package-manager launcher it permits exit 10 after
+These lint cases parse through TypeScript's async client (`tests/helpers/update-lint-parser.ts`).
+They run on every platform.
+In the package-manager launcher the lint permits exit 10 after
 `homePolicy` only in the exact mutation-entry refusal branch: the immediately preceding declaration
 awaits `session.enterMutation()`, and the `!entered.ok` block releases the update lease and exits 10.
 `tests/update/update-mutation-scanner.test.ts` rejects raw named-options, spread and member-read

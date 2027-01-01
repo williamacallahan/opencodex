@@ -1,12 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { API } from "typescript/unstable/async";
-import { createVirtualFileSystem } from "typescript/unstable/fs";
-import { isCallExpression, isStringLiteral, SyntaxKind, type Node } from "typescript/unstable/ast";
+import { API } from "typescript/async";
+import { createFileSystem } from "typescript/fs";
+import { isCallExpression, isStringLiteral, SyntaxKind, type Node } from "typescript/ast";
 import { fetchWithHeaderTimeout, physicalSendCommitInit, physicalSendIntegrityInit, providerFetch, sendWithConnectionPolicy, storedPoolReplayDispatchNotifier } from "../../src/server/responses/fetch-helpers";
-import type { OcxProviderConfig } from "../../src/types";
+import type { OcxProviderTransport } from "../../src/providers/xai-transport";
 import { ServerShutdownError } from "../../src/lib/abort";
 import { resolveMistralTransport } from "../../src/providers/mistral-transport";
 import { turnCutResponse } from "../../src/server/responses/core-errors";
@@ -19,13 +18,21 @@ import { physicalSendAccounting } from "../../src/server/responses/deferred-send
 const repoRoot = resolveRepoRoot();
 const helperPath = resolve(repoRoot, "src/server/responses/fetch-helpers.ts");
 
+function fixtureFetch(execute: (...args: Parameters<typeof fetch>) => Promise<Response>): typeof fetch {
+  return Object.assign(execute, { preconnect() {} });
+}
+
+function responsesProvider(baseUrl: string, execute: typeof fetch): OcxProviderTransport {
+  return { adapter: "openai-responses", baseUrl, fetch: execute };
+}
+
 test("strict nested dispatch commits only after the final credential check", async () => {
   for (const stale of [true, false]) {
     let checks = 0;
     let commits = 0;
     let sends = 0;
-    const execute = (async () => { sends++; return new Response("ok"); }) as typeof fetch;
-    const inner = ((input, init) => sendWithConnectionPolicy(execute, input, init)) as typeof fetch;
+    const execute = fixtureFetch(async () => { sends++; return new Response("ok"); });
+    const inner = fixtureFetch((input, init) => sendWithConnectionPolicy(execute, input, init));
     const dispatch = () => sendWithConnectionPolicy(inner, "https://fixture.example/v1/messages", {
       ...physicalSendIntegrityInit(() => { if (++checks === 2 && stale) throw new Error("stale credential"); }),
       ...physicalSendCommitInit(() => { commits++; }),
@@ -41,8 +48,8 @@ test("strict nested dispatch commits only after the final credential check", asy
 test("a turn cut after the dispatch override resumes commits no receipt and sends nothing", async () => {
   const lease = tryAdmitTurn()!;
   let sends = 0;
-  const execute = (async () => { sends++; return new Response("ok"); }) as unknown as typeof fetch;
-  const send = providerFetch({ adapter: "openai-responses", baseUrl: "https://gateway.example/v1", fetch: execute } as OcxProviderConfig, undefined, {
+  const execute = fixtureFetch(async () => { sends++; return new Response("ok"); });
+  const send = providerFetch(responsesProvider("https://gateway.example/v1", execute), undefined, {
     httpOnly: true,
     dispatchReceipt: lease.dispatchReceipt,
     // A credential or session rebuild awaits here, after pacing granted and the caller last checked.
@@ -58,8 +65,8 @@ test("a turn cut after the dispatch override resumes commits no receipt and send
 test("a turn that sent stays possibly executed and refuses any later handoff once cut", async () => {
   const lease = tryAdmitTurn()!;
   let sends = 0;
-  const execute = (async () => { sends++; return new Response("ok"); }) as unknown as typeof fetch;
-  const send = providerFetch({ adapter: "openai-responses", baseUrl: "https://gateway.example/v1", fetch: execute } as OcxProviderConfig, undefined, {
+  const execute = fixtureFetch(async () => { sends++; return new Response("ok"); });
+  const send = providerFetch(responsesProvider("https://gateway.example/v1", execute), undefined, {
     httpOnly: true, dispatchReceipt: lease.dispatchReceipt,
   });
   try {
@@ -77,21 +84,21 @@ test("a Mistral queue commits only at its handoff: the queued turn stays unsent 
   const reached = Promise.withResolvers<void>();
   const sentBodies: string[] = [];
   let primed = false;
-  const base = (async () => {
+  const base = fixtureFetch(async () => {
     sentBodies.push("request");
     if (!primed) { primed = true; return new Response("{}", { status: 429, headers: { "retry-after": "1" } }); }
     reached.resolve();
     await hold.promise;
     return new Response("{}", { headers: { "content-type": "application/json" } });
-  }) as unknown as typeof fetch;
+  });
   const resolved = resolveMistralTransport({
     adapter: "openai-chat", baseUrl: "https://api.mistral.ai/v1", authMode: "key", apiKey: "mistral-boundary", fetch: base, retryOn429: { attempts: 0, intervalMs: 1, maxIntervalMs: 5_000 },
-  } as OcxProviderConfig & { fetch: typeof fetch });
+  });
   const send = (lease: ReturnType<typeof tryAdmitTurn>) => {
     // The turn's upstream controller is what a real dispatch hands the executor as its signal.
     const upstream = new AbortController();
     linkTurnCancellation(upstream, lease!);
-    return providerFetch(resolved as OcxProviderConfig, undefined, { dispatchReceipt: lease!.dispatchReceipt })(
+    return providerFetch(resolved, undefined, { dispatchReceipt: lease!.dispatchReceipt })(
       "https://api.mistral.ai/v1/chat/completions",
       { method: "POST", signal: upstream.signal, headers: { authorization: "Bearer mistral-boundary" }, body: JSON.stringify({ model: "mistral-boundary", messages: [] }) },
     );
@@ -141,7 +148,7 @@ test("deferred accounting rejects reuse before counting an already consumed rese
 test("an unpaced physical send does not yield after its caller's credential validation", async () => {
   const order: string[] = [];
   queueMicrotask(() => order.push("credential-change"));
-  const executor = (async () => { order.push("send"); return new Response("ok"); }) as typeof fetch;
+  const executor = fixtureFetch(async () => { order.push("send"); return new Response("ok"); });
   const pending = fetchWithHeaderTimeout("https://fixture.example/v1", {}, new AbortController().signal, 0, false, executor);
   expect(order).toEqual(["send"]);
   await pending;
@@ -153,10 +160,10 @@ describe("native Codex HTTP upload representation", () => {
 
   function captureFetch() {
     const calls: { input: Parameters<typeof fetch>[0]; init?: RequestInit }[] = [];
-    const execute = (async (input, init) => {
+    const execute = fixtureFetch(async (input, init) => {
       calls.push({ input, init });
       return new Response("ok");
-    }) as typeof fetch;
+    });
     return { calls, execute };
   }
 
@@ -185,7 +192,7 @@ describe("native Codex HTTP upload representation", () => {
   test("covers compact and rebuilt destinations at the final HTTP dispatch", async () => {
     const body = JSON.stringify({ input: "x".repeat(1024 * 1024) });
     const capture = captureFetch();
-    const send = providerFetch({ adapter: "openai-responses", baseUrl: "https://gateway.example/v1", fetch: capture.execute }, undefined, {
+    const send = providerFetch(responsesProvider("https://gateway.example/v1", capture.execute), undefined, {
       httpOnly: true,
       dispatchOverride: (_input, init, execute) => execute(new URL(`${endpoint}/compact`), init),
     });
@@ -225,16 +232,16 @@ describe("native Codex HTTP upload representation", () => {
     const failure = Object.assign(new TypeError("test connection reset"), { code: "ECONNRESET" });
     let calls = 0;
     let encoded: BodyInit | null | undefined;
-    const physical = (async (_input, init) => {
+    const physical = fixtureFetch(async (_input, init) => {
       calls += 1;
       expect(init?.body).toBe(encoded);
       throw failure;
-    }) as typeof fetch;
-    const nested = ((input, init) => {
+    });
+    const nested = fixtureFetch((input, init) => {
       encoded = init?.body;
       expect(encoded instanceof Uint8Array).toBe(true);
       return sendWithConnectionPolicy(physical, input, init);
-    }) as typeof fetch;
+    });
 
     await expect(sendWithConnectionPolicy(nested, endpoint, { method: "POST", body })).rejects.toBe(failure);
     expect(calls).toBe(1);
@@ -256,7 +263,7 @@ describe("native Codex HTTP upload representation", () => {
   test("a dispatch rebuilt away from native preserves the original string", async () => {
     const body = "한글🦊".repeat(150_000);
     const capture = captureFetch();
-    const send = providerFetch({ adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", fetch: capture.execute }, undefined, {
+    const send = providerFetch(responsesProvider("https://chatgpt.com/backend-api/codex", capture.execute), undefined, {
       httpOnly: true,
       dispatchOverride: (_input, init, execute) => execute("https://gateway.example/v1/responses", init),
     });
@@ -270,12 +277,12 @@ describe("native Codex HTTP upload representation", () => {
     const failure = new DOMException("synthetic cancellation", "AbortError");
     controller.abort(failure);
     let calls = 0;
-    const physical = (async (_input, init) => {
+    const physical = fixtureFetch(async (_input, init) => {
       calls++;
       expect(init?.signal).toBe(controller.signal);
       expect(init?.body instanceof Uint8Array).toBe(true);
       throw controller.signal.reason;
-    }) as typeof fetch;
+    });
     await expect(sendWithConnectionPolicy(physical, endpoint, {
       method: "POST", body: "x".repeat(1024 * 1024), signal: controller.signal,
     })).rejects.toBe(failure);
@@ -291,32 +298,29 @@ interface RuntimeImportScan {
 const importTranspiler = new Bun.Transpiler({ loader: "ts" });
 
 // Parse only the fixture in a no-lib, no-resolve virtual project. Share one async parser across this suite.
-const project = resolve(repoRoot, ".virtual-import-boundary/tsconfig.json").replaceAll("\\", "/");
-const fs = createVirtualFileSystem({ [project]: JSON.stringify({ compilerOptions: { noLib: true, noResolve: true, types: [] }, include: ["*.ts"] }) });
-let parser: API | undefined, sourceId = 0;
-afterAll(async () => { await parser?.close(); });
+const file = resolve(repoRoot, ".virtual-import-boundary/source.ts");
+const parser = new API({ cwd: repoRoot });
+afterAll(() => parser[Symbol.asyncDispose]());
 
 async function nonLiteralDynamicImports(source: string): Promise<string[]> {
-  const file = project.replace(/tsconfig\.json$/, `source-${++sourceId}.ts`);
-  fs.writeFile!(file, source);
-  parser ??= new API({ cwd: repoRoot, fs });
-  const snapshot = await parser.updateSnapshot({ openFiles: [file], fileChanges: { created: [file] } });
-  try {
-    const owner = await snapshot.getDefaultProjectForFile(file);
-    const tree = await owner?.program.getSourceFile(file);
-    if (!owner || !tree) throw new Error("Import-boundary fixture was not parsed");
-    expect(await owner.program.getSyntacticDiagnostics(file)).toEqual([]);
-    const imports: string[] = [];
-    const visit = (node: Node): void => {
-      if (isCallExpression(node) && node.expression.kind === SyntaxKind.ImportKeyword) {
-        const argument = node.arguments[0];
-        if (!argument || !isStringLiteral(argument)) imports.push(argument?.getText(tree) ?? "");
-      }
-      node.forEachChild(visit);
-    };
-    visit(tree);
-    return imports;
-  } finally { await snapshot.dispose(); }
+  await using snapshot = await parser.createSnapshot({
+    fileSystem: createFileSystem([[file, source]]),
+    createPrograms: [{ rootFiles: [file], compilerOptions: { noLib: true, noResolve: true, types: [] } }],
+  });
+  const [program] = snapshot.operation.createdPrograms;
+  const tree = await program.getSourceFile(file);
+  if (!tree) throw new Error("Import-boundary fixture was not parsed");
+  expect(await program.getSyntacticDiagnostics(file)).toEqual([]);
+  const imports: string[] = [];
+  const visit = (node: Node): void => {
+    if (isCallExpression(node) && node.expression.kind === SyntaxKind.ImportKeyword) {
+      const argument = node.arguments[0];
+      if (!argument || !isStringLiteral(argument)) imports.push(argument?.getText(tree) ?? "");
+    }
+    node.forEachChild(visit);
+  };
+  visit(tree);
+  return imports;
 }
 
 async function runtimeImports(source: string): Promise<RuntimeImportScan> {
@@ -420,20 +424,17 @@ describe("Responses fetch-helper import boundary", () => {
 describe("storedPoolReplayDispatchNotifier", () => {
   function pacedExecutor(options: { pacing: () => Promise<void> }) {
     const sends: string[] = [];
-    const unpaced = Object.assign(
-      async (input: Parameters<typeof globalThis.fetch>[0]) => {
-        sends.push(String(input));
-        return new Response("ok");
-      },
-      { preconnect: () => {} },
-    );
-    const wrapped = Object.assign(
-      async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
-        await options.pacing();
-        return unpaced(input, init);
-      },
-      { preconnect: () => {}, waitForPacing: options.pacing, unpacedFetch: unpaced },
-    );
+    const unpaced = fixtureFetch(async input => {
+      sends.push(String(input));
+      return new Response("ok");
+    });
+    const wrapped = Object.assign(fixtureFetch(async (input, init) => {
+      await options.pacing();
+      return unpaced(input, init);
+    }), {
+      waitForPacing: () => options.pacing().then(() => undefined),
+      unpacedFetch: unpaced,
+    });
     return { wrapped, sends };
   }
 
@@ -514,12 +515,12 @@ describe("storedPoolReplayDispatchNotifier", () => {
 
     async function capturedSignal(timeoutMs: number): Promise<AbortSignal> {
       let seen!: AbortSignal;
-      const executor = (async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const executor = fixtureFetch(async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
         seen = init!.signal as AbortSignal;
         // Stay open long enough that a positive budget would elapse mid-flight.
         await delay(40);
         return new Response("ok");
-      }) as typeof fetch;
+      });
       await fetchWithHeaderTimeout("https://local.test/v1/responses", { method: "POST" }, new AbortController().signal, timeoutMs, false, executor);
       return seen;
     }
@@ -532,11 +533,11 @@ describe("storedPoolReplayDispatchNotifier", () => {
 
     test("a positive budget still arms the header clock", async () => {
       let seen!: AbortSignal;
-      const executor = (async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const executor = fixtureFetch(async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
         seen = init!.signal as AbortSignal;
         await delay(40);
         return new Response("ok");
-      }) as typeof fetch;
+      });
       await fetchWithHeaderTimeout("https://public.test/v1/responses", { method: "POST" }, new AbortController().signal, 5, false, executor).catch(() => {});
       await delay(30);
       expect(seen.aborted).toBe(true);

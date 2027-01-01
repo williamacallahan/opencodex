@@ -1,6 +1,6 @@
 // Best-effort regression lint over known acquisition patterns, not a security
 // boundary or completeness proof. Runtime mutation guards enforce authority.
-import * as ts from "typescript/unstable/ast";
+import * as ts from "typescript/ast";
 import { updateBoundaryRootSites, updateDeferredImports, updateStaticImports } from "./update-import-policy";
 import { updatePrimitiveAllowlist } from "./update-primitive-allowlist";
 import { updateProcessAllowlist } from "./update-process-allowlist";
@@ -93,7 +93,7 @@ export function capabilityPolicy(source: ts.SourceFile, file = "") {
   };
   const bindings = new Map<string, { module: string; name?: string }>();
   for (const statement of source.statements) {
-    if (!ts.isImportDeclaration(statement) || !statement.importClause || statement.importClause.isTypeOnly) continue;
+    if (!ts.isImportDeclaration(statement) || !statement.importClause || statement.importClause.phaseModifier === ts.SyntaxKind.TypeKeyword) continue;
     const module = (statement.moduleSpecifier as ts.StringLiteral).text;
     if (!sensitiveModule(module) && updateStaticImports[file]?.includes(text(statement))) continue;
     const clause = statement.importClause;
@@ -168,7 +168,7 @@ export function capabilityPolicy(source: ts.SourceFile, file = "") {
     }
   }
   const reason = (node: ts.Node): string | undefined => {
-    if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly || ts.isExportDeclaration(node) && node.moduleSpecifier && !node.isTypeOnly) {
+    if (ts.isImportDeclaration(node) && node.importClause?.phaseModifier !== ts.SyntaxKind.TypeKeyword || ts.isExportDeclaration(node) && node.moduleSpecifier && !node.isTypeOnly) {
       const specifier = (node.moduleSpecifier as ts.StringLiteral).text;
       const clause = ts.isImportDeclaration(node) ? node.importClause : undefined;
       const named = clause?.namedBindings;
@@ -179,7 +179,7 @@ export function capabilityPolicy(source: ts.SourceFile, file = "") {
     if (rootViolation(node)) return "forbidden capability root/acquisition/escape";
     if (ts.isImportDeclaration(node) && !node.importClause && sensitiveModule((node.moduleSpecifier as ts.StringLiteral).text))
       return "unapproved capability side-effect import";
-    if (ts.isImportDeclaration(node) && node.importClause && !node.importClause.isTypeOnly) {
+    if (ts.isImportDeclaration(node) && node.importClause && node.importClause.phaseModifier !== ts.SyntaxKind.TypeKeyword) {
       const module = (node.moduleSpecifier as ts.StringLiteral).text, clause = node.importClause;
       if (sensitiveModule(module) && (clause.name || !clause.namedBindings || !ts.isNamedImports(clause.namedBindings)
         || clause.namedBindings.elements.some(b => !b.isTypeOnly && !safeImport(module, (b.propertyName ?? b.name).text))))
